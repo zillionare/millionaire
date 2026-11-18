@@ -3,12 +3,9 @@
 from typing import Any
 
 from fasthtml.common import (
-    H2,
     H3,
     A,
-    Button,
     Div,
-    Form,
     Input,
     Label,
     P,
@@ -23,7 +20,6 @@ from fasthtml.common import (
 from quantide.config.realtime_source import realtime_source
 from quantide.providers.extensions import quote_provider_enabled
 from quantide.service.data_source_access import load_access_report
-from quantide.service.demo_bundle import demo_status
 from quantide.service.init_wizard import init_wizard
 from quantide.web.components.tencent_trial import TencentTrialControl
 from quantide.web.pages.ai_config_views import ai_wizard_card
@@ -39,44 +35,23 @@ STATUS_LABELS = {
 }
 
 
-def DemoBundleCard() -> Any:
-    """Offer a one-click, token-free, offline demo data mount."""
-    status = demo_status()
-    if status["active"]:
-        return Div(
-            H2("体验数据包已启用", cls="text-lg font-semibold"),
-            P(
-                f"数据截至 {status.get('data_end') or '未知'}；正式 data_home 保持不变。",
-                cls="text-sm text-gray-600 mt-1",
-            ),
-            cls="rounded-xl border border-amber-300 bg-amber-50 p-4 my-4",
-        )
-    return Div(
-        H2("先用内置离线体验数据包快速体验", cls="text-lg font-semibold"),
-        P(
-            "免 Token、无需联网，150 只 A 股合成数据数秒内挂载到隔离演示目录；"
-            "不会写入正式 data_home，也不会启动外部历史同步。",
-            cls="text-sm text-gray-600 mt-1",
-        ),
-        Form(
-            Button(
-                "使用内置离线体验数据包（免 Token、立即体验）",
-                type="submit",
-                cls="q-btn q-btn--primary",
-            ),
-            action="/init-wizard/demo/activate",
-            method="post",
-            cls="mt-3",
-        ),
-        cls="rounded-xl border border-amber-300 bg-amber-50 p-4 my-4",
-    )
-
-
-def AccessReport(report: Any = None) -> Any:
+def AccessReport(report: Any = None, source: str | None = None) -> Any:
     """Explain dataset permissions without exposing credentials or internal component names."""
     report = report or load_access_report(init_wizard.get_state())
+    if report and source and report.get("source") != source:
+        report = None
     if not report:
-        return P("点击“检测并继续”后检查数据权限；此时不会开始批量下载。", cls="text-sm mt-4")
+        return P("尚未检测。", cls="text-sm mt-4")
+    history_note = (
+        P(
+            "实时快照与实时分钟是可选项，未通过不影响历史数据下载和回测。",
+            cls="text-sm text-gray-500 mt-2",
+        ),
+        P(
+            "此检查验证所选首次下载窗口的少量样本；完整历史覆盖仍以下载结果为准。",
+            cls="text-sm text-gray-500 mt-2",
+        ),
+    )
     return Div(
         H3("数据源检测结果", cls="font-semibold mt-4"),
         Table(
@@ -95,15 +70,10 @@ def AccessReport(report: Any = None) -> Any:
             target="_blank",
             rel="noopener noreferrer",
             cls="text-blue-600",
-        ),
-        P(
-            "实时快照与实时分钟是可选项，未通过不影响历史数据下载和回测。",
-            cls="text-sm text-gray-500 mt-2",
-        ),
-        P(
-            "此检查验证所选首次下载窗口的少量样本；完整历史覆盖仍以下载结果为准。",
-            cls="text-sm text-gray-500 mt-2",
-        ),
+        )
+        if report.get("source") == "tushare"
+        else None,
+        *history_note if report.get("source") == "tushare" else (),
     )
 
 

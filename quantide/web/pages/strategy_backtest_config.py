@@ -68,8 +68,10 @@ def _parse_params(form: Mapping[str, Any], prefix: str = "param_") -> dict[str, 
         if not values:
             continue
         if len(values) > 1:
-            config[param_name] = values
-            continue
+            values = list(dict.fromkeys(values))
+            if len(values) > 1:
+                config[param_name] = values
+                continue
         v = values[0]
         # Try to infer type
         v = _coerce_parameter_text(v)

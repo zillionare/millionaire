@@ -5,11 +5,8 @@ from __future__ import annotations
 import pytest
 
 from quantide.web.pages.init_wizard import (
-    DATA_INIT_FIELD_ALIASES,
     DATA_INIT_FORM_FIELDS,
-    GATEWAY_FIELD_ALIASES,
     GATEWAY_FORM_FIELDS,
-    GATEWAY_DEFAULTS,
     RUNTIME_DEFAULTS,
     RUNTIME_FIELD_ALIASES,
     RUNTIME_FORM_FIELDS,
@@ -23,7 +20,6 @@ from quantide.web.pages.init_wizard import (
     _parse_positive_int_input,
     _runtime_form_state,
 )
-
 
 # ---------------------------------------------------------------------------
 # _parse_int_input edge cases
@@ -199,7 +195,7 @@ def test_data_init_form_state_all_fields_from_source():
 def test_data_init_form_state_none_source_uses_defaults():
     """[AC-NFR1101-01] None source returns all defaults."""
     out = _data_init_form_state(None)
-    assert out[DATA_INIT_FORM_FIELDS["data_source"]] == "tushare"
+    assert out[DATA_INIT_FORM_FIELDS["data_source"]] == "demo_bundle"
 
 
 # ---------------------------------------------------------------------------

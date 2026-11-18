@@ -16,7 +16,7 @@ import zipfile
 from pathlib import Path
 
 from scripts.artifact_paths import artifact_root, external_path
-from scripts.build_macos_controller import build_menu_app
+from scripts.build_macos_controller import build_menu_app, build_service_app
 from scripts.build_windows_controller import build_tray_app
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -185,6 +185,7 @@ def build_installer(wheel, work, output):
     if sys.platform == "darwin":
         bundle_openmp(payload)
         build_menu_app(payload)
+        build_service_app(payload)
     run(
         python,
         "-c",

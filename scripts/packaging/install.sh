@@ -39,6 +39,9 @@ cp -R "$archive_root/runtime" "$archive_root/millionaire" "$destination/"
 if [ -d "$archive_root/Millionaire.app" ]; then
     cp -R "$archive_root/Millionaire.app" "$destination/"
 fi
+if [ -d "$archive_root/MillionaireService.app" ]; then
+    cp -R "$archive_root/MillionaireService.app" "$destination/"
+fi
 if [ "$scope" = system ]; then chmod 755 "$install_root" "$install_root/versions" "$destination"; fi
 committed=false
 rollback() {

@@ -566,10 +566,19 @@ def _build_risk_selection_panel(
     )
 
 
+_FEATURE_PANEL_PARAMS = {"bar_interval", "features", "label_kind"}
+
+
 def _build_backtest_step1(cls: Any, interval: str, prefill: dict[str, Any]) -> Any:
     """Build the date, cash, strategy and trade parameter step."""
     default_params = _get_strategy_default_params(cls)
     strategy_params, trade_params = _split_backtest_params(default_params)
+    if getattr(cls, "SUPPORTS_FEATURE_SELECTION", False):
+        # The feature step owns these controls; rendering them here too would
+        # submit duplicate values and turn a scalar, such as label_kind, into a list.
+        strategy_params = {
+            key: value for key, value in strategy_params.items() if key not in _FEATURE_PANEL_PARAMS
+        }
     prefill_params = prefill.get("params") or {}
     param_inputs = _build_param_inputs(strategy_params, labeled=False, overrides=prefill_params)
     trade_param_inputs = _build_param_inputs(trade_params, labeled=True)

@@ -31,8 +31,20 @@ class _WindowsCtypes(Protocol):
 
 
 def install_root() -> Path:
-    """Resolve the bundled runtime's parent, retaining relocatable paths."""
-    return Path(sys.prefix).resolve().parent
+    """Resolve the bundled runtime's parent without following install symlinks."""
+    executable = Path(sys.executable)
+    parts = executable.parts
+    if (
+        len(parts) >= 5
+        and parts[-2] == "MacOS"
+        and parts[-3] == "Contents"
+        and parts[-4].endswith(".app")
+    ):
+        return executable.parents[3]
+    prefix = Path(sys.prefix)
+    if prefix.name == "runtime":
+        return prefix.parent
+    return prefix.resolve().parent
 
 
 def _run(command: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -83,6 +95,20 @@ def _environment() -> dict[str, str]:
     }
 
 
+def service_launcher() -> Path | None:
+    """Return the bundled macOS launcher that keeps Local Network identity."""
+    if sys.platform != "darwin":
+        return None
+    launcher = install_root() / "MillionaireService.app/Contents/MacOS/MillionaireService"
+    return launcher if launcher.is_file() else None
+
+
+def _launchd_program() -> list[str]:
+    launcher = service_launcher()
+    executable = str(launcher) if launcher is not None else sys.executable
+    return [executable, "-m", "quantide.cli"]
+
+
 def _install_launchd(system: bool = False, user: str | None = None) -> None:
     environment, owner = _launchd_profile(system, user)
     Path(environment["QUANTIDE_CONFIG_HOME"]).mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -90,7 +116,7 @@ def _install_launchd(system: bool = False, user: str | None = None) -> None:
     logs.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
         "Label": LABEL,
-        "ProgramArguments": [sys.executable, "-m", "quantide.cli"],
+        "ProgramArguments": _launchd_program(),
         "EnvironmentVariables": environment,
         "RunAtLoad": True,
         "KeepAlive": True,

@@ -37,12 +37,13 @@ from quantide.service.ai_assistant import (
     config_from_form,
     load_ai_assistant_config,
     save_ai_assistant_config,
+    save_successful_probe,
     test_ai_connection,
 )
 from quantide.service.data_source_access import ensure_access_report, load_access_report
 from quantide.service.init_wizard import init_wizard
 from quantide.web.pages import wizard_state
-from quantide.web.pages.ai_config_views import connectivity_result_view
+from quantide.web.pages.ai_config_views import AI_FORM_FIELD_KEYS, connectivity_result_view
 from quantide.web.pages.wizard_components import (
     FormHint as FormHint,
 )
@@ -201,6 +202,12 @@ from quantide.web.pages.wizard_step_views import (
 )
 from quantide.web.pages.wizard_step_views import (
     _check_password_strength as _check_password_strength,
+)
+from quantide.web.pages.wizard_step_views import (
+    _data_source_next_label as _data_source_next_label,
+)
+from quantide.web.pages.wizard_step_views import (
+    _normalize_data_source as _normalize_data_source,
 )
 from quantide.web.pages.wizard_sync import (
     start_wizard_sync,
@@ -458,6 +465,8 @@ async def _save_history_step(form_dict: Mapping[str, object], step: int) -> FT |
     state_dict = _merge_state(
         state.to_dict(), _extract_form_updates(form_dict, DATA_INIT_FIELD_ALIASES)
     )
+    if DATA_INIT_FORM_FIELDS["data_source"] in form_dict:
+        state_dict["data_source_selected"] = True
     epoch_str = str(state_dict[DATA_INIT_FORM_FIELDS["epoch"]]).strip()
     try:
         epoch = _parse_epoch_input(epoch_str)
@@ -637,6 +646,10 @@ async def handle_step(request: Request, step: int) -> Any:
     form_dict = dict(form_data)
     nav = str(form_dict.get("nav", "next")).lower()
     current_step = int(str(form_dict.get("_current_step", step)).strip() or step)
+    selected_source = _normalize_data_source(form_dict.get(DATA_INIT_FORM_FIELDS["data_source"]))
+
+    if nav != "prev" and current_step == 4 and selected_source == "demo_bundle":
+        return await activate_demo_bundle_from_wizard(request)
 
     if nav == "prev" and step == 5 and not supports_live_trading():
         report = load_access_report(init_wizard.get_state())
@@ -663,15 +676,7 @@ async def handle_step(request: Request, step: int) -> Any:
 
 
 def _ai_config_from_form(form: Any) -> Any:
-    values = {
-        "provider_preset": form.get("provider_preset"),
-        "base_url": form.get("base_url"),
-        "model": form.get("model"),
-        "api_key": form.get("api_key"),
-        "timeout_seconds": form.get("timeout_seconds"),
-        "max_repair_rounds": form.get("max_repair_rounds"),
-        "max_tool_steps": form.get("max_tool_steps"),
-    }
+    values = {key: form.get(key) for key in AI_FORM_FIELD_KEYS}
     return config_from_form(values, existing=load_ai_assistant_config())
 
 
@@ -685,20 +690,22 @@ async def save_ai_assistant(request: Request) -> Any:
         return Div(f"保存失败：{exc}", cls="text-sm text-red-600")
     masked = view["api_key_masked"] or "未设置"
     return Div(
-        f"已保存 AI 配置（{view['provider_preset']} / {view['model']}；密钥 {masked}）。",
+        f"已保存 AI 配置（{view['model']}；密钥 {masked}）。",
         cls="text-sm text-green-700",
     )
 
 
 @rt("/ai/test")
 async def test_wizard_ai_connection(request: Request) -> Any:
-    """Probe optional AI settings and return only credential-safe diagnostics."""
+    """Probe optional AI settings, then save only when the probe succeeds."""
     form = await request.form()
     try:
-        result = test_ai_connection(_ai_config_from_form(form))
+        config = _ai_config_from_form(form)
+        result = test_ai_connection(config)
+        saved = save_successful_probe(config, result) if result.ok else None
     except Exception as exc:
         return Div(f"配置无效：{exc}", cls="text-sm text-red-600")
-    return connectivity_result_view(result)
+    return connectivity_result_view(result, saved=saved is not None)
 
 
 @rt("/gateway-test")
@@ -791,6 +798,27 @@ def _bootstrap_runtime_for_initialized_app(app: Starlette) -> None:
     root_app.state.runtime = runtime
     root_app.state.strategy_runtime_manager = strategy_runtime_manager
     _attach_runtime_to_app_states(runtime)
+
+
+@rt("/update-data-source")
+async def handle_update_data_source(request: Request) -> Any:
+    """Re-render the source step so only the selected source's fields remain visible."""
+    _set_reconfigure_mode(_request_in_force_mode(request))
+    form_dict = dict(await request.form())
+    state = init_wizard.get_state(force_refresh=True)
+    state_dict = _merge_state(
+        state.to_dict(), _extract_form_updates(form_dict, DATA_INIT_FIELD_ALIASES)
+    )
+    if DATA_INIT_FORM_FIELDS["data_source"] in form_dict:
+        state_dict["data_source_selected"] = True
+    source = str(state_dict.get(DATA_INIT_FORM_FIELDS["data_source"]) or "").strip().lower()
+    return _render_wizard_main_content(
+        4,
+        state_dict,
+        step_content=Step5_DataSetup(state_dict),
+        current_step_value=4,
+        next_label=_data_source_next_label(source),
+    )
 
 
 @rt("/update-download-range")

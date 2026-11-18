@@ -9,43 +9,30 @@ from fasthtml.common import (
     Div,
     Input,
     Label,
-    NotStr,
-    Option,
     P,
-    Select,
     Span,
 )
 
-from quantide.service.ai_assistant import (
-    PROVIDER_CHOICES,
-    PROVIDER_PRESETS,
-    AIAssistantPublicView,
-    public_view,
-)
+from quantide.service.ai_assistant import AIAssistantPublicView, public_view
 
 AI_FORM_FIELDS = {
-    "provider": "provider_preset",
     "base_url": "base_url",
     "model": "model",
     "api_key": "api_key",
     "timeout": "timeout_seconds",
     "repair_rounds": "max_repair_rounds",
     "tool_steps": "max_tool_steps",
+    "protocol": "api_protocol",
 }
-
-_PRESET_JS = """
-(function (select) {
-  var presets = %s;
-  var option = select.options[select.selectedIndex];
-  var preset = presets[option.value];
-  if (!preset) return;
-  var form = select.closest('form') || document;
-  var base = form.querySelector('[name="base_url"]');
-  var model = form.querySelector('[name="model"]');
-  if (base && !base.value) base.value = preset.base_url;
-  if (model && !model.value) model.value = preset.model;
-})(this);
-"""
+AI_FORM_FIELD_KEYS = (
+    "base_url",
+    "model",
+    "api_key",
+    "timeout_seconds",
+    "max_repair_rounds",
+    "max_tool_steps",
+    "api_protocol",
+)
 
 
 def _field(label: str, child: Any, hint: str = "") -> Div:
@@ -57,34 +44,6 @@ def _field(label: str, child: Any, hint: str = "") -> Div:
     )
 
 
-def ai_provider_select(view: AIAssistantPublicView) -> Select:
-    return Select(
-        *[
-            Option(
-                f"{PROVIDER_PRESETS[preset]['label']}",
-                value=preset,
-                selected=view.provider_preset == preset,
-            )
-            for preset in PROVIDER_CHOICES
-        ],
-        name=AI_FORM_FIELDS["provider"],
-        cls="q-input",
-        onchange=NotStr(_PRESET_JS % _preset_js_payload()),
-    )
-
-
-def _preset_js_payload() -> str:
-    import json
-
-    return json.dumps(
-        {
-            key: {"base_url": value["base_url"], "model": value["model"]}
-            for key, value in PROVIDER_PRESETS.items()
-        },
-        ensure_ascii=False,
-    )
-
-
 def ai_config_fields(
     view: AIAssistantPublicView | None = None,
     *,
@@ -92,18 +51,28 @@ def ai_config_fields(
 ) -> Div:
     """Build credential-safe fields; blank key means keep the saved key."""
     resolved = view or public_view()
-    key_hint = "留空表示保持已保存的密钥，不会回显明文。"
-    if resolved.api_key_masked:
-        key_hint = f"已保存：{resolved.api_key_masked}。留空表示保持不变。"
+    key_hint = "留空表示保持不变。" if resolved.api_key_masked else ""
     return Div(
-        _field("服务商预设", ai_provider_select(resolved)),
         _field(
             "Base URL",
-            Input(name=AI_FORM_FIELDS["base_url"], value=resolved.base_url, cls="q-input"),
+            Input(
+                name=AI_FORM_FIELDS["base_url"],
+                value=resolved.base_url,
+                placeholder="https://example.com/v1",
+                required=True,
+                cls="q-input",
+            ),
+            hint="从服务端主机访问此地址，例如 LiteLLM、vLLM、One-API 或厂商兼容地址。",
         ),
         _field(
             "模型",
-            Input(name=AI_FORM_FIELDS["model"], value=resolved.model, cls="q-input"),
+            Input(
+                name=AI_FORM_FIELDS["model"],
+                value=resolved.model,
+                placeholder="留空自动从 /models 选择",
+                cls="q-input",
+            ),
+            hint="留空时测试会读取 /models 并选择第一个可对话模型。",
         ),
         _field(
             "API Key",
@@ -111,7 +80,7 @@ def ai_config_fields(
                 name=AI_FORM_FIELDS["api_key"],
                 type="password",
                 value="",
-                placeholder=resolved.api_key_masked or "本地 Ollama 可留空",
+                placeholder=resolved.api_key_masked or "可选",
                 autocomplete="new-password",
                 cls="q-input",
             ),
@@ -175,7 +144,8 @@ def ai_config_card(
             cls="flex items-center",
         ),
         P(
-            "用于「AI 写因子」工坊。API Key 仅保存在本机配置目录（权限 0600），"
+            "仅支持 OpenAI 兼容的 Chat Completions 或 Responses 协议；"
+            "测试成功后自动保存。API Key 仅保存在本机配置目录（权限 0600），"
             "页面、接口与日志只显示掩码。",
             cls="mt-1 mb-3 text-sm text-gray-500",
         ),
@@ -183,7 +153,7 @@ def ai_config_card(
         Div(
             ActionButton("保存配置", type="submit", cls="q-btn q-btn--primary"),
             ActionButton(
-                "测试连接",
+                "测试连接并保存",
                 type="button",
                 cls="q-btn ml-2",
                 hx_post=test_action,
@@ -200,9 +170,6 @@ def ai_config_card(
     )
 
 
-__all__ = ["AI_FORM_FIELDS", "ai_config_card", "ai_config_fields", "ai_provider_select"]
-
-
 def ai_wizard_card() -> Div:
     """Render the optional in-wizard AI card without leaving the current step."""
     view = public_view()
@@ -214,24 +181,15 @@ def ai_wizard_card() -> Div:
         ),
         P(
             "这一步可以跳过；不配置 AI 不会影响数据、因子、回测和仿真功能。"
-            "保存后仍可在「系统维护 → AI 助手」随时重配。",
+            "支持 Chat Completions 或 Responses，填写 Base URL 后测试，成功会自动保存。",
             cls="mt-1 mb-3 text-sm text-gray-500",
         ),
         ai_config_fields(view),
         Div(
             ActionButton(
-                "保存 AI 配置",
+                "测试连接并保存",
                 type="button",
                 cls="q-btn q-btn--primary",
-                hx_post="/init-wizard/ai/save",
-                hx_include="closest form",
-                hx_target="#ai-wizard-result",
-                hx_swap="innerHTML",
-            ),
-            ActionButton(
-                "测试连接",
-                type="button",
-                cls="q-btn ml-2",
                 hx_post="/init-wizard/ai/test",
                 hx_include="closest form",
                 hx_target="#ai-wizard-result",
@@ -245,11 +203,22 @@ def ai_wizard_card() -> Div:
     )
 
 
-def connectivity_result_view(result: Any) -> Div:
+def connectivity_result_view(result: Any, *, saved: bool = False) -> Div:
     """Render one probe result with a safe tone and stable code."""
     tone = "text-green-700" if result.ok else "text-red-600"
     icon = "✅" if result.ok else "❌"
+    suffix = "；已自动保存" if saved else ""
     return Div(
-        f"{icon} {result.message}（{result.code}）",
+        f"{icon} {result.message}（{result.code}{suffix}）",
         cls=f"text-sm {tone}",
     )
+
+
+__all__ = [
+    "AI_FORM_FIELD_KEYS",
+    "AI_FORM_FIELDS",
+    "ai_config_card",
+    "ai_config_fields",
+    "ai_wizard_card",
+    "connectivity_result_view",
+]

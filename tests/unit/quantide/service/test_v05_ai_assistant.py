@@ -20,6 +20,8 @@ from quantide.service.ai_assistant import (
     public_view,
     redact_secrets,
     save_ai_assistant_config,
+)
+from quantide.service.ai_assistant import (
     test_ai_connection as probe_ai_connection,
 )
 
@@ -33,7 +35,12 @@ def config_home(tmp_path: Path):
 
 @pytest.mark.parametrize(
     ("key", "expected"),
-    [("", ""), ("abcd", "****"), ("sk-abcdefghijkl9a1f", "sk-****9a1f"), ("plainsecret", "****cret")],
+    [
+        ("", ""),
+        ("abcd", "****"),
+        ("sk-abcdefghijkl9a1f", "sk-****9a1f"),
+        ("plainsecret", "****cret"),
+    ],
 )
 def test_mask_api_key_never_returns_the_full_secret(key: str, expected: str) -> None:
     masked = mask_api_key(key)
@@ -58,7 +65,11 @@ def test_config_public_view_and_repr_hide_key(config_home: Path) -> None:
 
 
 def test_config_persists_with_owner_only_permissions(config_home: Path) -> None:
-    config = AIAssistantConfig(api_key="sk-secret-9876")
+    config = AIAssistantConfig(
+        base_url="https://api.example.com/v1",
+        model="mock-model",
+        api_key="sk-secret-9876",
+    )
     save_ai_assistant_config(config)
 
     path = get_ai_assistant_config_path()
@@ -73,12 +84,26 @@ def test_config_persists_with_owner_only_permissions(config_home: Path) -> None:
     assert public_view(loaded).api_key_masked == "sk-****9876"
 
 
+def test_save_rejects_an_empty_model_without_touching_the_file(config_home: Path) -> None:
+    with pytest.raises(ValueError, match="模型名不能为空"):
+        save_ai_assistant_config(
+            AIAssistantConfig(base_url="https://api.example.com/v1", model="   ", api_key="sk-a")
+        )
+
+    assert not get_ai_assistant_config_path().exists()
+
+
 def test_blank_form_key_keeps_existing_secret(config_home: Path) -> None:
-    save_ai_assistant_config(AIAssistantConfig(api_key="sk-existing-9999"))
+    save_ai_assistant_config(
+        AIAssistantConfig(
+            base_url="https://api.example.com/v1",
+            model="saved-model",
+            api_key="sk-existing-9999",
+        )
+    )
 
     config = config_from_form(
         {
-            "provider_preset": "deepseek",
             "base_url": "https://api.deepseek.com/v1",
             "model": "deepseek-chat",
             "api_key": "",
@@ -115,7 +140,13 @@ def _config() -> AIAssistantConfig:
 
 @pytest.mark.parametrize(
     ("status_code", "code"),
-    [(401, "auth_failed"), (403, "auth_failed"), (404, "model_not_found"), (429, "rate_limited"), (500, "http_error")],
+    [
+        (401, "auth_failed"),
+        (403, "auth_failed"),
+        (404, "model_not_found"),
+        (429, "rate_limited"),
+        (500, "http_error"),
+    ],
 )
 def test_connectivity_classifies_http_failures_without_leaking_key(
     status_code: int, code: str
@@ -140,6 +171,26 @@ def test_connectivity_distinguishes_network_timeout() -> None:
     assert result.ok is False
     assert result.code == "unreachable"
     assert "sk-test-secret-9999" not in result.message
+    assert "http://127.0.0.1:9/v1/chat/completions" in result.message
+
+
+def test_connectivity_reports_missing_key_separately_from_invalid_key() -> None:
+    config = AIAssistantConfig(
+        provider_preset="custom",
+        base_url="http://127.0.0.1:9/v1",
+        model="mock-model",
+        api_key="",
+        timeout_seconds=5,
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": {"message": "missing key"}})
+
+    result = probe_ai_connection(config, transport=httpx.MockTransport(handler))
+
+    assert result.ok is False
+    assert result.code == "auth_required"
+    assert "API Key" in result.message
 
 
 def test_connectivity_rejects_incompatible_json() -> None:
@@ -164,3 +215,100 @@ def test_connectivity_accepts_openai_compatible_response() -> None:
 
     assert result.ok is True
     assert result.code == "ok"
+    assert result.protocol == "chat_completions"
+
+
+def test_connectivity_falls_back_to_responses_protocol() -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(
+                404, json={"error": {"message": "chat completions not supported"}}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok"}],
+                    }
+                ]
+            },
+        )
+
+    result = probe_ai_connection(_config(), transport=httpx.MockTransport(handler))
+
+    assert result.ok is True
+    assert result.protocol == "responses"
+    assert "Responses" in result.message
+    assert paths == ["/v1/chat/completions", "/v1/responses"]
+
+
+def test_connectivity_uses_stored_responses_protocol_directly() -> None:
+    config = AIAssistantConfig(
+        base_url="http://127.0.0.1:9/v1",
+        model="mock-model",
+        api_key="sk-test-secret-9999",
+        api_protocol="responses",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/responses"
+        return httpx.Response(
+            200,
+            json={
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok"}],
+                    }
+                ]
+            },
+        )
+
+    result = probe_ai_connection(config, transport=httpx.MockTransport(handler))
+
+    assert result.ok is True
+    assert result.protocol == "responses"
+
+
+def test_connectivity_discovers_a_chat_model_when_model_is_blank() -> None:
+    config = AIAssistantConfig(
+        base_url="http://127.0.0.1:9/v1",
+        model="",
+        api_key="sk-test-secret-9999",
+        api_protocol="chat_completions",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "text-embedding-3"}, {"id": "dsf"}]},
+            )
+        assert request.url.path == "/v1/chat/completions"
+        assert json.loads(request.content)["model"] == "dsf"
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]},
+        )
+
+    result = probe_ai_connection(config, transport=httpx.MockTransport(handler))
+
+    assert result.ok is True
+    assert result.model == "dsf"
+
+
+def test_unreachable_message_suggests_local_network_permission() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("[Errno 65] No route to host")
+
+    result = probe_ai_connection(_config(), transport=httpx.MockTransport(handler))
+
+    assert result.code == "unreachable"
+    assert "本地网络" in result.message

@@ -589,3 +589,98 @@ def test_old_generation_late_finish_cannot_override_new_result(db) -> None:
     assert get_session(session_id)["status"] == "running"
     with ai_agent._ACTIVE_LOCK:
         ai_agent._GENERATION.pop(session_id, None)
+
+
+def test_agent_falls_back_to_responses_endpoint(db) -> None:
+    ensure_ai_studio_tables()
+    session = create_session("协议回退")
+    ai_agent._PROTOCOL_CACHE.clear()
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(
+                404, json={"error": {"message": "chat completions not supported"}}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "完成"}],
+                    }
+                ]
+            },
+        )
+
+    register_transport(session["session_id"], httpx.MockTransport(handler))
+    try:
+        result = run_agent_round(session["session_id"], "写因子", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session["session_id"], None)
+        ai_agent._PROTOCOL_CACHE.clear()
+
+    assert result["status"] == "completed"
+    assert paths == ["/v1/chat/completions", "/v1/responses"]
+
+
+def test_agent_runs_tools_through_responses_protocol(db, monkeypatch) -> None:
+    from dataclasses import replace
+
+    ensure_ai_studio_tables()
+    session = create_session("Responses 工具")
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        assert request.url.path == "/v1/responses"
+        body = json.loads(request.content)
+        assert body["tools"][0]["type"] == "function"
+        if calls == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call_1",
+                            "name": "write_factor_plugin",
+                            "arguments": json.dumps({"factor_id": "ai_response", "code": "x"}),
+                        }
+                    ]
+                },
+            )
+        assert any(item.get("type") == "function_call_output" for item in body["input"])
+        return httpx.Response(
+            200,
+            json={
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "完成"}],
+                    }
+                ]
+            },
+        )
+
+    def execute(name: str, arguments: dict[str, Any], *, cancel=None) -> dict[str, Any]:
+        return {"ok": True, "factor_id": arguments.get("factor_id"), "source_hash": "x"}
+
+    monkeypatch.setattr(ai_agent, "execute_tool", execute)
+    register_transport(session["session_id"], httpx.MockTransport(handler))
+    try:
+        result = run_agent_round(
+            session["session_id"],
+            "写因子",
+            replace(_config(), api_protocol="responses"),
+        )
+    finally:
+        ai_agent._TRANSPORTS.pop(session["session_id"], None)
+
+    assert result["status"] == "completed"
+    assert calls == 2

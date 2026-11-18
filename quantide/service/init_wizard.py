@@ -427,6 +427,7 @@ class InitWizardService:
         state.demo_home = ""
         state.epoch = epoch
         state.data_source = normalized_source
+        state.data_source_selected = True
         state.tushare_token = normalized_token
         state.history_years = years
         state.history_start_date = self._compute_history_start_date(epoch, years)

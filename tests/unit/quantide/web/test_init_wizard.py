@@ -1,31 +1,32 @@
-
-from quantide.web.pages import wizard_layout
-from quantide.web.pages import wizard_state
-from quantide.web.pages import wizard_step_views
-from quantide.web.pages import wizard_sync
-
 import datetime
 from types import SimpleNamespace
 
 import pytest
 
-from quantide.core.init_wizard_steps import WIZARD_TOTAL_STEPS
 from quantide.config.paths import normalize_data_home
+from quantide.core.init_wizard_steps import WIZARD_TOTAL_STEPS
 from quantide.data.models.app_state import AppState
 from quantide.web.pages import init_wizard as init_wizard_page
+from quantide.web.pages import wizard_layout, wizard_state, wizard_step_views, wizard_sync
 
 
 @pytest.fixture(autouse=True)
 def private_edition_wizard_cases(monkeypatch):
     """Keep legacy gateway-form cases exercising the shared private path."""
-    monkeypatch.setattr('quantide.config.features.get_runtime_edition', lambda: 'zillionaire')
-    monkeypatch.setattr(init_wizard_page, "ensure_access_report",
-                        lambda state, **kw: {"history_ready": True, "realtime_ready": False})
-    monkeypatch.setattr(init_wizard_page, "load_access_report",
-                        lambda state: {"history_ready": True, "realtime_ready": False})
-    monkeypatch.setattr(wizard_step_views, "dev_stubs_enabled",
-                        lambda: init_wizard_page.dev_stubs_enabled())
-
+    monkeypatch.setattr("quantide.config.features.get_runtime_edition", lambda: "zillionaire")
+    monkeypatch.setattr(
+        init_wizard_page,
+        "ensure_access_report",
+        lambda state, **kw: {"history_ready": True, "realtime_ready": False},
+    )
+    monkeypatch.setattr(
+        init_wizard_page,
+        "load_access_report",
+        lambda state: {"history_ready": True, "realtime_ready": False},
+    )
+    monkeypatch.setattr(
+        wizard_step_views, "dev_stubs_enabled", lambda: init_wizard_page.dev_stubs_enabled()
+    )
 
 
 class FakeRequest:
@@ -239,7 +240,7 @@ async def test_handle_step_keeps_progress_indicator_in_main_container_swap(monke
     html = str(response)
 
     assert 'id="step-indicator-wrapper"' in html
-    assert 'hx-swap-oob' not in html
+    assert "hx-swap-oob" not in html
     assert 'id="wizard-main-container"' not in html
 
 
@@ -616,11 +617,14 @@ async def test_handle_download_skips_progress_dialog_in_dev_stub(monkeypatch):
 async def test_run_data_sync_failure_persists_error_to_step_six_header(monkeypatch):
     fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch, error="network broken")
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
-    html = str(init_wizard_page._render_wizard_main_content(
-        6, fake_wizard.state.to_dict(),
-        step_content=init_wizard_page.Step5_DataSetup(fake_wizard.state.to_dict()),
-        current_step_value=6,
-    ))
+    html = str(
+        init_wizard_page._render_wizard_main_content(
+            6,
+            fake_wizard.state.to_dict(),
+            step_content=init_wizard_page.Step5_DataSetup(fake_wizard.state.to_dict()),
+            current_step_value=6,
+        )
+    )
     assert wizard_state._sync_status["error"] == "network broken"
     assert "下载失败：network broken" in html
     assert fake_wizard.complete_calls == 0
@@ -705,9 +709,13 @@ async def test_handle_complete_redirects_to_root(monkeypatch):
     fake_wizard = FakeInitWizard()
     fake_wizard.state.init_completed = True
     monkeypatch.setattr(init_wizard_page, "init_wizard", fake_wizard)
-    monkeypatch.setattr(init_wizard_page, "_bootstrap_runtime_for_initialized_app", lambda app: None)
+    monkeypatch.setattr(
+        init_wizard_page, "_bootstrap_runtime_for_initialized_app", lambda app: None
+    )
 
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(root_app=None, runtime=None)))
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(root_app=None, runtime=None))
+    )
 
     response = await init_wizard_page.handle_complete(request)
     html = str(response)
@@ -748,11 +756,105 @@ def _mock_wizard_pipeline(monkeypatch, error=""):
     fake_wizard.state.history_start_date = datetime.date(2024, 1, 1)
     monkeypatch.setattr(wizard_sync, "init_wizard", fake_wizard)
     monkeypatch.setattr(wizard_sync.calendar, "update", lambda: None)
-    monkeypatch.setattr(wizard_sync.calendar, "last_trade_date", lambda: datetime.date(2024, 12, 31))
+    monkeypatch.setattr(
+        wizard_sync.calendar, "last_trade_date", lambda: datetime.date(2024, 12, 31)
+    )
     monkeypatch.setattr("quantide.data.init_data", lambda home, init_db=True: None)
     pipeline = MagicMock()
     pipeline.create_task.return_value = SimpleNamespace(task_id="wizard-test")
     pipeline.run.return_value = not error
-    pipeline.get_task.return_value = SimpleNamespace(error=error, message="完成", progress=100, status="failed" if error else "done")
+    pipeline.get_task.return_value = SimpleNamespace(
+        error=error, message="完成", progress=100, status="failed" if error else "done"
+    )
     monkeypatch.setattr(wizard_sync, "data_sync_service", pipeline)
     return fake_wizard, pipeline
+
+
+def test_step5_data_source_is_one_plain_mutually_exclusive_select():
+    html = str(init_wizard_page.Step5_DataSetup({"data_source": "tushare"}))
+
+    assert html.count('name="data_source"') == 1
+    assert "<uk-select" not in html
+    assert 'value="demo_bundle"' in html
+    assert 'value="tushare"' in html
+    assert 'value="baostock"' in html
+    assert "内置离线体验数据包" in html
+
+
+def test_step5_tushare_shows_token_and_download_range_only():
+    html = str(init_wizard_page.Step5_DataSetup({"data_source": "tushare"}))
+
+    assert "Tushare 访问密钥" in html
+    assert "（选择 BaoStock 时可留空）" not in html
+    assert "数据起始日" in html
+    assert "首次下载时长（年）" in html
+    assert "下一步只检查所选历史窗口的接口权限" in html
+    assert "选择 BaoStock 时可留空" not in html
+
+
+def test_step5_baostock_hides_token_but_keeps_download_range():
+    html = str(init_wizard_page.Step5_DataSetup({"data_source": "baostock"}))
+
+    assert "Tushare 访问密钥" not in html
+    assert "数据起始日" in html
+    assert "首次下载时长（年）" in html
+    assert "免积分、无需 Token" in html
+    assert "30 分钟历史由 BaoStock 提供" in html
+
+
+def test_step5_demo_bundle_is_default_and_hides_token_date_range_and_probe():
+    html = str(init_wizard_page.Step5_DataSetup({}))
+
+    assert '<option value="demo_bundle" selected>' in html
+    assert "Tushare 访问密钥" not in html
+    assert "数据起始日" not in html
+    assert "首次下载时长" not in html
+    assert "data-source-checking" not in html
+    assert "立即体验 Millionaire 功能，无须任何设置，仅供快速开始。" in html
+    assert "系统设置 &gt; 数据源处" in html
+
+
+def test_step5_heading_does_not_call_sources_exclusive():
+    description = wizard_layout._get_step_meta(4)["description"]
+
+    assert "互斥" not in description
+    assert description == "选择历史数据源并配置所需范围：内置体验包、Tushare 或 BaoStock。"
+
+
+@pytest.mark.asyncio
+async def test_update_data_source_route_switches_fields_and_button_label():
+    response = await init_wizard_page.handle_update_data_source(
+        FakeRequest({"data_source": "demo_bundle"})
+    )
+    html = str(response)
+
+    assert "立即体验 Millionaire 功能" in html
+    assert "Tushare 访问密钥" not in html
+    assert "启用体验包并继续" in html
+    assert "检测并继续" not in html
+
+
+@pytest.mark.asyncio
+async def test_step4_demo_selection_activates_bundle_without_source_probe(monkeypatch):
+    from starlette.responses import RedirectResponse
+
+    activated = []
+
+    async def fake_activate(_request):
+        activated.append(True)
+        return RedirectResponse("/", status_code=303)
+
+    monkeypatch.setattr(init_wizard_page, "activate_demo_bundle_from_wizard", fake_activate)
+    response = await init_wizard_page.handle_step(
+        FakeRequest(
+            {
+                "_current_step": "4",
+                "nav": "next",
+                "data_source": "demo_bundle",
+            }
+        ),
+        5,
+    )
+
+    assert response.status_code == 303
+    assert activated == [True]

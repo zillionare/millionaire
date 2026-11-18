@@ -15,6 +15,24 @@ from loguru import logger
 
 from quantide.config.paths import ensure_app_config_dir
 from quantide.core.atomic_files import write_json
+from quantide.service.ai_protocol import (
+    PROTOCOL_LABELS,
+    DetectedProtocol,
+    Protocol,
+    chat_payload,
+    chat_url,
+    model_ids,
+    models_url,
+    normalize_protocol,
+    parse_chat_message,
+    parse_responses_message,
+    request_headers,
+    response_error_detail,
+    responses_payload,
+    responses_url,
+    select_model,
+    unsupported_protocol,
+)
 
 ProviderPreset = Literal["deepseek", "dashscope", "openai", "ollama", "custom"]
 PROVIDER_PRESETS: dict[ProviderPreset, dict[str, Any]] = {
@@ -56,7 +74,7 @@ PROVIDER_CHOICES: tuple[ProviderPreset, ...] = (
     "ollama",
     "custom",
 )
-DEFAULT_PROVIDER: ProviderPreset = "deepseek"
+DEFAULT_PROVIDER: ProviderPreset = "custom"
 CONFIG_FILENAME = "ai_assistant.json"
 _KEY_PATTERN = re.compile(r"sk-[A-Za-z0-9_-]{6,}")
 _BEARER_PATTERN = re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+")
@@ -109,6 +127,7 @@ class AIAssistantConfig:
     timeout_seconds: int = 60
     max_repair_rounds: int = 3
     max_tool_steps: int = 12
+    api_protocol: Protocol = "auto"
 
     def __post_init__(self) -> None:
         provider = _provider(self.provider_preset)
@@ -118,8 +137,6 @@ class AIAssistantConfig:
             raise ValueError("AI 助手 base_url 不能为空")
         if not base_url.startswith(("http://", "https://")):
             raise ValueError("AI 助手 base_url 必须以 http:// 或 https:// 开头")
-        if not model:
-            raise ValueError("AI 助手模型名不能为空")
         if not 1 <= int(self.timeout_seconds) <= 600:
             raise ValueError("AI 助手 timeout_seconds 必须在 1~600 秒之间")
         if not 1 <= int(self.max_repair_rounds) <= 10:
@@ -133,6 +150,7 @@ class AIAssistantConfig:
         object.__setattr__(self, "timeout_seconds", int(self.timeout_seconds))
         object.__setattr__(self, "max_repair_rounds", int(self.max_repair_rounds))
         object.__setattr__(self, "max_tool_steps", int(self.max_tool_steps))
+        object.__setattr__(self, "api_protocol", normalize_protocol(self.api_protocol))
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> AIAssistantConfig:
@@ -145,6 +163,7 @@ class AIAssistantConfig:
             timeout_seconds=int(payload.get("timeout_seconds") or 60),
             max_repair_rounds=int(payload.get("max_repair_rounds") or 3),
             max_tool_steps=int(payload.get("max_tool_steps") or 12),
+            api_protocol=normalize_protocol(payload.get("api_protocol")),
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -153,7 +172,7 @@ class AIAssistantConfig:
 
     def public_view(self) -> AIAssistantPublicView:
         return AIAssistantPublicView(
-            configured=bool(self.api_key or self.provider_preset == "ollama"),
+            configured=bool(self.base_url and self.model),
             provider_preset=self.provider_preset,
             base_url=self.base_url,
             model=self.model,
@@ -161,6 +180,7 @@ class AIAssistantConfig:
             timeout_seconds=self.timeout_seconds,
             max_repair_rounds=self.max_repair_rounds,
             max_tool_steps=self.max_tool_steps,
+            api_protocol=self.api_protocol,
         )
 
     def with_api_key(self, api_key: str) -> AIAssistantConfig:
@@ -179,6 +199,7 @@ class AIAssistantPublicView:
     timeout_seconds: int = 60
     max_repair_rounds: int = 3
     max_tool_steps: int = 12
+    api_protocol: Protocol = "auto"
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -192,17 +213,20 @@ class AIConnectivityResult:
     code: str
     message: str
     status_code: int | None = None
+    protocol: str = ""
+    model: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
-def empty_ai_assistant_config(provider: str = DEFAULT_PROVIDER) -> AIAssistantConfig:
-    preset = _provider(provider)
-    return AIAssistantConfig(
-        provider_preset=preset,
-        base_url=default_base_url(preset),
-        model=default_model(preset),
+def _empty_public_view() -> AIAssistantPublicView:
+    return AIAssistantPublicView(
+        configured=False,
+        provider_preset=DEFAULT_PROVIDER,
+        base_url="",
+        model="",
+        api_key_masked="",
     )
 
 
@@ -228,6 +252,10 @@ def load_ai_assistant_config() -> AIAssistantConfig | None:
 
 def save_ai_assistant_config(config: AIAssistantConfig) -> AIAssistantPublicView:
     """Persist settings atomically with owner-only permissions on POSIX."""
+    if not config.model.strip():
+        raise ValueError(
+            "AI 助手模型名不能为空；请填写模型名，或点击「测试连接并保存」自动从 /models 选择"
+        )
     path = get_ai_assistant_config_path()
     write_json(path, config.as_dict())
     if os.name != "nt":
@@ -237,13 +265,14 @@ def save_ai_assistant_config(config: AIAssistantConfig) -> AIAssistantPublicView
 
 def save_ai_assistant_settings(
     *,
-    provider_preset: str,
+    provider_preset: str = "custom",
     base_url: str,
     model: str,
     api_key: str = "",
     timeout_seconds: int = 60,
     max_repair_rounds: int = 3,
     max_tool_steps: int = 12,
+    api_protocol: str = "auto",
 ) -> AIAssistantPublicView:
     """Validate and persist one settings form submission."""
     config = AIAssistantConfig(
@@ -254,6 +283,7 @@ def save_ai_assistant_settings(
         timeout_seconds=timeout_seconds,
         max_repair_rounds=max_repair_rounds,
         max_tool_steps=max_tool_steps,
+        api_protocol=normalize_protocol(api_protocol),
     )
     return save_ai_assistant_config(config)
 
@@ -264,14 +294,18 @@ def config_from_form(
     """Build config from form values, keeping the saved key when the field is blank."""
     saved_key = existing.api_key if existing is not None else ""
     provider = _provider(str(values.get("provider_preset") or DEFAULT_PROVIDER))
+    protocol = values.get("api_protocol")
+    if protocol is None and existing is not None:
+        protocol = existing.api_protocol
     return AIAssistantConfig(
         provider_preset=provider,
-        base_url=str(values.get("base_url") or default_base_url(provider)),
-        model=str(values.get("model") or default_model(provider)),
+        base_url=str(values.get("base_url") or "").strip(),
+        model=str(values.get("model") or "").strip(),
         api_key=str(values.get("api_key") or "").strip() or saved_key,
         timeout_seconds=int(str(values.get("timeout_seconds") or 60)),
         max_repair_rounds=int(str(values.get("max_repair_rounds") or 3)),
         max_tool_steps=int(str(values.get("max_tool_steps") or 12)),
+        api_protocol=normalize_protocol(protocol),
     )
 
 
@@ -279,22 +313,37 @@ def public_view(config: AIAssistantConfig | None = None) -> AIAssistantPublicVie
     """Return a safe view for an explicit config or the persisted config."""
     resolved = config if config is not None else load_ai_assistant_config()
     if resolved is None:
-        return empty_ai_assistant_config().public_view()
+        return _empty_public_view()
     return resolved.public_view()
 
 
+def resolved_config(config: AIAssistantConfig, result: AIConnectivityResult) -> AIAssistantConfig:
+    """Apply the probed model and protocol to a draft config before saving."""
+    protocol = normalize_protocol(result.protocol or config.api_protocol)
+    if protocol == "auto":
+        protocol = config.api_protocol
+    return replace(
+        config,
+        model=result.model or config.model,
+        api_protocol=protocol,
+    )
+
+
+def save_successful_probe(
+    config: AIAssistantConfig, result: AIConnectivityResult
+) -> AIAssistantPublicView | None:
+    """Persist only successful probes, including the detected protocol."""
+    if not result.ok:
+        return None
+    return save_ai_assistant_config(resolved_config(config, result))
+
+
 def _chat_url(base_url: str) -> str:
-    base = str(base_url or "").strip().rstrip("/")
-    if base.endswith("/chat/completions"):
-        return base
-    return f"{base}/chat/completions"
+    return chat_url(base_url)
 
 
 def _headers(config: AIAssistantConfig) -> dict[str, str]:
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if config.api_key:
-        headers["Authorization"] = f"Bearer {config.api_key}"
-    return headers
+    return request_headers(config.api_key)
 
 
 def _json_message(response: httpx.Response) -> dict[str, Any]:
@@ -307,14 +356,134 @@ def _json_message(response: httpx.Response) -> dict[str, Any]:
     return payload
 
 
-def _classify_status(status_code: int) -> tuple[str, str]:
+def _error_detail(response: httpx.Response, api_key: str) -> str:
+    return redact_secrets(response_error_detail(response), api_key).strip()
+
+
+def _classify_status(
+    status_code: int, config: AIAssistantConfig, detail: str = ""
+) -> tuple[str, str]:
     if status_code in {401, 403}:
-        return "auth_failed", "鉴权失败：请检查 API Key 是否有效以及是否有模型权限。"
+        if config.api_key:
+            return "auth_failed", "鉴权失败：请检查 API Key 是否有效以及是否有模型权限。"
+        return (
+            "auth_required",
+            "端点要求鉴权：请填写该网关的 API Key，或将网关配置为允许无密钥访问。",
+        )
+    suffix = f" {detail}" if detail else ""
     if status_code == 404:
-        return "model_not_found", "模型名不存在或端点路径错误（404）。"
+        return "model_not_found", f"模型名不存在或端点路径错误（404）。{suffix}".strip()
     if status_code == 429:
         return "rate_limited", "请求被限流（429），请稍后重试或检查额度。"
-    return "http_error", f"端点返回 HTTP {status_code}。"
+    return "http_error", f"端点返回 HTTP {status_code}。{suffix}".strip()
+
+
+def _unreachable(config: AIAssistantConfig, exc: Exception) -> AIConnectivityResult:
+    message = redact_secrets(str(exc), config.api_key)
+    target = redact_secrets(chat_url(config.base_url), config.api_key)
+    hint = "请确认服务端主机可访问该地址。"
+    if "No route to host" in message or "Errno 65" in message:
+        hint = (
+            "若服务端是 macOS，请在「系统设置 > 隐私与安全性 > 本地网络」中"
+            "允许 MillionaireService，然后重试。"
+        )
+    return AIConnectivityResult(
+        False,
+        "unreachable",
+        f"网络不可达：{message}（目标 {target}）。{hint}",
+    )
+
+
+def _resolve_model(
+    client: httpx.Client, config: AIAssistantConfig
+) -> tuple[str, AIConnectivityResult | None]:
+    if config.model:
+        return config.model, None
+    response = client.get(models_url(config.base_url), headers=_headers(config))
+    if response.status_code >= 400:
+        detail = _error_detail(response, config.api_key)
+        code, message = _classify_status(response.status_code, config, detail)
+        return "", AIConnectivityResult(
+            False, code, f"自动获取模型失败：{message}", response.status_code
+        )
+    try:
+        payload = _json_message(response)
+    except ValueError as exc:
+        return "", AIConnectivityResult(
+            False, "incompatible", f"模型列表格式不兼容：{exc}", response.status_code
+        )
+    model = select_model(model_ids(payload))
+    if not model:
+        return "", AIConnectivityResult(
+            False,
+            "model_required",
+            "未填写模型，且端点 /models 未返回可用模型；请手动填写模型名。",
+            response.status_code,
+        )
+    return model, None
+
+
+def _probe_protocol(
+    client: httpx.Client,
+    config: AIAssistantConfig,
+    model: str,
+    protocol: DetectedProtocol,
+    *,
+    allow_fallback: bool,
+) -> AIConnectivityResult | None:
+    """Return a probe result; None means automatic mode should try the next protocol."""
+    if protocol == "chat_completions":
+        response = client.post(
+            chat_url(config.base_url),
+            headers=_headers(config),
+            json=chat_payload(
+                model,
+                [{"role": "user", "content": "只回复 ok"}],
+                max_tokens=1,
+                temperature=0,
+            ),
+        )
+    else:
+        response = client.post(
+            responses_url(config.base_url),
+            headers=_headers(config),
+            json=responses_payload(
+                model,
+                [{"role": "user", "content": "只回复 ok"}],
+                max_output_tokens=16,
+                temperature=0,
+            ),
+        )
+    if response.status_code >= 400:
+        if allow_fallback and unsupported_protocol(response, protocol):
+            return None
+        detail = _error_detail(response, config.api_key)
+        code, message = _classify_status(response.status_code, config, detail)
+        return AIConnectivityResult(False, code, message, response.status_code, protocol, model)
+    try:
+        body = _json_message(response)
+        if protocol == "chat_completions":
+            parse_chat_message(body)
+        else:
+            parse_responses_message(body)
+    except ValueError as exc:
+        return AIConnectivityResult(
+            False,
+            "incompatible",
+            f"响应格式不兼容：{exc}",
+            response.status_code,
+            protocol,
+            model,
+        )
+    label = PROTOCOL_LABELS[protocol]
+    return AIConnectivityResult(
+        True,
+        "ok",
+        f"连接成功：{model}（{label}）",
+        response.status_code,
+        protocol,
+        model,
+    )
 
 
 def test_ai_connection(
@@ -322,43 +491,36 @@ def test_ai_connection(
     *,
     transport: httpx.BaseTransport | None = None,
 ) -> AIConnectivityResult:
-    """Send a minimal Chat Completions probe and classify failures safely."""
-    key = config.api_key
-    payload = {
-        "model": config.model,
-        "messages": [{"role": "user", "content": "只回复 ok"}],
-        "max_tokens": 1,
-        "temperature": 0,
-    }
+    """Probe Chat Completions, then Responses, and classify failures safely."""
+    protocols: list[DetectedProtocol]
+    if config.api_protocol == "auto":
+        protocols = ["chat_completions", "responses"]
+    else:
+        protocols = [config.api_protocol]
     try:
         with httpx.Client(
             timeout=float(config.timeout_seconds),
             trust_env=False,
             transport=transport,
         ) as client:
-            response = client.post(
-                _chat_url(config.base_url), headers=_headers(config), json=payload
-            )
+            model, failure = _resolve_model(client, config)
+            if failure is not None:
+                return failure
+            for index, protocol in enumerate(protocols):
+                result = _probe_protocol(
+                    client,
+                    config,
+                    model,
+                    protocol,
+                    allow_fallback=index + 1 < len(protocols),
+                )
+                if result is not None:
+                    return result
     except httpx.TimeoutException:
         return AIConnectivityResult(False, "timeout", "连接超时，请检查网络或端点地址。")
     except httpx.RequestError as exc:
-        message = redact_secrets(str(exc), key)
-        return AIConnectivityResult(False, "unreachable", f"网络不可达：{message}")
-    if response.status_code >= 400:
-        code, message = _classify_status(response.status_code)
-        return AIConnectivityResult(False, code, message, response.status_code)
-    try:
-        data = _json_message(response)
-    except ValueError as exc:
-        return AIConnectivityResult(
-            False, "incompatible", f"响应格式不兼容：{exc}", response.status_code
-        )
-    choices = data.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return AIConnectivityResult(
-            False, "incompatible", "响应格式不兼容：缺少 choices。", response.status_code
-        )
-    return AIConnectivityResult(True, "ok", f"连接成功：{config.model}", response.status_code)
+        return _unreachable(config, exc)
+    return AIConnectivityResult(False, "incompatible", "端点未返回可用的模型响应。")
 
 
 check_ai_connection = test_ai_connection
@@ -382,14 +544,15 @@ __all__ = [
     "config_from_form",
     "default_base_url",
     "default_model",
-    "empty_ai_assistant_config",
     "get_ai_assistant_config_path",
     "load_ai_assistant_config",
     "mask_api_key",
     "public_view",
     "redact_secrets",
+    "resolved_config",
     "save_ai_assistant_config",
     "save_ai_assistant_settings",
+    "save_successful_probe",
     "test_ai_connection",
     "test_saved_ai_connection",
 ]

@@ -45,9 +45,23 @@ def _write_profile(app: Path, profile: dict[str, Any]) -> None:
     info = app / "Contents/Info.plist"
     metadata = plistlib.loads(info.read_bytes())
     metadata["CFBundleIdentifier"] = f"{LABEL}.controller"
+    metadata.setdefault(
+        "NSLocalNetworkUsageDescription",
+        "Millionaire 需要访问本地网络中的 AI、行情和数据服务。",
+    )
     with atomic_path(info) as temporary:
         temporary.write_bytes(plistlib.dumps(metadata))
-    _run(["/usr/bin/codesign", "--force", "--sign", "-", str(app)])
+    _run(
+        [
+            "/usr/bin/codesign",
+            "--force",
+            "--sign",
+            "-",
+            "--identifier",
+            f"{LABEL}.controller",
+            str(app),
+        ]
+    )
 
 
 def _link_application(app: Path, system: bool) -> None:

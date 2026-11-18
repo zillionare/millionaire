@@ -1291,6 +1291,19 @@ def test_parse_params_collects_repeated_feature_values():
     assert config["top_k"] == 3
 
 
+def test_parse_params_collapses_repeated_identical_scalar_values():
+    """Duplicated scalar controls should not turn label_kind into a list."""
+
+    class _Form(dict):
+        def getlist(self, key):
+            value = self[key]
+            return value if isinstance(value, list) else [value]
+
+    config = strategy_page._parse_params(_Form({"param_label_kind": ["raw_return", "raw_return"]}))
+
+    assert config == {"label_kind": "raw_return"}
+
+
 def test_parse_params_keeps_single_value_as_scalar():
     """单值字段仍然是标量。"""
 
@@ -1513,3 +1526,21 @@ def test_strategy_dialog_uses_golden_ratio_max_height():
     assert "max-w-2xl" in html
     assert "max-h-[26rem]" in html
     assert "overflow-y-auto" in html
+
+
+def test_backtest_step1_leaves_feature_panel_controls_to_step_two():
+    from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+
+    html = to_xml(
+        strategy_backtest_views._build_backtest_step1(MLMomentumReversalStrategy, "1d", {})
+    )
+
+    assert 'name="param_label_kind"' not in html
+    assert 'name="param_bar_interval"' not in html
+    assert 'name="param_top_k"' in html
+
+
+def test_feature_panel_owns_one_label_kind_control():
+    html = to_xml(strategy_backtest_views._build_feature_selection_panel("1d"))
+
+    assert html.count('name="param_label_kind"') == 1

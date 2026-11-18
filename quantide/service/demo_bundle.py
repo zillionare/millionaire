@@ -157,6 +157,9 @@ def activate_demo_bundle(
 
     state = init_wizard.get_state()
     state.data_source_mode = "demo_bundle"
+    state.data_source_selected = True
+    if state.data_source in {"", "demo_bundle"}:
+        state.data_source = "tushare"
     state.demo_home = str(target)
     state.demo_bundle_version = str(manifest.get("bundle_version") or "")
     state.demo_data_end = dt.date.fromisoformat(str(manifest["end_date"]))
@@ -186,6 +189,8 @@ def deactivate_demo_bundle() -> dict[str, Any]:
 
     state = init_wizard.get_state()
     state.data_source_mode = "standard"
+    if state.data_source in {"", "demo_bundle"}:
+        state.data_source = "tushare"
     init_wizard.save_state(state)
     init_data(get_data_home(), init_db=True, fetch_missing=False)
     return demo_status(state)

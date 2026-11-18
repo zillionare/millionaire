@@ -13,13 +13,16 @@ from fasthtml.common import (
     Div,
     Form,
     Input,
+    NotStr,
     P,
     Pre,
+    Script,
     Span,
     Summary,
     Table,
     Tbody,
     Td,
+    Textarea,
     Th,
     Thead,
     Tr,
@@ -38,6 +41,7 @@ from quantide.service.ai_assistant import (
     load_ai_assistant_config,
     public_view,
     save_ai_assistant_config,
+    save_successful_probe,
     test_ai_connection,
 )
 from quantide.service.ai_factor_tools import execute_tool
@@ -48,11 +52,16 @@ from quantide.service.ai_studio_store import (
     latest_assistant_cards,
     list_messages,
     list_sessions,
+    update_session,
 )
 from quantide.service.factor_tracking import save_profile, trigger_refresh
 from quantide.web.application import fast_app
 from quantide.web.layouts.main import MainLayout
-from quantide.web.pages.ai_config_views import ai_config_fields, connectivity_result_view
+from quantide.web.pages.ai_config_views import (
+    AI_FORM_FIELD_KEYS,
+    ai_config_fields,
+    connectivity_result_view,
+)
 from quantide.web.pages.factors import _factor_menu
 from quantide.web.theme import AppTheme
 
@@ -70,7 +79,7 @@ def _layout(title: str, active: str = "/factors/studio") -> MainLayout:
 
 def _configured() -> bool:
     config = load_ai_assistant_config()
-    return config is not None and bool(config.api_key or config.provider_preset == "ollama")
+    return config is not None and bool(config.base_url and config.model)
 
 
 def _number(value: Any, digits: int = 3) -> str:
@@ -99,9 +108,9 @@ def _config_panel(error: str = "") -> Any:
         Div(error, cls="mt-3 text-sm text-red-600") if error else None,
         Form(
             ai_config_fields(view),
-            ActionButton("保存并开始", type="submit", cls="q-btn q-btn--primary mt-3"),
+            ActionButton("保存并开始", type="submit", cls="q-btn mt-3"),
             ActionButton(
-                "测试连接",
+                "测试连接并保存",
                 type="button",
                 cls="q-btn ml-2 mt-3",
                 hx_post="/factors/studio/config/test",
@@ -118,38 +127,80 @@ def _config_panel(error: str = "") -> Any:
     )
 
 
-def _session_sidebar(active_id: str) -> Any:
-    sessions = list_sessions()
-    rows = [
+def _session_row(item: dict[str, Any], active_id: str) -> Div:
+    session_id = str(item["session_id"])
+    title = str(item.get("title") or "未命名会话")
+    active = session_id == active_id
+    return Div(
         A(
-            Div(str(item.get("title") or "未命名会话"), cls="text-sm font-medium truncate"),
+            Div(title, cls="truncate text-sm font-medium"),
             Div(
                 f"{item.get('status') or 'idle'} · {str(item.get('updated_at') or '')[:16]}",
-                cls="text-xs text-gray-500",
+                cls="mt-0.5 text-xs text-gray-500",
             ),
-            href=f"/factors/studio/?session_id={item['session_id']}",
-            cls=(
-                "block rounded-lg border px-3 py-2 "
-                + (
-                    "border-[#e41815] bg-red-50"
-                    if item["session_id"] == active_id
-                    else "border-gray-100 hover:bg-gray-50"
-                )
-            ),
-        )
-        for item in sessions
-    ]
-    return Div(
-        H2("会话", cls="text-sm font-semibold text-gray-700"),
-        Form(
-            ActionButton("＋ 新建会话", type="submit", cls="q-btn q-btn--primary w-full"),
-            action="/factors/studio/sessions",
-            method="post",
-            cls="my-3",
+            href=f"/factors/studio/?session_id={session_id}",
+            cls="block",
         ),
-        Div(*rows, cls="space-y-2") if rows else P("暂无会话。", cls="text-sm text-gray-500"),
-        A("管理 AI 助手配置", href="/system/ai", cls="mt-4 block text-xs text-[#e41815]"),
-        cls="w-72 flex-shrink-0 rounded-xl border border-gray-100 bg-white p-4 shadow-sm",
+        Details(
+            Summary(
+                "重命名",
+                cls="mt-1 cursor-pointer text-xs text-gray-400 hover:text-gray-900",
+            ),
+            Form(
+                Input(
+                    name="title",
+                    value=title,
+                    required=True,
+                    maxlength="80",
+                    cls="q-input mt-1 text-sm",
+                ),
+                ActionButton("保存", type="submit", cls="q-btn mt-1 text-xs"),
+                action=f"/factors/studio/sessions/{session_id}/rename",
+                method="post",
+                cls="mt-1",
+            ),
+            cls="mt-1",
+        ),
+        cls=(
+            "rounded-lg border px-3 py-2 "
+            + (
+                "border-gray-400 bg-gray-100"
+                if active
+                else "border-gray-100 bg-white hover:bg-gray-50"
+            )
+        ),
+    )
+
+
+def _session_sidebar(active_id: str) -> Any:
+    sessions = list_sessions()
+    rows = [_session_row(item, active_id) for item in sessions]
+    return Div(
+        Div(
+            H2("会话", cls="text-sm font-semibold text-gray-700"),
+            Form(
+                ActionButton("＋ 新建会话", type="submit", cls="q-btn w-full"),
+                action="/factors/studio/sessions",
+                method="post",
+                cls="mt-3",
+            ),
+            cls="border-b border-gray-100 pb-3",
+        ),
+        Div(*rows, cls="mt-3 flex-1 space-y-2 overflow-y-auto")
+        if rows
+        else P("暂无会话。", cls="mt-3 text-sm text-gray-500"),
+        A(
+            "管理 AI 助手配置",
+            href="/system/ai",
+            cls=(
+                "mt-4 block border-t border-gray-100 pt-3 text-xs text-gray-500 hover:text-gray-900"
+            ),
+        ),
+        cls=(
+            "flex w-full flex-col rounded-xl border border-gray-100 bg-white p-4 shadow-sm "
+            "lg:w-72 lg:flex-shrink-0 lg:h-[calc(100vh-10rem)]"
+        ),
+        id="studio-sidebar",
     )
 
 
@@ -178,16 +229,18 @@ def _difference(item: dict[str, Any]) -> Any:
     )
 
 
-def _code_block(item: dict[str, Any]) -> Any:
+def _code_block(item: dict[str, Any], index: int = 0) -> Any:
     code = str(item.get("code") or "")
     if not code:
         return None
+    factor_id = str(item.get("factor_id") or "unknown")
     return Details(
         Summary("查看生成代码（默认折叠）", cls="cursor-pointer text-xs font-medium text-gray-600"),
         Pre(
             code,
             cls="mt-2 max-h-80 overflow-auto rounded-lg bg-gray-950 p-3 text-xs text-gray-100",
         ),
+        id=f"code-{factor_id}-{index}",
         cls="mt-2",
     )
 
@@ -251,12 +304,16 @@ def _card_actions(item: dict[str, Any], session_id: str, factor_id: str) -> Any:
         ),
         Form(
             Input(type="hidden", name="baseline_preset_id", value=baseline_id),
-            ActionButton("加入策略预设做消融回测", type="submit", cls="q-btn q-btn--primary ml-2"),
+            ActionButton("加入策略预设做消融回测", type="submit", cls="q-btn ml-2"),
             action=f"/factors/studio/sessions/{session_id}/actions/preset",
             method="post",
             cls="inline",
         ),
-        A("查看因子详情页 →", href=f"/factors/{factor_id}", cls="ml-3 text-sm text-[#e41815]"),
+        A(
+            "查看因子详情页 →",
+            href=f"/factors/{factor_id}",
+            cls="ml-3 text-sm text-gray-600 underline hover:text-gray-900",
+        ),
         cls="mt-3 flex flex-wrap items-center gap-2",
     )
 
@@ -347,7 +404,7 @@ def _universe_config(config: dict[str, Any]) -> Any:
     return P(" · ".join(parts), cls="mt-1 text-xs text-gray-600")
 
 
-def _study_universe(item: dict[str, Any]) -> Any:
+def _study_universe(item: dict[str, Any], index: int = 0) -> Any:
     universe = item.get("universe") or {}
     if not universe:
         return None
@@ -371,12 +428,13 @@ def _study_universe(item: dict[str, Any]) -> Any:
                 f"截取依据：{bases or '未知'}",
                 cls="mt-1 text-xs text-gray-600",
             ),
+            id=f"universe-details-{index}",
         ),
         cls="mt-3 rounded-lg bg-gray-50 p-3",
     )
 
 
-def _card(item: dict[str, Any], session_id: str, factor_id: str) -> Any:
+def _card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) -> Any:
     stage = str(item.get("stage") or "")
     title = str(item.get("title") or stage)
     children: list[Any] = [
@@ -389,7 +447,7 @@ def _card(item: dict[str, Any], session_id: str, factor_id: str) -> Any:
     if stage == "understand":
         children.append(P(str(item.get("request") or ""), cls="mt-1 text-sm text-gray-600"))
     if stage == "generate":
-        children.append(_code_block(item))
+        children.append(_code_block(item, index))
     if stage in {"wind_tunnel", "repair"}:
         children.append(_difference(item))
         children.append(_orthogonality(item))
@@ -401,7 +459,7 @@ def _card(item: dict[str, Any], session_id: str, factor_id: str) -> Any:
                 )
             )
     if stage == "study":
-        children.append(_study_universe(item))
+        children.append(_study_universe(item, index))
         children.append(_ic_table(item))
         children.append(_orthogonality(item))
     if stage == "preset":
@@ -418,7 +476,10 @@ def _message_bubble(message: dict[str, Any]) -> Any:
     if role == "user":
         return Div(
             Div("你", cls="text-xs text-gray-500 mb-1"),
-            Div(content, cls="rounded-xl bg-[#e41815] px-4 py-3 text-sm text-white"),
+            Div(
+                content,
+                cls="rounded-xl border border-gray-200 bg-gray-100 px-4 py-3 text-sm text-gray-900",
+            ),
             cls="ml-auto max-w-3xl",
         )
     if role == "assistant":
@@ -430,66 +491,196 @@ def _message_bubble(message: dict[str, Any]) -> Any:
     return None
 
 
-def _conversation(session: dict[str, Any]) -> Any:
+def _conversation_content(session: dict[str, Any]) -> Any:
     session_id = str(session["session_id"])
     factor_id = str(session.get("active_factor_id") or "")
     messages = list_messages(session_id)
     cards = latest_assistant_cards(session_id)
     bubbles = [item for item in (_message_bubble(row) for row in messages) if item is not None]
     running = is_session_running(session_id) or session.get("status") in {"running", "cancelling"}
+    last_message_id = str(messages[-1].get("message_id") or "") if messages else ""
+    version = (
+        f"{session.get('updated_at') or ''}:{len(messages)}:{last_message_id}:"
+        f"{session.get('status') or ''}:{factor_id}"
+    )
     return Div(
         Div(
             Div(
-                H1(str(session.get("title") or "AI 因子会话"), cls="text-xl font-bold"),
+                H1(
+                    str(session.get("title") or "AI 因子会话"),
+                    cls="break-words text-xl font-bold",
+                ),
                 Span(
                     f"状态：{session.get('status') or 'idle'}"
                     + (f" · 当前因子 {factor_id}" if factor_id else ""),
-                    cls="ml-2 text-xs text-gray-500",
+                    cls="text-xs text-gray-500",
                 ),
-                cls="flex items-baseline",
+                cls="flex flex-wrap items-baseline gap-2",
             ),
             Form(
                 ActionButton("停止", type="submit", cls="q-btn"),
                 action=f"/factors/studio/sessions/{session_id}/cancel",
                 method="post",
-                cls="inline",
+                cls="inline-flex flex-shrink-0",
             )
             if running
             else None,
-            cls="flex items-center justify-between",
+            cls="flex items-start justify-between gap-3",
         ),
         Div(*bubbles, cls="mt-4 space-y-4")
         if bubbles
         else P("输入需求开始。", cls="mt-4 text-sm text-gray-500"),
         Div(
-            *[_card(item, session_id, factor_id) for item in cards],
+            *[_card(item, session_id, factor_id, index) for index, item in enumerate(cards)],
             cls="mt-4 space-y-3",
         )
         if cards
         else None,
+        cls="pb-2",
+        data_version=version,
+    )
+
+
+def _send_icon() -> Any:
+    return NotStr(
+        '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M12 19V5"></path><path d="m5 12 7-7 7 7"></path>'
+        "</svg>"
+    )
+
+
+def _composer(session_id: str) -> Div:
+    return Div(
         Form(
-            Input(
+            Textarea(
                 name="message",
-                placeholder="例如：写一个 20 日缩量反转因子，并按证券分组计算",
+                rows="1",
+                placeholder="描述因子想法，例如：写一个 20 日缩量反转因子，并按证券分组计算",
                 autocomplete="off",
                 required=True,
-                cls="q-input w-full",
+                cls=(
+                    "block max-h-[180px] min-h-[44px] w-full resize-none overflow-y-auto "
+                    "rounded-lg border border-gray-200 bg-white py-2.5 pl-3 pr-11 text-sm "
+                    "leading-6 text-gray-900 outline-none placeholder:text-gray-400 "
+                    "focus:border-gray-400 focus:ring-2 focus:ring-gray-100"
+                ),
+                oninput=(
+                    "this.style.height='auto';"
+                    "this.style.height=Math.min(this.scrollHeight,180)+'px';"
+                ),
+                onkeydown=(
+                    "if(event.key==='Enter'&&event.shiftKey&&!event.isComposing){"
+                    "event.preventDefault();this.form.requestSubmit();}"
+                ),
             ),
             ActionButton(
-                "发送",
+                _send_icon(),
                 type="submit",
-                cls="q-btn q-btn--primary ml-2",
-                disabled=running,
+                aria_label="发送",
+                title="发送",
+                cls="q-send-icon",
             ),
             action=f"/factors/studio/sessions/{session_id}/messages",
             method="post",
-            cls="mt-5 flex items-center",
+            cls="relative",
         ),
-        id="studio-session-panel",
-        hx_get=f"/factors/studio/sessions/{session_id}/panel",
-        hx_trigger="every 2s",
-        hx_swap="outerHTML",
-        cls="flex-1 rounded-xl border border-gray-100 bg-gray-50 p-5",
+        P("Shift+Enter 发送 · Enter 换行", cls="mt-1 text-right text-xs text-gray-400"),
+        cls="border-t border-gray-200 bg-white p-3",
+    )
+
+
+def _thread_scroll_script() -> Script:
+    return Script(
+        """
+(function () {
+  var thread = document.getElementById('studio-thread');
+  if (!thread || thread.dataset.scrollReady === '1') return;
+  thread.dataset.scrollReady = '1';
+  thread.dataset.stick = '1';
+  var openDetails = [];
+  function versionOf(html) {
+    try {
+      var doc = new DOMParser().parseFromString(html, 'text/html');
+      var root = doc.body.firstElementChild;
+      return root ? root.getAttribute('data-version') : null;
+    } catch (error) {
+      return null;
+    }
+  }
+  thread.addEventListener('scroll', function () {
+    var near = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
+    thread.dataset.stick = near ? '1' : '0';
+  });
+  document.body.addEventListener('htmx:beforeSwap', function (event) {
+    var target = event.detail.target;
+    if (!target || target.id !== 'studio-thread') return;
+    var responseText = event.detail.xhr.responseText || '';
+    var oldVersion = target.firstElementChild &&
+      target.firstElementChild.getAttribute('data-version');
+    var newVersion = versionOf(responseText);
+    if (newVersion && oldVersion && newVersion === oldVersion) {
+      event.detail.shouldSwap = false;
+      return;
+    }
+    if (responseText === target.innerHTML) {
+      event.detail.shouldSwap = false;
+      return;
+    }
+    openDetails = Array.prototype.filter.call(
+      target.querySelectorAll('details'),
+      function (item) { return item.open && item.id; }
+    ).map(function (item) { return item.id; });
+  });
+  document.body.addEventListener('htmx:afterSwap', function (event) {
+    var target = event.detail.target;
+    if (!target || target.id !== 'studio-thread') return;
+    if (openDetails.length) {
+      target.querySelectorAll('details').forEach(function (item) {
+        if (item.id && openDetails.indexOf(item.id) !== -1) item.open = true;
+      });
+      openDetails = [];
+    }
+    if (target.dataset.stick !== '0') target.scrollTop = target.scrollHeight;
+  });
+  thread.scrollTop = thread.scrollHeight;
+})();
+"""
+    )
+
+
+def _composer_autofocus_script() -> Script:
+    """Focus the composer on a fresh page load without using the autofocus attribute."""
+    return Script(
+        """
+(function () {
+  var composer = document.querySelector('#studio-main textarea[name="message"]');
+  if (composer) composer.focus();
+})();
+"""
+    )
+
+
+def _conversation(session: dict[str, Any]) -> Any:
+    session_id = str(session["session_id"])
+    return Div(
+        Div(
+            _conversation_content(session),
+            id="studio-thread",
+            hx_get=f"/factors/studio/sessions/{session_id}/panel",
+            hx_trigger="every 2s",
+            hx_preserve="true",
+            hx_swap="innerHTML",
+            cls="min-h-0 flex-1 overflow-y-auto px-5 py-5",
+        ),
+        _composer(session_id),
+        _thread_scroll_script(),
+        _composer_autofocus_script(),
+        cls=(
+            "flex min-h-[70vh] flex-1 flex-col overflow-hidden rounded-xl border "
+            "border-gray-100 bg-gray-50 shadow-sm lg:h-[calc(100vh-10rem)]"
+        ),
+        id="studio-main",
     )
 
 
@@ -504,9 +695,9 @@ def _studio_body(req: Request) -> Any:
     if session is None:
         session = create_session("新的 AI 因子会话")
     return Div(
-        _session_sidebar(str(session["session_id"])),
         _conversation(session),
-        cls="flex gap-5 items-start",
+        _session_sidebar(str(session["session_id"])),
+        cls="flex flex-col gap-5 lg:flex-row lg:items-stretch",
     )
 
 
@@ -520,18 +711,7 @@ def index(req: Request) -> Any:
 @rt("/config", methods=["POST"])
 async def save_config(req: Request) -> Any:
     form = await req.form()
-    values = {
-        key: form.get(key)
-        for key in (
-            "provider_preset",
-            "base_url",
-            "model",
-            "api_key",
-            "timeout_seconds",
-            "max_repair_rounds",
-            "max_tool_steps",
-        )
-    }
+    values = {key: form.get(key) for key in AI_FORM_FIELD_KEYS}
     try:
         save_ai_assistant_config(config_from_form(values, existing=load_ai_assistant_config()))
     except Exception as exc:
@@ -545,29 +725,29 @@ async def save_config(req: Request) -> Any:
 @rt("/config/test", methods=["POST"])
 async def test_config(req: Request) -> Any:
     form = await req.form()
-    values = {
-        key: form.get(key)
-        for key in (
-            "provider_preset",
-            "base_url",
-            "model",
-            "api_key",
-            "timeout_seconds",
-            "max_repair_rounds",
-            "max_tool_steps",
-        )
-    }
+    values = {key: form.get(key) for key in AI_FORM_FIELD_KEYS}
     try:
-        result = test_ai_connection(config_from_form(values, existing=load_ai_assistant_config()))
+        config = config_from_form(values, existing=load_ai_assistant_config())
+        result = test_ai_connection(config)
+        saved = save_successful_probe(config, result) if result.ok else None
     except Exception as exc:
         return Div(f"配置无效：{exc}", cls="text-sm text-red-600")
-    return connectivity_result_view(result)
+    return connectivity_result_view(result, saved=saved is not None)
 
 
 @rt("/sessions", methods=["POST"])
 async def new_session() -> RedirectResponse:
     session = create_session()
     return RedirectResponse(f"/factors/studio/?session_id={session['session_id']}", status_code=303)
+
+
+@rt("/sessions/{session_id}/rename", methods=["POST"])
+async def rename_session(session_id: str, req: Request) -> RedirectResponse:
+    form = await req.form()
+    title = str(form.get("title") or "").strip()[:80]
+    if title and get_session(session_id) is not None:
+        update_session(session_id, title=title)
+    return RedirectResponse(f"/factors/studio/?session_id={session_id}", status_code=303)
 
 
 @rt("/sessions/{session_id}/messages", methods=["POST"])
@@ -584,7 +764,7 @@ def session_panel(session_id: str) -> Any:
     session = get_session(session_id)
     if session is None:
         return Div("会话不存在。", cls="text-sm text-red-600")
-    return _conversation(session)
+    return _conversation_content(session)
 
 
 @rt("/sessions/{session_id}/cancel", methods=["POST"])

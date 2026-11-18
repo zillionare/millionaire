@@ -26,6 +26,18 @@ from quantide.service.ai_factor_tools import (
     AIToolError,
     execute_tool,
 )
+from quantide.service.ai_protocol import (
+    DetectedProtocol,
+    chat_payload,
+    chat_url,
+    parse_chat_message,
+    parse_responses_message,
+    request_headers,
+    response_error_detail,
+    responses_payload,
+    responses_url,
+    unsupported_protocol,
+)
 from quantide.service.ai_studio_store import (
     append_message,
     get_session,
@@ -35,6 +47,7 @@ from quantide.service.ai_studio_store import (
 
 # Checked before each model request; in-flight calls retain their own hard budgets.
 _ROUND_BUDGET_SECONDS = 300.0
+_PROTOCOL_CACHE: dict[tuple[str, str], str] = {}
 
 SYSTEM_PROMPT = """你是 Millionaire 的 A 股因子研究助手。你必须遵守：
 1. 只通过提供的白名单工具工作，绝不要求或模拟 Shell、任意路径文件读写。
@@ -75,48 +88,77 @@ class AIChatClient:
         self.config = config
         self.transport = transport
 
-    def _url(self) -> str:
-        base = self.config.base_url.rstrip("/")
-        return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+    def _cache_key(self) -> tuple[str, str]:
+        return (self.config.base_url, self.config.model)
+
+    def _protocols(self) -> list[DetectedProtocol]:
+        if self.config.api_protocol != "auto":
+            return [self.config.api_protocol]
+        cached = _PROTOCOL_CACHE.get(self._cache_key())
+        if cached == "chat_completions":
+            return ["chat_completions"]
+        if cached == "responses":
+            return ["responses"]
+        return ["chat_completions", "responses"]
 
     def chat(
         self, messages: list[dict[str, Any]], cancel: threading.Event | None = None
     ) -> dict[str, Any]:
-        headers = {"Content-Type": "application/json"}
-        if self.config.api_key:
-            headers["Authorization"] = f"Bearer {self.config.api_key}"
-        payload = {
-            "model": self.config.model,
-            "messages": messages,
-            "tools": TOOL_SCHEMAS,
-            "tool_choice": "auto",
-            "temperature": 0.2,
-        }
+        last: AIClientError | None = None
+        for protocol in self._protocols():
+            try:
+                return self._request(protocol, messages, cancel)
+            except AIClientError as exc:
+                if exc.code != "unsupported_protocol":
+                    raise
+                last = exc
+        if last is not None:
+            raise last
+        raise AIClientError("incompatible", "端点没有可用的模型协议。")
+
+    def _request(
+        self,
+        protocol: DetectedProtocol,
+        messages: list[dict[str, Any]],
+        cancel: threading.Event | None,
+    ) -> dict[str, Any]:
+        headers = request_headers(self.config.api_key)
+        if protocol == "chat_completions":
+            url = chat_url(self.config.base_url)
+            payload = chat_payload(self.config.model, messages, TOOL_SCHEMAS, temperature=0.2)
+        else:
+            url = responses_url(self.config.base_url)
+            payload = responses_payload(self.config.model, messages, TOOL_SCHEMAS, temperature=0.2)
         try:
-            response = self._post(headers, payload, cancel)
+            response = self._post(url, headers, payload, cancel)
         except httpx.TimeoutException as exc:
             raise AIClientError("timeout", "模型请求超时。") from exc
         except httpx.RequestError as exc:
             message = redact_secrets(str(exc), self.config.api_key)
             raise AIClientError("unreachable", f"模型端点不可达：{message}") from exc
         if response.status_code >= 400:
-            message = _safe_http_error(response, self.config.api_key)
+            error_message = _safe_http_error(response, self.config.api_key)
+            if unsupported_protocol(response, protocol):
+                raise AIClientError("unsupported_protocol", error_message, response.status_code)
             code = "auth_failed" if response.status_code in {401, 403} else "http_error"
             if response.status_code == 429:
                 code = "rate_limited"
-            raise AIClientError(code, message, response.status_code)
+            raise AIClientError(code, error_message, response.status_code)
         try:
             body = response.json()
         except ValueError as exc:
             raise AIClientError("incompatible", "模型响应不是合法 JSON。") from exc
         if not isinstance(body, dict):
             raise AIClientError("incompatible", "模型响应 JSON 不是对象。")
-        choices = body.get("choices")
-        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise AIClientError("incompatible", "模型响应缺少 choices。")
-        assistant_message = choices[0].get("message")
-        if not isinstance(assistant_message, dict):
-            raise AIClientError("incompatible", "模型响应缺少 message。")
+        try:
+            assistant_message = (
+                parse_chat_message(body)
+                if protocol == "chat_completions"
+                else parse_responses_message(body)
+            )
+        except ValueError as exc:
+            raise AIClientError("incompatible", f"模型响应不兼容：{exc}") from exc
+        _PROTOCOL_CACHE[self._cache_key()] = protocol
         return assistant_message
 
     def _http_client(self) -> httpx.Client:
@@ -128,6 +170,7 @@ class AIChatClient:
 
     def _post(
         self,
+        url: str,
         headers: dict[str, str],
         payload: dict[str, Any],
         cancel: threading.Event | None,
@@ -135,7 +178,7 @@ class AIChatClient:
         """POST with a cancellable async socket when a stop event is supplied."""
         if cancel is None:
             with self._http_client() as client:
-                return client.post(self._url(), headers=headers, json=payload)
+                return client.post(url, headers=headers, json=payload)
         results: queue.Queue[tuple[str, Any]] = queue.Queue()
         holder: dict[str, Any] = {}
 
@@ -147,7 +190,7 @@ class AIChatClient:
                 trust_env=False,
                 transport=cast(Any, self.transport),
             ) as client:
-                return await client.post(self._url(), headers=headers, json=payload)
+                return await client.post(url, headers=headers, json=payload)
 
         def _run() -> None:
             try:
@@ -210,19 +253,9 @@ def _await_request(
 
 
 def _safe_http_error(response: httpx.Response, api_key: str) -> str:
-    try:
-        payload = response.json()
-    except ValueError:
-        payload = {}
-    detail: str = ""
-    if isinstance(payload, dict):
-        error = payload.get("error")
-        if isinstance(error, dict):
-            detail = str(error.get("message") or "")
-        elif error:
-            detail = str(error)
-    text = detail or f"HTTP {response.status_code}"
-    return redact_secrets(text, api_key)
+    detail = response_error_detail(response) or f"HTTP {response.status_code}"
+    text = redact_secrets(detail, api_key)
+    return text
 
 
 def _history(session_id: str) -> list[dict[str, str]]:

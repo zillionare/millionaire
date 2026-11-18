@@ -4,11 +4,30 @@
                     flex-direction: column;
                 }
                 #wizard-form-container .uk-input {
+                    box-sizing: border-box;
+                    height: 36px;
+                    min-height: 36px;
                     border: 1px solid #e5e7eb;
                     border-radius: 6px;
-                    padding: 10px 14px;
+                    padding: 0 12px;
                     font-size: 14px;
+                    line-height: normal;
                     transition: border-color 0.2s, box-shadow 0.2s;
+                }
+                #wizard-form-container select.uk-input {
+                    padding: 0 8px;
+                }
+                /* Labels share the 36px control height instead of stretching to it. */
+                #wizard-form-container .wizard-form-label {
+                    font-size: 13px;
+                    font-weight: 500;
+                    color: #374151;
+                    line-height: 1.4;
+                }
+                #wizard-form-container select.uk-input:focus {
+                    border-color: #D13527;
+                    box-shadow: 0 0 0 3px rgba(209, 53, 39, 0.1);
+                    outline: none;
                 }
                 #wizard-form-container .uk-input:focus {
                     border-color: #D13527;
@@ -55,6 +74,12 @@
                     width: auto;
                     min-width: 88px;
                     white-space: nowrap;
+                }
+                #wizard-footer-region .q-btn {
+                    height: 36px;
+                    padding: 0 14px;
+                    font-size: 14px;
+                    line-height: normal;
                 }
                 #wizard-main-container {
                     display: flex;

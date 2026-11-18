@@ -25,15 +25,18 @@ def _next_step(client, step: int, current_step: int, **form_data):
 def _reach_data_setup(client, market_home: Path) -> None:
     assert client.get("/init-wizard/", follow_redirects=False).status_code == 200
     assert _next_step(client, 2, 1).status_code == 200
-    assert _next_step(
-        client,
-        3,
-        2,
-        app_home=str(market_home),
-        app_port="9130",
-        app_prefix="/quantide",
-        localhost_only="true",
-    ).status_code == 200
+    assert (
+        _next_step(
+            client,
+            3,
+            2,
+            app_home=str(market_home),
+            app_port="9130",
+            app_prefix="/quantide",
+            localhost_only="true",
+        ).status_code
+        == 200
+    )
     response = _next_step(
         client,
         4,
@@ -42,7 +45,9 @@ def _reach_data_setup(client, market_home: Path) -> None:
         admin_password_confirm="StrongPass!123",
     )
     assert "内置离线体验数据包" in response.text
-    assert "Tushare 访问密钥" in response.text
+    assert "立即体验 Millionaire 功能" in response.text
+    assert "Tushare 访问密钥" not in response.text
+    assert "数据起始日" not in response.text
 
 
 @pytest.mark.e2e

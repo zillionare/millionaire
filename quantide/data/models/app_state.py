@@ -15,6 +15,16 @@ from quantide.core.init_wizard_steps import WIZARD_FINAL_STEP
 from quantide.data.models.base import Entity
 
 
+def _has_explicit_data_source(state: "AppState") -> bool:
+    """Infer an existing operator choice for states persisted before the flag existed."""
+    return (
+        state.init_completed
+        or state.data_source_mode == "demo_bundle"
+        or bool(state.tushare_token)
+        or state.data_source not in {"", "tushare"}
+    )
+
+
 def _normalize_state_dates(self: "AppState") -> None:
     """Restore persisted dates and initialization timestamps."""
     if isinstance(self.init_started_at, str):
@@ -44,6 +54,13 @@ def _normalize_state_dates(self: "AppState") -> None:
         }
     if not isinstance(self.gateway_enabled, bool):
         self.gateway_enabled = str(self.gateway_enabled).lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+    if not isinstance(self.data_source_selected, bool):
+        self.data_source_selected = str(self.data_source_selected).lower() in {
             "1",
             "true",
             "yes",
@@ -163,6 +180,9 @@ class AppState(Entity):
     data_source: str = "tushare"
     """当前标准数据源适配器名称"""
 
+    data_source_selected: bool = False
+    """向导中是否已显式选择过数据源；首次进入时默认使用内置体验包"""
+
     data_source_mode: str = "standard"
     """数据模式：standard（正式源）或 demo_bundle（只读体验包）"""
 
@@ -222,6 +242,10 @@ class AppState(Entity):
                 self.history_years = 3
         if self.data_source_mode not in {"standard", "demo_bundle"}:
             self.data_source_mode = "standard"
+        if not self.data_source_selected and _has_explicit_data_source(self):
+            # Persisted states created before this flag existed already have an
+            # explicit source; only a pristine wizard state should use the default.
+            self.data_source_selected = True
 
     def to_dict(self) -> dict[str, Any]:
         """转换为字典，用于数据库存储"""

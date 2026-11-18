@@ -168,7 +168,7 @@ GATEWAY_DEFAULTS = {
 
 DATA_INIT_DEFAULTS = {
     DATA_INIT_FORM_FIELDS["epoch"]: "2005-01-01",
-    DATA_INIT_FORM_FIELDS["data_source"]: "tushare",
+    DATA_INIT_FORM_FIELDS["data_source"]: "demo_bundle",
     DATA_INIT_FORM_FIELDS["tushare_token"]: "",
     DATA_INIT_FORM_FIELDS["history_years"]: 1,
 }

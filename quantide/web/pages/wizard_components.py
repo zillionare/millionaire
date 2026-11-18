@@ -90,7 +90,7 @@ def FormRow(
     return Div(
         Div(
             *label_children,
-            cls="flex items-center gap-1",
+            cls="wizard-form-label flex items-center gap-1",
             style="min-width: 100px; flex-shrink: 0;",
         ),
         Div(input_component, cls="flex-1"),
@@ -140,7 +140,7 @@ def _wizard_step_meta() -> dict[int, dict[str, str]]:
         },
         4: {
             "title": "配置数据源",
-            "description": "填写数据源与历史范围，下一步先检查所需接口权限，不会开始下载历史数据。",
+            "description": "选择历史数据源并配置所需范围：内置体验包、Tushare 或 BaoStock。",
         },
         5: {
             "title": "配置实时行情数据源",

@@ -15,7 +15,6 @@ from quantide.config.dev_stubs import (
 )
 from quantide.service.init_wizard import init_wizard
 from tests.e2e.support.init_wizard_session import init_wizard_e2e_session
-from tests.e2e.support.tushare_stub import patched_tushare_fetcher
 
 
 def _next_step(client, step: int, current_step: int, **form_data):
@@ -59,7 +58,8 @@ def _advance_to_runtime_step(client, market_home) -> None:
         admin_password_confirm="StrongPass!123",
     )
     assert response.status_code == 200
-    assert "Tushare 访问密钥" in response.text
+    assert "立即体验 Millionaire 功能" in response.text
+    assert "Tushare 访问密钥" not in response.text
 
 
 @pytest.mark.e2e
@@ -69,8 +69,15 @@ def test_init_wizard_happy_path_defers_download_until_after_source_configuration
 
     with init_wizard_e2e_session() as session, complete_initialization_sources():
         _advance_to_runtime_step(session.client, session.market_home)
-        response = _next_step(session.client, 5, 4, epoch="2024-01-01", data_source="tushare",
-                              tushare_token="ts-token", history_years="3")
+        response = _next_step(
+            session.client,
+            5,
+            4,
+            epoch="2024-01-01",
+            data_source="tushare",
+            tushare_token="ts-token",
+            history_years="3",
+        )
         assert "配置实时行情数据源" in response.text
         assert not init_wizard.get_state().init_completed
         response = _next_step(session.client, 6, 5)
@@ -78,7 +85,9 @@ def test_init_wizard_happy_path_defers_download_until_after_source_configuration
         assert not init_wizard.get_state().gateway_enabled
         response = session.client.post("/init-wizard/download")
         assert "sync-progress-bar" in response.text
-        payload = _parse_sync_progress_payload(session.client.get("/init-wizard/sync-progress").text)
+        payload = _parse_sync_progress_payload(
+            session.client.get("/init-wizard/sync-progress").text
+        )
         assert payload["completed"] and payload["error"] is None
         response = session.client.post("/init-wizard/complete")
         assert "window.location.href = '/'" in response.text
@@ -92,12 +101,11 @@ def test_init_wizard_happy_path_defers_download_until_after_source_configuration
 
 
 @pytest.mark.e2e
-def test_init_wizard_download_validation_stays_on_data_setup(
-):
+def test_init_wizard_download_validation_stays_on_data_setup():
     with init_wizard_e2e_session() as session:
         _advance_to_runtime_step(session.client, session.market_home)
 
-        response = _next_step(session.client, 5, 4)
+        response = _next_step(session.client, 5, 4, data_source="tushare")
         assert response.status_code == 200
         assert "当前数据源" in response.text
 
@@ -184,21 +192,30 @@ def test_init_wizard_dev_stub_step_four_imports_samples_without_download_dialog(
 @pytest.mark.release_gate
 def test_init_wizard_download_success_reports_completed_progress():
     stages = []
-    with init_wizard_e2e_session() as session, patch(
-        "quantide.data.init_data", lambda home, init_db=True: None
-    ), patch(
-        "quantide.web.pages.wizard_sync.calendar.update", lambda: None
-    ), patch(
-        "quantide.web.pages.wizard_sync.calendar.last_trade_date",
-        lambda: datetime.date(2024, 12, 31),
-    ), patch(
-        "quantide.service.data_sync.data_sync_service._run_stage",
-        side_effect=lambda stage, params: stages.append(stage),
+    with (
+        init_wizard_e2e_session() as session,
+        patch("quantide.data.init_data", lambda home, init_db=True: None),
+        patch("quantide.web.pages.wizard_sync.calendar.update", lambda: None),
+        patch(
+            "quantide.web.pages.wizard_sync.calendar.last_trade_date",
+            lambda: datetime.date(2024, 12, 31),
+        ),
+        patch(
+            "quantide.service.data_sync.data_sync_service._run_stage",
+            side_effect=lambda stage, params: stages.append(stage),
+        ),
     ):
         _advance_to_runtime_step(session.client, session.market_home)
 
-        response = _next_step(session.client, 5, 4, epoch="2024-01-01", data_source="tushare",
-                              tushare_token="ts-token", history_years="1")
+        response = _next_step(
+            session.client,
+            5,
+            4,
+            epoch="2024-01-01",
+            data_source="tushare",
+            tushare_token="ts-token",
+            history_years="1",
+        )
         assert "配置实时行情数据源" in response.text
         response = _next_step(session.client, 6, 5)
         assert "开始下载历史数据" in response.text
@@ -214,7 +231,9 @@ def test_init_wizard_download_success_reports_completed_progress():
         )
         assert response.status_code == 200
         assert "sync-progress-bar" in response.text
-        assert "开始下载历史数据" in response.text, "Closing a failed download must leave a retry action"
+        assert "开始下载历史数据" in response.text, (
+            "Closing a failed download must leave a retry action"
+        )
         progress_script = session.client.get("/static/init-wizard-progress.js")
         assert progress_script.status_code == 200
         assert "/init-wizard/sync-progress" in progress_script.text
@@ -226,8 +245,8 @@ def test_init_wizard_download_success_reports_completed_progress():
         assert payload["error"] is None
         assert payload["stage"] == "初始化数据下载完成"
         from quantide.data.models.sync_task import SYNC_STAGES
-        assert stages == list(SYNC_STAGES)
 
+        assert stages == list(SYNC_STAGES)
 
         state = init_wizard.get_state(force_refresh=True)
         assert state.init_completed is True

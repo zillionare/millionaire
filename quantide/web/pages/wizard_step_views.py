@@ -16,12 +16,13 @@ from fasthtml.common import (
 )
 from fasthtml.common import Input as _Input
 from fasthtml.common import Label as _Label
+from fasthtml.common import Select as PlainSelect
 from monsterui.all import *
 from monsterui.all import (
     Input,
-    Select,
 )
 
+from quantide.config.branding import get_branding
 from quantide.config.dev_stubs import (
     dev_stubs_enabled,
     ensure_dev_stubs_started,
@@ -34,7 +35,6 @@ from quantide.web.pages.wizard_components import (
     FormRow,
     InfoTooltip,
 )
-from quantide.web.pages.wizard_data_views import DemoBundleCard
 from quantide.web.pages.wizard_forms import (
     _data_init_form_state,
     _gateway_form_state,
@@ -392,6 +392,53 @@ def _render_download_range_info(years: int) -> Any:
     )
 
 
+_DATA_SOURCE_OPTIONS = (
+    ("demo_bundle", "内置离线体验数据包（免 Token、立即体验）"),
+    ("tushare", "Tushare Pro（需要访问密钥）"),
+    ("baostock", "BaoStock 免积分历史日线（无需 Token）"),
+)
+_DATA_SOURCE_VALUES = {value for value, _ in _DATA_SOURCE_OPTIONS}
+
+
+def _normalize_data_source(value: Any) -> str:
+    source = str(value or "").strip().lower()
+    return source if source in _DATA_SOURCE_VALUES else "tushare"
+
+
+def _data_source_next_label(source: Any) -> str:
+    return "启用体验包并继续" if _normalize_data_source(source) == "demo_bundle" else "检测并继续"
+
+
+def _data_source_description(source: Any) -> Any:
+    source = _normalize_data_source(source)
+    if source == "demo_bundle":
+        product_name = get_branding().product_name
+        return Div(
+            P(
+                f"立即体验 {product_name} 功能，无须任何设置，仅供快速开始。",
+                style=FONT_STYLES["description"],
+                cls="mb-2",
+            ),
+            P(
+                f"后续请在系统设置 > 数据源处提供数据源信息，以便真正启用 {product_name}。",
+                style=FONT_STYLES["description"],
+                cls="mb-4",
+            ),
+        )
+    descriptions = {
+        "tushare": (
+            "使用 Tushare Pro 需要访问密钥；下一步只检查所选历史窗口的接口权限，"
+            "不会开始批量下载历史数据。"
+        ),
+        "baostock": (
+            "免积分、无需 Token；下一步只检查交易日历和证券列表样本，不会开始批量下载。"
+            "覆盖沪深历史日线、复权与交易日历；无市值字段时市值过滤自动降级为成交额流动性"
+            "截断。30 分钟历史由 BaoStock 提供。"
+        ),
+    }
+    return P(descriptions[source], style=FONT_STYLES["description"], cls="mb-4")
+
+
 def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
     """Configure and check the historical source, now displayed as step four."""
     if dev_stubs_enabled():
@@ -438,96 +485,99 @@ def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
 
     values = _data_init_form_state(state)
     epoch = values[DATA_INIT_FORM_FIELDS["epoch"]]
-    data_source = (
-        str(values[DATA_INIT_FORM_FIELDS["data_source"]] or "tushare").strip().lower() or "tushare"
-    )
+    data_source = _normalize_data_source(values[DATA_INIT_FORM_FIELDS["data_source"]])
+    if state is not None and "data_source_selected" in state and not state["data_source_selected"]:
+        data_source = "demo_bundle"
     years_raw = values[DATA_INIT_FORM_FIELDS["history_years"]]
     try:
         years = _parse_positive_int_input(years_raw, "首次下载时长", 1)
     except ValueError:
         years = 1
 
-    # 计算下载起止时间
-    download_start, download_end = _calculate_download_range(years)
+    children: list[Any] = [
+        FormRow(
+            "当前数据源",
+            PlainSelect(
+                *(
+                    Option(label, value=value, selected=data_source == value)
+                    for value, label in _DATA_SOURCE_OPTIONS
+                ),
+                name=DATA_INIT_FORM_FIELDS["data_source"],
+                id="data-source-select",
+                cls="uk-input w-full",
+                hx_post=_with_force_query("/init-wizard/update-data-source"),
+                hx_target="#wizard-main-container",
+                hx_swap="innerHTML",
+                hx_include="[name]",
+                hx_trigger="change",
+            ),
+            required=True,
+            tooltip="内置体验包、Tushare 和 BaoStock 是三种可选的历史数据源。",
+        ),
+        _data_source_description(data_source),
+    ]
 
-    return Div(
-        DemoBundleCard(),
-        Div(
+    if data_source == "tushare":
+        children.append(
             FormRow(
-                "当前数据源",
-                Select(
-                    Option("Tushare", value="tushare", selected=data_source == "tushare"),
-                    Option(
-                        "BaoStock 免积分历史日线（无需 Token）",
-                        value="baostock",
-                        selected=data_source == "baostock",
-                    ),
-                    name=DATA_INIT_FORM_FIELDS["data_source"],
-                    cls="uk-select",
-                ),
-                required=True,
-                tooltip=(
-                    "Tushare 需要 Token；BaoStock 免积分，覆盖沪深历史日线、复权与交易日历，"
-                    "但不提供市值字段。"
-                ),
-            ),
-            # 数据起始日
-            FormRow(
-                "数据起始日",
-                Input(
-                    name=DATA_INIT_FORM_FIELDS["epoch"],
-                    value=epoch,
-                    placeholder="2005-01-01",
-                    required=True,
-                    cls="uk-input",
-                ),
-                required=True,
-                tooltip=(
-                    "行情数据的起始日，为确保数据有效、一致，不建议配置太早的起始日。比如"
-                    "，tushare 的数据集中，ST/涨跌停历史数据可能会从2016年起。"
-                ),
-            ),
-            # Tushare 访问密钥
-            FormRow(
-                "Tushare 访问密钥（选择 BaoStock 时可留空）",
+                "Tushare 访问密钥",
                 Input(
                     name=DATA_INIT_FORM_FIELDS["tushare_token"],
                     value=values[DATA_INIT_FORM_FIELDS["tushare_token"]],
-                    placeholder="选择 BaoStock 时无需填写",
+                    placeholder="请输入 Tushare Token",
                     type="password",
                     autocomplete="off",
                     cls="uk-input",
                 ),
-                required=False,
-                tooltip="Tushare 需要密钥；选择 BaoStock 免积分源时不使用此字段。",
-            ),
-            # 首次下载时长
-            FormRow(
-                "首次下载时长（年）",
-                Input(
-                    type="number",
-                    name=DATA_INIT_FORM_FIELDS["history_years"],
-                    min="1",
-                    value=years_raw,
-                    required=True,
-                    cls="uk-input",
-                    hx_trigger="change",
-                    hx_post=_with_force_query("/init-wizard/update-download-range"),
-                    hx_target="#download-range-info",
-                    hx_include="[name='history_years']",
-                ),
                 required=True,
-                tooltip="本次初始化时，会下载从今天起往前推若干年的数据，默认为1年。后续还会有后台任务继续下载，所以为使您快速进入系统使用，建议就设置为1年。下载一年的数据，大约需要30分钟左右，也取决于您账号的限速。",
-            ),
-        ),
-        # 下载范围描述
-        Div(
-            _render_download_range_info(years),
-            id="download-range-info",
-        ),
-        _access_report_view(),
-        cls="w-full",
-    )
+                tooltip="仅 Tushare 数据源需要访问密钥。",
+            )
+        )
+
+    if data_source != "demo_bundle":
+        children.extend(
+            [
+                FormRow(
+                    "数据起始日",
+                    Input(
+                        name=DATA_INIT_FORM_FIELDS["epoch"],
+                        value=epoch,
+                        placeholder="2005-01-01",
+                        required=True,
+                        cls="uk-input",
+                    ),
+                    required=True,
+                    tooltip=(
+                        "行情数据的起始日。为确保数据有效、一致，不建议配置太早；"
+                        "Tushare 的 ST/涨跌停历史数据可能从 2016 年起才完整。"
+                    ),
+                ),
+                FormRow(
+                    "首次下载时长（年）",
+                    Input(
+                        type="number",
+                        name=DATA_INIT_FORM_FIELDS["history_years"],
+                        min="1",
+                        value=years_raw,
+                        required=True,
+                        cls="uk-input",
+                        hx_trigger="change",
+                        hx_post=_with_force_query("/init-wizard/update-download-range"),
+                        hx_target="#download-range-info",
+                        hx_include="[name='history_years']",
+                    ),
+                    required=True,
+                    tooltip=(
+                        "本次初始化会下载从今天起往前推若干年的数据，默认 1 年；"
+                        "后续还会由后台任务继续补齐。"
+                    ),
+                ),
+                Div(_render_download_range_info(years), id="download-range-info"),
+                _access_report_view(data_source),
+            ]
+        )
+
+    return Div(*children, cls="w-full")
 
 
 def Step6_Complete(state: dict[str, Any] | None = None) -> Any:
@@ -619,15 +669,10 @@ def _stub_gateway_step() -> Any:
     )
 
 
-def _access_report_view() -> Any:
+def _access_report_view(source: str) -> Any:
     from quantide.web.pages.wizard_data_views import AccessReport
 
     return Div(
-        P(
-            "Tushare 需要 Token；BaoStock 免积分历史日线无需 Token，但无市值字段时"
-            "市值过滤会自动降级为成交额流动性截断。30 分钟历史由 BaoStock 提供。",
-            cls="text-sm mt-4",
-        ),
         P("正在检测数据源权限，请稍候…", id="data-source-checking", cls="htmx-indicator mt-4"),
-        AccessReport(),
+        AccessReport(source=source),
     )
