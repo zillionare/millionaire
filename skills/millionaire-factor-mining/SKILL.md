@@ -64,11 +64,17 @@ Exit codes are part of the contract:
 
 ## Required plugin contract
 
-- Export one `FACTOR_PLUGIN = FactorPlugin(...)` from a flat `.py` file.
+- Export one `FACTOR_PLUGIN = FactorPlugin(...)` from a flat `.py` file, importing
+  the contract from `quantide.factors.plugins`.
 - Compute on the full panel and group by asset manually:
   `pl.col("close").shift(1).over("asset")`.
 - Never read future rows (`shift(-n)`, `reverse`, full-sample means/ranks).
-- Use `null` for warmup/missing values; never emit `NaN` or `Inf`.
+- `required_columns` must be a `tuple[str, ...]` such as `("close", "volume")`;
+  a `list` is rejected by the plugin loader.
+- Use `null` for warmup/missing values; never emit `NaN` or `Inf`. Guard division
+  and missing data with `.fill_nan(None)` and filter non-finite values.
+- With `warmup_bars=W`, the first `W` rows of every asset (`0 .. W-1`) must be
+  strictly `null`; `pl.int_range(0, pl.len()).over("asset") < W` is the reliable mask.
 - Declare `required_columns`, `bar_interval`, `scope`, `price_adjustment`,
   `warmup_bars`, `availability`, and economic metadata.
 - Add `GOLDEN_CASES` when possible; independent hand calculations are stronger

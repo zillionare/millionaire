@@ -61,6 +61,7 @@ v0.5 是首个正式发布候选版本。发布后，以下事实必须持续可
 | `plugin_api_version` | 外部因子/策略扩展 API 版本 | 插件元数据，缺省为 1 |
 | `model_format_version` | 模型持久化格式版本 | 模型 metadata |
 | `cli_schema_version` | 结构化 JSON 输出信封版本 | 现有 `"1.0"` |
+| `skill_version` | 官方 Agent Skill（`SKILL.md`）随包版本 | 技能包 frontmatter，与 `app_version` 同发布绑定 |
 
 规则：
 
@@ -195,6 +196,14 @@ v0.5 是首个正式发布候选版本。发布后，以下事实必须持续可
    - 拒绝把备份恢复到版本不兼容的程序。
 5. 迁移失败、备份失败、锁获取失败都不得继续切换新版本。
 
+### FR-5107-A：官方 Agent Skill 的版本、部署与升级
+
+1. 版本事实：官方技能包为 `millionaire-factor-mining/SKILL.md`（仓库内 `skills/` 与 `.github/skills/` 两份必须完全一致）。技能包 frontmatter 声明 `skill_version`，必须等于自身发布的 `app_version`；它作为 `VersionInfo.skill_version` 暴露，并与 `plugin_api_version` 做绑定校验——技能文档引用的插件契约版本低于当前 `plugin_api_version` 时判为不兼容。
+2. 打包与部署：该技能随 wheel（`<dist-info>` 内 `skill/` 数据）与原生安装包（`<install_root>/skills/`）一起发布。安装包内的官方技能为**只读**内嵌资源，不得由用户或运行期进程就地改写；升级时随 `current` 原子切换一起更新。
+3. CLI 导出：新增 `millionaire skill install [--target PATH] [--json]`：无 `--target` 时导出到当前安装的默认项目级 Skill 目录；带 `--target` 时导出到指定 Agent 目录（如 `.github/skills/`、`~/.claude/skills/`、`~/.config/opencode/skills/`）。输出稳定 JSON 信封，含 `skill_version`、目标路径、是否覆盖了旧版官方技能；不输出密钥。只覆盖本工具拥有的 `millionaire-factor-mining/` 目录，绝不改写或删除用户自定义的其它第三方 Skill 文件。
+4. 升级与识别：升级时安装包内嵌的官方只读技能随 `current` 原子切换自动更新；对通过 `skill install` 挂载到外部 Agent 目录的副本，`doctor` / `migrate check` 读取其 frontmatter `skill_version` 并与当前 `app_version`、`plugin_api_version` 比对，低版本时标记 `SKILL_OUTDATED` 并给出重新执行 `millionaire skill install --target <path>` 的下一步命令。`SKILL_OUTDATED` 是警告级状态：不阻断服务启动、不改变现有退出码，但必须出现在 `doctor --json` 的 `diagnostics` 中。
+5. 健康与 doctor 输出在 app/db/config/data/model/plugin 之外增加 `skill_version`；诊断中不泄露用户主目录以外的敏感路径内容。
+
 ### FR-5107：CLI、健康状态与安装器升级编排
 
 1. 新增统一命令行能力：
@@ -206,7 +215,7 @@ v0.5 是首个正式发布候选版本。发布后，以下事实必须持续可
    millionaire backup [--output PATH] [--include-data] [--json]
    ```
 
-2. `doctor` 和 `migrate` JSON 使用稳定信封，输出 app/db/config/data/model/plugin 版本、迁移列表、备份目录和兼容状态；不输出密钥。
+2. `doctor` 和 `migrate` JSON 使用稳定信封，输出 app/db/config/data/model/plugin 以及 `skill_version` 版本、迁移列表、备份目录和兼容状态；不输出密钥；外部 Agent 目录的旧版技能标记为 `SKILL_OUTDATED`（见 FR-5107-A）。
 3. macOS 安装器升级顺序必须为：
    1. 解压/校验新版本到暂存目录；
    2. 用新运行时执行只读 `migrate check`；
@@ -268,6 +277,7 @@ v0.5 是首个正式发布候选版本。发布后，以下事实必须持续可
 4. **WP-5104 备份/恢复**：SQLite 一致快照、配置/模型/元数据、manifest 校验、恢复命令。
 5. **WP-5105 配置/数据/模型/插件版本**：config manifest、data manifest、model/plugin 兼容读取。
 6. **WP-5106 CLI 与安装器**：`doctor`/`migrate`/`backup`，macOS 安装器新顺序，Linux/Windows 接线。
+7. **WP-5108 官方 Agent Skill 分发**：`skill_version` 事实与 `plugin_api_version` 绑定校验、wheel/原生包内嵌只读技能、`millionaire skill install [--target PATH] [--json]`、`doctor`/`migrate check` 的 `SKILL_OUTDATED` 识别且不覆盖第三方技能。
 7. **WP-5107 跨版本门禁**：v0.5 fixture、迁移集成测试、失败注入、发布文档。
 
 ## 9. Review 重点与待决策

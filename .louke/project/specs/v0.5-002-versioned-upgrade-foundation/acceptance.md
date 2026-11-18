@@ -27,14 +27,18 @@
 | AC-5116 | FR-5107 / NFR-5106 | 健康接口在保持 `status/pid/edition` 兼容的同时返回 app/db/config/data/model/plugin 版本和迁移状态；版本不匹配时 readiness 为 false；不泄露敏感值。 |
 | AC-5117 | FR-5107 / NFR-5101 | macOS 安装器实际执行顺序为：暂存新版 → 只读 check → 停旧服务 → 锁 → 备份 → 迁移 → 切换 current → 启动 → 带版本的健康检查；日志/状态可证明迁移发生在启动新程序之前。失败时恢复备份、旧程序和旧服务。 |
 | AC-5118 | FR-5108 | v0.5 冻结 fixture 可被当前迁移链升级；v0.5 首次发布前用测试专用后继迁移证明“v0.5 基线 → 新 schema”基础设施；从第二个正式版本起，CI 必须同时验证“v0.5 → 当前”和“上一发布版 → 当前”；迁移后登录、账户事实、模型、插件和关键报告可读；同一安装包重复安装不计作跨版本升级证据。 |
+| AC-5119 | FR-5107-A | 官方 `millionaire-factor-mining/SKILL.md`：仓库 `skills/` 与 `.github/skills/` 字节一致；frontmatter 的 `skill_version` 等于 `app_version`，`plugin_api_version` 兼容当前运行时；wheel 与原生安装包都内含只读技能；`VersionInfo`/`doctor --json`/健康输出暴露 `skill_version`。 |
+| AC-5120 | FR-5107-A | `millionaire skill install [--target PATH] [--json]` 能把官方技能导出到指定 Agent 目录；重复导出同版本为 `UNCHANGED`，旧版本为 `UPDATED` 且带 `previous_skill_version`；目标目录中的其它第三方技能文件不被读取、覆盖或删除。 |
+| AC-5121 | FR-5107-A | 外部 Agent 目录中的技能 `skill_version` 低于当前 `app_version` 或 `plugin_api_version` 低于 `PLUGIN_API_VERSION` 时，`doctor` / `migrate check` 输出 `SKILL_OUTDATED` 诊断和可执行的下一步命令；该诊断不影响 `ok`、不改变退出码、不阻断服务启动；安装器升级时不改写外部副本，只随 `current` 更新内嵌技能。 |
 
 ## 2. 阻断判定原则
 
-- 任一 `AC-5101`～`AC-5118` 出现空测试、skip、xfail、仅测试 mock 自证、修改既有质量阈值、放宽迁移检查或删除失败注入，均视为未通过。
+- 任一 `AC-5101`～`AC-5121` 出现空测试、skip、xfail、仅测试 mock 自证、修改既有质量阈值、放宽迁移检查或删除失败注入，均视为未通过。
 - `AC-5103`、`AC-5109`、`AC-5113` 的数据一致性必须使用独立手算/固定 fixture oracle，不得调用被测迁移函数生成期望值。
 - `AC-5106`、`AC-5107`、`AC-5108`、`AC-5114` 必须使用真实数据库/文件系统临时目录和真实子进程/安装器路径；不能用纯内存布尔开关替代。
 - `AC-5117` 必须同时有 Linux/macOS 安装脚本或等价可执行编排证据；Windows 使用同一迁移服务接线证据。
 - 任何“备份文件存在但没有验证可恢复”的测试不算通过。
+- `AC-5119`、`AC-5120`、`AC-5121` 必须真实读写文件系统临时目录与 CLI 入口（允许在测试进程内直接调用命令函数，但不得只比较字符串常量）；`skill install` 的第三方技能保护必须用同目录下真实存在的其它技能文件验证。
 
 ## 3. 与旧验收的关系
 

@@ -20,7 +20,7 @@
 | **L0 冻结 fixture oracle** | `tests/assets/upgrade/v0_5/`，提交只读 fixture；测试先复制到 `tmp_path` | 提供 v0.5 的数据库、配置、最小账户/订单/成交/持仓、模型 metadata、数据 manifest 和最小 Parquet；验证迁移前后事实不丢失 |
 | **L1 迁移内核单测** | `tests/unit/quantide/data/test_schema_migrations.py` | registry 顺序、checksum、事务、`user_version`、锁、verify、失败回滚、测试专用 v1→v2 迁移 |
 | **L2 兼容守卫/配置/备份单测** | `tests/unit/quantide/data/test_schema_guard.py`、`tests/unit/quantide/config/test_config_migrations.py`、`tests/unit/quantide/service/test_upgrade_backup.py` | CURRENT/MIGRATION_REQUIRED/DATABASE_NEWER/UNVERSIONED/CHECKSUM/LOCKED、配置未知字段、敏感信息、SQLite backup API、manifest 校验 |
-| **L3 数据/模型/插件兼容** | `tests/unit/quantide/data/test_data_manifest.py`、`tests/unit/quantide/service/test_model_format_version.py`、`tests/unit/quantide/factors/test_plugin_api_version.py` | 事实/缓存分级、manifest 原子切换、旧模型拒绝、插件隔离、单坏插件不影响服务 |
+| **L3 数据/模型/插件兼容** | `tests/unit/quantide/data/test_data_manifest.py`、`tests/unit/quantide/service/test_model_format_version.py`、`tests/unit/quantide/factors/test_plugin_api_version.py`、`tests/unit/quantide/test_skill_package.py` | 事实/缓存分级、manifest 原子切换、旧模型拒绝、插件隔离、单坏插件不影响服务；官方技能两份一致、frontmatter 版本与插件契约绑定 |
 | **L4 CLI/健康/安装器编排** | `tests/unit/quantide/test_upgrade_cli.py`、`tests/e2e/test_v05_upgrade_foundation.py` | JSON 信封、退出码、health 版本字段、真实子进程 migrate/backup、安装器顺序与失败恢复 |
 | **L5 跨版本与发布门禁** | `tests/quality/test_upgrade_contract.py`、`scripts/verify_installer.py` 升级路径 | v0.5 fixture→当前、上一发布版→当前、安装器成功/失败、质量/布局/文档 |
 
@@ -160,13 +160,19 @@ $PY -m scripts.artifact_paths --run $PY -m pytest \
   tests/quality/test_upgrade_contract.py \
   --junitxml="$ART/junit-upgrade-e2e.xml"
 
-# 3. 原有全量/验收不回退
+# 3. 官方 Agent Skill：两份一致、导出与旧版识别
+$PY -m scripts.artifact_paths --run $PY -m pytest \
+  tests/unit/quantide/test_skill_package.py \
+  tests/e2e/test_v05_skill_install.py \
+  --junitxml="$ART/junit-upgrade-skill.xml"
+
+# 4. 原有全量/验收不回退
 $PY -m scripts.artifact_paths --run $PY -m pytest tests/ground_truth tests/unit tests/quality \
   --disable-socket --allow-unix-socket --allow-hosts=127.0.0.1,::1,localhost \
   --junitxml="$ART/junit-full.xml"
 $PY -m scripts.run_v05_acceptance --results "$ART/junit-full.xml"
 
-# 4. 质量、类型、文档、布局
+# 5. 质量、类型、文档、布局
 $PY -m scripts.artifact_paths --run $PY scripts/check_quality.py
 $PY -m scripts.artifact_paths --run $PY -m mypy quantide
 $PY -m scripts.artifact_paths --run .venv/bin/mkdocs build --strict --site-dir "$ART/site"
@@ -187,12 +193,15 @@ git --no-pager status --short
 | AC-5115 / AC-5116 | L4 | CLI JSON/退出码、health 兼容 |
 | AC-5117 | L4 / L5 | 安装器真实顺序与失败恢复 |
 | AC-5118 | L5 | v0.5 fixture→当前；第二版起增加上一发布版→当前 |
+| AC-5119 | L2 / L3 | 两份 SKILL.md 字节一致、frontmatter 版本、wheel/安装包内嵌、doctor `skill_version` |
+| AC-5120 | L4 | `skill install --target` 真实临时目录、UNCHANGED/UPDATED、第三方技能不被改写 |
+| AC-5121 | L4 | `SKILL_OUTDATED` 诊断、退出码不变、安装器升级不改写外部副本 |
 
 ## 10. 发布阻断条件
 
 以下任一条件成立，不得发布：
 
-- 任一 `AC-5101`～`AC-5118` 无精确测试节点或节点被 skip/xfail。
+- 任一 `AC-5101`～`AC-5121` 无精确测试节点或节点被 skip/xfail。
 - 迁移失败后数据库、配置、备份或旧服务状态无法解释或无法恢复。
 - v0.5 fixture 无法升级，或升级后账户/订单/成交/持仓/模型/插件不可读。
 - 安装器无法证明“先迁移后切换 current”。

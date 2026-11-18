@@ -69,6 +69,14 @@ v0.5 很可能是第一个正式发行版。一旦发布，用户的数据库、
 2. 系统不得自动改写用户插件源码，也不得因单个不兼容插件阻止内置功能和其它插件启动。
 3. 模型 metadata 记录格式版本；不兼容模型不会被静默当作当前格式加载。
 
+### 3.7 官方 Agent Skill 的分发与升级
+
+1. 维护者在仓库 `skills/millionaire-factor-mining/SKILL.md` 维护唯一官方技能源，并与 `.github/skills/` 保持字节一致；技能 frontmatter 声明 `skill_version`，与本次发布的 `app_version` 对齐。
+2. 安装包把官方技能作为只读资源放在 `<install_root>/skills/`；升级时随 `current` 原子切换一起更新，无需用户手工拷贝。
+3. 使用 Claude/OpenCode/GitHub Copilot 等外部 Agent 的用户运行 `millionaire skill install --target ~/.claude/skills`，把当前版本技能导出到自己的 Agent 目录；目标目录中的其它第三方技能不受影响。
+4. 升级后 `millionaire doctor` 发现外部目录仍是旧版技能，输出 `SKILL_OUTDATED` 警告并给出重新导出的命令；这是警告，不阻断服务启动。
+5. 技能文档中的插件契约（`plugin_api_version`）落后于当前运行时 `PLUGIN_API_VERSION` 时同样判为需要更新，避免 Agent 按过期契约写出违反防错准则的因子。
+
 ## 4. 用户可感知的成功结果
 
 - v0.5 的全新安装必然带有数据库、配置、数据布局、模型和插件 API 的 v1 基线。
@@ -77,6 +85,7 @@ v0.5 很可能是第一个正式发行版。一旦发布，用户的数据库、
 - 迁移失败不会留下“新程序 + 半迁移数据”的不可解释状态。
 - 旧程序面对新数据会明确拒绝，用户不会在不知情的情况下混用版本。
 - 维护者能从每个已发布版本的 fixture 证明升级链，而不是只验证同一安装包重复安装。
+- 官方 Agent Skill 随安装包与 `current` 原子切换更新；外部 Agent 目录的旧副本由 `doctor` 以 `SKILL_OUTDATED` 明确提示，且不覆盖用户其它技能。
 - 用户插件、策略、模型和账户事实的归属清晰：必须保留的做版本化迁移，可重建的缓存可失效，不兼容的明确拒绝。
 
 ## 5. 明确不做（Out of Scope）
