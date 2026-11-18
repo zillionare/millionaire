@@ -9,14 +9,17 @@ from typing import Any
 import httpx
 import pytest
 
-from quantide.service import ai_agent
+from quantide.service import ai_agent, ai_round_context
 from quantide.service.ai_agent import register_transport, run_agent_round
 from quantide.service.ai_assistant import AIAssistantConfig
 from quantide.service.ai_studio_store import (
+    append_message,
     create_session,
     ensure_ai_studio_tables,
     get_session,
     latest_assistant_cards,
+    list_messages,
+    update_session,
 )
 
 
@@ -70,6 +73,7 @@ class _Recorder:
                 "ok": True,
                 "factor_id": arguments.get("factor_id"),
                 "source_hash": f"hash{len(self.writes)}",
+                "smoke_check": {"passed": True},
             }
         if name == "run_factor_wind_tunnel":
             self.wind_calls += 1
@@ -684,3 +688,114 @@ def test_agent_runs_tools_through_responses_protocol(db, monkeypatch) -> None:
 
     assert result["status"] == "completed"
     assert calls == 2
+
+
+def test_agent_blocks_gated_tools_after_failed_smoke_check(db, monkeypatch) -> None:
+    ensure_ai_studio_tables()
+    ai_agent._PROTOCOL_CACHE.clear()
+    session = create_session("烟雾预检拦截")
+    recorder = _Recorder()
+    calls = 0
+
+    def execute(name: str, arguments: dict[str, Any], *, cancel=None) -> dict[str, Any]:
+        if name == "write_factor_plugin":
+            return {
+                "ok": True,
+                "factor_id": arguments.get("factor_id"),
+                "smoke_check": {"passed": False, "stage": "warmup", "message": "预热期非空"},
+            }
+        return recorder.execute(name, arguments, cancel=cancel)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _tool_response([("write_factor_plugin", {"factor_id": "ai_bad", "code": "x"})])
+        if calls == 2:
+            return _tool_response([("run_factor_wind_tunnel", {"factor_id": "ai_bad"})])
+        return _tool_response([], "已按 smoke_check 提示停止调用风洞。")
+
+    monkeypatch.setattr(ai_agent, "execute_tool", execute)
+    register_transport(session["session_id"], httpx.MockTransport(handler))
+    try:
+        result = run_agent_round(session["session_id"], "写一个因子", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session["session_id"], None)
+
+    assert recorder.wind_calls == 0
+    assert result["status"] == "completed"
+    tool_rows = [str(row.get("content")) for row in list_messages(session["session_id"])]
+    assert any("smoke_check_failed" in row for row in tool_rows)
+
+
+def test_agent_reports_invalid_wind_status_without_spending_repair_budget(db, monkeypatch) -> None:
+    ensure_ai_studio_tables()
+    ai_agent._PROTOCOL_CACHE.clear()
+    session = create_session("风洞无效状态")
+    calls = 0
+
+    def execute(name: str, arguments: dict[str, Any], *, cancel=None) -> dict[str, Any]:
+        if name == "write_factor_plugin":
+            return {
+                "ok": True,
+                "factor_id": arguments.get("factor_id"),
+                "smoke_check": {"passed": True},
+            }
+        return {"ok": False, "code": "worker_failed", "message": "plugin import failed"}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _tool_response([("write_factor_plugin", {"factor_id": "ai_bad", "code": "x"})])
+        if calls == 2:
+            return _tool_response([("run_factor_wind_tunnel", {"factor_id": "ai_bad"})])
+        return _tool_response([], "不应继续。")
+
+    monkeypatch.setattr(ai_agent, "execute_tool", execute)
+    register_transport(session["session_id"], httpx.MockTransport(handler))
+    try:
+        result = run_agent_round(session["session_id"], "写一个因子", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session["session_id"], None)
+
+    assert result["status"] == "failed"
+    assert "不消耗自动修复轮次" in result["content"]
+    assert calls == 2
+    stages = [card["stage"] for card in latest_assistant_cards(session["session_id"])]
+    assert "repair" not in stages
+
+
+def test_round_messages_inject_previous_source_and_wind_diagnosis(
+    db, tmp_path, monkeypatch
+) -> None:
+    ensure_ai_studio_tables()
+    session = create_session("跨轮次续修")
+    session_id = str(session["session_id"])
+    (tmp_path / "ai_ctx.py").write_text("FACTOR_PLUGIN = 'here'\n", encoding="utf-8")
+    monkeypatch.setattr(ai_round_context, "get_factor_dir", lambda: str(tmp_path))
+    update_session(session_id, active_factor_id="ai_ctx", status="failed")
+    append_message(
+        session_id,
+        "assistant",
+        "",
+        step_cards=[
+            {
+                "stage": "wind_tunnel",
+                "status": "failed",
+                "status_text": "FAIL",
+                "first_difference": {"date": "2024-01-03", "asset": "000001.SZ"},
+                "diagnostics": [
+                    {"code": "cross_section_isolation", "message": "missing over asset"}
+                ],
+            }
+        ],
+    )
+
+    messages = ai_agent._round_messages(session_id, "继续修复")
+    system = str(messages[0]["content"])
+
+    assert "FACTOR_PLUGIN = 'here'" in system
+    assert "ai_ctx.py 当前源码" in system
+    assert "first_difference" in system
+    assert "cross_section_isolation" in system

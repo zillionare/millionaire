@@ -434,6 +434,19 @@ def _study_universe(item: dict[str, Any], index: int = 0) -> Any:
     )
 
 
+def _smoke_check_note(item: dict[str, Any]) -> Any:
+    """Surface a failed write-time smoke check next to the generated code."""
+    smoke = item.get("smoke_check")
+    if not isinstance(smoke, dict) or smoke.get("passed") is not False:
+        return None
+    stage = str(smoke.get("stage") or "")
+    message = str(smoke.get("message") or "")
+    return P(
+        f"烟雾预检未通过（{stage}）：{message}",
+        cls="mt-1 text-xs text-gray-600",
+    )
+
+
 def _card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) -> Any:
     stage = str(item.get("stage") or "")
     title = str(item.get("title") or stage)
@@ -447,6 +460,7 @@ def _card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0)
     if stage == "understand":
         children.append(P(str(item.get("request") or ""), cls="mt-1 text-sm text-gray-600"))
     if stage == "generate":
+        children.append(_smoke_check_note(item))
         children.append(_code_block(item, index))
     if stage in {"wind_tunnel", "repair"}:
         children.append(_difference(item))
@@ -489,6 +503,37 @@ def _message_bubble(message: dict[str, Any]) -> Any:
             cls="max-w-3xl",
         )
     return None
+
+
+_CONTINUE_REPAIR_MESSAGE = (
+    "请根据上一次风洞失败的 first_difference 和诊断，继续修复当前因子并重新运行风洞体检。"
+)
+
+
+def _continue_repair(session: dict[str, Any], cards: list[dict[str, Any]], running: bool) -> Any:
+    """Offer a one-click repair round after a failed or errored session."""
+    factor_id = str(session.get("active_factor_id") or "")
+    failed = str(session.get("status") or "") == "failed" or any(
+        card.get("stage") == "error" for card in cards
+    )
+    if not factor_id or running or not failed:
+        return None
+    session_id = str(session["session_id"])
+    rounds = max(1, int(public_view().max_repair_rounds))
+    return Div(
+        P(
+            "上一轮未通过。可带着当前代码和最近一次风洞诊断继续修，无需重新描述需求。",
+            cls="text-sm text-gray-600",
+        ),
+        Form(
+            Input(type="hidden", name="message", value=_CONTINUE_REPAIR_MESSAGE),
+            Input(type="hidden", name="auto_repair_rounds", value=str(rounds)),
+            ActionButton(f"继续自动修复（再试 {rounds} 轮）", type="submit", cls="q-btn mt-2"),
+            action=f"/factors/studio/sessions/{session_id}/messages",
+            method="post",
+        ),
+        cls="mt-4 rounded-xl border border-gray-200 bg-gray-50 p-4",
+    )
 
 
 def _conversation_content(session: dict[str, Any]) -> Any:
@@ -536,6 +581,7 @@ def _conversation_content(session: dict[str, Any]) -> Any:
         )
         if cards
         else None,
+        _continue_repair(session, cards, running),
         cls="pb-2",
         data_version=version,
     )
@@ -754,8 +800,10 @@ async def rename_session(session_id: str, req: Request) -> RedirectResponse:
 async def post_message(req: Request, session_id: str) -> RedirectResponse:
     form = await req.form()
     text = str(form.get("message") or "").strip()
+    rounds = str(form.get("auto_repair_rounds") or "").strip()
+    override = int(rounds) if rounds.isdigit() and int(rounds) > 0 else None
     if text and _configured() and get_session(session_id) is not None:
-        start_agent_round(session_id, text)
+        start_agent_round(session_id, text, auto_repair_rounds=override)
     return RedirectResponse(f"/factors/studio/?session_id={session_id}", status_code=303)
 
 

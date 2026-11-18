@@ -179,3 +179,194 @@ def test_preset_action_requires_current_pass(monkeypatch: pytest.MonkeyPatch) ->
             }
         )
     assert exc.value.code == "wind_tunnel_not_passed"
+
+
+SMOKE_LEAK_CODE = """
+import polars as pl
+
+from quantide.factors.plugins import FactorPlugin
+
+
+def compute(panel):
+    return panel.select(
+        pl.col("close").pct_change().alias("ai_smoke_leak")
+    ).to_series()
+
+
+FACTOR_PLUGIN = FactorPlugin(
+    factor_id="ai_smoke_leak",
+    display_name="smoke leak",
+    compute=compute,
+    required_columns=("close",),
+    warmup_bars=1,
+)
+"""
+
+SMOKE_LIST_CODE = SMOKE_LEAK_CODE.replace(
+    'required_columns=("close",)', 'required_columns=["close"]'
+)
+
+SMOKE_NAN_CODE = """
+import polars as pl
+
+from quantide.factors.plugins import FactorPlugin
+
+
+def compute(panel):
+    return panel.select(
+        (pl.col("close") / 0.0).alias("ai_smoke_nan")
+    ).to_series()
+
+
+FACTOR_PLUGIN = FactorPlugin(
+    factor_id="ai_smoke_nan",
+    display_name="smoke nan",
+    compute=compute,
+    required_columns=("close",),
+    warmup_bars=0,
+)
+"""
+
+SMOKE_WARMUP_CODE = """
+import polars as pl
+
+from quantide.factors.plugins import FactorPlugin
+
+
+def compute(panel):
+    return panel.select(
+        pl.col("close").over("asset").alias("ai_smoke_warm")
+    ).to_series()
+
+
+FACTOR_PLUGIN = FactorPlugin(
+    factor_id="ai_smoke_warm",
+    display_name="smoke warmup",
+    compute=compute,
+    required_columns=("close",),
+    warmup_bars=1,
+)
+"""
+
+SMOKE_GOOD_CODE = """
+import polars as pl
+
+from quantide.factors.plugins import FactorPlugin
+
+
+def compute(panel):
+    previous = pl.col("close").shift(1).over("asset")
+    return panel.select(
+        (pl.col("close") - previous).alias("ai_smoke_good")
+    ).to_series()
+
+
+FACTOR_PLUGIN = FactorPlugin(
+    factor_id="ai_smoke_good",
+    display_name="smoke good",
+    compute=compute,
+    required_columns=("close",),
+    warmup_bars=1,
+)
+"""
+
+
+def test_write_factor_plugin_smoke_check_passes_on_a_clean_plugin(factor_dir: Path) -> None:
+    result = write_factor_plugin({"factor_id": "ai_smoke_good", "code": SMOKE_GOOD_CODE})
+
+    assert (factor_dir / "ai_smoke_good.py").is_file()
+    assert result["smoke_check"] == {"passed": True}
+
+
+def test_write_factor_plugin_smoke_check_reports_syntax_but_keeps_the_file(
+    factor_dir: Path,
+) -> None:
+    result = write_factor_plugin({"factor_id": "ai_smoke_syntax", "code": "def broken(:\n"})
+
+    assert result["ok"] is True
+    assert (factor_dir / "ai_smoke_syntax.py").is_file()
+    assert result["smoke_check"]["passed"] is False
+    assert result["smoke_check"]["stage"] == "SyntaxError"
+    assert result["smoke_check"]["message"]
+
+
+def test_write_factor_plugin_smoke_check_flags_cross_asset_and_list_columns(
+    factor_dir: Path,
+) -> None:
+    leak = write_factor_plugin({"factor_id": "ai_smoke_leak", "code": SMOKE_LEAK_CODE})
+    listed = write_factor_plugin({"factor_id": "ai_smoke_leak", "code": SMOKE_LIST_CODE})
+
+    assert leak["smoke_check"]["passed"] is False
+    assert leak["smoke_check"]["stage"] == "cross_section"
+    assert "required_columns" in listed["smoke_check"]["message"]
+    assert listed["smoke_check"]["passed"] is False
+
+
+def test_write_factor_plugin_smoke_check_flags_unmasked_warmup(factor_dir: Path) -> None:
+    result = write_factor_plugin({"factor_id": "ai_smoke_warm", "code": SMOKE_WARMUP_CODE})
+
+    assert result["smoke_check"]["passed"] is False
+    assert result["smoke_check"]["stage"] == "warmup"
+    assert "必须为 null" in result["smoke_check"]["message"]
+
+
+def test_write_factor_plugin_smoke_check_flags_nan(factor_dir: Path) -> None:
+    result = write_factor_plugin({"factor_id": "ai_smoke_nan", "code": SMOKE_NAN_CODE})
+
+    assert result["smoke_check"]["passed"] is False
+    assert result["smoke_check"]["stage"] == "nan_inf"
+    assert "NaN" in result["smoke_check"]["message"]
+
+
+SMOKE_HANG_CODE = """
+import time
+
+
+def compute(panel):
+    while True:
+        time.sleep(0.05)
+
+
+FACTOR_PLUGIN = __import__("quantide.factors.plugins", fromlist=["FactorPlugin"]).FactorPlugin(
+    factor_id="ai_smoke_hang",
+    display_name="smoke hang",
+    compute=compute,
+    required_columns=("close",),
+    warmup_bars=0,
+)
+"""
+
+SMOKE_EXIT_CODE = """
+import sys
+
+
+def compute(panel):
+    sys.exit(3)
+
+
+FACTOR_PLUGIN = __import__("quantide.factors.plugins", fromlist=["FactorPlugin"]).FactorPlugin(
+    factor_id="ai_smoke_exit",
+    display_name="smoke exit",
+    compute=compute,
+    required_columns=("close",),
+    warmup_bars=0,
+)
+"""
+
+
+def test_write_factor_plugin_smoke_check_survives_plugin_shutdown(factor_dir: Path) -> None:
+    result = write_factor_plugin({"factor_id": "ai_smoke_exit", "code": SMOKE_EXIT_CODE})
+
+    assert (factor_dir / "ai_smoke_exit.py").is_file()
+    assert result["ok"] is True
+    assert result["smoke_check"]["passed"] is False
+
+
+def test_write_factor_plugin_smoke_check_times_out_on_a_hang(
+    factor_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("QUANTIDE_FACTOR_PLUGIN_TIMEOUT", "2")
+    result = write_factor_plugin({"factor_id": "ai_smoke_hang", "code": SMOKE_HANG_CODE})
+
+    assert result["smoke_check"]["passed"] is False
+    assert result["smoke_check"]["stage"] in {"timeout", "worker_failed"}

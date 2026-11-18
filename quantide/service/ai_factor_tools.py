@@ -205,6 +205,159 @@ def _target_path(factor_id: str) -> Path:
     return target
 
 
+_SMOKE_ASSETS = ("000001.SZ", "600000.SH")
+_SMOKE_DAYS = 30
+
+
+def _smoke_failure(stage: str, message: str) -> dict[str, Any]:
+    return {"passed": False, "stage": stage, "message": message}
+
+
+def _smoke_panel(columns: tuple[str, ...]) -> Any:
+    """Build a tiny deterministic 2-asset x 30-day panel for a smoke run."""
+    import datetime as dt
+
+    import polars as pl
+
+    rows: list[dict[str, Any]] = []
+    for asset_index, asset in enumerate(_SMOKE_ASSETS):
+        price = 10.0 + asset_index
+        for offset in range(_SMOKE_DAYS):
+            day = dt.date(2024, 1, 1) + dt.timedelta(days=offset)
+            price *= 1.004 if offset % 3 else 0.997
+            row: dict[str, Any] = {
+                "date": day,
+                "dt": dt.datetime.combine(day, dt.time()),
+                "asset": asset,
+                "open": price * 0.998,
+                "high": price * 1.01,
+                "low": price * 0.99,
+                "close": price,
+                "volume": 1_000_000.0 + offset,
+                "amount": price * (1_000_000.0 + offset),
+                "adjust": 1.0,
+            }
+            for column in columns:
+                row.setdefault(column, 1.0 + (offset % 5) * 0.1)
+            rows.append(row)
+    return pl.DataFrame(rows)
+
+
+def _smoke_warmup_leaks(frame: Any, factor_id: str, warmup: int) -> bool:
+    """Return True when any asset has a non-null value inside its warmup window."""
+    if warmup <= 0:
+        return False
+    import polars as pl
+
+    warm = frame.filter(pl.int_range(0, pl.len()).over("asset") < warmup)
+    return bool(warm[factor_id].is_not_null().any())
+
+
+def _smoke_cross_asset_leaks(plugin: Any, frame: Any) -> bool:
+    """Recompute each asset alone; a time-series factor must not change."""
+    import polars as pl
+
+    from quantide.factors.plugins import compute_plugin
+
+    panel = _smoke_panel(plugin.required_columns)
+    date_col = "date" if plugin.bar_interval == "1d" else "dt"
+    keys = ["asset", date_col]
+    for asset in _SMOKE_ASSETS:
+        single = compute_plugin(panel.filter(pl.col("asset") == asset), plugin).sort(date_col)
+        merged = (
+            frame.filter(pl.col("asset") == asset)
+            .sort(date_col)
+            .join(single, on=keys, how="left", suffix="_single")
+        )
+        if merged.height != single.height:
+            return True
+        aligned = pl.col(plugin.factor_id)
+        isolated = pl.col(f"{plugin.factor_id}_single")
+        same = (aligned == isolated).fill_null(False) | (aligned.is_null() & isolated.is_null())
+        if merged.filter(~same).height:
+            return True
+    return False
+
+
+_SMOKE_BUDGET_SECONDS = 10.0
+
+
+def _smoke_worker(target: str, factor_id: str) -> dict[str, Any]:
+    """Run the smoke pre-check inside a disposable child process.
+
+    User/AI plugin code is executed here only, never in the Web or agent
+    process, so a hang, ``sys.exit()`` or runaway allocation cannot take the
+    service down (cancellation and OS-level termination report it instead).
+    """
+    try:
+        return _smoke_execute(Path(target), factor_id)
+    except BaseException as exc:
+        return _smoke_failure("plugin_error", f"{type(exc).__name__}: {exc}")
+
+
+def _smoke_execute(target: Path, factor_id: str) -> dict[str, Any]:
+    from quantide.factors.plugins import _load_plugin, compute_plugin
+
+    try:
+        plugin = _load_plugin(target)
+    except Exception as exc:
+        return _smoke_failure(
+            str(getattr(exc, "reason", "load_error")), str(getattr(exc, "detail", exc))
+        )
+    if plugin.factor_id != factor_id:
+        return _smoke_failure(
+            "metadata", f"FACTOR_PLUGIN.factor_id 必须是 {factor_id}，实际为 {plugin.factor_id}"
+        )
+    if not isinstance(plugin.required_columns, tuple):
+        return _smoke_failure(
+            "required_columns",
+            'required_columns 必须是字符串 tuple（如 ("close", "volume")），不能是 list',
+        )
+    try:
+        frame = compute_plugin(_smoke_panel(plugin.required_columns), plugin)
+    except Exception as exc:
+        stage = "nan_inf" if "NaN" in str(exc) or "Inf" in str(exc) else "compute"
+        return _smoke_failure(stage, str(exc))
+    if plugin.scope == "time_series" and _smoke_cross_asset_leaks(plugin, frame):
+        return _smoke_failure(
+            "cross_section",
+            'time_series 因子结果随其他证券变化，疑似缺少 .over("asset") 分组计算',
+        )
+    if _smoke_warmup_leaks(frame, factor_id, int(plugin.warmup_bars)):
+        return _smoke_failure(
+            "warmup",
+            f"warmup_bars={plugin.warmup_bars}：每个 asset 的前 {plugin.warmup_bars} 行必须为 null",
+        )
+    return {"passed": True}
+
+
+def _smoke_check(target: Path, factor_id: str) -> dict[str, Any]:
+    """Pre-check a freshly written plugin in an isolated, budgeted subprocess."""
+    try:
+        from quantide.factors.plugins import _plugin_budget
+        from quantide.service.process_runner import MEMORY, TIMEOUT, run_isolated
+    except Exception as exc:  # pragma: no cover - import failure is environmental
+        return _smoke_failure("unavailable", str(exc))
+    try:
+        timeout, memory_bytes = _plugin_budget()
+        outcome = run_isolated(
+            _smoke_worker,
+            str(target),
+            factor_id,
+            timeout=min(float(timeout), _SMOKE_BUDGET_SECONDS),
+            memory_bytes=memory_bytes,
+        )
+    except Exception as exc:
+        return _smoke_failure("worker_failed", str(exc))
+    if outcome.status == TIMEOUT:
+        return _smoke_failure("timeout", f"烟雾预检超过 {_SMOKE_BUDGET_SECONDS:g}s，疑似死循环")
+    if outcome.status == MEMORY:
+        return _smoke_failure("memory", "烟雾预检超过内存预算")
+    if outcome.status == "succeeded" and isinstance(outcome.value, dict):
+        return outcome.value
+    return _smoke_failure("worker_failed", str(outcome.error or "烟雾预检子进程未返回结果"))
+
+
 def write_factor_plugin(arguments: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
     """Atomically write one validated single-file factor inside ``factor_dir``."""
     args = arguments or {}
@@ -221,12 +374,17 @@ def write_factor_plugin(arguments: dict[str, Any] | None = None, **_kwargs: Any)
     except OSError as exc:
         raise AIToolError("write_failed", f"写入因子文件失败: {exc}") from exc
     source_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()[:16]
-    return {
+    smoke = _smoke_check(target, factor_id)
+    payload: dict[str, Any] = {
         "ok": True,
         "factor_id": factor_id,
         "path": str(target),
         "source_hash": source_hash,
+        "smoke_check": smoke,
     }
+    if not smoke.get("passed"):
+        payload["message"] = str(smoke.get("message") or "smoke_check 未通过")
+    return payload
 
 
 def _wind_payload(factor_id: str, arguments: dict[str, Any]) -> dict[str, Any]:

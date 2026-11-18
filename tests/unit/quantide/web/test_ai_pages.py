@@ -13,7 +13,7 @@ from quantide.service.ai_assistant import (
     load_ai_assistant_config,
     save_ai_assistant_config,
 )
-from quantide.service.ai_studio_store import create_session, get_session
+from quantide.service.ai_studio_store import create_session, get_session, update_session
 from quantide.web.pages.ai_config_views import ai_wizard_card
 from quantide.web.pages.factors_studio import (
     _code_block,
@@ -85,6 +85,7 @@ def test_studio_starts_conversation_after_save() -> None:
         assert response.status_code == 200
         assert "新建会话" in response.text
         assert "发送" in response.text
+        assert "继续自动修复" not in response.text
         assert "sk-web-secret-4321" not in response.text
 
 
@@ -167,6 +168,15 @@ def test_studio_session_can_be_renamed() -> None:
         assert stored is not None and stored["title"] == "新标题"
         page = session.client.get(f"/factors/studio/?session_id={session_id}")
         assert "新标题" in page.text
+
+        update_session(session_id, status="failed", active_factor_id="ai_demo")
+        panel = session.client.get(f"/factors/studio/sessions/{session_id}/panel")
+        # FORM 配置的是 max_repair_rounds=2，按钮文案与隐藏字段必须一致。
+        assert "继续自动修复（再试 2 轮）" in panel.text
+        assert "继续修复当前因子" in panel.text
+        assert 'name="auto_repair_rounds"' in panel.text
+        assert 'value="2"' in panel.text
+        assert f"/factors/studio/sessions/{session_id}/messages" in panel.text
 
 
 def test_user_message_bubble_has_no_accent_color() -> None:

@@ -272,10 +272,17 @@ def _save_workspace(session, factor_dir: Path) -> None:
 @pytest.mark.timeout(300)
 def test_web_studio_real_tools_repair_against_demo_market() -> None:
     good = _template("ai_web_real", "自定义因子")
+    # 未来函数变体：语法合法、required_columns 是 tuple、无 NaN/Inf、
+    # 含 .over("asset")、预热期 warmup_bars=1 内为 null，因此可通过小样本
+    # smoke_check，但必须被真实风洞的未来扰动检查（future_invariance）拦截。
     bad = good.replace(
         'previous = pl.col("close").shift(1).over("asset")',
-        'previous = pl.col("close").shift(1)',
+        'previous = pl.col("close").shift(-1).over("asset")\n'
+        "    # pad warmup\n"
+        "    previous = pl.when("
+        'pl.int_range(0, pl.len()).over("asset") < 1).then(None).otherwise(previous)',
     )
+    assert bad != good
     responses = [
         _assistant(
             calls=[
@@ -312,6 +319,8 @@ def test_web_studio_real_tools_repair_against_demo_market() -> None:
         )
 
         cards = latest_assistant_cards(session_id)
+        generate_cards = [card for card in cards if card.get("stage") == "generate"]
+        assert generate_cards[0]["smoke_check"] == {"passed": True}
         failed_wind = next(
             card
             for card in cards
@@ -333,6 +342,7 @@ def test_web_studio_real_tools_repair_against_demo_market() -> None:
         ]
         assert request_tools and request_tools[0]["status"] == "FAIL"
         assert request_tools[0]["first_difference"] == first_difference
+        assert any(card.get("stage") == "repair" for card in cards)
 
         passed_wind = next(
             card
