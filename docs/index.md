@@ -8,7 +8,7 @@ Millionaire 共有两个版本：社区版（CE，开源，即你现在看到的
 
 ## 四大差异化支柱
 
-1. **AI 因子工坊 + 确定性风洞**：Web `/factors/studio` 用自然语言生成单文件因子，风洞检查未来数据扰动、跨证券隔离、确定性、预热契约与人工样本；源码、配置或数据指纹变化后徽章降级为 `STALE`。
+1. **AI 因子工坊 + 确定性风洞**：Web `/factors/studio` 用自然语言生成单文件因子，风洞检查未来数据扰动、跨证券隔离、确定性、预热契约与人工样本；源码、配置或数据指纹变化后徽章降级为 `STALE`。详见[因子风洞机制](wind-tunnel.md)。
 2. **因子预设裂变 LightGBM + 单笔 SHAP**：通过检验的因子组合可保存为预设并生成基准/变体消融回测；内置日线 LightGBM 示例提供选股、调仓和单次决策的 SHAP 归因。
 3. **三模式一致与开放柜台**：回测、仿真和独立 HTTP 模拟柜台复用统一 Broker 接口；用户可按契约适配自己的柜台，并用模拟柜台验证。
 4. **日线 / 30 分钟 Shadow-Run**：仿真实例按当前行情运行，影子实例按策略周期独立回放；30 分钟使用 8 个闭合槽位（10:00、10:30、11:00、11:30、13:30、14:00、14:30、15:00），forming bar 不会触发回放；记录缺口、T+1、真实 actual 事实和重启恢复，在对照页展示净值、回撤、持仓与逐 bar 明细。
@@ -43,11 +43,11 @@ Millionaire 共有两个版本：社区版（CE，开源，即你现在看到的
 | ----------------- | -------------------------------------------------------------------------------------------------------------- |
 | 第一次使用        | [快速开始](quickstart.md) → [安装](native-installation.md) → [初始化](initialization.md)                       |
 | 验证策略想法      | [第一次回测](backtesting.md) → [成交时序和防呆](execution.md)                                                  |
-| 开发策略或因子    | [编写策略](strategies.md) → [因子与 LightGBM](factors-and-ml.md)                                               |
+| 开发策略或因子    | [编写策略](strategies.md) → [因子与 LightGBM](factors-and-ml.md) → [因子风洞机制](wind-tunnel.md)              |
 | 研究和比较结果    | [因子研究](factor-analysis.md) → [参数优化](optimization.md) → [预测解释与收益归因](prediction-explanation.md) |
 | 连续运行          | [仿真](paper-trading.md) → [启停、升级与恢复](operations.md)                                                   |
 | 自行接入数据/柜台 | [行情扩展](quote-extensions.md) → [柜台适配](broker-adapters.md)                                               |
-| 核对证据与质量    | [策略与因子审计](strategy-audit.md) → [质量门禁](quality.md)                                                   |
+| 核对证据与质量    | [因子风洞机制](wind-tunnel.md) → [策略与因子审计](strategy-audit.md) → [质量门禁](quality.md)                  |
 | 遇到问题          | [常见问题](troubleshooting.md)                                                                                 |
 
 ## 阅读前确认
