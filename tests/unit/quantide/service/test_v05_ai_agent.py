@@ -224,6 +224,8 @@ def test_agent_stops_after_max_repair_rounds(db, monkeypatch) -> None:
     assert "连续 3 轮未通过" in result["content"]
     stored = get_session(session["session_id"])
     assert stored is not None and stored["status"] == "failed"
+    # A failed round must keep the factor it wrote so repair can continue.
+    assert stored["active_factor_id"] == "ai_momentum"
 
 
 def test_agent_cancel_stops_next_step(db, monkeypatch) -> None:

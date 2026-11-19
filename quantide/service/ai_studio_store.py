@@ -145,6 +145,19 @@ def latest_assistant_cards(session_id: str) -> list[dict[str, Any]]:
     return []
 
 
+def latest_factor_id(session_id: str) -> str:
+    """Return the factor referenced by the newest step card, if any.
+
+    Failed rounds used to clear ``active_factor_id``. The cards still carry the
+    factor written earlier in the session, so they are the recovery source for
+    the one-click repair action and cross-round context.
+    """
+    for card in latest_assistant_cards(session_id):
+        if isinstance(card, dict) and card.get("factor_id"):
+            return str(card["factor_id"])
+    return ""
+
+
 __all__ = [
     "MESSAGE_TABLE",
     "SESSION_TABLE",
@@ -153,6 +166,7 @@ __all__ = [
     "ensure_ai_studio_tables",
     "get_session",
     "latest_assistant_cards",
+    "latest_factor_id",
     "list_messages",
     "list_sessions",
     "update_session",

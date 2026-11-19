@@ -428,6 +428,7 @@ def _safe_failure(
     message: str,
     *,
     token: object | None = None,
+    factor_id: str = "",
 ) -> dict[str, Any]:
     result = _commit_terminal(
         session_id,
@@ -435,6 +436,7 @@ def _safe_failure(
         "failed",
         message,
         cards,
+        factor_id=factor_id,
         failure_card=_card("error", "failed", "本轮停止", message=message),
     )
     if result is None:
@@ -558,7 +560,13 @@ def _finish_state(state: _RoundState, status: str, content: str) -> dict[str, An
 
 
 def _fail_state(state: _RoundState, message: str) -> dict[str, Any]:
-    return _safe_failure(state.session_id, state.cards, message, token=state.round_token)
+    return _safe_failure(
+        state.session_id,
+        state.cards,
+        message,
+        token=state.round_token,
+        factor_id=state.active_factor_id,
+    )
 
 
 def _auto_study(state: _RoundState, factor_id: str) -> None:
@@ -855,12 +863,27 @@ def run_agent_round(
     try:
         return _run_loop(session_id, text, resolved, event, generation, autorounds)
     except AIToolError as exc:
-        return _safe_failure(session_id, [], f"工具调用失败：{exc.message}", token=generation)
+        return _safe_failure(
+            session_id,
+            [],
+            f"工具调用失败：{exc.message}",
+            token=generation,
+            factor_id=_current_factor_id(session_id),
+        )
     except Exception as exc:
         logger.exception("AI 工坊轮次失败")
         return _safe_failure(
-            session_id, [], f"本轮异常停止：{type(exc).__name__}", token=generation
+            session_id,
+            [],
+            f"本轮异常停止：{type(exc).__name__}",
+            token=generation,
+            factor_id=_current_factor_id(session_id),
         )
+
+
+def _current_factor_id(session_id: str) -> str:
+    """Keep the active factor linked when a round fails outside the tool loop."""
+    return str((get_session(session_id) or {}).get("active_factor_id") or "")
 
 
 def start_agent_round(

@@ -13,7 +13,12 @@ from quantide.service.ai_assistant import (
     load_ai_assistant_config,
     save_ai_assistant_config,
 )
-from quantide.service.ai_studio_store import create_session, get_session, update_session
+from quantide.service.ai_studio_store import (
+    append_message,
+    create_session,
+    get_session,
+    update_session,
+)
 from quantide.web.pages.ai_config_views import ai_wizard_card
 from quantide.web.pages.factors_studio import (
     _code_block,
@@ -177,6 +182,35 @@ def test_studio_session_can_be_renamed() -> None:
         assert 'name="auto_repair_rounds"' in panel.text
         assert 'value="2"' in panel.text
         assert f"/factors/studio/sessions/{session_id}/messages" in panel.text
+
+        # Legacy failed sessions cleared active_factor_id; recover it from cards.
+        legacy = create_session("失败但已有因子")
+        legacy_id = str(legacy["session_id"])
+        append_message(legacy_id, "user", "写一个 20 日缩量反转因子")
+        append_message(
+            legacy_id,
+            "assistant",
+            "",
+            step_cards=[
+                {
+                    "stage": "generate",
+                    "status": "done",
+                    "factor_id": "rev_20d_shrink_vol",
+                }
+            ],
+        )
+        update_session(legacy_id, status="failed")
+        legacy_panel = session.client.get(f"/factors/studio/sessions/{legacy_id}/panel")
+        assert "继续自动修复（再试 2 轮）" in legacy_panel.text
+
+        # A failure before any factor was written retries the original request.
+        blank = create_session("完全失败")
+        blank_id = str(blank["session_id"])
+        append_message(blank_id, "user", "写一个因子")
+        update_session(blank_id, status="failed")
+        blank_panel = session.client.get(f"/factors/studio/sessions/{blank_id}/panel")
+        assert "重试本轮" in blank_panel.text
+        assert "写一个因子" in blank_panel.text
 
 
 def test_user_message_bubble_has_no_accent_color() -> None:

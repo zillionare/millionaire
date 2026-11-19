@@ -50,6 +50,7 @@ from quantide.service.ai_studio_store import (
     create_session,
     get_session,
     latest_assistant_cards,
+    latest_factor_id,
     list_messages,
     list_sessions,
     update_session,
@@ -510,25 +511,42 @@ _CONTINUE_REPAIR_MESSAGE = (
 )
 
 
+def _last_user_content(session_id: str) -> str:
+    """Return the newest user request so a failed round can be retried verbatim."""
+    for message in reversed(list_messages(session_id)):
+        if message.get("role") == "user":
+            return str(message.get("content") or "").strip()
+    return ""
+
+
 def _continue_repair(session: dict[str, Any], cards: list[dict[str, Any]], running: bool) -> Any:
-    """Offer a one-click repair round after a failed or errored session."""
-    factor_id = str(session.get("active_factor_id") or "")
+    """Offer one-click recovery after a failed or errored session."""
+    session_id = str(session["session_id"])
+    factor_id = str(session.get("active_factor_id") or "") or latest_factor_id(session_id)
     failed = str(session.get("status") or "") == "failed" or any(
         card.get("stage") == "error" for card in cards
     )
-    if not factor_id or running or not failed:
+    if running or not failed:
         return None
-    session_id = str(session["session_id"])
-    rounds = max(1, int(public_view().max_repair_rounds))
+    if factor_id:
+        rounds = max(1, int(public_view().max_repair_rounds))
+        prompt = "上一轮未通过。可带着当前代码和最近一次风洞诊断继续修，无需重新描述需求。"
+        message = _CONTINUE_REPAIR_MESSAGE
+        label = f"继续自动修复（再试 {rounds} 轮）"
+        extra = Input(type="hidden", name="auto_repair_rounds", value=str(rounds))
+    else:
+        message = _last_user_content(session_id)
+        if not message:
+            return None
+        prompt = "上一轮没有产出可修复的因子。可以直接重试同一需求。"
+        label = "重试本轮"
+        extra = None
     return Div(
-        P(
-            "上一轮未通过。可带着当前代码和最近一次风洞诊断继续修，无需重新描述需求。",
-            cls="text-sm text-gray-600",
-        ),
+        P(prompt, cls="text-sm text-gray-600"),
         Form(
-            Input(type="hidden", name="message", value=_CONTINUE_REPAIR_MESSAGE),
-            Input(type="hidden", name="auto_repair_rounds", value=str(rounds)),
-            ActionButton(f"继续自动修复（再试 {rounds} 轮）", type="submit", cls="q-btn mt-2"),
+            Input(type="hidden", name="message", value=message),
+            extra,
+            ActionButton(label, type="submit", cls="q-btn mt-2"),
             action=f"/factors/studio/sessions/{session_id}/messages",
             method="post",
         ),
@@ -802,7 +820,12 @@ async def post_message(req: Request, session_id: str) -> RedirectResponse:
     text = str(form.get("message") or "").strip()
     rounds = str(form.get("auto_repair_rounds") or "").strip()
     override = int(rounds) if rounds.isdigit() and int(rounds) > 0 else None
-    if text and _configured() and get_session(session_id) is not None:
+    session = get_session(session_id)
+    if session is not None and not session.get("active_factor_id"):
+        recovered = latest_factor_id(session_id)
+        if recovered:
+            update_session(session_id, active_factor_id=recovered)
+    if text and _configured() and session is not None:
         start_agent_round(session_id, text, auto_repair_rounds=override)
     return RedirectResponse(f"/factors/studio/?session_id={session_id}", status_code=303)
 

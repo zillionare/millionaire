@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from quantide.config.settings import get_factor_dir
-from quantide.service.ai_studio_store import latest_assistant_cards
+from quantide.service.ai_studio_store import latest_assistant_cards, latest_factor_id
 
 _CONTEXT_CODE_LIMIT = 8_000
 _MAX_DIAGNOSTICS = 5
@@ -71,6 +71,12 @@ def round_context(session: dict[str, Any] | None) -> str:
     factor_id = str(session.get("active_factor_id") or "")
     diagnosis = _latest_wind_diagnosis(str(session["session_id"])) if factor_id else None
     source = _active_source(factor_id) if factor_id else ""
+    if not factor_id:
+        # Failed rounds before the fix cleared active_factor_id; recover it from cards.
+        factor_id = latest_factor_id(str(session["session_id"]))
+        if factor_id:
+            diagnosis = _latest_wind_diagnosis(str(session["session_id"]))
+            source = _active_source(factor_id)
     if not source and not diagnosis:
         return ""
     parts = ["", "上一轮上下文（继续修复时直接在此基础上改，不要从头重写）："]
