@@ -53,7 +53,7 @@ class InitWizardE2ESession:
 
 
 @contextmanager
-def init_wizard_e2e_session():
+def init_wizard_e2e_session(*, warm_cache: bool = False):
     """Create a fully isolated init-wizard e2e session."""
     with TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
@@ -67,10 +67,14 @@ def init_wizard_e2e_session():
             app = create_app(
                 app_config_dir=app_config_dir,
                 enforce_single_instance=False,
+                warm_cache=warm_cache,
             )
-            with TestClient(app) as client, patch(
-                "quantide.service.data_source_access.create_probe_client",
-                side_effect=lambda token: AccessClient(),
+            with (
+                TestClient(app) as client,
+                patch(
+                    "quantide.service.data_source_access.create_probe_client",
+                    side_effect=lambda token: AccessClient(),
+                ),
             ):
                 yield InitWizardE2ESession(
                     client=client,

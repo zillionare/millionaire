@@ -61,6 +61,8 @@ from quantide.web.layouts.main import MainLayout
 from quantide.web.pages.ai_config_views import (
     AI_FORM_FIELD_KEYS,
     ai_config_fields,
+    ai_models_error_response,
+    ai_models_response,
     connectivity_result_view,
 )
 from quantide.web.pages.factors import _factor_menu
@@ -108,7 +110,7 @@ def _config_panel(error: str = "") -> Any:
         ),
         Div(error, cls="mt-3 text-sm text-red-600") if error else None,
         Form(
-            ai_config_fields(view),
+            ai_config_fields(view, models_action="/factors/studio/config/models"),
             ActionButton("保存并开始", type="submit", cls="q-btn mt-3"),
             ActionButton(
                 "测试连接并保存",
@@ -797,6 +799,17 @@ async def test_config(req: Request) -> Any:
     except Exception as exc:
         return Div(f"配置无效：{exc}", cls="text-sm text-red-600")
     return connectivity_result_view(result, saved=saved is not None)
+
+
+@rt("/config/models", methods=["POST"])
+async def list_config_models(req: Request) -> Any:
+    form = await req.form()
+    values = {key: form.get(key) for key in AI_FORM_FIELD_KEYS}
+    try:
+        config = config_from_form(values, existing=load_ai_assistant_config())
+    except Exception as exc:
+        return ai_models_error_response(exc)
+    return ai_models_response(config)
 
 
 @rt("/sessions", methods=["POST"])

@@ -609,7 +609,7 @@ def test_tracking_service_registers_single_daily_job(monkeypatch) -> None:
 
     scheduler = _Scheduler()
     monkeypatch.setattr(factor_tracking, "scheduler", scheduler)
-    monkeypatch.setattr(factor_tracking, "_startup_catch_up", lambda: None)
+    monkeypatch.setattr(factor_tracking, "_startup_catch_up", lambda stop=None: None)
     service = factor_tracking.FactorTrackingService()
     service.start()
     service.start()

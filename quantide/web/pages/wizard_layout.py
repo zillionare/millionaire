@@ -46,6 +46,7 @@ from quantide.web.pages.wizard_step_views import (
     Step1_Welcome,
     Step2_Runtime,
     Step3_Admin,
+    Step4_AI,
     Step4_Gateway,
     Step5_DataSetup,
     Step6_Complete,
@@ -58,9 +59,10 @@ def _build_step_content(step: int, state_dict: dict[str, Any]) -> Any:
         1: Step1_Welcome,
         2: lambda: Step2_Runtime(state_dict),
         3: lambda: Step3_Admin(state_dict),
-        4: lambda: Step5_DataSetup(state_dict),
-        5: lambda: Step4_Gateway(state_dict),
-        6: lambda: Step6_Complete(state_dict),
+        4: Step4_AI,
+        5: lambda: Step5_DataSetup(state_dict),
+        6: lambda: Step4_Gateway(state_dict),
+        7: lambda: Step6_Complete(state_dict),
     }
     builder = step_content_builders.get(step, Step1_Welcome)
     return builder()
@@ -189,14 +191,11 @@ def WizardButtons(
         previous.append(
             _navigation_button("上一步", f"/init-wizard/step/{current_step - 1}", "prev")
         )
-    if next_label is None and current_step == 4 and not dev_stubs_enabled():
+    if next_label is None and current_step == 5 and not dev_stubs_enabled():
         state = init_wizard.get_state()
-        source = "demo_bundle"
-        if getattr(state, "data_source_selected", True):
-            source = getattr(state, "data_source", "tushare")
-        next_label = _data_source_next_label(source)
+        next_label = _data_source_next_label(getattr(state, "data_source", "tushare"))
     label = next_label or (
-        "检测并继续" if current_step == 4 and not dev_stubs_enabled() else "下一步"
+        "检测并继续" if current_step == 5 and not dev_stubs_enabled() else "下一步"
     )
     return Div(
         Div(*previous),
@@ -208,7 +207,7 @@ def WizardButtons(
 def _download_buttons() -> Any:
     """Start history download only after the user confirms all configuration."""
     return Div(
-        _navigation_button("上一步", "/init-wizard/step/5", "prev"),
+        _navigation_button("上一步", "/init-wizard/step/6", "prev"),
         _navigation_button("开始下载历史数据", "/init-wizard/download", "next", True),
         cls="flex justify-between items-center",
     )
@@ -229,7 +228,7 @@ def InitWizardPage(step: int = 1, form_data: dict[str, Any] | None = None) -> FT
 
     return BaseLayout(
         Div(
-            Link(rel="stylesheet", href="/static/init-wizard.css?v=3"),
+            Link(rel="stylesheet", href="/static/init-wizard.css?v=5"),
             Div(_render_wizard_main_content(step, state_dict), id="wizard-main-container"),
         ),
         page_title=f"系统初始化 - {get_branding().product_name}",

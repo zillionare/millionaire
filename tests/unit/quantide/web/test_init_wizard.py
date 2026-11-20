@@ -197,7 +197,7 @@ def test_runtime_form_state_uses_canonical_defaults():
 
     assert values[init_wizard_page.RUNTIME_FORM_FIELDS["home"]] == normalize_data_home()
     assert values[init_wizard_page.RUNTIME_FORM_FIELDS["port"]] == 8130
-    assert values[init_wizard_page.RUNTIME_FORM_FIELDS["prefix"]] == "/quantide"
+    assert values[init_wizard_page.RUNTIME_FORM_FIELDS["prefix"]] == "/millionaire"
     assert values[init_wizard_page.RUNTIME_FORM_FIELDS["localhost_only"]] is True
 
 
@@ -311,7 +311,7 @@ async def test_handle_step_gateway_config_uses_canonical_field_names(monkeypatch
     await init_wizard_page.handle_step(
         FakeRequest(
             {
-                "_current_step": "5",
+                "_current_step": "6",
                 "nav": "next",
                 "gateway_enabled": "true",
                 "gateway_server": "127.0.0.1",
@@ -320,7 +320,7 @@ async def test_handle_step_gateway_config_uses_canonical_field_names(monkeypatch
                 "gateway_prefix": "/gateway",
             }
         ),
-        6,
+        7,
     )
 
     assert fake_wizard.gateway_test_calls == [
@@ -340,7 +340,7 @@ async def test_handle_step_gateway_config_uses_canonical_field_names(monkeypatch
             "api_key": "gateway-key",
         }
     ]
-    assert fake_wizard.updated_step == 6
+    assert fake_wizard.updated_step == 7
 
 
 @pytest.mark.asyncio
@@ -355,11 +355,11 @@ async def test_handle_step_gateway_config_uses_persisted_prefix_alias_when_omitt
     await init_wizard_page.handle_step(
         FakeRequest(
             {
-                "_current_step": "5",
+                "_current_step": "6",
                 "nav": "next",
             }
         ),
-        6,
+        7,
     )
 
     assert fake_wizard.gateway_test_calls == []
@@ -372,7 +372,7 @@ async def test_handle_step_gateway_config_uses_persisted_prefix_alias_when_omitt
             "api_key": "persisted-key",
         }
     ]
-    assert fake_wizard.updated_step == 6
+    assert fake_wizard.updated_step == 7
 
 
 @pytest.mark.asyncio
@@ -416,11 +416,11 @@ async def test_handle_step_gateway_config_uses_dev_stub_runtime_when_enabled(mon
     await init_wizard_page.handle_step(
         FakeRequest(
             {
-                "_current_step": "5",
+                "_current_step": "6",
                 "nav": "next",
             }
         ),
-        6,
+        7,
     )
 
     assert fake_wizard.gateway_test_calls == []
@@ -433,7 +433,7 @@ async def test_handle_step_gateway_config_uses_dev_stub_runtime_when_enabled(mon
             "api_key": "stub-api-key",
         }
     ]
-    assert fake_wizard.updated_step == 6
+    assert fake_wizard.updated_step == 7
 
 
 @pytest.mark.asyncio
@@ -444,7 +444,7 @@ async def test_handle_step_gateway_config_requires_api_key_when_enabled(monkeypa
     response = await init_wizard_page.handle_step(
         FakeRequest(
             {
-                "_current_step": "5",
+                "_current_step": "6",
                 "nav": "next",
                 "gateway_enabled": "true",
                 "gateway_server": "127.0.0.1",
@@ -453,7 +453,7 @@ async def test_handle_step_gateway_config_requires_api_key_when_enabled(monkeypa
                 "gateway_prefix": "/gateway",
             }
         ),
-        6,
+        7,
     )
 
     html = str(response)
@@ -471,7 +471,7 @@ async def test_handle_step_data_setup_uses_canonical_field_names(monkeypatch):
     await init_wizard_page.handle_step(
         FakeRequest(
             {
-                "_current_step": "4",
+                "_current_step": "5",
                 "nav": "next",
                 "epoch": "2024-01-01",
                 "data_source": "tushare",
@@ -479,7 +479,7 @@ async def test_handle_step_data_setup_uses_canonical_field_names(monkeypatch):
                 "history_years": "3",
             }
         ),
-        5,
+        6,
     )
 
     assert fake_wizard.data_calls == [
@@ -490,7 +490,7 @@ async def test_handle_step_data_setup_uses_canonical_field_names(monkeypatch):
             "history_years": 3,
         }
     ]
-    assert fake_wizard.updated_step == 5
+    assert fake_wizard.updated_step == 6
 
 
 @pytest.mark.asyncio
@@ -501,7 +501,7 @@ async def test_handle_step_data_setup_requires_tushare_token(monkeypatch):
     response = await init_wizard_page.handle_step(
         FakeRequest(
             {
-                "_current_step": "4",
+                "_current_step": "5",
                 "nav": "next",
                 "epoch": "2024-01-01",
                 "data_source": "tushare",
@@ -509,7 +509,7 @@ async def test_handle_step_data_setup_requires_tushare_token(monkeypatch):
                 "history_years": "3",
             }
         ),
-        5,
+        6,
     )
 
     html = str(response)
@@ -559,11 +559,11 @@ async def test_handle_step_data_setup_uses_dev_stub_token_and_imports_samples(mo
     response = await init_wizard_page.handle_step(
         FakeRequest(
             {
-                "_current_step": "4",
+                "_current_step": "5",
                 "nav": "next",
             }
         ),
-        5,
+        6,
     )
 
     html = str(response)
@@ -577,7 +577,7 @@ async def test_handle_step_data_setup_uses_dev_stub_token_and_imports_samples(mo
         }
     ]
     assert imported == ["/existing/home"]
-    assert fake_wizard.updated_step == 6
+    assert fake_wizard.updated_step == 7
     assert "配置已保存，您可以立即进入系统开始使用。" in html
 
 
@@ -608,7 +608,7 @@ async def test_handle_download_skips_progress_dialog_in_dev_stub(monkeypatch):
             "history_years": 1,
         }
     ]
-    assert fake_wizard.updated_step == 6
+    assert fake_wizard.updated_step == 7
     assert "sync-progress-bar" not in html
     assert "/init-wizard/sync-progress" not in html
 
@@ -619,10 +619,10 @@ async def test_run_data_sync_failure_persists_error_to_step_six_header(monkeypat
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
     html = str(
         init_wizard_page._render_wizard_main_content(
-            6,
+            7,
             fake_wizard.state.to_dict(),
             step_content=init_wizard_page.Step5_DataSetup(fake_wizard.state.to_dict()),
-            current_step_value=6,
+            current_step_value=7,
         )
     )
     assert wizard_state._sync_status["error"] == "network broken"
@@ -731,7 +731,7 @@ async def test_run_data_sync_uses_complete_durable_pipeline(monkeypatch):
     params = pipeline.create_task.call_args.args[0]
     assert params.start_date == fake_wizard.state.history_start_date
     assert params.end_date == datetime.date(2024, 12, 31)
-    assert params.include_minute is True
+    assert params.include_minute is False
     assert params.index_codes == wizard_sync.MAJOR_INDICES
     pipeline.run.assert_called_once_with("wizard-test")
     assert wizard_state._sync_status["current_task"] == "wizard-test"
@@ -775,10 +775,10 @@ def test_step5_data_source_is_one_plain_mutually_exclusive_select():
 
     assert html.count('name="data_source"') == 1
     assert "<uk-select" not in html
-    assert 'value="demo_bundle"' in html
+    assert 'value="demo_bundle"' not in html
     assert 'value="tushare"' in html
     assert 'value="baostock"' in html
-    assert "内置离线体验数据包" in html
+    assert "内置离线体验数据包" not in html
 
 
 def test_step5_tushare_shows_token_and_download_range_only():
@@ -802,59 +802,206 @@ def test_step5_baostock_hides_token_but_keeps_download_range():
     assert "30 分钟历史由 BaoStock 提供" in html
 
 
-def test_step5_demo_bundle_is_default_and_hides_token_date_range_and_probe():
+def test_step5_defaults_to_tushare_and_shows_token_date_range_and_probe():
     html = str(init_wizard_page.Step5_DataSetup({}))
 
-    assert '<option value="demo_bundle" selected>' in html
-    assert "Tushare 访问密钥" not in html
-    assert "数据起始日" not in html
-    assert "首次下载时长" not in html
-    assert "data-source-checking" not in html
-    assert "立即体验 Millionaire 功能，无须任何设置，仅供快速开始。" in html
-    assert "系统设置 &gt; 数据源处" in html
+    assert '<option value="tushare" selected>' in html
+    assert "Tushare 访问密钥" in html
+    assert "数据起始日" in html
+    assert "首次下载时长" in html
+    assert "data-source-checking" in html
+    assert "内置体验包" not in html
 
 
 def test_step5_heading_does_not_call_sources_exclusive():
-    description = wizard_layout._get_step_meta(4)["description"]
+    description = wizard_layout._get_step_meta(5)["description"]
 
     assert "互斥" not in description
-    assert description == "选择历史数据源并配置所需范围：内置体验包、Tushare 或 BaoStock。"
+    assert description == "选择历史数据源并配置所需范围：Tushare 或 BaoStock。"
 
 
 @pytest.mark.asyncio
 async def test_update_data_source_route_switches_fields_and_button_label():
     response = await init_wizard_page.handle_update_data_source(
-        FakeRequest({"data_source": "demo_bundle"})
+        FakeRequest({"data_source": "baostock"})
     )
     html = str(response)
 
-    assert "立即体验 Millionaire 功能" in html
     assert "Tushare 访问密钥" not in html
-    assert "启用体验包并继续" in html
-    assert "检测并继续" not in html
+    assert "免积分、无需 Token" in html
+    assert "检测并继续" in html
+    assert "启用体验包并继续" not in html
+
+
+def test_wizard_step_definitions_put_ai_before_data_sources():
+    from quantide.core.init_wizard_steps import WIZARD_FINAL_STEP, WIZARD_STEP_DEFINITIONS
+
+    names = dict(WIZARD_STEP_DEFINITIONS)
+    assert names[4] == "配置 AI 助手"
+    assert names[5] == "配置数据源"
+    assert names[6] == "配置实时行情"
+    assert names[7] == "数据准备与完成"
+    assert WIZARD_FINAL_STEP == 7
+
+
+def test_ai_step_description_and_card_hide_redundant_skip_copy():
+    description = wizard_layout._get_step_meta(4)["description"]
+    assert (
+        description
+        == "使用 AI 助手可以帮你写因子，从而拓展出自己的策略。要使用 AI 助手，您需要配置大模型提供商。"
+    )
+
+    html = str(init_wizard_page.Step4_AI())
+    assert "这一步可以跳过；不配置 AI 不会影响数据、因子、回测和仿真功能。" not in html
+    assert "测试连接并保存" in html
+    assert "可直接点击下一步跳过" in html
+    assert 'name="model"' in html
 
 
 @pytest.mark.asyncio
-async def test_step4_demo_selection_activates_bundle_without_source_probe(monkeypatch):
-    from starlette.responses import RedirectResponse
+async def test_save_ai_step_skips_cleanly_when_blank(monkeypatch):
+    fake_wizard = FakeInitWizard()
+    monkeypatch.setattr(init_wizard_page, "init_wizard", fake_wizard)
+    monkeypatch.setattr(init_wizard_page, "load_ai_assistant_config", lambda: None)
+    saved = []
+    monkeypatch.setattr(
+        init_wizard_page, "save_ai_assistant_config", lambda config: saved.append(config)
+    )
 
-    activated = []
+    assert await init_wizard_page._save_ai_step({}, 5) is None
+    assert saved == []
 
-    async def fake_activate(_request):
-        activated.append(True)
-        return RedirectResponse("/", status_code=303)
 
-    monkeypatch.setattr(init_wizard_page, "activate_demo_bundle_from_wizard", fake_activate)
-    response = await init_wizard_page.handle_step(
-        FakeRequest(
-            {
-                "_current_step": "4",
-                "nav": "next",
-                "data_source": "demo_bundle",
-            }
-        ),
+@pytest.mark.asyncio
+async def test_save_ai_step_persists_provided_model(monkeypatch):
+    fake_wizard = FakeInitWizard()
+    monkeypatch.setattr(init_wizard_page, "init_wizard", fake_wizard)
+    monkeypatch.setattr(init_wizard_page, "load_ai_assistant_config", lambda: None)
+    saved = []
+    monkeypatch.setattr(
+        init_wizard_page, "save_ai_assistant_config", lambda config: saved.append(config)
+    )
+
+    result = await init_wizard_page._save_ai_step(
+        {
+            "base_url": "https://api.example.com/v1",
+            "api_key": "sk-step-secret",
+            "model": "model-a",
+        },
         5,
     )
 
-    assert response.status_code == 303
-    assert activated == [True]
+    assert result is None
+    assert [config.model for config in saved] == ["model-a"]
+    assert saved[0].api_key == "sk-step-secret"
+
+
+@pytest.mark.asyncio
+async def test_save_ai_step_probes_blank_models_instead_of_trusting_models_list(monkeypatch):
+    from quantide.service.ai_assistant import AIConnectivityResult
+
+    fake_wizard = FakeInitWizard()
+    monkeypatch.setattr(init_wizard_page, "init_wizard", fake_wizard)
+    monkeypatch.setattr(init_wizard_page, "load_ai_assistant_config", lambda: None)
+    monkeypatch.setattr(
+        init_wizard_page,
+        "fetch_ai_models",
+        lambda config: (_ for _ in ()).throw(AssertionError("must probe the model")),
+    )
+    monkeypatch.setattr(
+        init_wizard_page,
+        "test_ai_connection",
+        lambda config: AIConnectivityResult(
+            True, "ok", "连接成功", 200, "chat_completions", "model-b"
+        ),
+    )
+    saved = []
+    monkeypatch.setattr(
+        "quantide.service.ai_assistant.save_ai_assistant_config",
+        lambda config: saved.append(config),
+    )
+
+    result = await init_wizard_page._save_ai_step(
+        {"base_url": "https://api.example.com/v1", "api_key": "sk-step-secret"}, 5
+    )
+
+    assert result is None
+    assert [config.model for config in saved] == ["model-b"]
+
+
+@pytest.mark.asyncio
+async def test_save_ai_step_reports_failure_and_skip_hint(monkeypatch):
+    from quantide.service.ai_assistant import AIConnectivityResult
+
+    fake_wizard = FakeInitWizard()
+    monkeypatch.setattr(init_wizard_page, "init_wizard", fake_wizard)
+    monkeypatch.setattr(init_wizard_page, "load_ai_assistant_config", lambda: None)
+    monkeypatch.setattr(
+        init_wizard_page,
+        "test_ai_connection",
+        lambda config: AIConnectivityResult(False, "auth_failed", "鉴权失败"),
+    )
+
+    result = await init_wizard_page._save_ai_step(
+        {"base_url": "https://api.example.com/v1", "api_key": "sk-step-secret"}, 5
+    )
+
+    html = str(result)
+    assert "鉴权失败" in html
+    assert "auth_failed" in html
+    assert "如暂不配置 AI" in html
+    assert "sk-step-secret" not in html
+
+
+def _access_report_fixture():
+    return {
+        "source": "tushare",
+        "checks": [
+            {"endpoint": "daily", "label": "历史日线", "status": "ok", "message": "样本通过"},
+            {"endpoint": "rt_k", "label": "实时行情快照", "status": "denied", "message": "无权限"},
+            {"endpoint": "rt_min", "label": "实时分钟接口权限", "status": "ok", "message": "样本通过"},
+        ],
+    }
+
+
+def test_access_report_on_data_step_hides_realtime_checks():
+    from quantide.web.pages import wizard_data_views
+
+    html = str(wizard_data_views.AccessReport(_access_report_fixture()))
+
+    assert "历史日线" in html
+    assert "实时行情快照" not in html
+    assert "实时分钟接口权限" not in html
+
+
+def test_access_report_on_history_confirmation_keeps_only_rtk_for_tushare():
+    from quantide.web.pages import wizard_data_views
+
+    html = str(wizard_data_views.AccessReport(_access_report_fixture(), show_realtime=True))
+
+    assert "历史日线" in html
+    assert "实时行情快照" in html
+    assert "实时分钟接口权限" not in html
+    assert "实时快照与实时分钟是可选项" not in html
+    assert "此检查验证所选首次下载窗口" not in html
+
+
+def test_history_confirmation_omits_realtime_checks_when_tencent_is_selected(monkeypatch):
+    from quantide.web.pages import wizard_data_views
+
+    monkeypatch.setattr(wizard_data_views, "realtime_source", lambda: "tencent")
+    monkeypatch.setattr(
+        wizard_data_views,
+        "load_access_report",
+        lambda _state: _access_report_fixture(),
+    )
+    html = str(
+        wizard_data_views.HistoryConfirmation(
+            {"data_source": "tushare", "epoch": "2024-01-01"}
+        )
+    )
+
+    assert "实时行情快照" not in html
+    assert "实时分钟接口权限" not in html
+    assert "将下载证券列表、交易日历、日线、复权因子、ST、涨跌停及指数历史数据。" in html
+    assert "30 分钟历史数据" not in html

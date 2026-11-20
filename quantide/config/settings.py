@@ -253,7 +253,7 @@ class Settings:
             strategy_dir=normalize_strategy_dir(getattr(state, "strategy_dir", "")),
             app_host=str(getattr(state, "app_host", "") or "127.0.0.1"),
             app_port=_as_int(getattr(state, "app_port", 8130), 8130),
-            app_prefix=_normalize_path_prefix(getattr(state, "app_prefix", "") or "/quantide"),
+            app_prefix=_normalize_path_prefix(getattr(state, "app_prefix", "") or "/millionaire"),
             gateway_enabled=bool(getattr(state, "gateway_enabled", False)),
             gateway_base_url=gateway_base_url,
             gateway_api_key=str(getattr(state, "gateway_api_key", "") or ""),

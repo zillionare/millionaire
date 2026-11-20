@@ -7,6 +7,8 @@ from pathlib import Path
 from quantide.config.output_paths import external_runtime_path, temporary_runtime_dir
 
 DEFAULT_DATA_HOME = str(temporary_runtime_dir() / "market")
+_APP_CONFIG_NAME = "millionaire"
+_LEGACY_APP_CONFIG_NAME = "quantide"
 _APP_CONFIG_DIR_OVERRIDE: Path | None = None
 
 
@@ -71,8 +73,17 @@ def clear_app_config_dir_override() -> None:
     _APP_CONFIG_DIR_OVERRIDE = None
 
 
+def _select_user_config_dir(base: Path) -> Path:
+    """Prefer the new brand directory, but keep an existing legacy profile."""
+    primary = external_runtime_path(base / _APP_CONFIG_NAME)
+    legacy = external_runtime_path(base / _LEGACY_APP_CONFIG_NAME)
+    if not primary.is_dir() and legacy.is_dir():
+        return legacy
+    return primary
+
+
 def get_app_config_dir() -> Path:
-    """Return the per-user configuration directory for Quantide."""
+    """Return the per-user configuration directory for Millionaire."""
     if _APP_CONFIG_DIR_OVERRIDE is not None:
         return _APP_CONFIG_DIR_OVERRIDE
 
@@ -83,17 +94,17 @@ def get_app_config_dir() -> Path:
     if sys.platform.startswith("win"):
         base = os.environ.get("APPDATA")
         if base:
-            return external_runtime_path(Path(base) / "quantide")
-        return external_runtime_path(Path.home() / "AppData" / "Roaming" / "quantide")
+            return _select_user_config_dir(Path(base))
+        return _select_user_config_dir(Path.home() / "AppData" / "Roaming")
 
     base = os.environ.get("XDG_CONFIG_HOME")
     if base:
-        return external_runtime_path(Path(base) / "quantide")
-    return external_runtime_path(Path.home() / ".config" / "quantide")
+        return _select_user_config_dir(Path(base))
+    return _select_user_config_dir(Path.home() / ".config")
 
 
 def ensure_app_config_dir() -> Path:
-    """Create the Quantide configuration directory if needed."""
+    """Create the Millionaire configuration directory if needed."""
     path = get_app_config_dir()
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     return path

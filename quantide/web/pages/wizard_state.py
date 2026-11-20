@@ -12,6 +12,7 @@ from quantide.config.paths import (
     normalize_factor_dir,
     normalize_strategy_dir,
 )
+from quantide.core.init_wizard_steps import WIZARD_FINAL_STEP
 from quantide.web.application import fast_app
 from quantide.web.theme import AppTheme
 
@@ -44,7 +45,7 @@ def _set_download_error(message: str | None) -> None:
 def _get_download_error(step: int, explicit_error: str | None = None) -> str | None:
     if explicit_error:
         return explicit_error
-    if step == 6:
+    if step == WIZARD_FINAL_STEP:
         return _download_error_message
     return None
 
@@ -153,7 +154,7 @@ RUNTIME_DEFAULTS = {
     RUNTIME_FORM_FIELDS["strategy_dir"]: normalize_strategy_dir(),
     RUNTIME_FORM_FIELDS["host"]: "127.0.0.1",
     RUNTIME_FORM_FIELDS["port"]: 8130,
-    RUNTIME_FORM_FIELDS["prefix"]: "/quantide",
+    RUNTIME_FORM_FIELDS["prefix"]: "/millionaire",
 }
 
 
@@ -168,7 +169,7 @@ GATEWAY_DEFAULTS = {
 
 DATA_INIT_DEFAULTS = {
     DATA_INIT_FORM_FIELDS["epoch"]: "2005-01-01",
-    DATA_INIT_FORM_FIELDS["data_source"]: "demo_bundle",
+    DATA_INIT_FORM_FIELDS["data_source"]: "tushare",
     DATA_INIT_FORM_FIELDS["tushare_token"]: "",
     DATA_INIT_FORM_FIELDS["history_years"]: 1,
 }

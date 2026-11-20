@@ -78,6 +78,23 @@ def test_run_records_stages_and_completion(db):
     assert len(done.stage_list()) == 7
 
 
+def test_run_supports_two_argument_stage_monkeypatches(db):
+    """Older tests and embedders patch _run_stage with (stage, params)."""
+    service = DataSyncService()
+    params = SyncParams(
+        start_date=datetime.date(2024, 1, 1), end_date=datetime.date(2024, 1, 31)
+    )
+    task = service.create_task(params)
+    stages: list[str] = []
+
+    def two_arguments(stage, _params):
+        stages.append(stage)
+
+    with patch.object(DataSyncService, "_run_stage", side_effect=two_arguments):
+        assert service.run(task.task_id) is True
+    assert len(stages) == 7
+
+
 def test_run_marks_failed_on_stage_error(db):
     """阶段异常时任务标记为失败并记录错误。"""
     service = DataSyncService()

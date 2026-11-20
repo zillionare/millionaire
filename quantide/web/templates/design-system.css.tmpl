@@ -195,6 +195,60 @@
     .q-send-icon:hover { background: var(--bg-subtle); color: var(--fg); }
     .q-send-icon:focus-visible { outline: 2px solid var(--border-strong); outline-offset: 1px; }
 
+    /* Monochrome combobox controls; override Pico's blue button defaults. */
+    .q-combo-toggle[type="button"] {
+      position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 26px; height: 26px; min-width: 26px; max-width: 26px;
+      padding: 0; margin: 0; line-height: 1;
+      background: transparent !important; border: 0 !important;
+      box-shadow: none !important; color: var(--fg-muted) !important;
+      cursor: pointer;
+    }
+    .q-combo-toggle[type="button"]:hover {
+      background: var(--bg-muted) !important; color: var(--fg) !important;
+    }
+    .q-combo-toggle[type="button"]:focus,
+    .q-combo-toggle[type="button"]:focus-visible {
+      outline: 1px solid var(--border-strong); box-shadow: none !important;
+    }
+    .q-combo-option,
+    .q-combo-option:hover,
+    .q-combo-option:focus,
+    .q-combo-option:active {
+      display: block; width: 100%; margin: 0; padding: 6px 12px;
+      background: transparent !important; border: 0; box-shadow: none;
+      color: var(--fg-muted); text-align: left; font-size: 14px; cursor: pointer;
+    }
+    .q-combo-option:hover,
+    .q-combo-option:focus,
+    .q-combo-option:active { color: var(--fg); font-weight: 500; }
+
+    /* Keep native form controls monochrome instead of Pico's blue accent. */
+    input[type="radio"],
+    input[type="checkbox"] {
+      --pico-border-color: var(--border-strong);
+      --pico-background-color: var(--bg);
+      --pico-form-element-focus-color: rgba(17, 24, 39, 0.12);
+      accent-color: var(--fg);
+    }
+    input[type="radio"]:checked,
+    input[type="radio"]:checked:active,
+    input[type="radio"]:checked:focus {
+      --pico-background-color: #ffffff !important;
+      --pico-border-color: var(--fg) !important;
+      background-color: #ffffff !important;
+      border-color: var(--fg) !important;
+    }
+    input[type="checkbox"]:checked,
+    input[type="checkbox"]:checked:active,
+    input[type="checkbox"]:checked:focus {
+      --pico-background-color: var(--fg) !important;
+      --pico-border-color: var(--fg) !important;
+      background-color: var(--fg) !important;
+      border-color: var(--fg) !important;
+    }
+
     /* Override the document's native button defaults in strategy rows. */
     .strategy-actions button.q-btn { margin: 0; line-height: normal; }
     .strategy-actions button.q-btn--ghost { background: transparent; border-color: transparent; }

@@ -5,6 +5,7 @@
 
 import datetime
 from collections.abc import Callable, Iterable
+from functools import partial
 from typing import Any, cast
 
 import pandas as pd
@@ -15,15 +16,70 @@ from quantide.config.settings import get_tushare_token
 from quantide.core.bar_schema import STANDARD_INDEX_BAR_COLUMNS
 from quantide.core.message import msg_hub
 from quantide.core.ports.data_fetcher import ErrorRecord
-from quantide.data.fetchers.budget import NoQuotaBudget
+from quantide.data.fetchers.budget import (
+    NoQuotaBudget,
+    describe_source_error,
+    empty_source_message,
+    fatal_for_batch,
+)
+from quantide.data.fetchers.tushare_quota import (
+    RequestPacer,
+    call_with_rate_limit_retry,
+)
 
 _TUSHARE_BUDGET = NoQuotaBudget("tushare")
+
+#: One process-wide pacer shared by every per-date Tushare endpoint.  Each
+#: interface has its own quota, so a single conservative rate stays valid for
+#: all of them while keeping multi-year backfills below the published ceiling.
+_PACER = RequestPacer()
 
 
 def _ensure_tushare_token() -> None:
     token = str(get_tushare_token() or "").strip()
     if token:
         ts.set_token(token)
+
+
+def _record_failure(
+    errors: ErrorRecord,
+    func_name: str,
+    identifier: str | datetime.date,
+    error: BaseException,
+) -> bool:
+    """Record a safe summary and report whether the batch should stop."""
+    message = describe_source_error(func_name, error)
+    logger.warning("{} {} 请求失败（{}）", func_name, identifier, message.kind.value)
+    errors.append([func_name, identifier, message])
+    return fatal_for_batch(error)
+
+
+def _record_empty(errors: ErrorRecord, func_name: str, identifier: str | datetime.date) -> None:
+    errors.append([func_name, identifier, empty_source_message(func_name, identifier)])
+
+
+def _fetch_st_date(
+    pro: Any,
+    date: datetime.date,
+    errors: ErrorRecord,
+) -> tuple[pd.DataFrame, bool]:
+    """Fetch one ST date, returning the frame and whether to stop the batch."""
+    try:
+        frame = call_with_rate_limit_retry(
+            partial(
+                pro.stock_st,
+                trade_date=date.strftime("%Y%m%d"),
+                fields="trade_date,ts_code,name,type,type_name",
+            ),
+            pacer=_PACER,
+            label="stock_st",
+        )
+    except Exception as exc:
+        return pd.DataFrame(), _record_failure(errors, "stock_st", date, exc)
+    if frame is None or len(frame) == 0:
+        _record_empty(errors, "stock_st", date)
+        return pd.DataFrame(), False
+    return frame, False
 
 
 class TushareDataFetcher:
@@ -116,17 +172,24 @@ def _fetch_by_dates(
 
     for date in dates:
         try:
-            df = func(trade_date=date.strftime("%Y%m%d"), fields=fields, **kwargs)
-        except Exception as e:
-            logger.error("调用 {} 时出错, {}", func_name, e)
-            errors.append([func_name, date, f"调用{func_name}时出现异常"])
+            df = call_with_rate_limit_retry(
+                partial(
+                    func,
+                    trade_date=date.strftime("%Y%m%d"),
+                    fields=fields,
+                    **kwargs,
+                ),
+                pacer=_PACER,
+                label=func_name,
+            )
+        except Exception as exc:
+            if _record_failure(errors, func_name, date, exc):
+                break
             continue
 
         if df is None or len(df) == 0:
             all_data.append(df)
-            error_msg = f"{func_name}获取{date}日数据失败"
-            logger.warning(error_msg)
-            errors.append([func_name, date, error_msg])
+            _record_empty(errors, func_name, date)
         else:
             all_data.append(df)
 
@@ -200,10 +263,15 @@ def fetch_fina_audit(start: datetime.date, end: datetime.date) -> pd.DataFrame |
     for sec in securities:
         df = cast(
             pd.DataFrame | None,
-            pro.fina_audit(
-                ts_code=sec,
-                start_date=start.strftime("%Y%m%d"),
-                end_date=end.strftime("%Y%m%d"),
+            call_with_rate_limit_retry(
+                partial(
+                    pro.fina_audit,
+                    ts_code=sec,
+                    start_date=start.strftime("%Y%m%d"),
+                    end_date=end.strftime("%Y%m%d"),
+                ),
+                pacer=_PACER,
+                label="fina_audit",
             ),
         )
         if df is not None and len(df) > 0:
@@ -237,7 +305,14 @@ def fetch_dividend(start: datetime.date, end: datetime.date) -> pd.DataFrame:
     dfs: list[pd.DataFrame] = []
     for dt in pd.bdate_range(start, end):
         dtstr = dt.strftime("%Y%m%d")
-        df = cast(pd.DataFrame | None, pro.daily_basic(trade_date=dtstr, fields=cols))
+        df = cast(
+            pd.DataFrame | None,
+            call_with_rate_limit_retry(
+                partial(pro.daily_basic, trade_date=dtstr, fields=cols),
+                pacer=_PACER,
+                label="daily_basic",
+            ),
+        )
         if df is not None and len(df) > 0:
             dfs.append(df)
 
@@ -284,14 +359,22 @@ def fetch_daily_basic(
     errors: ErrorRecord = []
     for index, date in enumerate(dates, start=1):
         try:
-            df = pro.daily_basic(trade_date=date.strftime("%Y%m%d"), fields=fields)
+            df = call_with_rate_limit_retry(
+                partial(
+                    pro.daily_basic,
+                    trade_date=date.strftime("%Y%m%d"),
+                    fields=fields,
+                ),
+                pacer=_PACER,
+                label="daily_basic",
+            )
         except Exception as exc:
-            logger.error("调用 daily_basic 时出错, {}", exc)
-            errors.append(["daily_basic", date, f"调用daily_basic时出现异常: {exc}"])
+            if _record_failure(errors, "daily_basic", date, exc):
+                break
             continue
 
         if df is None or len(df) == 0:
-            errors.append(["daily_basic", date, f"daily_basic获取{date}日数据为空"])
+            _record_empty(errors, "daily_basic", date)
             continue
 
         frames.append(df)
@@ -468,24 +551,10 @@ def fetch_st_info(
     errors: ErrorRecord = []
 
     for date in valid_dates:
-        try:
-            df = pro.stock_st(
-                trade_date=date.strftime("%Y%m%d"),
-                fields="trade_date,ts_code,name,type,type_name",
-            )
-        except Exception as e:
-            logger.error("调用 stock_st 时出错, {}", e)
-            errors.append(["stock_st", date, f"调用stock_st时出现异常: {e}"])
-            all_data.append(pd.DataFrame())
-            continue
-
-        if df is None or len(df) == 0:
-            all_data.append(pd.DataFrame())
-            error_msg = f"stock_st获取{date}日数据失败"
-            logger.warning(error_msg)
-            errors.append(["stock_st", date, error_msg])
-        else:
-            all_data.append(df)
+        frame, should_stop = _fetch_st_date(pro, date, errors)
+        all_data.append(frame)
+        if should_stop:
+            break
 
     if len(all_data) == 0:
         return _empty_st_info_frame(), errors
@@ -630,14 +699,19 @@ def fetch_index_bars(
     errors: ErrorRecord = []
     for code in index_codes:
         try:
-            df = pro.index_daily(
-                ts_code=code,
-                start_date=start_date.strftime("%Y%m%d"),
-                end_date=end_date.strftime("%Y%m%d"),
+            df = call_with_rate_limit_retry(
+                partial(
+                    pro.index_daily,
+                    ts_code=code,
+                    start_date=start_date.strftime("%Y%m%d"),
+                    end_date=end_date.strftime("%Y%m%d"),
+                ),
+                pacer=_PACER,
+                label="index_daily",
             )
         except Exception as exc:
-            logger.warning("获取指数日线失败 {}: {}", code, exc)
-            errors.append(["index_daily", code, str(exc)])
+            if _record_failure(errors, "index_daily", code, exc):
+                break
             continue
         if df is None or len(df) == 0:
             continue
@@ -660,6 +734,55 @@ def fetch_index_bars(
             out[col] = pd.NA
     out = out[keep].sort_values(["date", "index_code"])
     return out.reset_index(drop=True), errors
+
+
+def _fetch_index_weight(
+    pro: Any,
+    code: str,
+    snapshot: datetime.date,
+    errors: ErrorRecord,
+) -> tuple[pd.DataFrame | None, bool]:
+    """Fetch one index snapshot; return the frame and whether to stop."""
+    try:
+        frame = call_with_rate_limit_retry(
+            partial(
+                pro.index_weight,
+                index_code=code,
+                trade_date=snapshot.strftime("%Y%m%d"),
+            ),
+            pacer=_PACER,
+            label="index_weight",
+        )
+    except Exception as exc:
+        return None, _record_failure(errors, "index_weight", snapshot, exc)
+    if frame is None or len(frame) == 0:
+        return None, False
+    frame = frame.rename(
+        columns={
+            "index_code": "index_code",
+            "con_code": "con_code",
+            "trade_date": "date",
+        }
+    )
+    frame["date"] = pd.to_datetime(frame["date"], format="%Y%m%d")
+    return frame, False
+
+
+def _collect_index_weights(
+    pro: Any,
+    code: str,
+    snapshots: Iterable[datetime.date],
+    frames: list[pd.DataFrame],
+    errors: ErrorRecord,
+) -> bool:
+    """Append one code's snapshots; return whether the whole batch must stop."""
+    for snapshot in snapshots:
+        frame, stop = _fetch_index_weight(pro, code, snapshot, errors)
+        if frame is not None:
+            frames.append(frame)
+        if stop:
+            return True
+    return False
 
 
 def fetch_index_weights(
@@ -688,24 +811,8 @@ def fetch_index_weights(
     frames: list[pd.DataFrame] = []
     errors: ErrorRecord = []
     for code in index_codes:
-        for snapshot in snapshot_dates:
-            try:
-                df = pro.index_weight(index_code=code, trade_date=snapshot.strftime("%Y%m%d"))
-            except Exception as exc:
-                logger.warning("获取指数成分失败 {} {}: {}", code, snapshot, exc)
-                errors.append(["index_weight", code, str(exc)])
-                continue
-            if df is None or len(df) == 0:
-                continue
-            df = df.rename(
-                columns={
-                    "index_code": "index_code",
-                    "con_code": "con_code",
-                    "trade_date": "date",
-                }
-            )
-            df["date"] = pd.to_datetime(df["date"], format="%Y%m%d")
-            frames.append(df)
+        if _collect_index_weights(pro, code, snapshot_dates, frames, errors):
+            break
 
     if not frames:
         return pd.DataFrame(), errors

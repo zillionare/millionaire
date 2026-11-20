@@ -46,6 +46,25 @@ def test_app_state_round_trip_and_readiness_are_derived_from_steps(monkeypatch):
     assert restored.can_use_backtest()
 
 
+def test_legacy_six_step_completion_is_normalized_to_the_current_final_step():
+    """Upgraded installs completed init at step 6 before the AI step was added."""
+    legacy = AppState.from_dict(
+        {
+            "init_completed": True,
+            "init_step": 6,
+            "app_home": "/tmp/quantide",
+            "tushare_token": "token",
+        }
+    )
+
+    assert legacy.init_step == WIZARD_FINAL_STEP
+    assert legacy.is_fully_initialized
+
+    unfinished = AppState.from_dict({"init_completed": False, "init_step": 6})
+    assert unfinished.init_step == 6
+    assert not unfinished.is_fully_initialized
+
+
 def test_index_bars_schema_is_a_schema_marker_with_exact_columns_and_types():
     """FR-0302 AC-5: IndexBars exposes only the documented Polars schema."""
     assert IndexBars.SCHEMA == {

@@ -40,16 +40,37 @@
                     color: #9ca3af;
                     cursor: not-allowed;
                 }
+                #wizard-form-container input[type="radio"],
+                #wizard-form-container input[type="checkbox"],
+                #wizard-form-container .uk-checkbox {
+                    --pico-border-color: #d1d5db;
+                    --pico-background-color: #ffffff;
+                    --pico-form-element-focus-color: rgba(17, 24, 39, 0.12);
+                    accent-color: #111827;
+                }
+                #wizard-form-container input[type="radio"]:checked,
+                #wizard-form-container input[type="radio"]:checked:active,
+                #wizard-form-container input[type="radio"]:checked:focus {
+                    --pico-background-color: #ffffff !important;
+                    --pico-border-color: #111827 !important;
+                    background-color: #ffffff !important;
+                    border-color: #111827 !important;
+                }
+                #wizard-form-container input[type="checkbox"]:checked,
+                #wizard-form-container input[type="checkbox"]:checked:active,
+                #wizard-form-container input[type="checkbox"]:checked:focus,
+                #wizard-form-container .uk-checkbox:checked {
+                    --pico-background-color: #111827 !important;
+                    --pico-border-color: #111827 !important;
+                    background-color: #111827 !important;
+                    border-color: #111827 !important;
+                }
                 #wizard-form-container .uk-checkbox {
                     width: 18px;
                     height: 18px;
                     border: 2px solid #d1d5db;
                     border-radius: 4px;
                     cursor: pointer;
-                }
-                #wizard-form-container .uk-checkbox:checked {
-                    background: #D13527;
-                    border-color: #D13527;
                 }
                 #wizard-header-region {
                     flex: 0 0 auto;

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from quantide.data.sqlite import db
-from quantide.service.demo_bundle import demo_status
+from quantide.service.demo_bundle import activate_demo_bundle, demo_status
 from quantide.service.init_wizard import init_wizard
 from quantide.service.research_backtest import run_single_backtest
 from quantide.service.research_cli import data_status
@@ -16,52 +16,22 @@ from tests.e2e.support.init_wizard_session import init_wizard_e2e_session
 from tests.e2e.support.sqlite_state import capture_sqlite_state, restore_sqlite_state
 
 
-def _next_step(client, step: int, current_step: int, **form_data):
-    payload = {"_current_step": str(current_step), "nav": "next"}
-    payload.update(form_data)
-    return client.post(f"/init-wizard/step/{step}", data=payload)
-
-
-def _reach_data_setup(client, market_home: Path) -> None:
-    assert client.get("/init-wizard/", follow_redirects=False).status_code == 200
-    assert _next_step(client, 2, 1).status_code == 200
-    assert (
-        _next_step(
-            client,
-            3,
-            2,
-            app_home=str(market_home),
-            app_port="9130",
-            app_prefix="/quantide",
-            localhost_only="true",
-        ).status_code
-        == 200
-    )
-    response = _next_step(
-        client,
-        4,
-        3,
-        admin_password="StrongPass!123",
-        admin_password_confirm="StrongPass!123",
-    )
-    assert "内置离线体验数据包" in response.text
-    assert "立即体验 Millionaire 功能" in response.text
-    assert "Tushare 访问密钥" not in response.text
-    assert "数据起始日" not in response.text
-
-
 @pytest.mark.e2e
 @pytest.mark.release_gate
-def test_offline_demo_bundle_wizard_flow_runs_study_wind_tunnel_ml_and_shap() -> None:
+def test_offline_demo_bundle_service_flow_runs_study_wind_tunnel_ml_and_shap() -> None:
     from quantide.factors.alphatest import load_factor_panel, study_single_factor
     from quantide.service.attribution import explain_prediction
     from quantide.service.factor_wind_tunnel import run_factor_wind_tunnel
 
     with init_wizard_e2e_session() as session:
-        _reach_data_setup(session.client, session.market_home)
+        init_wizard.save_runtime_config(
+            home=str(session.market_home),
+            host="127.0.0.1",
+            port=9130,
+            prefix="/quantide",
+        )
         before = {path.relative_to(session.market_home) for path in session.market_home.rglob("*")}
-        response = session.client.post("/init-wizard/demo/activate", follow_redirects=False)
-        assert response.status_code == 303
+        activate_demo_bundle()
         after = {path.relative_to(session.market_home) for path in session.market_home.rglob("*")}
         assert after == before
 

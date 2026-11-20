@@ -257,6 +257,10 @@ def test_wizard_ai_card_is_optional_and_masked(tmp_path) -> None:
     assert "服务商预设" not in html
     assert "sk-wizard-secret-8765" not in html
     assert "/init-wizard/ai/test" in html
+    assert "q-btn q-btn--primary" not in html
+    tree = lxml.html.fromstring(html)
+    base_input = tree.xpath('//input[@name="base_url"]')[0]
+    assert "required" not in base_input.attrib
 
 
 def test_system_ai_test_saves_successful_probe(monkeypatch) -> None:
@@ -292,3 +296,209 @@ def test_system_ai_test_does_not_save_on_failure(monkeypatch) -> None:
         assert response.status_code == 200
         assert "已自动保存" not in response.text
         assert load_ai_assistant_config() is None
+
+
+def test_ai_fields_put_base_url_then_api_key_then_model_and_render_a_combobox() -> None:
+    from quantide.web.pages.ai_config_views import ai_config_fields
+
+    html = to_xml(ai_config_fields())
+    base = html.index('name="base_url"')
+    key = html.index('name="api_key"')
+    model = html.index('name="model"')
+    timeout = html.index('name="timeout_seconds"')
+
+    assert base < key < model < timeout
+    assert 'role="combobox"' in html
+    assert 'aria-autocomplete="list"' in html
+    assert 'data-ai-model-input="true"' in html
+    assert 'data-ai-model-panel="true"' in html
+    assert 'data-ai-model-status="true"' in html
+    assert 'class="q-combo-toggle"' in html
+    assert 'onmousedown="event.preventDefault()"' in html
+    assert "aiModelKeyInput(this)" in html
+    assert "createElement('div')" in html
+    assert "createElement('button')" not in html
+    assert "item.type = 'button'" not in html
+    assert "item.className = 'q-combo-option'" in html
+    assert "正在拉取模型列表" in html
+
+    tree = lxml.html.fromstring(html)
+    base_input = tree.xpath('//input[@name="base_url"]')[0]
+    assert "required" in base_input.attrib
+
+
+def test_wizard_ai_models_route_returns_models_without_echoing_the_key(monkeypatch) -> None:
+    import json
+
+    from quantide.service.ai_assistant import AIAssistantConfig, AIModelsResult
+    from quantide.web.pages import init_wizard as init_wizard_page
+
+    class _Request:
+        async def form(self):
+            return {"base_url": "https://api.example.com/v1", "api_key": "sk-route-secret"}
+
+    monkeypatch.setattr(
+        init_wizard_page,
+        "_ai_config_from_form",
+        lambda _form: AIAssistantConfig(
+            base_url="https://api.example.com/v1", model="m", api_key="sk-route-secret"
+        ),
+    )
+    monkeypatch.setattr(
+        init_wizard_page,
+        "fetch_ai_models",
+        lambda _config: AIModelsResult(True, "ok", "已获取 2 个模型。", ["m1", "m2"]),
+    )
+
+    response = asyncio.run(init_wizard_page.list_wizard_ai_models(_Request()))
+    payload = json.loads(response.body)
+
+    assert payload == {"ok": True, "models": ["m1", "m2"], "code": "ok", "message": "已获取 2 个模型。"}
+    assert "sk-route-secret" not in response.body.decode()
+
+
+def test_system_and_studio_model_routes_share_the_safe_catalogue(monkeypatch) -> None:
+    from quantide.service.ai_assistant import AIModelsResult
+
+    calls = []
+
+    def fake_fetch(config):
+        calls.append(config)
+        return AIModelsResult(True, "ok", "已获取 1 个模型。", ["mock-model"])
+
+    monkeypatch.setattr("quantide.web.pages.ai_config_views.fetch_ai_models", fake_fetch)
+    with system_settings_e2e_session() as session:
+        system = session.client.post("/system/ai/models", data=FORM)
+        studio = session.client.post("/factors/studio/config/models", data=FORM)
+
+    assert system.status_code == 200
+    assert studio.status_code == 200
+    assert system.json()["models"] == ["mock-model"]
+    assert studio.json()["models"] == ["mock-model"]
+    assert "sk-web-secret-4321" not in system.text
+    assert "sk-web-secret-4321" not in studio.text
+    assert len(calls) == 2
+
+
+def test_all_ai_form_builders_reuse_a_key_only_for_the_same_url(monkeypatch) -> None:
+    from quantide.service.ai_assistant import config_from_form
+    from quantide.web.pages import init_wizard as init_wizard_page
+    from quantide.web.pages.system import ai as system_ai
+
+    existing = AIAssistantConfig(
+        base_url="https://old.example.com/v1",
+        model="old-model",
+        api_key="sk-old-secret",
+    )
+    monkeypatch.setattr(system_ai, "load_ai_assistant_config", lambda: existing)
+    monkeypatch.setattr(init_wizard_page, "load_ai_assistant_config", lambda: existing)
+
+    same = {"base_url": "https://old.example.com/v1/", "model": "m", "api_key": ""}
+    changed = {"base_url": "https://new.example.com/v1", "model": "m", "api_key": ""}
+
+    assert system_ai._config_from_form(same).api_key == "sk-old-secret"
+    assert init_wizard_page._ai_config_from_form(same).api_key == "sk-old-secret"
+    assert config_from_form(same, existing=existing).api_key == "sk-old-secret"
+
+    assert system_ai._config_from_form(changed).api_key == ""
+    assert init_wizard_page._ai_config_from_form(changed).api_key == ""
+    assert config_from_form(changed, existing=existing).api_key == ""
+
+
+def test_wizard_pre_init_model_probe_does_not_forward_saved_key_to_new_url(monkeypatch) -> None:
+    from quantide.service.ai_assistant import AIModelsResult
+    from quantide.web.pages import init_wizard as init_wizard_page
+
+    existing = AIAssistantConfig(
+        base_url="https://old.example.com/v1",
+        model="old-model",
+        api_key="sk-old-secret",
+    )
+    seen: list[AIAssistantConfig] = []
+    monkeypatch.setattr(init_wizard_page, "load_ai_assistant_config", lambda: existing)
+    monkeypatch.setattr(
+        init_wizard_page,
+        "fetch_ai_models",
+        lambda config: seen.append(config) or AIModelsResult(True, "ok", "ok", ["m"]),
+    )
+
+    class _Request:
+        async def form(self):
+            return {"base_url": "https://new.example.com/v1", "api_key": ""}
+
+    asyncio.run(init_wizard_page.list_wizard_ai_models(_Request()))
+
+    assert seen[0].base_url == "https://new.example.com/v1"
+    assert seen[0].api_key == ""
+
+
+def test_system_and_studio_model_routes_do_not_reuse_key_for_new_url(monkeypatch) -> None:
+    from quantide.service.ai_assistant import AIModelsResult
+
+    calls: list[AIAssistantConfig] = []
+
+    def fake_fetch(config):
+        calls.append(config)
+        return AIModelsResult(True, "ok", "已获取 1 个模型。", ["mock-model"])
+
+    monkeypatch.setattr("quantide.web.pages.ai_config_views.fetch_ai_models", fake_fetch)
+    with system_settings_e2e_session() as session:
+        save_ai_assistant_config(
+            AIAssistantConfig(
+                base_url="https://old.example.com/v1",
+                model="old-model",
+                api_key="sk-old-secret",
+            )
+        )
+        data = {**FORM, "base_url": "https://new.example.com/v1", "api_key": ""}
+        system = session.client.post("/system/ai/models", data=data)
+        studio = session.client.post("/factors/studio/config/models", data=data)
+
+    assert system.status_code == 200
+    assert studio.status_code == 200
+    assert [config.api_key for config in calls] == ["", ""]
+    assert "sk-old-secret" not in system.text
+    assert "sk-old-secret" not in studio.text
+
+
+def test_wizard_ai_models_route_redacts_invalid_config_errors(monkeypatch) -> None:
+    import json
+
+    from quantide.web.pages import init_wizard as init_wizard_page
+
+    class _Request:
+        async def form(self):
+            return {"base_url": "", "api_key": "sk-leaked-secret"}
+
+    def _raise(_form):
+        raise ValueError("bad sk-leaked-secret")
+
+    monkeypatch.setattr(init_wizard_page, "_ai_config_from_form", _raise)
+
+    response = asyncio.run(init_wizard_page.list_wizard_ai_models(_Request()))
+    payload = json.loads(response.body)
+
+    assert payload["ok"] is False
+    assert payload["code"] == "invalid_config"
+    assert "sk-leaked-secret" not in payload["message"]
+    assert "sk-****cret" in payload["message"]
+
+
+def test_design_system_uses_monochrome_combobox_and_form_controls() -> None:
+    from pathlib import Path
+
+    css = (
+        Path(__file__).resolve().parents[4]
+        / "quantide/web/templates/design-system.css.tmpl"
+    ).read_text(encoding="utf-8")
+
+    assert ".q-combo-option" in css
+    assert "background: transparent !important" in css
+    assert 'input[type="radio"]:checked' in css
+    assert 'input[type="radio"]:checked:focus' in css
+    assert 'input[type="radio"]:active,' not in css
+    assert "--pico-border-color: var(--fg) !important" in css
+    assert 'input[type="checkbox"]:checked' in css
+    assert 'input[type="checkbox"]:checked:focus' in css
+    assert 'input[type="checkbox"]:active,' not in css
+    assert "#0172ad" not in css

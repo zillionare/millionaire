@@ -15,7 +15,7 @@ millionaire service stop
 millionaire service start
 ```
 
-`status` 输出准确的用户代码位置。Windows 系统服务使用安装器创建的配置目录；在管理员 PowerShell 中先设置 `$env:QUANTIDE_CONFIG_HOME` 为 `C:\ProgramData\Millionaire\config`，再执行这些命令。macOS 系统服务默认目录为 `/Library/Application Support/Millionaire/config`；Linux 为 `/var/lib/millionaire/config`。普通 macOS 用户服务默认使用 `~/.config/quantide`，也支持 `QUANTIDE_CONFIG_HOME`。
+`status` 输出准确的用户代码位置。Windows 系统服务使用安装器创建的配置目录；在管理员 PowerShell 中先设置 `$env:QUANTIDE_CONFIG_HOME` 为 `C:\ProgramData\Millionaire\config`，再执行这些命令。macOS 系统服务默认目录为 `/Library/Application Support/Millionaire/config`；Linux 为 `/var/lib/millionaire/config`。普通 macOS 用户服务默认使用 `~/.config/millionaire`（升级旧安装时继续使用已有的 `~/.config/quantide`），也支持 `QUANTIDE_CONFIG_HOME`。
 
 扩展运行在服务进程中，工厂接口如下：
 

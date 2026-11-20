@@ -22,7 +22,6 @@ from monsterui.all import (
     Input,
 )
 
-from quantide.config.branding import get_branding
 from quantide.config.dev_stubs import (
     dev_stubs_enabled,
     ensure_dev_stubs_started,
@@ -56,6 +55,7 @@ def Step1_Welcome() -> Any:
     """步骤1：欢迎页"""
     gateway_text = "配置实时行情数据源，按需选择一次 30 天演示"
     data_text = "配置数据源并检查账号权限；确认全部配置后再开始下载。"
+    ai_text = "配置 AI 助手的大模型提供商（可跳过）。"
     if dev_stubs_enabled():
         gateway_text = "确认开发 Stub 自动注入的交易/实时行情网关"
         data_text = "导入开发 Stub 内置样本数据。"
@@ -64,12 +64,18 @@ def Step1_Welcome() -> Any:
         Ol(
             Li("配置运行时环境，比如数据存放目录。", style=FONT_STYLES["description"]),
             Li("配置管理员密码", style=FONT_STYLES["description"]),
+            Li(ai_text, style=FONT_STYLES["description"]),
             Li(data_text, style=FONT_STYLES["description"]),
             Li(gateway_text, style=FONT_STYLES["description"]),
             cls="list-decimal pl-6 space-y-2",
         ),
         cls="w-full",
     )
+
+
+def Step4_AI() -> Any:
+    """步骤4：可选的 AI 助手大模型配置。"""
+    return Div(ai_wizard_card(), cls="w-full")
 
 
 def _check_password_strength(password: str) -> tuple[str, str]:
@@ -269,7 +275,7 @@ def Step2_Runtime(state: dict[str, Any] | None = None) -> Any:
                 Input(
                     name=RUNTIME_FORM_FIELDS["prefix"],
                     value=values[RUNTIME_FORM_FIELDS["prefix"]],
-                    placeholder="/quantide",
+                    placeholder="/millionaire",
                     cls="uk-input",
                 ),
                 tooltip="可选。如果不明白含义，可保持默认。",
@@ -393,7 +399,6 @@ def _render_download_range_info(years: int) -> Any:
 
 
 _DATA_SOURCE_OPTIONS = (
-    ("demo_bundle", "内置离线体验数据包（免 Token、立即体验）"),
     ("tushare", "Tushare Pro（需要访问密钥）"),
     ("baostock", "BaoStock 免积分历史日线（无需 Token）"),
 )
@@ -406,25 +411,12 @@ def _normalize_data_source(value: Any) -> str:
 
 
 def _data_source_next_label(source: Any) -> str:
-    return "启用体验包并继续" if _normalize_data_source(source) == "demo_bundle" else "检测并继续"
+    del source
+    return "检测并继续"
 
 
 def _data_source_description(source: Any) -> Any:
     source = _normalize_data_source(source)
-    if source == "demo_bundle":
-        product_name = get_branding().product_name
-        return Div(
-            P(
-                f"立即体验 {product_name} 功能，无须任何设置，仅供快速开始。",
-                style=FONT_STYLES["description"],
-                cls="mb-2",
-            ),
-            P(
-                f"后续请在系统设置 > 数据源处提供数据源信息，以便真正启用 {product_name}。",
-                style=FONT_STYLES["description"],
-                cls="mb-4",
-            ),
-        )
     descriptions = {
         "tushare": (
             "使用 Tushare Pro 需要访问密钥；下一步只检查所选历史窗口的接口权限，"
@@ -486,8 +478,6 @@ def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
     values = _data_init_form_state(state)
     epoch = values[DATA_INIT_FORM_FIELDS["epoch"]]
     data_source = _normalize_data_source(values[DATA_INIT_FORM_FIELDS["data_source"]])
-    if state is not None and "data_source_selected" in state and not state["data_source_selected"]:
-        data_source = "demo_bundle"
     years_raw = values[DATA_INIT_FORM_FIELDS["history_years"]]
     try:
         years = _parse_positive_int_input(years_raw, "首次下载时长", 1)
@@ -512,7 +502,7 @@ def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
                 hx_trigger="change",
             ),
             required=True,
-            tooltip="内置体验包、Tushare 和 BaoStock 是三种可选的历史数据源。",
+            tooltip="Tushare 或 BaoStock 是可选的历史数据源；Tushare 需要访问密钥。",
         ),
         _data_source_description(data_source),
     ]
@@ -534,48 +524,47 @@ def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
             )
         )
 
-    if data_source != "demo_bundle":
-        children.extend(
-            [
-                FormRow(
-                    "数据起始日",
-                    Input(
-                        name=DATA_INIT_FORM_FIELDS["epoch"],
-                        value=epoch,
-                        placeholder="2005-01-01",
-                        required=True,
-                        cls="uk-input",
-                    ),
+    children.extend(
+        [
+            FormRow(
+                "数据起始日",
+                Input(
+                    name=DATA_INIT_FORM_FIELDS["epoch"],
+                    value=epoch,
+                    placeholder="2005-01-01",
                     required=True,
-                    tooltip=(
-                        "行情数据的起始日。为确保数据有效、一致，不建议配置太早；"
-                        "Tushare 的 ST/涨跌停历史数据可能从 2016 年起才完整。"
-                    ),
+                    cls="uk-input",
                 ),
-                FormRow(
-                    "首次下载时长（年）",
-                    Input(
-                        type="number",
-                        name=DATA_INIT_FORM_FIELDS["history_years"],
-                        min="1",
-                        value=years_raw,
-                        required=True,
-                        cls="uk-input",
-                        hx_trigger="change",
-                        hx_post=_with_force_query("/init-wizard/update-download-range"),
-                        hx_target="#download-range-info",
-                        hx_include="[name='history_years']",
-                    ),
+                required=True,
+                tooltip=(
+                    "行情数据的起始日。为确保数据有效、一致，不建议配置太早；"
+                    "Tushare 的 ST/涨跌停历史数据可能从 2016 年起才完整。"
+                ),
+            ),
+            FormRow(
+                "首次下载时长（年）",
+                Input(
+                    type="number",
+                    name=DATA_INIT_FORM_FIELDS["history_years"],
+                    min="1",
+                    value=years_raw,
                     required=True,
-                    tooltip=(
-                        "本次初始化会下载从今天起往前推若干年的数据，默认 1 年；"
-                        "后续还会由后台任务继续补齐。"
-                    ),
+                    cls="uk-input",
+                    hx_trigger="change",
+                    hx_post=_with_force_query("/init-wizard/update-download-range"),
+                    hx_target="#download-range-info",
+                    hx_include="[name='history_years']",
                 ),
-                Div(_render_download_range_info(years), id="download-range-info"),
-                _access_report_view(data_source),
-            ]
-        )
+                required=True,
+                tooltip=(
+                    "本次初始化会下载从今天起往前推若干年的数据，默认 1 年；"
+                    "后续还会由后台任务继续补齐。"
+                ),
+            ),
+            Div(_render_download_range_info(years), id="download-range-info"),
+            _access_report_view(data_source),
+        ]
+    )
 
     return Div(*children, cls="w-full")
 
@@ -607,7 +596,6 @@ def Step6_Complete(state: dict[str, Any] | None = None) -> Any:
         )
         if state.get("init_completed")
         else None,
-        ai_wizard_card(),
         cls="w-full py-8",
     )
 

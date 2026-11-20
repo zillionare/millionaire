@@ -257,6 +257,7 @@ def test_get_progress_uses_new_step_labels(db):
         "欢迎",
         "运行环境",
         "管理员密码",
+        "配置 AI 助手",
         "配置数据源",
         "配置实时行情",
         "数据准备与完成",

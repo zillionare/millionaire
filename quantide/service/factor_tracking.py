@@ -7,6 +7,7 @@ import json
 import math
 import threading
 import uuid
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +19,7 @@ from loguru import logger
 from quantide.config.paths import get_app_config_dir
 from quantide.core.atomic_files import atomic_path, read_json_dict, write_json
 from quantide.core.market_time import market_now
-from quantide.core.scheduler import scheduler
+from quantide.core.scheduler import scheduler as _scheduler_import
 from quantide.factors.alphatest import MIN_CROSS_SECTION, load_factor_panel
 from quantide.factors.metadata import Holding
 from quantide.factors.registry import all_factor_ids, factor_version
@@ -77,9 +78,12 @@ from quantide.service.factor_tracking_inputs import (
     _universe_hash,
     dispatch_panel_groups,
 )
-from quantide.service.scheduled_jobs import remove_owned_jobs
+from quantide.service.worker_slot import TrackingService
+
+FactorTrackingService = TrackingService
 
 HOLDING_CHOICES: tuple[Holding, ...] = (1, 2, 3, 5, 10, 20)
+scheduler = _scheduler_import
 
 
 @dataclass(frozen=True)
@@ -894,12 +898,12 @@ def cancel_refresh(factor_id: str) -> bool:
     return _cancel(factor_id)
 
 
-def trigger_refresh_all() -> int:
+def trigger_refresh_all(should_stop: Callable[[], bool] | None = None) -> int:
     from quantide.service.factor_tracking_worker import (
         trigger_refresh_all as _trigger_all,
     )
 
-    return _trigger_all()
+    return _trigger_all(should_stop)
 
 
 def _recover_interrupted() -> None:
@@ -938,52 +942,17 @@ def _warm_summaries() -> None:
             logger.warning("因子跟踪摘要预热失败 {}: {}", factor_id, exc)
 
 
-def _startup_catch_up() -> None:
+def _startup_catch_up(stop: threading.Event | None = None) -> None:
+    if stop is not None and stop.is_set():
+        return
     try:
         _recover_interrupted()
-        if _needs_backfill():
-            trigger_refresh_all()
+        if stop is not None and stop.is_set():
+            return
+        if _needs_backfill() and not (stop is not None and stop.is_set()):
+            trigger_refresh_all(should_stop=stop.is_set if stop is not None else None)
     except Exception as exc:
         logger.warning("因子跟踪启动补查失败: {}", exc)
 
 
-class FactorTrackingService:
-    def __init__(self) -> None:
-        self._lock = threading.RLock()
-        self._scheduled = False
-
-    def start(self, *, recover: bool = True) -> None:
-        with self._lock:
-            if self._scheduled:
-                return
-            scheduler.add_job(
-                trigger_refresh_all,
-                "cron",
-                hour=18,
-                minute=45,
-                id="factor_tracking_daily",
-                replace_existing=True,
-                coalesce=True,
-                misfire_grace_time=None,
-                name="factor_tracking.daily",
-            )
-            self._scheduled = True
-        from quantide.service.factor_study_worker import ensure_worker as ensure_study_worker
-        from quantide.service.factor_tracking_worker import ensure_worker
-
-        _warm_summaries()
-        ensure_worker()
-        ensure_study_worker()
-        if recover:
-            threading.Thread(target=_startup_catch_up, daemon=True).start()
-
-    def stop(self) -> None:
-        from quantide.service.factor_study_worker import stop_worker as stop_study_worker
-        from quantide.service.factor_tracking_worker import stop_worker
-
-        remove_owned_jobs(self, scheduler, ("factor_tracking_daily",))
-        stop_study_worker()
-        stop_worker()
-
-
-factor_tracking_service = FactorTrackingService()
+factor_tracking_service = TrackingService()

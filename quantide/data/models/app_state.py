@@ -114,7 +114,7 @@ class AppState(Entity):
     app_port: int = 8130
     """应用监听端口"""
 
-    app_prefix: str = "/quantide"
+    app_prefix: str = "/millionaire"
     """应用 API 前缀"""
 
     # ========== 网关配置 ==========
@@ -265,6 +265,14 @@ class AppState(Entity):
         # 过滤掉类中不存在的字段
         valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
         filtered_data = {k: v for k, v in data.items() if k in valid_fields}
+        # Older installs completed a six-step wizard and persisted step 6.
+        # Normalize that terminal value so upgrades are not treated as unfinished.
+        try:
+            legacy_final_step = int(filtered_data.get("init_step") or 0) == 6
+        except (TypeError, ValueError):
+            legacy_final_step = False
+        if filtered_data.get("init_completed") and legacy_final_step:
+            filtered_data["init_step"] = WIZARD_FINAL_STEP
         return cls(**filtered_data)
 
     def to_settings(self, timezone: datetime.tzinfo | None = None) -> "Settings":

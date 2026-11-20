@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from quantide.config import branding
-from quantide.config.paths import normalize_data_home
 from quantide.config.output_paths import temporary_runtime_dir
+from quantide.config.paths import normalize_data_home
 
 
 def test_branding_environment_override_is_opt_in_and_restored(monkeypatch):
@@ -29,3 +29,4 @@ def test_normalize_data_home_uses_temporary_storage_for_blank_values(monkeypatch
 
     assert normalize_data_home("") == str(temporary_runtime_dir() / "market")
     assert not (tmp_path / ".quantide").exists()
+    assert not (tmp_path / ".millionaire").exists()

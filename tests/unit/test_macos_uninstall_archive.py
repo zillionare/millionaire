@@ -28,7 +28,7 @@ def installation(tmp_path):
     bin_dir.mkdir(parents=True)
     (bin_dir / "millionaire").symlink_to(root / "current/millionaire")
     (root / "bin-dir").write_text(str(bin_dir) + "\n")
-    data = home / ".quantide/retained.txt"
+    data = home / ".millionaire/retained.txt"
     data.parent.mkdir()
     data.write_text("retain market data")
     archive = tmp_path / "extracted archive"

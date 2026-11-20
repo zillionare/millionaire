@@ -72,6 +72,14 @@ def setup_db():
     # No explicit close method in SQLiteDB, but it's fine for memory db
 
 
+@pytest.fixture(autouse=True)
+def skip_market_coverage(monkeypatch):
+    """Runner unit tests mock market stores; coverage belongs to its own suite."""
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_backtest_coverage", lambda *a, **k: None
+    )
+
+
 @pytest.mark.asyncio
 async def test_run_daily():
     start_date = datetime.date(2024, 1, 1)

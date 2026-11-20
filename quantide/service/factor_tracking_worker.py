@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -159,7 +160,7 @@ def cancel_refresh(factor_id: str) -> bool:
     return bool(run_store().cancel_factors([factor_id]))
 
 
-def trigger_refresh_all() -> int:
+def trigger_refresh_all(should_stop: Callable[[], bool] | None = None) -> int:
     groups: dict[str, list[str]] = {}
     for factor_id in all_factor_ids():
         profile = ft.load_profile(factor_id)
@@ -167,6 +168,8 @@ def trigger_refresh_all() -> int:
             groups.setdefault(profile.lookback, []).append(factor_id)
     count = 0
     for lookback, factor_ids in groups.items():
+        if should_stop is not None and should_stop():
+            break
         if enqueue(factor_ids, lookback=lookback):
             count += len(factor_ids)
     return count

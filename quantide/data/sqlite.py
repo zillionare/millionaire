@@ -87,6 +87,11 @@ class SQLiteDB:
         self.db_path: str = ""
         self._initialized = False
 
+    @property
+    def is_ready(self) -> bool:
+        """Whether init() completed and connections may be used."""
+        return self._initialized
+
     def is_initialized_for(self, db_path: str | Path) -> bool:
         next_path = (
             ":memory:" if str(db_path) == ":memory:" else str(external_runtime_path(db_path))

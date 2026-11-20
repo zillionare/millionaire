@@ -195,7 +195,7 @@ def test_data_init_form_state_all_fields_from_source():
 def test_data_init_form_state_none_source_uses_defaults():
     """[AC-NFR1101-01] None source returns all defaults."""
     out = _data_init_form_state(None)
-    assert out[DATA_INIT_FORM_FIELDS["data_source"]] == "demo_bundle"
+    assert out[DATA_INIT_FORM_FIELDS["data_source"]] == "tushare"
 
 
 # ---------------------------------------------------------------------------

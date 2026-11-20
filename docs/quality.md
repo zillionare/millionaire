@@ -13,12 +13,16 @@
 | 方法规模 | Pylint / R0915 | ≤50 条语句 |
 | 局部变量 | Pylint / R0914 | ≤15 个 |
 | 常规 lint | Ruff | 保留 pyproject 中的 E/F/W/I/B/UP/D 检查 |
+| 前端静态负载 | `scripts.check_web_payload` | 共享 head 压缩后 ≤700 KB；单个页面模块的引用集合 ≤1100 KB；单文件压缩后 ≤400 KB、原始 ≤4 MB |
+| 静态资源交付 | e2e `test_static_delivery` | 页面与 `/static` 资源必须按 `Accept-Encoding` 压缩；带版本的 vendor 资源必须可长期缓存，304 继承同一缓存策略 |
 | 单元测试覆盖率 | pytest-cov | ≥80%，保留原有覆盖率门槛 |
 | 发布验收 | pytest + JUnit 校验 | 非空、全通过、没有 skip/xfail |
 
 “复用率”没有可靠的通用百分比定义，因此按 Tracks 的重复代码规则约束复用；不把 `100%-复制率` 当成复用率。领域相同的逻辑应提取到具有明确归属的模块，不要为了压低数字制造没有职责边界的通用工具集合。
 
 完整生产检查范围是 `quantide/**/*.py` 与 `scripts/**/*.py`。扫描器显式枚举文件，包含没有 `__init__.py` 的命名空间目录，避免 Pylint只递归普通包而漏掉 `quantide/service/`。重复检测始终比较完整生产代码，即使当前提交只修改一个文件。
+
+前端静态负载由 `python -m scripts.check_web_payload` 单独计量：它渲染 FastHTML/monsterui/主题注入的共享 head，再合并各页面模块引用的 `/static` 资源与图表等可选包，按 gzip 后字节数比对预算。这里的“页面模块”是静态引用集合，不是浏览器渲染后的逐页总字节数：一个页面可能组合多个模块，运行时拼接的 URL 也不在扫描范围内；预算用于尽早发现大体积库或全局 CSS，真实交付契约由 e2e 测试保证。任一模块引用集合超出预算、单个文件过大、引用路径不存在都会失败；因此新增 1 MB 级前端库或全局引入大体积 CSS 会在质量门禁而不是用户网络里暴露。压缩、缓存与 304/范围请求约定由 `tests/e2e/web/test_static_delivery.py` 和 `tests/unit/quantide/web/test_static_assets.py` 约束：移除 `GZipMiddleware`、错误标记无版本 vendor 文件或让 304 丢失缓存头都会失败。
 
 测试代码不承担生产代码的认知复杂度、文件大小和方法预算，避免为满足指标拆散行为断言；测试通过率、断网隔离和验收报告仍由 CI 严格控制。
 

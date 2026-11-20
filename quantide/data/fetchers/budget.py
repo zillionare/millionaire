@@ -27,6 +27,58 @@ class DataSourceErrorKind(StrEnum):
     UNKNOWN = "unknown"
 
 
+#: Failures that will repeat for every remaining date in a batch.
+BATCH_FATAL_KINDS = frozenset(
+    {
+        DataSourceErrorKind.AUTH_ERROR,
+        DataSourceErrorKind.PERMISSION_DENIED,
+        DataSourceErrorKind.QUOTA_EXHAUSTED,
+    }
+)
+
+#: Stable, non-sensitive labels for user-facing summaries and logs.
+SOURCE_ERROR_LABELS = {
+    DataSourceErrorKind.RATE_LIMITED: "请求受限",
+    DataSourceErrorKind.QUOTA_EXHAUSTED: "额度不足",
+    DataSourceErrorKind.AUTH_ERROR: "密钥无效",
+    DataSourceErrorKind.PERMISSION_DENIED: "权限不足",
+    DataSourceErrorKind.TRANSIENT: "连接异常",
+    DataSourceErrorKind.INVALID_REQUEST: "参数无效",
+    DataSourceErrorKind.EMPTY_DATA: "返回空数据",
+    DataSourceErrorKind.UNKNOWN: "未知错误",
+}
+
+
+class SourceErrorMessage(str):
+    """Error text that retains its classification without re-parsing prose."""
+
+    kind: DataSourceErrorKind
+
+    def __new__(cls, text: str, kind: DataSourceErrorKind) -> SourceErrorMessage:
+        message = super().__new__(cls, text)
+        message.kind = kind
+        return message
+
+
+class SourceSyncError(RuntimeError):
+    """Aggregate fetch failure carrying a classification for stop decisions."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: DataSourceErrorKind,
+        failures: tuple[tuple[DataSourceErrorKind, int], ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.failures = failures
+
+    @property
+    def needs_user_action(self) -> bool:
+        return self.kind in BATCH_FATAL_KINDS
+
+
 @dataclass(frozen=True)
 class QuotaSnapshot:
     """A source-reported or locally estimated quota state."""
@@ -92,8 +144,12 @@ _RATE_WORDS = (
 _AUTH_WORDS = (
     "token不对",
     "token无效",
-    "invalid token",
+    "token 无效",
+    "token失效",
+    "token 失效",
     "token过期",
+    "token 过期",
+    "invalid token",
     "unauthorized",
     "401",
 )
@@ -144,6 +200,55 @@ def classify_source_error(error: BaseException | str) -> DataSourceErrorKind:
     return DataSourceErrorKind.UNKNOWN
 
 
+def source_error_kind(error: object) -> DataSourceErrorKind:
+    """Read a structured kind, falling back to classification of foreign errors."""
+    kind = getattr(error, "kind", None)
+    if isinstance(kind, DataSourceErrorKind):
+        return kind
+    if isinstance(error, (BaseException, str)):
+        return classify_source_error(error)
+    return classify_source_error(str(error))
+
+
+def primary_error_kind(kinds: list[DataSourceErrorKind]) -> DataSourceErrorKind:
+    """Pick the most actionable kind so a summary never hides a hard failure."""
+    for kind in (
+        DataSourceErrorKind.AUTH_ERROR,
+        DataSourceErrorKind.PERMISSION_DENIED,
+        DataSourceErrorKind.QUOTA_EXHAUSTED,
+        DataSourceErrorKind.RATE_LIMITED,
+        DataSourceErrorKind.INVALID_REQUEST,
+        DataSourceErrorKind.TRANSIENT,
+        DataSourceErrorKind.UNKNOWN,
+        DataSourceErrorKind.EMPTY_DATA,
+    ):
+        if kind in kinds:
+            return kind
+    return DataSourceErrorKind.UNKNOWN
+
+
+def describe_source_error(label: str, error: BaseException | str) -> SourceErrorMessage:
+    """Build a safe message: provider text is never copied into records or logs."""
+    kind = classify_source_error(error)
+    detail = SOURCE_ERROR_LABELS[kind]
+    if kind is DataSourceErrorKind.UNKNOWN and isinstance(error, BaseException):
+        detail = f"{detail}（{type(error).__name__}）"
+    return SourceErrorMessage(f"{label}: {detail}", kind)
+
+
+def empty_source_message(label: str, identifier: object) -> SourceErrorMessage:
+    """Record an empty response as data absence, not as a rate or auth failure."""
+    return SourceErrorMessage(
+        f"{label} 获取 {identifier} 数据为空",
+        DataSourceErrorKind.EMPTY_DATA,
+    )
+
+
+def fatal_for_batch(error: BaseException | str) -> bool:
+    """Whether continuing with the next date would repeat the same failure."""
+    return source_error_kind(error) in BATCH_FATAL_KINDS
+
+
 def retryable(kind: DataSourceErrorKind) -> bool:
     """Return whether the same gap should be retried automatically."""
     return kind in {
@@ -187,12 +292,21 @@ class NoQuotaBudget:
 
 
 __all__ = [
+    "BATCH_FATAL_KINDS",
+    "SOURCE_ERROR_LABELS",
     "BudgetDecision",
     "DataSourceBudget",
     "DataSourceErrorKind",
     "NoQuotaBudget",
     "QuotaSnapshot",
+    "SourceErrorMessage",
+    "SourceSyncError",
     "budget_for_fetcher",
     "classify_source_error",
+    "describe_source_error",
+    "empty_source_message",
+    "fatal_for_batch",
+    "primary_error_kind",
     "retryable",
+    "source_error_kind",
 ]

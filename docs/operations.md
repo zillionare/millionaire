@@ -29,18 +29,18 @@ Windows 优先使用系统托盘菜单；命令行可在管理员 PowerShell 中
 & 'C:\Program Files\Millionaire\runtime\python.exe' -m quantide.cli service start
 ```
 
-更改安装目录后对应替换路径。不要在服务已经运行时再用前台命令启动第二实例。默认网页 `http://127.0.0.1:8130`，`/api/health` 可检查进程是否响应；健康响应不能替代数据完整性、行情新鲜度或策略对账结果。
+更改安装目录后对应替换路径。不要在服务已经运行时再用前台命令启动第二实例。默认网页 `http://127.0.0.1:8130`，`/api/health` 可检查进程是否响应；健康响应不能替代数据完整性、行情新鲜度或策略对账结果。服务启动后会在启动自检通过时，用后台线程预导入第三方库（`arrow`、`numpy`、`pandas`、`polars`，以及已安装时的可选 `lightgbm`、`scikit-learn`），日志中显示“页面缓存预热完成”。预热**只做第三方库导入**：不导入任何项目模块，因而不读取数据库、不扫描插件目录、不执行用户策略、不调用运行时或布局逻辑，也不代表策略缓存已就绪；首个策略页仍会按数据库内容按需导入策略模块。预热失败或缺少可选 ML 依赖只影响首个页面的加载速度，不改变功能可用性。服务关闭时会通知预热线程停止并等待最多 5 秒，随后照常关闭数据库；即使线程超时，它也只继续完成第三方库导入，不会访问已关闭或重绑的 SQLite。
 
 ## 哪些目录需要保留
 
 | 安装方式 | 配置/账户目录 | 默认行情目录 | 服务日志 |
 | --- | --- | --- | --- |
-| macOS 用户 | `~/.config/quantide` | `~/.quantide` | 配置目录的 `logs` |
+| macOS 用户 | `~/.config/millionaire` | `~/.millionaire` | 配置目录的 `logs` |
 | macOS 系统服务 | `/Library/Application Support/Millionaire/config` | 同级 `data` | 配置目录的 `logs` |
 | Ubuntu 原生包 | `/var/lib/millionaire/config` | `/var/lib/millionaire/data` | systemd journal |
 | Windows 原生包 | `C:\ProgramData\Millionaire\config` | 同级 `data` | `C:\ProgramData\Millionaire\logs` |
 
-wizard 中自定义的数据目录优先；环境变量 `QUANTIDE_CONFIG_HOME` 可以指定配置目录。配置目录中的 `quantide.db` 保存认证、配置、账户/委托/成交和跟踪事实；还应保留模型、运行规格、日志及 `extensions`。用户策略目录可能在别处，也要单独备份。日常日志中的目录和状态可以帮助核对服务实际使用了哪套配置。
+wizard 中自定义的数据目录优先；环境变量 `QUANTIDE_CONFIG_HOME` 可以指定配置目录。全新安装默认使用 `millionaire` 目录；升级已有安装时，如果新的 `~/.config/millionaire` 或 `~/.millionaire` 尚不存在，会继续使用已有的 `~/.config/quantide` 和 `~/.quantide`，避免丢失原配置与行情数据。配置目录中的 `quantide.db` 保存认证、配置、账户/委托/成交和跟踪事实；还应保留模型、运行规格、日志及 `extensions`。用户策略目录可能在别处，也要单独备份。日常日志中的目录和状态可以帮助核对服务实际使用了哪套配置。
 
 源码前台运行时，未配置行情目录会使用系统临时目录中的`millionaire/runtime-<用户标识>/market`；已有 wizard 数据目录优先于`QUANTIDE_DATA_HOME`。长期使用应在 wizard 中选择持久目录，临时目录可能被系统清理。`start.sh` 的开发日志通过 `QUANTIDE_LOG_HOME` 设置，默认在上述临时根目录的 `logs`。原生安装器会显式设置表中的持久服务目录。源码树内部路径会被拒绝；完整解析与开发产物规则见[仓库布局](project-layout.md)。
 

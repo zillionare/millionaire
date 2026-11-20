@@ -1936,6 +1936,7 @@ async def test_run_backtest_happy_path_redirects_to_report():
          _patch_strat.object(_strat_mod, "strategy_runtime_manager") as mock_mgr, \
          _patch_strat.object(_strat_mod, "BacktestRunner") as mock_runner_cls, \
          _patch_strat("quantide.service.background.start_background") as mock_background, \
+         _patch_strat("quantide.service.data_coverage.validate_backtest_coverage") as mock_coverage, \
          _patch_strat.object(_strat_mod.asyncio, "run") as mock_run:
         mock_loader.load_from_cache = MagicMock(
             return_value={"my_strat": FakeStrategy}
@@ -1947,6 +1948,7 @@ async def test_run_backtest_happy_path_redirects_to_report():
         out = await run_backtest(req, name="my_strat")
     assert out.headers.get("HX-Redirect") is not None
     assert "/strategy/backtest/" in out.headers["HX-Redirect"]
+    mock_coverage.assert_called_once()
     mock_mgr.create_backtest_runtime.assert_called_once()
     mock_background.assert_called_once()
 

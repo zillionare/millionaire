@@ -56,11 +56,14 @@ def _advance_to_data_setup(client, market_home) -> None:
     )
     assert response.status_code == 200
 
-    response = _next_step(client, 5, 4, epoch="2024-01-01", data_source="tushare",
+    response = _next_step(client, 5, 4)
+    assert response.status_code == 200
+
+    response = _next_step(client, 6, 5, epoch="2024-01-01", data_source="tushare",
                           tushare_token="stub-token", history_years="3")
     assert response.status_code == 200
     assert "配置实时行情数据源" in response.text
-    response = _next_step(client, 6, 5)
+    response = _next_step(client, 7, 6)
     assert "开始下载历史数据" in response.text
 
 
@@ -150,6 +153,5 @@ def test_init_wizard_download_uses_fixture_backed_tushare_data() -> None:
         assert not get_index_bars_store().get(eager_mode=True).is_empty()
         assert get_index_weight_store().end is not None
         minute_frame = get_minute_bars_store().get(eager_mode=True)
-        assert not minute_frame.is_empty()
-        assert minute_frame.height == actual_bars.height * 8
-        assert sources[1].closed is True
+        assert minute_frame.is_empty()
+        assert sources[1].closed is False

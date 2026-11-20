@@ -14,10 +14,10 @@ from fasthtml.common import Mount, Route
 from fasthtml.core import FastHTML
 from loguru import logger
 from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse
-from starlette.staticfiles import StaticFiles
 
 from quantide.config.branding import get_branding, get_runtime_edition
 from quantide.config.dev_stubs import ensure_dev_stubs_started
@@ -32,7 +32,6 @@ from quantide.core.errors import BaseTradeError
 from quantide.core.runtime import RuntimeBootstrap
 from quantide.data import init_data
 from quantide.data.sqlite import db
-from quantide.service.factor_tracking import factor_tracking_service
 from quantide.service.lifecycle import application_lifespan, recover_interrupted_tasks
 from quantide.service.registry import BrokerRegistry
 from quantide.service.strategy_runtime import strategy_runtime_manager
@@ -69,7 +68,7 @@ from quantide.web.pages.system.calendar import system_calendar_app
 from quantide.web.pages.system.datasource import system_datasource_app
 from quantide.web.pages.system.directories import system_directories_app
 from quantide.web.pages.system.gateway import system_gateway_app
-from quantide.web.pages.system.jobs import _init_scheduler_jobs, system_jobs_app
+from quantide.web.pages.system.jobs import system_jobs_app
 from quantide.web.pages.system.market import system_market_app
 from quantide.web.pages.system.network import system_network_app
 from quantide.web.pages.system.realtime import system_realtime_app
@@ -101,6 +100,7 @@ from quantide.web.pages.trade_main import (
     trade_positions_refresh,
 )
 from quantide.web.session_data import SessionData
+from quantide.web.static_assets import CachedStaticFiles
 from quantide.web.theme import AppTheme
 
 
@@ -230,16 +230,6 @@ def _bootstrap_application_runtime(
         runtime = RuntimeBootstrap().bootstrap()
         reg = runtime.registry
         strategy_runtime_manager.bootstrap_from_runtime(runtime)
-        from quantide.config.settings import get_settings
-        from quantide.service.data_readiness import data_readiness_monitor
-
-        if get_settings().data_source_mode != "demo_bundle":
-            data_readiness_monitor.start()
-            try:
-                _init_scheduler_jobs()
-                factor_tracking_service.start(recover=enforce_single_instance)
-            except Exception as exc:
-                logger.warning(f"定时任务注册失败: {exc}")
     except Exception as exc:
         logger.warning(f"应用运行时初始化失败，将进入初始化向导模式: {exc}")
         return runtime, reg, str(exc)
@@ -256,12 +246,14 @@ def _bind_auth_database(auth: AuthManager, db_path: Path) -> None:
 def create_app(
     app_config_dir: str | Path | None = None,
     enforce_single_instance: bool = True,
+    warm_cache: bool = False,
 ) -> FastHTML:
     """Create a Quantide web application.
 
     Args:
         app_config_dir: 应用运行时配置目录，用于 sqlite、pid 等持久化文件。
         enforce_single_instance: 是否执行单实例检查。
+        warm_cache: 启动后是否在后台预热首个登录页的缓存；测试与嵌入式实例默认关闭。
     """
     set_app_config_dir_override(app_config_dir)
     # These singletons are imported before create_app() is called.  Rebind
@@ -306,6 +298,8 @@ def create_app(
         hdrs=AppTheme.headers(),
         before=auth.create_beforeware(),
         middleware=[
+            # Vendor bundles are ~4 MB uncompressed; HTML and JSON shrink too.
+            Middleware(GZipMiddleware, minimum_size=1024),
             Middleware(InitCheckMiddleware),
             Middleware(FeatureCheckMiddleware),
             Middleware(BrokerRegistryMiddleware, registry=reg),
@@ -318,7 +312,9 @@ def create_app(
             Route("/api/health", _health_response, methods=["GET"]),
             Mount(
                 "/static",
-                StaticFiles(directory=str(Path(__file__).resolve().parent / "web" / "static")),
+                CachedStaticFiles(
+                    directory=str(Path(__file__).resolve().parent / "web" / "static")
+                ),
                 name="static",
             ),
             Route(
@@ -582,6 +578,8 @@ def create_app(
     _bind_session_key(app, app.secret_key)
     app.state.runtime = runtime
     app.state.startup_error = startup_error
+    app.state.warm_cache = warm_cache
+    app.state.enforce_single_instance = enforce_single_instance
     app.state.strategy_runtime_manager = strategy_runtime_manager
     app.state.app_config_dir = get_app_config_dir()
     app.state.auth_manager = auth

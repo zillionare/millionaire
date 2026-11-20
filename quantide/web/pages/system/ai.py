@@ -21,6 +21,8 @@ from quantide.web.application import fast_app
 from quantide.web.pages.ai_config_views import (
     AI_FORM_FIELDS,
     ai_config_fields,
+    ai_models_error_response,
+    ai_models_response,
     connectivity_result_view,
 )
 from quantide.web.pages.system._auth import guarded_index, guarded_save, require_admin
@@ -46,7 +48,7 @@ def _config_from_form(form: Any) -> AIAssistantConfig:
 def _render(req: Request, *, error: str = "", saved: bool = False) -> Any:
     view = public_view()
     form = Form(
-        ai_config_fields(view),
+        ai_config_fields(view, models_action="/system/ai/models"),
         Div(
             Button(
                 "测试连接并保存",
@@ -108,6 +110,19 @@ async def test(req: Request) -> Any:
     except Exception as exc:
         return Div(f"配置无效：{exc}", cls="text-sm text-red-600")
     return connectivity_result_view(result, saved=saved is not None)
+
+
+@rt("/models", methods=["POST"])
+async def models(req: Request) -> Any:
+    denied = require_admin(req)
+    if denied is not None:
+        return denied
+    form = await req.form()
+    try:
+        config = _config_from_form(form)
+    except Exception as exc:
+        return ai_models_error_response(exc)
+    return ai_models_response(config)
 
 
 __all__ = ["system_ai_app"]

@@ -101,7 +101,7 @@ _V05_EVIDENCE: dict[str, tuple[str, ...]] = {
     )
     + _nodes(
         f"{_E}/web/test_demo_bundle_flow.py",
-        "test_offline_demo_bundle_wizard_flow_runs_study_wind_tunnel_ml_and_shap",
+        "test_offline_demo_bundle_service_flow_runs_study_wind_tunnel_ml_and_shap",
     ),
     "AC-5010": _nodes(
         f"{_U}/service/test_v05_demo_bundle.py",

@@ -8,7 +8,7 @@ def test_get_app_config_dir_uses_xdg_home(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(paths_module.sys, "platform", "linux")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
 
-    assert paths_module.get_app_config_dir() == tmp_path / "xdg-config" / "quantide"
+    assert paths_module.get_app_config_dir() == tmp_path / "xdg-config" / "millionaire"
 
 
 def test_get_app_config_dir_uses_appdata_on_windows(monkeypatch, tmp_path: Path):
@@ -16,7 +16,30 @@ def test_get_app_config_dir_uses_appdata_on_windows(monkeypatch, tmp_path: Path)
     monkeypatch.setattr(paths_module.sys, "platform", "win32")
     monkeypatch.setenv("APPDATA", str(tmp_path / "AppData" / "Roaming"))
 
-    assert paths_module.get_app_config_dir() == tmp_path / "AppData" / "Roaming" / "quantide"
+    assert paths_module.get_app_config_dir() == (
+        tmp_path / "AppData" / "Roaming" / "millionaire"
+    )
+
+
+def test_get_app_config_dir_keeps_existing_legacy_profile(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("QUANTIDE_CONFIG_HOME", raising=False)
+    monkeypatch.setattr(paths_module.sys, "platform", "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    legacy = tmp_path / "xdg-config" / "quantide"
+    legacy.mkdir(parents=True)
+
+    assert paths_module.get_app_config_dir() == legacy
+
+
+def test_get_app_config_dir_prefers_new_profile_when_both_exist(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("QUANTIDE_CONFIG_HOME", raising=False)
+    monkeypatch.setattr(paths_module.sys, "platform", "linux")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    (tmp_path / "xdg-config" / "quantide").mkdir(parents=True)
+    new = tmp_path / "xdg-config" / "millionaire"
+    new.mkdir(parents=True)
+
+    assert paths_module.get_app_config_dir() == new
 
 
 def test_get_app_config_dir_prefers_explicit_override(tmp_path: Path):

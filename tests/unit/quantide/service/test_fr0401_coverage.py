@@ -81,6 +81,11 @@ async def test_runner_calls_one_day_lifecycle_in_order(
         date.year, date.month, date.day, hour, minute
     )
     monkeypatch.setattr("quantide.service.runner.calendar", calendar)
+    # Coverage validates against the real market store; this lifecycle test
+    # uses a mocked clock and no market data.
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_backtest_coverage", lambda *a, **k: None
+    )
     broker = MagicMock(positions={})
     broker.stop_backtest = AsyncMock()
     monkeypatch.setattr("quantide.service.runner.BacktestBroker", lambda **_: broker)

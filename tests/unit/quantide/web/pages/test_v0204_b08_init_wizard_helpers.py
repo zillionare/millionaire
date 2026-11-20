@@ -331,10 +331,10 @@ def test_set_download_error_strips_whitespace():
     assert wizard_state._download_error_message == "boom"
 
 
-def test_get_download_error_step6_uses_global():
-    """[AC-NFR1101-01] test_get_download_error_step6_uses_global."""
+def test_get_download_error_final_step_uses_global():
+    """[AC-NFR1101-01] test_get_download_error_final_step_uses_global."""
     wizard_state._download_error_message = "global-msg"
-    got = _get_download_error(step=6)
+    got = _get_download_error(step=7)
     assert got == "global-msg"
 
 
@@ -504,10 +504,10 @@ from quantide.web.pages.init_wizard import (
 
 
 def test_wizard_step_meta_has_all_steps():
-    """[AC-NFR1101-01] _wizard_step_meta returns dict for steps 1-6."""
+    """[AC-NFR1101-01] _wizard_step_meta returns dict for steps 1-7."""
     meta = _wizard_step_meta()
-    assert len(meta) == 6
-    for i in (1, 2, 3, 4, 5, 6):
+    assert len(meta) == 7
+    for i in (1, 2, 3, 4, 5, 6, 7):
         assert i in meta
         assert "title" in meta[i]
         assert "description" in meta[i]
@@ -515,7 +515,7 @@ def test_wizard_step_meta_has_all_steps():
 
 def test_get_step_meta_returns_meta_for_known_steps():
     """[AC-NFR1101-01] test_get_step_meta_returns_meta_for_known_steps."""
-    for s in (1, 2, 3, 4, 5, 6):
+    for s in (1, 2, 3, 4, 5, 6, 7):
         meta = _get_step_meta(s)
         assert "title" in meta
         assert "description" in meta

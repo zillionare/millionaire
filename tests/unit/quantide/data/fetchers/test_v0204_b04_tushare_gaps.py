@@ -173,7 +173,8 @@ def test_fetch_by_dates_exception_in_one_date_continues_and_records_error(pro_ha
     )
 
     assert len(errors) == 1
-    assert errors[0][2].startswith("调用foo时出现异常")
+    assert errors[0][2].startswith("foo: ")
+    assert "transient" not in str(errors[0][2])
     # Successful date's row is included.
     assert len(result) == 1
 
@@ -654,7 +655,7 @@ def test_fetch_st_info_per_date_empty_appends_and_records(pro_handle) -> None:
 
     # First date had no data → error recorded; second date succeeded.
     assert len(errors) == 1
-    assert errors[0][2].startswith("stock_st获取2024-01-01日数据失败")
+    assert errors[0][2].startswith("stock_st 获取 2024-01-01 数据为空")
     assert len(result) == 1
 
 

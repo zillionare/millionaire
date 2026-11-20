@@ -58,8 +58,12 @@ def _advance_to_runtime_step(client, market_home) -> None:
         admin_password_confirm="StrongPass!123",
     )
     assert response.status_code == 200
-    assert "立即体验 Millionaire 功能" in response.text
-    assert "Tushare 访问密钥" not in response.text
+    assert "要使用 AI 助手，您需要配置大模型提供商。" in response.text
+
+    response = _next_step(client, 5, 4)
+    assert response.status_code == 200
+    assert "Tushare 访问密钥" in response.text
+    assert "内置离线体验数据包" not in response.text
 
 
 @pytest.mark.e2e
@@ -71,8 +75,8 @@ def test_init_wizard_happy_path_defers_download_until_after_source_configuration
         _advance_to_runtime_step(session.client, session.market_home)
         response = _next_step(
             session.client,
+            6,
             5,
-            4,
             epoch="2024-01-01",
             data_source="tushare",
             tushare_token="ts-token",
@@ -80,7 +84,7 @@ def test_init_wizard_happy_path_defers_download_until_after_source_configuration
         )
         assert "配置实时行情数据源" in response.text
         assert not init_wizard.get_state().init_completed
-        response = _next_step(session.client, 6, 5)
+        response = _next_step(session.client, 7, 6)
         assert "开始下载历史数据" in response.text
         assert not init_wizard.get_state().gateway_enabled
         response = session.client.post("/init-wizard/download")
@@ -92,7 +96,7 @@ def test_init_wizard_happy_path_defers_download_until_after_source_configuration
         response = session.client.post("/init-wizard/complete")
         assert "window.location.href = '/'" in response.text
         state = init_wizard.get_state(force_refresh=True)
-        assert state.init_completed and state.init_step == 6
+        assert state.init_completed and state.init_step == 7
         assert state.tushare_token == "ts-token"
         assert state.history_years == 3
         response = session.client.get("/init-wizard/", follow_redirects=False)
@@ -105,7 +109,7 @@ def test_init_wizard_download_validation_stays_on_data_setup():
     with init_wizard_e2e_session() as session:
         _advance_to_runtime_step(session.client, session.market_home)
 
-        response = _next_step(session.client, 5, 4, data_source="tushare")
+        response = _next_step(session.client, 6, 5, data_source="tushare")
         assert response.status_code == 200
         assert "当前数据源" in response.text
 
@@ -156,12 +160,16 @@ def test_init_wizard_dev_stub_step_four_imports_samples_without_download_dialog(
                 admin_password_confirm="StrongPass!123",
             )
             assert response.status_code == 200
+            assert "要使用 AI 助手，您需要配置大模型提供商。" in response.text
+
+            response = _next_step(session.client, 5, 4)
+            assert response.status_code == 200
             assert "当前进程已启用开发 Stub 模式" in response.text
             assert "Tushare 访问密钥" not in response.text
             assert "/init-wizard/download" not in response.text
-            assert "/init-wizard/step/5" in response.text
+            assert "/init-wizard/step/6" in response.text
 
-            response = _next_step(session.client, 5, 4, epoch="2024-01-01")
+            response = _next_step(session.client, 6, 5, epoch="2024-01-01")
             assert response.status_code == 200
             assert "配置已保存，您可以立即进入系统开始使用。" in response.text
             assert "sync-progress-bar" not in response.text
@@ -202,22 +210,22 @@ def test_init_wizard_download_success_reports_completed_progress():
         ),
         patch(
             "quantide.service.data_sync.data_sync_service._run_stage",
-            side_effect=lambda stage, params: stages.append(stage),
+            side_effect=lambda stage, params, task_id=None: stages.append(stage),
         ),
     ):
         _advance_to_runtime_step(session.client, session.market_home)
 
         response = _next_step(
             session.client,
+            6,
             5,
-            4,
             epoch="2024-01-01",
             data_source="tushare",
             tushare_token="ts-token",
             history_years="1",
         )
         assert "配置实时行情数据源" in response.text
-        response = _next_step(session.client, 6, 5)
+        response = _next_step(session.client, 7, 6)
         assert "开始下载历史数据" in response.text
 
         response = session.client.post(

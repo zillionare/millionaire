@@ -17,8 +17,7 @@ from fasthtml.common import (
 )
 from loguru import logger
 from monsterui.all import *
-from starlette.applications import Starlette
-from starlette.responses import StreamingResponse
+from starlette.responses import JSONResponse, StreamingResponse
 
 from quantide.config.dev_stubs import (
     DEV_STUB_TUSHARE_TOKEN,
@@ -26,15 +25,12 @@ from quantide.config.dev_stubs import (
     ensure_dev_stubs_started,
 )
 from quantide.config.features import supports_live_trading
-from quantide.config.paths import normalize_data_home
 from quantide.config.realtime_source import configure_realtime_source, realtime_source
 from quantide.config.tencent_trial import configure_trial
 from quantide.data.models.app_state import AppState
-from quantide.data.models.calendar import calendar
-from quantide.data.models.daily_bars import daily_bars
-from quantide.data.models.stocks import stock_list
 from quantide.service.ai_assistant import (
     config_from_form,
+    fetch_ai_models,
     load_ai_assistant_config,
     save_ai_assistant_config,
     save_successful_probe,
@@ -43,7 +39,11 @@ from quantide.service.ai_assistant import (
 from quantide.service.data_source_access import ensure_access_report, load_access_report
 from quantide.service.init_wizard import init_wizard
 from quantide.web.pages import wizard_state
-from quantide.web.pages.ai_config_views import AI_FORM_FIELD_KEYS, connectivity_result_view
+from quantide.web.pages.ai_config_views import (
+    AI_FORM_FIELD_KEYS,
+    ai_models_error_response,
+    connectivity_result_view,
+)
 from quantide.web.pages.wizard_components import (
     FormHint as FormHint,
 )
@@ -129,6 +129,15 @@ from quantide.web.pages.wizard_layout import (
 from quantide.web.pages.wizard_layout import (
     _render_wizard_header as _render_wizard_header,
 )
+from quantide.web.pages.wizard_realtime import (
+    configure_wizard_realtime as _configure_wizard_realtime,
+)
+from quantide.web.pages.wizard_runtime import (
+    bootstrap_runtime_for_initialized_app as _bootstrap_runtime_for_initialized_app,
+)
+from quantide.web.pages.wizard_runtime import (
+    prepare_dev_stub_sample_data as _prepare_dev_stub_sample_data,
+)
 from quantide.web.pages.wizard_state import (
     ADMIN_FORM_FIELDS,
     DATA_INIT_FIELD_ALIASES,
@@ -190,6 +199,7 @@ from quantide.web.pages.wizard_step_views import (
 from quantide.web.pages.wizard_step_views import (
     Step2_Runtime,
     Step3_Admin,
+    Step4_AI,
     Step4_Gateway,
     Step5_DataSetup,
     _render_download_range_info,
@@ -235,6 +245,14 @@ async def get(request: Request) -> FT | RedirectResponse:
                 return RedirectResponse("/")
         except RuntimeError as e:
             logger.warning(f"检查初始化状态时出错：{e}")
+        # A fresh wizard run must not inherit a stale realtime choice from an
+        # abandoned attempt. Disabling only clears "enabled"; the trial deadline
+        # recorded in first_enabled_at is preserved.
+        try:
+            configure_trial(False)
+        except RuntimeError:
+            pass
+        configure_realtime_source("none")
 
     try:
         init_wizard.start_initialization(reset_step=True)
@@ -316,6 +334,66 @@ async def _save_admin_step(form_dict: Mapping[str, object], step: int) -> FT | N
     return None
 
 
+def _ai_step_error(state_dict: dict[str, Any], message: str) -> FT:
+    return _render_wizard_main_content(
+        4,
+        state_dict,
+        step_content=Step4_AI(),
+        current_step_value=4,
+        error_message=message,
+    )
+
+
+def _persist_ai_config(config: Any, state_dict: dict[str, Any]) -> FT | None:
+    try:
+        save_ai_assistant_config(config)
+    except Exception as exc:
+        return _ai_step_error(state_dict, str(exc))
+    return None
+
+
+def _ai_skip_error(model: str, api_key: str, state_dict: dict[str, Any]) -> FT | None:
+    if not (model or api_key):
+        return None
+    return _ai_step_error(
+        state_dict,
+        "填写 API Key 或模型时请同时填写 Base URL；"
+        "如果暂不配置 AI，请清空这些字段后直接点击下一步跳过。",
+    )
+
+
+async def _resolve_ai_model(config: Any, state_dict: dict[str, Any]) -> FT | None:
+    result = await asyncio.to_thread(test_ai_connection, config)
+    if result.ok:
+        save_successful_probe(config, result)
+        return None
+    return _ai_step_error(
+        state_dict,
+        f"{result.message}（{result.code}）。"
+        "可点击右侧箭头选择模型；如暂不配置 AI，可清空 Base URL 后直接点击下一步跳过。",
+    )
+
+
+async def _save_ai_step(form_dict: Mapping[str, object], step: int) -> FT | None:
+    """Persist optional AI settings, or skip cleanly when the step is blank."""
+    del step
+    values = {key: form_dict.get(key) for key in AI_FORM_FIELD_KEYS}
+    base_url = str(values.get("base_url") or "").strip()
+    model = str(values.get("model") or "").strip()
+    api_key = str(values.get("api_key") or "").strip()
+    existing = load_ai_assistant_config()
+    state_dict = init_wizard.get_state(force_refresh=True).to_dict()
+    if not base_url:
+        return _ai_skip_error(model, api_key, state_dict)
+    try:
+        config = config_from_form(values, existing=existing)
+    except Exception as exc:
+        return _ai_step_error(state_dict, str(exc))
+    if model:
+        return _persist_ai_config(config, state_dict)
+    return await _resolve_ai_model(config, state_dict)
+
+
 async def _save_gateway_step(form_dict: Mapping[str, object], step: int) -> FT | None:
     """Apply the fixed demo window and the edition-specific gateway configuration."""
     try:
@@ -323,10 +401,10 @@ async def _save_gateway_step(form_dict: Mapping[str, object], step: int) -> FT |
     except ValueError as exc:
         state = init_wizard.get_state(force_refresh=True).to_dict()
         return _render_wizard_main_content(
-            5,
+            6,
             state,
             step_content=Step4_Gateway(state),
-            current_step_value=5,
+            current_step_value=6,
             error_message=str(exc),
         )
     if not supports_live_trading():
@@ -352,10 +430,10 @@ def _save_stub_gateway() -> FT | None:
         state = init_wizard.get_state(force_refresh=True)
         state_dict = state.to_dict()
         return _render_wizard_main_content(
-            5,
+            6,
             state_dict,
             step_content=Step4_Gateway(state_dict),
-            current_step_value=5,
+            current_step_value=6,
             error_message="开发 Stub gateway 尚未就绪，请重新启动应用后再试。",
         )
     try:
@@ -370,10 +448,10 @@ def _save_stub_gateway() -> FT | None:
         state = init_wizard.get_state(force_refresh=True)
         state_dict = state.to_dict()
         return _render_wizard_main_content(
-            5,
+            6,
             state_dict,
             step_content=Step4_Gateway(state_dict),
-            current_step_value=5,
+            current_step_value=6,
             error_message=str(e),
         )
     return None
@@ -398,27 +476,27 @@ def _save_custom_gateway(form_dict: Mapping[str, object]) -> FT | None:
         )
     except ValueError as e:
         return _render_wizard_main_content(
-            5,
+            6,
             state_dict,
             step_content=Step4_Gateway(state_dict),
-            current_step_value=5,
+            current_step_value=6,
             error_message=str(e),
         )
 
     if enabled and not server:
         return _render_wizard_main_content(
-            5,
+            6,
             state_dict,
             step_content=Step4_Gateway(state_dict),
-            current_step_value=5,
+            current_step_value=6,
             error_message="启用 gateway 时必须填写服务器地址",
         )
     if enabled and not api_key:
         return _render_wizard_main_content(
-            5,
+            6,
             state_dict,
             step_content=Step4_Gateway(state_dict),
-            current_step_value=5,
+            current_step_value=6,
             error_message="启用 gateway 时必须填写访问密钥",
         )
 
@@ -433,10 +511,10 @@ def _save_custom_gateway(form_dict: Mapping[str, object]) -> FT | None:
             state_dict[GATEWAY_FORM_FIELDS["prefix"]] = prefix
             state_dict[GATEWAY_FORM_FIELDS["api_key"]] = api_key
             return _render_wizard_main_content(
-                5,
+                6,
                 state_dict,
                 step_content=Step4_Gateway(state_dict),
-                current_step_value=5,
+                current_step_value=6,
                 error_message=f"{msg}",
             )
 
@@ -450,10 +528,10 @@ def _save_custom_gateway(form_dict: Mapping[str, object]) -> FT | None:
         )
     except Exception as e:
         return _render_wizard_main_content(
-            5,
+            6,
             state_dict,
             step_content=Step4_Gateway(state_dict),
-            current_step_value=5,
+            current_step_value=6,
             error_message=str(e),
         )
     return None
@@ -482,10 +560,10 @@ async def _save_history_step(form_dict: Mapping[str, object], step: int) -> FT |
     except ValueError as e:
         step_content = Step5_DataSetup(state_dict)
         return _render_wizard_main_content(
-            4,
+            5,
             state_dict,
             step_content=step_content,
-            current_step_value=4,
+            current_step_value=5,
             error_message=str(e),
         )
     if dev_stubs_enabled():
@@ -503,26 +581,26 @@ async def _save_history_step(form_dict: Mapping[str, object], step: int) -> FT |
         except Exception as e:
             step_content = Step5_DataSetup(state_dict)
             return _render_wizard_main_content(
-                4,
+                5,
                 state_dict,
                 step_content=step_content,
-                current_step_value=4,
+                current_step_value=5,
                 error_message=str(e),
             )
-        init_wizard.update_step(6)
+        init_wizard.update_step(7)
         state = init_wizard.get_state(force_refresh=True)
         state_dict = state.to_dict()
-        return _render_wizard_main_content(6, state_dict, current_step_value=6)
+        return _render_wizard_main_content(7, state_dict, current_step_value=7)
 
     data_source = str(state_dict[DATA_INIT_FORM_FIELDS["data_source"]]).strip().lower() or "tushare"
     token = str(state_dict[DATA_INIT_FORM_FIELDS["tushare_token"]]).strip()
     if data_source == "tushare" and not token:
         step_content = Step5_DataSetup(state_dict)
         return _render_wizard_main_content(
-            4,
+            5,
             state_dict,
             step_content=step_content,
-            current_step_value=4,
+            current_step_value=5,
             error_message="必须填写 Tushare Token",
         )
     try:
@@ -535,10 +613,10 @@ async def _save_history_step(form_dict: Mapping[str, object], step: int) -> FT |
     except Exception as e:
         step_content = Step5_DataSetup(state_dict)
         return _render_wizard_main_content(
-            4,
+            5,
             state_dict,
             step_content=step_content,
-            current_step_value=4,
+            current_step_value=5,
             error_message=str(e),
         )
     if not supports_live_trading():
@@ -546,29 +624,11 @@ async def _save_history_step(form_dict: Mapping[str, object], step: int) -> FT |
     return await _check_configured_data_source(force=True)
 
 
-def _configure_wizard_realtime(form: Mapping[str, object]) -> None:
-    state = init_wizard.get_state(force_refresh=True)
-    report = load_access_report(state)
-    if not dev_stubs_enabled() and not supports_live_trading():
-        if not report or not report.get("history_ready"):
-            raise ValueError("请先完成数据源配置和历史数据权限检查。")
-    if report and report.get("realtime_ready"):
-        configure_trial(False)
-        configure_realtime_source("tushare")
-        return
-    demo = str(form.get("tencent_trial_enabled", "")) == "on"
-    extension = str(form.get("use_quote_extension", "")) == "on"
-    if demo and extension:
-        raise ValueError("腾讯演示与自定义行情扩展请选择一项。")
-    configure_trial(demo)
-    configure_realtime_source("tencent" if demo else ("extension" if extension else "none"))
-
-
 def _source_check_error(state: AppState, message: str) -> FT:
-    init_wizard.update_step(4)
+    init_wizard.update_step(5)
     values = state.to_dict()
     return _render_wizard_main_content(
-        4, values, step_content=Step5_DataSetup(values), current_step_value=4, error_message=message
+        5, values, step_content=Step5_DataSetup(values), current_step_value=5, error_message=message
     )
 
 
@@ -582,12 +642,6 @@ async def _check_configured_data_source(*, force: bool = False) -> FT | None:
         return _source_check_error(
             state, "历史数据所需接口尚未全部通过检测，请查看下方结果并处理后重试。"
         )
-    if report["realtime_ready"]:
-        configure_trial(False)
-        configure_realtime_source("tushare")
-        if not supports_live_trading():
-            init_wizard.update_step(6)
-            return _render_wizard_main_content(6, state.to_dict(), current_step_value=6)
     return None
 
 
@@ -599,42 +653,19 @@ async def _validate_download_source(state: AppState) -> FT | None:
     selected = realtime_source()
     needs_choice = not selected or (selected == "tushare" and not report.get("realtime_ready"))
     if needs_choice and not supports_live_trading():
-        init_wizard.update_step(5)
+        init_wizard.update_step(6)
         return _render_wizard_main_content(
-            5,
+            6,
             state.to_dict(),
-            current_step_value=5,
+            current_step_value=6,
             error_message="请先选择实时行情方案，也可以暂不启用。",
         )
     return None
 
 
-@rt("/demo/activate", methods=["POST"])
-async def activate_demo_bundle_from_wizard(request: Request) -> Any:
-    """Mount the built-in offline data bundle without any Token or network call."""
-    from quantide.service.demo_bundle import activate_demo_bundle
-
-    try:
-        await asyncio.to_thread(activate_demo_bundle)
-        _bootstrap_runtime_for_initialized_app(request.app)
-    except Exception as exc:
-        values = init_wizard.get_state(force_refresh=True).to_dict()
-        logger.error("体验数据包激活失败: {}", exc)
-        return _render_wizard_main_content(
-            4,
-            values,
-            step_content=Step5_DataSetup(values),
-            current_step_value=4,
-            error_message=f"体验数据包激活失败：{exc}",
-        )
-    init_wizard.update_step(6)
-    _set_reconfigure_mode(False)
-    return RedirectResponse("/", status_code=303)
-
-
 def _download_progress_view(state: AppState) -> FT:
     return _render_wizard_main_content(
-        6, state.to_dict(), current_step_value=6, extra_nodes=(SyncProgressDialog(),)
+        7, state.to_dict(), current_step_value=7, extra_nodes=(SyncProgressDialog(),)
     )
 
 
@@ -646,22 +677,14 @@ async def handle_step(request: Request, step: int) -> Any:
     form_dict = dict(form_data)
     nav = str(form_dict.get("nav", "next")).lower()
     current_step = int(str(form_dict.get("_current_step", step)).strip() or step)
-    selected_source = _normalize_data_source(form_dict.get(DATA_INIT_FORM_FIELDS["data_source"]))
-
-    if nav != "prev" and current_step == 4 and selected_source == "demo_bundle":
-        return await activate_demo_bundle_from_wizard(request)
-
-    if nav == "prev" and step == 5 and not supports_live_trading():
-        report = load_access_report(init_wizard.get_state())
-        if report and report.get("realtime_ready"):
-            step = 4
 
     if nav != "prev":
         handlers = {
             2: _save_runtime_step,
             3: _save_admin_step,
-            4: _save_history_step,
-            5: _save_gateway_step,
+            4: _save_ai_step,
+            5: _save_history_step,
+            6: _save_gateway_step,
         }
         handler = handlers.get(current_step)
         if handler is not None:
@@ -706,6 +729,25 @@ async def test_wizard_ai_connection(request: Request) -> Any:
     except Exception as exc:
         return Div(f"配置无效：{exc}", cls="text-sm text-red-600")
     return connectivity_result_view(result, saved=saved is not None)
+
+
+@rt("/ai/models")
+async def list_wizard_ai_models(request: Request) -> Any:
+    """Return the configured endpoint's model catalogue for the wizard Combobox."""
+    form = await request.form()
+    try:
+        config = _ai_config_from_form(form)
+    except Exception as exc:
+        return ai_models_error_response(exc)
+    result = await asyncio.to_thread(fetch_ai_models, config)
+    return JSONResponse(
+        {
+            "ok": result.ok,
+            "models": result.models,
+            "code": result.code,
+            "message": result.message,
+        }
+    )
 
 
 @rt("/gateway-test")
@@ -763,43 +805,6 @@ async def gateway_test(request: Request) -> Any:
     )
 
 
-def _prepare_dev_stub_sample_data(state: AppState) -> None:
-    """Import local fixture-backed sample data for dev-stub initialization."""
-    from quantide.data import init_data
-
-    home = normalize_data_home(getattr(state, "app_home", ""))
-    init_data(home, init_db=True)
-
-    calendar.update()
-    stock_list.update()
-
-    sync_end = calendar.last_trade_date()
-    sync_start = getattr(state, "epoch", None) or sync_end
-    if sync_start > sync_end:
-        sync_start = sync_end
-    daily_bars.fetch_with_daily_progress(sync_start, sync_end)
-
-
-def _bootstrap_runtime_for_initialized_app(app: Starlette) -> None:
-    """Bootstrap the effective runtime into the current app after init completes."""
-    from quantide.app_factory import _attach_runtime_to_app_states
-    from quantide.config.settings import get_data_home
-    from quantide.core.runtime import RuntimeBootstrap
-    from quantide.data import init_data
-    from quantide.service.strategy_runtime import strategy_runtime_manager
-
-    root_app = getattr(getattr(app, "state", None), "root_app", None) or app
-    if getattr(root_app.state, "runtime", None) is not None:
-        return
-
-    init_data(get_data_home(), init_db=False)
-    runtime = RuntimeBootstrap().bootstrap()
-    strategy_runtime_manager.bootstrap_from_runtime(runtime)
-    root_app.state.runtime = runtime
-    root_app.state.strategy_runtime_manager = strategy_runtime_manager
-    _attach_runtime_to_app_states(runtime)
-
-
 @rt("/update-data-source")
 async def handle_update_data_source(request: Request) -> Any:
     """Re-render the source step so only the selected source's fields remain visible."""
@@ -813,10 +818,10 @@ async def handle_update_data_source(request: Request) -> Any:
         state_dict["data_source_selected"] = True
     source = str(state_dict.get(DATA_INIT_FORM_FIELDS["data_source"]) or "").strip().lower()
     return _render_wizard_main_content(
-        4,
+        5,
         state_dict,
         step_content=Step5_DataSetup(state_dict),
-        current_step_value=4,
+        current_step_value=5,
         next_label=_data_source_next_label(source),
     )
 
@@ -856,18 +861,18 @@ async def handle_download(request: Request) -> Any:
             )
             state = init_wizard.get_state(force_refresh=True)
             await asyncio.to_thread(_prepare_dev_stub_sample_data, state)
-            init_wizard.update_step(6)
+            init_wizard.update_step(7)
             state = init_wizard.get_state(force_refresh=True)
         except Exception as e:
             step_content = Step5_DataSetup(state_dict)
             return _render_wizard_main_content(
-                4,
+                5,
                 state_dict,
                 step_content=step_content,
-                current_step_value=4,
+                current_step_value=5,
                 error_message=f"导入开发 Stub 样本失败：{e}",
             )
-        return _render_wizard_main_content(6, state.to_dict(), current_step_value=6)
+        return _render_wizard_main_content(7, state.to_dict(), current_step_value=7)
 
     epoch_str = str(state_dict[DATA_INIT_FORM_FIELDS["epoch"]]).strip()
     data_source = (
@@ -890,10 +895,10 @@ async def handle_download(request: Request) -> Any:
         except Exception as e:
             step_content = Step5_DataSetup(state_dict)
             return _render_wizard_main_content(
-                4,
+                5,
                 state_dict,
                 step_content=step_content,
-                current_step_value=4,
+                current_step_value=5,
                 error_message=f"下载前参数校验失败：{e}",
             )
 
@@ -902,7 +907,7 @@ async def handle_download(request: Request) -> Any:
         return error
     if wizard_state._sync_status.get("is_running"):
         return _download_progress_view(state)
-    init_wizard.update_step(6)
+    init_wizard.update_step(7)
     state = init_wizard.get_state(force_refresh=True)
     _set_download_error(None)
 
@@ -931,7 +936,7 @@ async def handle_complete(request: Request) -> Any:
     try:
         if not dev_stubs_enabled() and not init_wizard.get_state().init_completed:
             return _render_wizard_main_content(
-                6,
+                7,
                 init_wizard.get_state().to_dict(),
                 error_message="请先完成历史数据下载，再进入系统。",
             )

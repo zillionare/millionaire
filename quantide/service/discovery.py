@@ -31,9 +31,11 @@ from quantide.data.sqlite import db
 
 
 def _cache_strategy_metadata(
-    class_name: str, self: "StrategyLoader", strategy_class: type[Strategy] | None
+    class_name: str,
+    strategies: dict[str, type[Strategy]],
+    strategy_class: type[Strategy] | None,
 ) -> None:
-    """Cache strategy metadata."""
+    """Publish a validated class into the caller's local cache."""
     if strategy_class and inspect.isclass(strategy_class):
         is_valid = (
             issubclass(strategy_class, BaseStrategy)
@@ -43,7 +45,7 @@ def _cache_strategy_metadata(
             and strategy_class not in (RiskStrategy, Strategy)
         )
         if is_valid:
-            self._strategies[class_name] = strategy_class
+            strategies[class_name] = strategy_class
             logger.debug(f"Loaded strategy from cache: {class_name}")
 
 
@@ -83,7 +85,10 @@ class StrategyLoader:
         ).resolve()
         self._builtin_module_prefix = "quantide.strategies.example"
         self._builtin_generation: int | None = None
-        self._builtin_lock = threading.RLock()
+        #: Guards import/reload, cache publication and every scan entry point.
+        self._lock = threading.RLock()
+        #: Source signature of modules imported by this loader.
+        self._module_signatures: dict[str, tuple[str, int, int] | None] = {}
 
     def get_builtin_scan_directory(self) -> str:
         """返回内置示例策略目录。"""
@@ -91,7 +96,7 @@ class StrategyLoader:
 
     def ensure_builtin_strategies(self) -> None:
         """Register shipped examples without replacing a user's same-name strategy."""
-        with self._builtin_lock:
+        with self._lock:
             generation = db._connection_generation
             if generation == self._builtin_generation:
                 return
@@ -186,70 +191,116 @@ class StrategyLoader:
         logger.info(f"Scan directory set to: {directory}")
 
     def load_from_cache(self) -> dict[str, type[Strategy]]:
-        """从数据库缓存加载策略"""
-        self._strategies = {}
+        """从数据库缓存加载策略; unchanged modules are reused, not reloaded."""
+        with self._lock:
+            loaded: dict[str, type[Strategy]] = {}
+            try:
+                rows = list(db["strategy_info"].rows)
+                for row in rows:
+                    self._load_cached_row(row, loaded)
+            except Exception as e:
+                logger.warning(f"Failed to load strategies from cache: {e}")
+            self._strategies = loaded
+            return self._strategies
 
+    def _load_cached_row(self, row: Mapping[str, Any], loaded: dict[str, type[Strategy]]) -> None:
+        """Import one cached row, reusing an unchanged module's class."""
         try:
-            rows = list(db["strategy_info"].rows)
+            module_name = row["module_path"]
+            class_name = row["name"]
+            scan_dir = str(row.get("scan_dir") or "").strip()
+            if scan_dir and not module_name.startswith("quantide."):
+                self._add_scan_dir_to_sys_path(scan_dir)
 
-            for row in rows:
-                try:
-                    module_name = row["module_path"]
-                    class_name = row["name"]
-                    scan_dir = str(row.get("scan_dir") or "").strip()
-
-                    if scan_dir and not module_name.startswith("quantide."):
-                        self._add_scan_dir_to_sys_path(scan_dir)
-
-                    # 导入模块
-                    if module_name in sys.modules:
-                        module = importlib.reload(sys.modules[module_name])
-                    else:
-                        module = importlib.import_module(module_name)
-
-                    # 获取策略类
-                    strategy_class = getattr(module, class_name, None)
-                    _cache_strategy_metadata(class_name, self, strategy_class)
-                except Exception as e:
-                    logger.error(
-                        f"Failed to load strategy from cache: {row.get('name', 'unknown')}: {e}"
-                    )
-
+            module = sys.modules.get(module_name)
+            expected = self._expected_module_path(module_name, scan_dir)
+            if module is None or self._module_changed(module_name, module, expected):
+                module = self._import_or_reload(module_name, module, expected)
+                self._module_signatures[module_name] = self._module_signature(module)
+            _cache_strategy_metadata(class_name, loaded, getattr(module, class_name, None))
         except Exception as e:
-            logger.warning(f"Failed to load strategies from cache: {e}")
+            logger.error(f"Failed to load strategy from cache: {row.get('name', 'unknown')}: {e}")
 
-        return self._strategies
+    @staticmethod
+    def _import_or_reload(
+        module_name: str, module: Any | None, expected_path: Path | None = None
+    ) -> Any:
+        if module is not None and expected_path is not None:
+            signature = StrategyLoader._module_signature(module)
+            expected = os.path.normcase(os.path.abspath(str(expected_path)))
+            if signature is None or signature[0] != expected:
+                # Same module name from another scan directory: reloading the
+                # cached module would keep executing the old file.
+                sys.modules.pop(module_name, None)
+                module = None
+        if module is not None:
+            return importlib.reload(module)
+        return importlib.import_module(module_name)
+
+    @staticmethod
+    def _module_signature(module: Any) -> tuple[str, int, int] | None:
+        """Return a path/mtime/size fingerprint, or None for file-less modules."""
+        path = getattr(module, "__file__", None)
+        if not path:
+            return None
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        return (os.path.normcase(os.path.abspath(path)), stat.st_mtime_ns, stat.st_size)
+
+    def _module_changed(
+        self,
+        module_name: str,
+        module: Any,
+        expected_path: str | Path | None = None,
+    ) -> bool:
+        current = self._module_signature(module)
+        if current is None:
+            return True
+        if expected_path is not None:
+            expected = os.path.normcase(os.path.abspath(str(expected_path)))
+            if current[0] != expected:
+                return True
+        return self._module_signatures.get(module_name) != current
+
+    @staticmethod
+    def _expected_module_path(module_name: str, scan_dir: str | None) -> Path | None:
+        if not scan_dir:
+            return None
+        return Path(scan_dir).expanduser().resolve() / f"{module_name.rsplit('.', 1)[-1]}.py"
 
     def scan_and_cache(
         self,
         workspace_path: str | None = None,
     ) -> dict[str, type[Strategy]]:
-        """扫描目录并缓存到数据库"""
-        # 清空现有缓存
-        self._clear_cache()
+        """扫描目录并缓存到数据库; holds the same lock as cache publication."""
+        with self._lock:
+            # 清空现有缓存
+            self._clear_cache()
 
-        scanned_strategies: dict[str, StrategyInfo] = {}
-        for source in self._get_scan_sources(workspace_path):
-            for name, strategy_info in self._scan_source(source).items():
-                existing = scanned_strategies.get(name)
-                if existing is not None:
-                    logger.warning(
-                        "Duplicate strategy name {} found in {} and {}. Using later source.",
-                        name,
-                        existing.scan_dir,
-                        strategy_info.scan_dir,
-                    )
-                scanned_strategies[name] = strategy_info
+            scanned_strategies: dict[str, StrategyInfo] = {}
+            for source in self._get_scan_sources(workspace_path):
+                for name, strategy_info in self._scan_source(source).items():
+                    existing = scanned_strategies.get(name)
+                    if existing is not None:
+                        logger.warning(
+                            "Duplicate strategy name {} found in {} and {}. Using later source.",
+                            name,
+                            existing.scan_dir,
+                            strategy_info.scan_dir,
+                        )
+                    scanned_strategies[name] = strategy_info
 
-        # 保存到数据库
-        for strategy_info in scanned_strategies.values():
-            try:
-                db["strategy_info"].insert(strategy_info.to_dict(), pk=StrategyInfo.__pk__)
-            except Exception as e:
-                logger.error(f"Failed to cache strategy {strategy_info.name}: {e}")
+            # 保存到数据库
+            for strategy_info in scanned_strategies.values():
+                try:
+                    db["strategy_info"].insert(strategy_info.to_dict(), pk=StrategyInfo.__pk__)
+                except Exception as e:
+                    logger.error(f"Failed to cache strategy {strategy_info.name}: {e}")
 
-        # 重新加载到内存
-        return self.load_from_cache()
+            # 重新加载到内存
+            return self.load_from_cache()
 
     def _clear_cache(self) -> None:
         """清空策略缓存"""
@@ -293,34 +344,35 @@ class StrategyLoader:
 
     def _scan_source(self, source: ScanSource) -> dict[str, StrategyInfo]:
         """扫描单个目录源。"""
-        if not source.directory.exists():
-            logger.warning(f"Workspace path does not exist: {source.directory}")
-            return {}
+        with self._lock:
+            if not source.directory.exists():
+                logger.warning(f"Workspace path does not exist: {source.directory}")
+                return {}
 
-        if source.module_prefix is None:
-            self._add_scan_dir_to_sys_path(str(source.directory))
+            if source.module_prefix is None:
+                self._add_scan_dir_to_sys_path(str(source.directory))
 
-        scanned: dict[str, StrategyInfo] = {}
-        # spec FR-020 AC-020-02: 不递归子目录;仅顶层 .py 文件
-        for file in sorted(source.directory.iterdir()):
-            if not file.is_file() or not file.name.endswith(".py") or file.name.startswith("_"):
-                continue
-            file_path = file
-            try:
-                module_name = self._get_module_name(
-                    source.directory,
-                    file_path,
-                    source.module_prefix,
-                )
-                strategies = self._load_module_and_get_info(
-                    module_name,
-                    str(source.directory),
-                )
-                for strategy_info in strategies:
-                    scanned[strategy_info.name] = strategy_info
-            except Exception as e:
-                logger.error(f"Failed to process file {file_path}: {e}")
-        return scanned
+            scanned: dict[str, StrategyInfo] = {}
+            # spec FR-020 AC-020-02: 不递归子目录;仅顶层 .py 文件
+            for file in sorted(source.directory.iterdir()):
+                if not file.is_file() or not file.name.endswith(".py") or file.name.startswith("_"):
+                    continue
+                file_path = file
+                try:
+                    module_name = self._get_module_name(
+                        source.directory,
+                        file_path,
+                        source.module_prefix,
+                    )
+                    strategies = self._load_module_and_get_info(
+                        module_name,
+                        str(source.directory),
+                    )
+                    for strategy_info in strategies:
+                        scanned[strategy_info.name] = strategy_info
+                except Exception as e:
+                    logger.error(f"Failed to process file {file_path}: {e}")
+            return scanned
 
     def _get_module_name(
         self,
@@ -336,24 +388,25 @@ class StrategyLoader:
         return f"{module_prefix}.{module_name}"
 
     def _load_module_and_get_info(self, module_name: str, scan_dir: str) -> list[StrategyInfo]:
-        """加载模块并获取策略信息"""
-        strategies = []
+        """加载模块并获取策略信息; unchanged files do not trigger a reload."""
+        with self._lock:
+            strategies = []
+            try:
+                module = sys.modules.get(module_name)
+                expected = self._expected_module_path(module_name, scan_dir)
+                if module is None or self._module_changed(module_name, module, expected):
+                    module = self._import_or_reload(module_name, module, expected)
+                    self._module_signatures[module_name] = self._module_signature(module)
 
-        try:
-            if module_name in sys.modules:
-                module = importlib.reload(sys.modules[module_name])
-            else:
-                module = importlib.import_module(module_name)
+                for name, obj in inspect.getmembers(module):
+                    info = _cached_class_info(name, obj, module_name, scan_dir)
+                    if info is not None:
+                        strategies.append(info)
+            except Exception as e:
+                # 不抛出异常，以免一个文件错误导致整个加载失败
+                logger.debug(f"Failed to load module {module_name}: {e}")
 
-            for name, obj in inspect.getmembers(module):
-                info = _cached_class_info(name, obj, module_name, scan_dir)
-                if info is not None:
-                    strategies.append(info)
-        except Exception as e:
-            # 不抛出异常，以免一个文件错误导致整个加载失败
-            logger.debug(f"Failed to load module {module_name}: {e}")
-
-        return strategies
+            return strategies
 
     def load(self, workspace_path: str | None = None) -> dict[str, type[Strategy]]:
         """加载策略（优先从缓存）"""

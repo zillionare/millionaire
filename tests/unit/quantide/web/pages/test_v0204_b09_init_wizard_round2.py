@@ -340,18 +340,19 @@ def test_prepare_dev_stub_sample_data_clamps_epoch_when_after_sync_end(monkeypat
 
     # init_data is imported inside the function; patch it on its module.
     import quantide.data as data_mod
+    from quantide.web.pages import wizard_runtime
 
     monkeypatch.setattr(data_mod, "init_data", MagicMock())
-    monkeypatch.setattr(iw.calendar, "update", MagicMock())
-    monkeypatch.setattr(iw.calendar, "last_trade_date", lambda: dt.date(2024, 6, 17))
-    monkeypatch.setattr(iw.stock_list, "update", MagicMock())
+    monkeypatch.setattr(wizard_runtime.calendar, "update", MagicMock())
+    monkeypatch.setattr(wizard_runtime.calendar, "last_trade_date", lambda: dt.date(2024, 6, 17))
+    monkeypatch.setattr(wizard_runtime.stock_list, "update", MagicMock())
     captured = {}
 
     def _fake_fetch(start, end):
         captured["start"] = start
         captured["end"] = end
 
-    monkeypatch.setattr(iw.daily_bars, "fetch_with_daily_progress", _fake_fetch)
+    monkeypatch.setattr(wizard_runtime.daily_bars, "fetch_with_daily_progress", _fake_fetch)
     _prepare_dev_stub_sample_data(fake_state)
     data_mod.init_data.assert_called_once_with(fake_state.app_home, init_db=True)
     # sync_start clamped to sync_end (2024-06-17).

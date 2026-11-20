@@ -7,6 +7,7 @@ import threading
 import time
 
 import pytest
+from filelock import FileLock, Timeout
 
 from quantide.service.factor_runs import (
     CANCELLED,
@@ -37,6 +38,26 @@ def _stop_workers(monkeypatch):
     yield
     for worker in workers:
         worker.stop()
+
+
+def test_fence_preserves_timeout_for_non_worker_calls(tmp_path, monkeypatch) -> None:
+    store = FactorRunStore(tmp_path / "runs.db")
+    attempts = []
+
+    def fail_acquire(lock, *args, **kwargs):
+        attempts.append(lock.timeout)
+        raise Timeout(lock.lock_file)
+
+    monkeypatch.setattr(FileLock, "acquire", fail_acquire)
+    with pytest.raises(Timeout), store._fence():
+        pytest.fail("a contended fence should not be entered")
+    assert attempts == [30]
+
+    stop = threading.Event()
+    stop.set()
+    with store._fence(stop) as acquired:
+        assert not acquired
+    assert attempts == [30]
 
 
 def _store(tmp_path) -> FactorRunStore:
@@ -328,3 +349,28 @@ def test_tracking_executor_runs_in_isolation(monkeypatch) -> None:
     assert calls
     assert calls[0][0] is factor_tracking_worker._tracking_target
     assert calls[0][1] == (run,)
+
+
+def test_worker_exits_when_its_store_directory_is_gone(tmp_path) -> None:
+    """A removed app root must not turn polling into an unhandled thread error."""
+
+    class _GoneStore:
+        path = tmp_path / "gone" / "runs.sqlite"
+
+        def claim(self, *_args, **_kwargs):
+            raise FileNotFoundError(self.path)
+
+        def release_owner(self, _owner):
+            return 0
+
+        def recover(self):
+            return 0
+
+    executed: list[str] = []
+    worker = FactorRunWorker(_GoneStore(), lambda run, *_: executed.append(run.run_id))
+    try:
+        worker.start()
+        assert _wait(lambda: not any(t.is_alive() for t in worker._threads), timeout=5)
+        assert executed == []
+    finally:
+        worker.stop(timeout=0.2)

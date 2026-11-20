@@ -23,7 +23,11 @@ else
     install_root=${MILLIONAIRE_INSTALL_ROOT:-"$HOME/.local/share/millionaire"}
     bin_dir=${MILLIONAIRE_BIN_DIR:-"$HOME/.local/bin"}
     # Native services explicitly choose durable data; source runs default to tmp.
-    export QUANTIDE_DATA_HOME="${QUANTIDE_DATA_HOME:-$HOME/.quantide}"
+    data_home="$HOME/.millionaire"
+    if [ -d "$HOME/.quantide" ] && [ ! -e "$data_home" ]; then
+        data_home="$HOME/.quantide"
+    fi
+    export QUANTIDE_DATA_HOME="${QUANTIDE_DATA_HOME:-$data_home}"
     set --
 fi
 mkdir -p "$install_root/versions" "$bin_dir"

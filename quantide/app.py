@@ -30,6 +30,7 @@ def init(
     return create_app(
         app_config_dir=app_config_dir,
         enforce_single_instance=enforce_single_instance,
+        warm_cache=True,
     )
 
 

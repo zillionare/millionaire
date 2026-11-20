@@ -65,7 +65,7 @@ def test_get_settings_uses_defaults_when_db_is_unavailable(monkeypatch):
     assert settings.app_home == str(temporary_runtime_dir() / "market")
     assert settings.app_host == "127.0.0.1"
     assert settings.app_port == 8130
-    assert settings.app_prefix == "/quantide"
+    assert settings.app_prefix == "/millionaire"
     assert settings.gateway_enabled is False
     assert settings.gateway_base_url == ""
     assert settings.livequote_mode == "gateway"
@@ -76,7 +76,9 @@ def test_get_settings_uses_defaults_when_db_is_unavailable(monkeypatch):
 
 
 def test_app_state_defaults_bind_localhost():
-    assert AppState().app_host == "127.0.0.1"
+    state = AppState()
+    assert state.app_host == "127.0.0.1"
+    assert state.app_prefix == "/millionaire"
 
 
 def test_get_settings_honors_explicit_non_localhost_app_host(db):

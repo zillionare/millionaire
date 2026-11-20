@@ -63,31 +63,44 @@ def response_error_detail(response: httpx.Response) -> str:
     return str(payload.get("message") or "")[:300]
 
 
-def chat_url(base_url: str) -> str:
+_ENDPOINT_SUFFIXES = ("/chat/completions", "/responses", "/models")
+
+
+def normalize_api_key(api_key: object) -> str:
+    """Strip an accidentally pasted ``Bearer `` prefix from a saved token."""
+    text = str(api_key or "").strip()
+    while text.lower().startswith("bearer "):
+        text = text[7:].strip()
+    return text
+
+
+def _base_endpoint(base_url: str) -> str:
     base = str(base_url or "").strip().rstrip("/")
-    if base.endswith("/chat/completions"):
-        return base
-    return f"{base}/chat/completions"
+    for suffix in _ENDPOINT_SUFFIXES:
+        if base.endswith(suffix):
+            return base[: -len(suffix)].rstrip("/")
+    return base
+
+
+def chat_url(base_url: str) -> str:
+    return f"{_base_endpoint(base_url)}/chat/completions"
 
 
 def responses_url(base_url: str) -> str:
-    base = str(base_url or "").strip().rstrip("/")
-    if base.endswith("/responses"):
-        return base
-    return f"{base}/responses"
+    return f"{_base_endpoint(base_url)}/responses"
 
 
 def models_url(base_url: str) -> str:
-    base = str(base_url or "").strip().rstrip("/")
-    if base.endswith("/models"):
-        return base
-    return f"{base}/models"
+    return f"{_base_endpoint(base_url)}/models"
 
 
-def request_headers(api_key: str) -> dict[str, str]:
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+def request_headers(api_key: str, *, json_body: bool = True) -> dict[str, str]:
+    headers = {"Accept": "application/json"}
+    if json_body:
+        headers["Content-Type"] = "application/json"
+    key = normalize_api_key(api_key)
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
     return headers
 
 
@@ -298,12 +311,28 @@ def unsupported_protocol(response: httpx.Response, protocol: str) -> bool:
     return any(hint in detail for hint in _UNSUPPORTED_HINTS)
 
 
+def _is_chat_model(model: str) -> bool:
+    return not any(marker in model.lower() for marker in _MODEL_EXCLUDES)
+
+
+def rank_models(models: list[str]) -> list[str]:
+    """Deduplicate models and keep chat-capable entries first without dropping others."""
+    seen: set[str] = set()
+    unique: list[str] = []
+    for item in models:
+        model = str(item or "").strip()
+        if model and model not in seen:
+            seen.add(model)
+            unique.append(model)
+    return [model for model in unique if _is_chat_model(model)] + [
+        model for model in unique if not _is_chat_model(model)
+    ]
+
+
 def select_model(models: list[str]) -> str:
     """Pick a chat-capable model from an endpoint's model list."""
     usable = [
-        model
-        for model in (str(item).strip() for item in models)
-        if model and not any(marker in model.lower() for marker in _MODEL_EXCLUDES)
+        model for model in (str(item).strip() for item in models) if model and _is_chat_model(model)
     ]
     return usable[0] if usable else ""
 
@@ -338,9 +367,11 @@ __all__ = [
     "chat_url",
     "model_ids",
     "models_url",
+    "normalize_api_key",
     "normalize_protocol",
     "parse_chat_message",
     "parse_responses_message",
+    "rank_models",
     "request_headers",
     "response_error_detail",
     "responses_payload",

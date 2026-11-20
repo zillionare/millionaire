@@ -75,7 +75,12 @@ async def _run_data_sync(start_date: datetime.date | None = None) -> None:
         await run_blocking(calendar.update)
         end = calendar.last_trade_date()
         start = min(start_date or state.history_start_date or state.epoch, end)
-        params = SyncParams(start, end, index_codes=list(MAJOR_INDICES))
+        params = SyncParams(
+            start,
+            end,
+            index_codes=list(MAJOR_INDICES),
+            include_minute=False,
+        )
         task = data_sync_service.create_task(params)
         wizard_state._sync_status["current_task"] = task.task_id
         await _wait_for_pipeline(task.task_id)

@@ -139,16 +139,24 @@ def _wizard_step_meta() -> dict[int, dict[str, str]]:
             ),
         },
         4: {
-            "title": "配置数据源",
-            "description": "选择历史数据源并配置所需范围：内置体验包、Tushare 或 BaoStock。",
-        },
-        5: {
-            "title": "配置实时行情数据源",
+            "title": "配置 AI 助手",
             "description": (
-                "用于仿真与实盘交易的实时行情，需要提供最新价格、当日涨跌停及复权所需数据。"
+                "使用 AI 助手可以帮你写因子，从而拓展出自己的策略。"
+                "要使用 AI 助手，您需要配置大模型提供商。"
             ),
         },
+        5: {
+            "title": "配置数据源",
+            "description": "选择历史数据源并配置所需范围：Tushare 或 BaoStock。",
+        },
         6: {
+            "title": "配置实时行情数据源",
+            "description": (
+                "用于仿真与实盘交易的实时行情（至少每分钟刷新），"
+                "需要提供最新价格、当日涨跌停及复权所需数据。"
+            ),
+        },
+        7: {
             "title": "数据准备与完成",
             "description": "确认配置后显式开始历史数据下载；完成后进入系统。",
         },
@@ -160,7 +168,7 @@ def _get_step_meta(step: int) -> dict[str, str]:
     meta = dict(step_meta.get(step, step_meta[1]))
     if not dev_stubs_enabled():
         return meta
-    if step == 5:
+    if step == 6:
         return {
             "title": "开发 Stub 交易网关",
             ("description"): (
@@ -168,7 +176,7 @@ def _get_step_meta(step: int) -> dict[str, str]:
                 "stub，本步骤只展示运行时网关信息，不需要手工配置。"
             ),
         }
-    if step == 4:
+    if step == 5:
         return {
             "title": "导入开发 Stub 样本数据",
             ("description"): (

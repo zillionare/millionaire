@@ -23,14 +23,15 @@ from quantide.service.ai_protocol import (
     chat_url,
     model_ids,
     models_url,
+    normalize_api_key,
     normalize_protocol,
     parse_chat_message,
     parse_responses_message,
+    rank_models,
     request_headers,
     response_error_detail,
     responses_payload,
     responses_url,
-    select_model,
     unsupported_protocol,
 )
 
@@ -146,7 +147,7 @@ class AIAssistantConfig:
         object.__setattr__(self, "provider_preset", provider)
         object.__setattr__(self, "base_url", base_url)
         object.__setattr__(self, "model", model)
-        object.__setattr__(self, "api_key", str(self.api_key or "").strip())
+        object.__setattr__(self, "api_key", normalize_api_key(self.api_key))
         object.__setattr__(self, "timeout_seconds", int(self.timeout_seconds))
         object.__setattr__(self, "max_repair_rounds", int(self.max_repair_rounds))
         object.__setattr__(self, "max_tool_steps", int(self.max_tool_steps))
@@ -220,6 +221,20 @@ class AIConnectivityResult:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class AIModelsResult:
+    """Credential-safe result of a ``/models`` catalogue request."""
+
+    ok: bool
+    code: str
+    message: str
+    models: list[str] = field(default_factory=list)
+    status_code: int | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 def _empty_public_view() -> AIAssistantPublicView:
     return AIAssistantPublicView(
         configured=False,
@@ -288,18 +303,34 @@ def save_ai_assistant_settings(
     return save_ai_assistant_config(config)
 
 
+def _effective_base_url(value: object, provider: ProviderPreset) -> str:
+    """Normalize an optional form value the same way AIAssistantConfig does."""
+    return str(value or default_base_url(provider)).strip().rstrip("/")
+
+
 def config_from_form(
     values: Mapping[str, Any], *, existing: AIAssistantConfig | None = None
 ) -> AIAssistantConfig:
-    """Build config from form values, keeping the saved key when the field is blank."""
-    saved_key = existing.api_key if existing is not None else ""
+    """Build config from form values, reusing a saved key only for the same URL.
+
+    A blank key means "keep the saved credential" only when the submitted
+    endpoint is the one that credential belongs to.  Changing Base URL (or the
+    provider default it resolves to) must never forward the old key to a new
+    host.
+    """
     provider = _provider(str(values.get("provider_preset") or DEFAULT_PROVIDER))
+    base_url = _effective_base_url(values.get("base_url"), provider)
+    saved_key = ""
+    if existing is not None:
+        existing_url = _effective_base_url(existing.base_url, _provider(existing.provider_preset))
+        if existing_url == base_url:
+            saved_key = existing.api_key
     protocol = values.get("api_protocol")
     if protocol is None and existing is not None:
         protocol = existing.api_protocol
     return AIAssistantConfig(
         provider_preset=provider,
-        base_url=str(values.get("base_url") or "").strip(),
+        base_url=base_url,
         model=str(values.get("model") or "").strip(),
         api_key=str(values.get("api_key") or "").strip() or saved_key,
         timeout_seconds=int(str(values.get("timeout_seconds") or 60)),
@@ -365,7 +396,11 @@ def _classify_status(
 ) -> tuple[str, str]:
     if status_code in {401, 403}:
         if config.api_key:
-            return "auth_failed", "鉴权失败：请检查 API Key 是否有效以及是否有模型权限。"
+            suffix = f" {detail}" if detail else ""
+            return (
+                "auth_failed",
+                f"鉴权失败：请检查 API Key 是否有效以及是否有模型权限。{suffix}".strip(),
+            )
         return (
             "auth_required",
             "端点要求鉴权：请填写该网关的 API Key，或将网关配置为允许无密钥访问。",
@@ -394,33 +429,101 @@ def _unreachable(config: AIAssistantConfig, exc: Exception) -> AIConnectivityRes
     )
 
 
-def _resolve_model(
-    client: httpx.Client, config: AIAssistantConfig
-) -> tuple[str, AIConnectivityResult | None]:
-    if config.model:
-        return config.model, None
-    response = client.get(models_url(config.base_url), headers=_headers(config))
+def _get_headers(config: AIAssistantConfig) -> dict[str, str]:
+    return request_headers(config.api_key, json_body=False)
+
+
+def _read_model_catalogue(
+    response: httpx.Response, config: AIAssistantConfig
+) -> tuple[list[str], AIConnectivityResult | None]:
     if response.status_code >= 400:
         detail = _error_detail(response, config.api_key)
         code, message = _classify_status(response.status_code, config, detail)
-        return "", AIConnectivityResult(
+        return [], AIConnectivityResult(
             False, code, f"自动获取模型失败：{message}", response.status_code
         )
     try:
         payload = _json_message(response)
     except ValueError as exc:
-        return "", AIConnectivityResult(
+        return [], AIConnectivityResult(
             False, "incompatible", f"模型列表格式不兼容：{exc}", response.status_code
         )
-    model = select_model(model_ids(payload))
-    if not model:
-        return "", AIConnectivityResult(
+    models = rank_models(model_ids(payload))
+    if not models:
+        return [], AIConnectivityResult(
             False,
             "model_required",
             "未填写模型，且端点 /models 未返回可用模型；请手动填写模型名。",
             response.status_code,
         )
-    return model, None
+    return models, None
+
+
+def _models_candidates(
+    client: httpx.Client, config: AIAssistantConfig
+) -> tuple[list[str], AIConnectivityResult | None]:
+    if config.model:
+        return [config.model], None
+    response = client.get(models_url(config.base_url), headers=_get_headers(config))
+    models, failure = _read_model_catalogue(response, config)
+    return models[:5], failure
+
+
+def fetch_ai_models(
+    config: AIAssistantConfig,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> AIModelsResult:
+    """Fetch the endpoint's model catalogue without leaking credentials."""
+    try:
+        with httpx.Client(
+            timeout=float(config.timeout_seconds),
+            trust_env=False,
+            transport=transport,
+        ) as client:
+            response = client.get(models_url(config.base_url), headers=_get_headers(config))
+            if response.status_code >= 400:
+                detail = _error_detail(response, config.api_key)
+                code, message = _classify_status(response.status_code, config, detail)
+                return AIModelsResult(
+                    False,
+                    code,
+                    redact_secrets(message, config.api_key),
+                    status_code=response.status_code,
+                )
+            try:
+                payload = _json_message(response)
+            except ValueError as exc:
+                return AIModelsResult(
+                    False,
+                    "incompatible",
+                    f"模型列表格式不兼容：{exc}",
+                    status_code=response.status_code,
+                )
+            models = rank_models(model_ids(payload))
+            if not models:
+                return AIModelsResult(
+                    False,
+                    "no_models",
+                    "端点 /models 未返回可用模型；请手动填写模型名。",
+                    status_code=response.status_code,
+                )
+            return AIModelsResult(
+                True,
+                "ok",
+                f"已获取 {len(models)} 个模型。",
+                models=models,
+                status_code=response.status_code,
+            )
+    except httpx.TimeoutException:
+        return AIModelsResult(False, "timeout", "拉取模型列表超时，请检查网络或端点地址。")
+    except httpx.RequestError as exc:
+        failure = _unreachable(config, exc)
+        return AIModelsResult(False, failure.code, failure.message)
+    except Exception as exc:  # pragma: no cover - defensive boundary
+        return AIModelsResult(
+            False, "error", redact_secrets(f"拉取模型列表失败：{exc}", config.api_key)
+        )
 
 
 def _probe_protocol(
@@ -503,24 +606,55 @@ def test_ai_connection(
             trust_env=False,
             transport=transport,
         ) as client:
-            model, failure = _resolve_model(client, config)
+            candidates, failure = _models_candidates(client, config)
             if failure is not None:
                 return failure
-            for index, protocol in enumerate(protocols):
-                result = _probe_protocol(
-                    client,
-                    config,
-                    model,
-                    protocol,
-                    allow_fallback=index + 1 < len(protocols),
-                )
-                if result is not None:
-                    return result
+            result = _probe_candidates(client, config, candidates, protocols)
+            if result is None:
+                return AIConnectivityResult(False, "incompatible", "端点未返回可用的模型响应。")
+            if result.ok or config.model:
+                return result
+            attempted = "、".join(candidates)
+            return AIConnectivityResult(
+                False,
+                result.code,
+                f"已尝试模型：{attempted}。{result.message} "
+                "请从模型下拉框中选择当前 API Key 有权限的模型。",
+                result.status_code,
+            )
     except httpx.TimeoutException:
         return AIConnectivityResult(False, "timeout", "连接超时，请检查网络或端点地址。")
     except httpx.RequestError as exc:
         return _unreachable(config, exc)
     return AIConnectivityResult(False, "incompatible", "端点未返回可用的模型响应。")
+
+
+def _probe_candidates(
+    client: httpx.Client,
+    config: AIAssistantConfig,
+    candidates: list[str],
+    protocols: list[DetectedProtocol],
+) -> AIConnectivityResult | None:
+    """Probe auto-selected models, skipping permission failures to find a usable one."""
+    failures: AIConnectivityResult | None = None
+    for model in candidates:
+        for index, protocol in enumerate(protocols):
+            result = _probe_protocol(
+                client,
+                config,
+                model,
+                protocol,
+                allow_fallback=index + 1 < len(protocols),
+            )
+            if result is None:
+                continue
+            if result.ok:
+                return result
+            failures = result
+            if config.model or result.code not in {"auth_failed", "model_not_found"}:
+                return result
+            break
+    return failures
 
 
 check_ai_connection = test_ai_connection
@@ -538,12 +672,14 @@ __all__ = [
     "AIAssistantConfig",
     "AIAssistantPublicView",
     "AIConnectivityResult",
+    "AIModelsResult",
     "PROVIDER_CHOICES",
     "PROVIDER_PRESETS",
     "check_ai_connection",
     "config_from_form",
     "default_base_url",
     "default_model",
+    "fetch_ai_models",
     "get_ai_assistant_config_path",
     "load_ai_assistant_config",
     "mask_api_key",

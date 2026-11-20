@@ -21,9 +21,45 @@ from quantide.config.settings import get_data_home, get_tushare_token
 from quantide.core.atomic_files import write_parquet
 from quantide.core.singleton import singleton
 from quantide.data.coverage import require_date_coverage, trading_sessions
+from quantide.data.fetchers.budget import (
+    SOURCE_ERROR_LABELS,
+    SourceSyncError,
+    primary_error_kind,
+    source_error_kind,
+)
 
 if TYPE_CHECKING:
     import pandas as pd
+
+
+def _describe_failures(
+    errors: list[list[object]],
+    *,
+    requested: int,
+    frame: pd.DataFrame | None,
+) -> SourceSyncError:
+    """Summarize a partial download and retain its failure classification."""
+    from collections import Counter
+
+    counts = Counter(source_error_kind(row[-1]) for row in errors if row)
+    saved = int(frame["date"].nunique()) if frame is not None and len(frame) else 0
+    unattempted = max(0, requested - saved - len(errors))
+    detail = "、".join(
+        f"{SOURCE_ERROR_LABELS.get(kind, kind.value)} {count} 天"
+        for kind, count in counts.most_common()
+    )
+    suffix = f"，未请求 {unattempted} 天" if unattempted else ""
+    hint = "已保存成功部分，重新同步会继续补齐" if saved else "尚未写入数据，重新同步会重试"
+    kind = primary_error_kind(list(counts))
+    message = (
+        f"daily_basic 未完成：请求 {requested} 个交易日，成功 {saved} 天，"
+        f"失败 {len(errors)} 天（{detail}）{suffix}。{hint}。"
+    )
+    return SourceSyncError(
+        message,
+        kind=kind,
+        failures=tuple(counts.items()),
+    )
 
 
 @singleton
@@ -182,10 +218,16 @@ class DailyBasic:
             dates[-1],
         )
         frame, errors = fetch(dates)
+        target = external_runtime_path(path or self.path)
+        rows = 0
+        if frame is not None and len(frame) != 0:
+            # Persist the days that succeeded before reporting the gap: a later
+            # run then only requests what is still missing.
+            rows = self._merge_and_save(frame, target)
         if errors:
-            raise RuntimeError(f"daily_basic source failed: {errors}")
+            raise _describe_failures(errors, requested=len(dates), frame=frame)
         require_date_coverage(frame, dates, "daily_basic")
-        return self._merge_and_save(frame, external_runtime_path(path or self.path))
+        return rows
 
     def _merge_and_save(self, frame: pd.DataFrame, target: Path) -> int:
         """Serialize read/merge/replace and retain the existing file on any failure."""

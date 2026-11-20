@@ -93,7 +93,7 @@ def test_save_rejects_an_empty_model_without_touching_the_file(config_home: Path
     assert not get_ai_assistant_config_path().exists()
 
 
-def test_blank_form_key_keeps_existing_secret(config_home: Path) -> None:
+def test_blank_form_key_keeps_existing_secret_for_the_same_url(config_home: Path) -> None:
     save_ai_assistant_config(
         AIAssistantConfig(
             base_url="https://api.example.com/v1",
@@ -104,7 +104,7 @@ def test_blank_form_key_keeps_existing_secret(config_home: Path) -> None:
 
     config = config_from_form(
         {
-            "base_url": "https://api.deepseek.com/v1",
+            "base_url": "https://api.example.com/v1/",
             "model": "deepseek-chat",
             "api_key": "",
             "timeout_seconds": "30",
@@ -118,6 +118,28 @@ def test_blank_form_key_keeps_existing_secret(config_home: Path) -> None:
     assert config.timeout_seconds == 30
     assert config.max_repair_rounds == 2
     assert config.max_tool_steps == 9
+
+
+def test_blank_form_key_is_not_forwarded_to_a_different_url(config_home: Path) -> None:
+    save_ai_assistant_config(
+        AIAssistantConfig(
+            base_url="https://api.example.com/v1",
+            model="saved-model",
+            api_key="sk-existing-9999",
+        )
+    )
+
+    config = config_from_form(
+        {
+            "base_url": "https://other.example.net/v1",
+            "model": "other-model",
+            "api_key": "",
+        },
+        existing=load_ai_assistant_config(),
+    )
+
+    assert config.api_key == ""
+    assert config.base_url == "https://other.example.net/v1"
 
 
 def test_redact_secrets_handles_bearer_and_generic_tokens() -> None:
@@ -312,3 +334,131 @@ def test_unreachable_message_suggests_local_network_permission() -> None:
 
     assert result.code == "unreachable"
     assert "本地网络" in result.message
+
+
+def test_bearer_prefix_is_stripped_from_the_saved_config_and_headers() -> None:
+    from quantide.service.ai_protocol import request_headers
+
+    config = AIAssistantConfig(
+        base_url="https://api.example.com/v1",
+        model="model-a",
+        api_key="Bearer sk-prefixed-secret",
+    )
+
+    assert config.api_key == "sk-prefixed-secret"
+    assert request_headers(config.api_key)["Authorization"] == "Bearer sk-prefixed-secret"
+    assert request_headers(config.api_key, json_body=False).get("Content-Type") is None
+
+
+def test_endpoint_suffixes_are_normalized_before_building_paths() -> None:
+    from quantide.service.ai_protocol import chat_url, models_url, responses_url
+
+    assert models_url("https://api.example.com/v1/chat/completions") == (
+        "https://api.example.com/v1/models"
+    )
+    assert chat_url("https://api.example.com/v1/responses") == (
+        "https://api.example.com/v1/chat/completions"
+    )
+    assert responses_url("https://api.example.com/v1/models") == (
+        "https://api.example.com/v1/responses"
+    )
+
+
+def test_fetch_ai_models_ranks_chat_models_first_and_uses_get_headers() -> None:
+    from quantide.service.ai_assistant import fetch_ai_models
+
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        seen["headers"] = dict(request.headers)
+        return httpx.Response(
+            200,
+            json={"data": [{"id": "text-embedding-3"}, {"id": "dsf"}, {"id": "dsf"}]},
+        )
+
+    config = AIAssistantConfig(
+        base_url="https://api.example.com/v1",
+        model="",
+        api_key="Bearer sk-models-secret",
+    )
+    result = fetch_ai_models(config, transport=httpx.MockTransport(handler))
+
+    assert result.ok is True
+    assert result.models == ["dsf", "text-embedding-3"]
+    assert seen["path"] == "/v1/models"
+    assert seen["headers"]["authorization"] == "Bearer sk-models-secret"
+    assert "content-type" not in seen["headers"]
+
+
+def test_fetch_ai_models_redacts_secrets_from_denied_responses() -> None:
+    from quantide.service.ai_assistant import fetch_ai_models
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={"error": {"message": "bad key sk-models-secret"}},
+        )
+
+    result = fetch_ai_models(
+        AIAssistantConfig(
+            base_url="https://api.example.com/v1",
+            model="",
+            api_key="sk-models-secret",
+        ),
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert result.ok is False
+    assert result.code == "auth_failed"
+    assert "sk-models-secret" not in result.message
+    assert "sk-****cret" in result.message
+
+
+def test_blank_model_probe_skips_forbidden_candidates_until_one_works() -> None:
+    attempted = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "model-a"}, {"id": "model-b"}]})
+        payload = json.loads(request.content)
+        attempted.append(payload["model"])
+        if payload["model"] == "model-a":
+            return httpx.Response(403, json={"error": {"message": "no permission"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    result = probe_ai_connection(
+        AIAssistantConfig(
+            base_url="https://api.example.com/v1",
+            model="",
+            api_key="sk-candidates-secret",
+            api_protocol="chat_completions",
+        ),
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert result.ok is True
+    assert result.model == "model-b"
+    assert attempted == ["model-a", "model-b"]
+
+
+def test_blank_model_probe_names_every_attempted_model_on_permission_failure() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "model-a"}, {"id": "model-b"}]})
+        return httpx.Response(403, json={"error": {"message": "no permission"}})
+
+    result = probe_ai_connection(
+        AIAssistantConfig(
+            base_url="https://api.example.com/v1",
+            model="",
+            api_key="sk-candidates-secret",
+            api_protocol="chat_completions",
+        ),
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert result.ok is False
+    assert result.code == "auth_failed"
+    assert "已尝试模型：model-a、model-b" in result.message
+    assert "请从模型下拉框中选择当前 API Key 有权限的模型" in result.message
