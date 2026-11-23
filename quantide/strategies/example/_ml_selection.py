@@ -27,6 +27,7 @@ class SelectionOptions:
     as_of: datetime.date | None
     bar_interval: str = "1d"
     seed: int = 42
+    universe_seed: int = 42
 
     @classmethod
     def from_config(
@@ -49,4 +50,5 @@ class SelectionOptions:
             as_of=_coerce_date(as_of),
             bar_interval=str(cfg.get("bar_interval") or "1d"),
             seed=int(cfg.get("seed", 42)),
+            universe_seed=int(cfg.get("universe_seed", 42)),
         )

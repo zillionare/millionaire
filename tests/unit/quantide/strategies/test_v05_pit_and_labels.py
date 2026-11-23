@@ -614,3 +614,89 @@ def test_label_cache_identity_tracks_prices_and_eligibility(monkeypatch) -> None
     )
     _, third = _ml_support._training_feature_panel(["ma20_slope"], key, ineligible, 1, 20)
     assert days[-2] not in {row["date"] for row in third.iter_rows(named=True)}
+
+
+def test_listing_mask_still_excludes_delisted_assets_without_listing_dates() -> None:
+    from quantide.factors.universe import _listing_mask
+
+    day = dt.date(2025, 1, 3)
+    frame = pl.DataFrame({"asset": ["A", "B"], "delist_date": [day, None]})
+    counts: dict[str, int] = {}
+
+    result = _listing_mask(frame, day, UniverseFilterConfig(), object(), counts)
+
+    assert result["asset"].to_list() == ["B"]
+    assert counts["list_date_unavailable"] == 2
+
+
+def test_listing_days_scan_the_calendar_once_per_trade_date() -> None:
+    """One cross-section must not ask the calendar for every security again."""
+    from quantide.factors.universe import UniverseFilterConfig, filter_universe_for_date
+
+    day = dt.date(2024, 3, 1)
+    assets = [f"{index:06d}" for index in range(400)]
+    rows = [_row(day, asset, 10.0 + index) for index, asset in enumerate(assets)]
+    panel = pl.DataFrame(rows)
+    meta = pl.DataFrame(
+        {
+            "asset": assets,
+            "list_date": [day - dt.timedelta(days=30 + index % 7) for index in range(len(assets))],
+            "delist_date": [None] * len(assets),
+        }
+    )
+
+    class _CountingCalendar(_Calendar):
+        calls = 0
+
+        def get_trade_dates(self, start, end):  # type: ignore[no-untyped-def]
+            _CountingCalendar.calls += 1
+            return super().get_trade_dates(start, end)
+
+    calendar = _CountingCalendar(day - dt.timedelta(days=120), day)
+    config = UniverseFilterConfig(min_listing_days=0, max_universe_size=None)
+
+    result = filter_universe_for_date(panel, day, config, stock_meta=meta, calendar_obj=calendar)
+
+    assert len(result.assets) == len(assets)
+    assert _CountingCalendar.calls == 1
+
+    per_row = filter_universe_for_date(
+        panel,
+        day,
+        config,
+        stock_meta=meta,
+        calendar_obj=_Calendar(day - dt.timedelta(days=120), day),
+    )
+    assert result.assets == per_row.assets
+    assert result.exclusion_counts == per_row.exclusion_counts
+
+
+def test_listing_days_boundary_matches_per_row_calendar_semantics() -> None:
+    """Binary-search counting must agree with the canonical inclusive count."""
+    from quantide.factors.universe import UniverseFilterConfig, filter_universe_for_date
+
+    day = dt.date(2024, 3, 1)
+    offsets = [-90, -62, -60, -59, -1, 0, 1, 400]
+    rows = [_row(day, f"a{index}", 10.0) for index in range(len(offsets))]
+    meta = pl.DataFrame(
+        {
+            "asset": [f"a{index}" for index in range(len(offsets))],
+            "list_date": [day + dt.timedelta(days=offset) for offset in offsets],
+            "delist_date": [None] * len(offsets),
+        }
+    )
+    calendar = _Calendar(day - dt.timedelta(days=400), day + dt.timedelta(days=400))
+
+    for minimum in (0, 40, 60, 61, 120):
+        config = UniverseFilterConfig(min_listing_days=minimum, max_universe_size=None)
+        fast = filter_universe_for_date(
+            pl.DataFrame(rows), day, config, stock_meta=meta, calendar_obj=calendar
+        )
+        expected = [
+            f"a{index}"
+            for index, offset in enumerate(offsets)
+            if offset <= 0
+            and len(tuple(calendar.get_trade_dates(day + dt.timedelta(days=offset), day)))
+            >= minimum
+        ]
+        assert fast.assets == tuple(sorted(expected)), (minimum, fast.assets, expected)

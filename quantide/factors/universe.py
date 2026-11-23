@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -233,14 +234,35 @@ def _attach_status(
     return attach_status_contract(frame, status_frame, warnings)
 
 
-def _listing_days(list_date: Any, trade_date: dt.date, calendar_obj: Any) -> int | None:
-    start = _as_date(list_date)
-    if start is None:
+def _listing_day_counts(
+    frame: pl.DataFrame, trade_date: dt.date, calendar_obj: Any
+) -> list[int | None] | None:
+    """Count listing sessions for every row with a single calendar scan.
+
+    The per-row helper used to call ``get_trade_dates`` once per security, which
+    re-filtered the whole calendar table thousands of times per trade date.  One
+    scan over ``[earliest list_date, trade_date]`` plus binary search keeps the
+    point-in-time semantics identical while removing that quadratic cost.
+    """
+    if "list_date" not in frame.columns:
         return None
+    starts = [_as_date(value) for value in frame.get_column("list_date").to_list()]
+    known = [value for value in starts if value is not None and value <= trade_date]
+    if not known:
+        return [None] * frame.height
     try:
-        return len(tuple(calendar_obj.get_trade_dates(start, trade_date)))
+        sessions = sorted(set(calendar_obj.get_trade_dates(min(known), trade_date)))
     except Exception:
         return None
+    counts: list[int | None] = []
+    for start in starts:
+        if start is None or start > trade_date:
+            # A future list date has no listing history yet; the old per-row
+            # helper treated it as unknown because the calendar range inverted.
+            counts.append(None)
+        else:
+            counts.append(len(sessions) - bisect_left(sessions, start))
+    return counts
 
 
 def _listing_row_ok(
@@ -248,13 +270,12 @@ def _listing_row_ok(
     delist_date: Any,
     trade_date: dt.date,
     config: UniverseFilterConfig,
-    calendar_obj: Any,
+    days: int | None,
 ) -> tuple[bool, bool]:
     start = _as_date(list_date)
     delisted = _as_date(delist_date)
     listed_ok = start is None or start <= trade_date
     delisted_ok = delisted is None or delisted > trade_date
-    days = _listing_days(list_date, trade_date, calendar_obj)
     if days is None:
         return listed_ok and delisted_ok, True
     return listed_ok and days >= config.min_listing_days and delisted_ok, False
@@ -269,17 +290,21 @@ def _listing_mask(
 ) -> pl.DataFrame:
     if "list_date" not in frame.columns and "delist_date" not in frame.columns:
         return frame
+    list_dates = (
+        frame.get_column("list_date").to_list()
+        if "list_date" in frame.columns
+        else [None] * frame.height
+    )
     delist_dates = (
         frame.get_column("delist_date").to_list()
         if "delist_date" in frame.columns
         else [None] * frame.height
     )
+    listing_days = _listing_day_counts(frame, trade_date, calendar_obj) or [None] * frame.height
     keep: list[bool] = []
     missing = 0
-    for list_date, delist_date in zip(
-        frame.get_column("list_date").to_list(), delist_dates, strict=True
-    ):
-        allowed, unknown = _listing_row_ok(list_date, delist_date, trade_date, config, calendar_obj)
+    for list_date, delist_date, days in zip(list_dates, delist_dates, listing_days, strict=True):
+        allowed, unknown = _listing_row_ok(list_date, delist_date, trade_date, config, days)
         keep.append(allowed)
         missing += int(unknown)
     if missing:

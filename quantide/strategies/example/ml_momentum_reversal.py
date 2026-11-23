@@ -24,9 +24,12 @@ from quantide.factors.alpha import (
 from quantide.factors.catalog import resolve_feature_selection
 from quantide.factors.registry import all_factor_ids, catalog_version, compute_feature_panel
 from quantide.factors.universe import UniverseFilterConfig
+from quantide.service.backtest_options import resolve_execution as _resolve_execution
+from quantide.service.backtest_options import resolve_fill_mode as _resolve_fill_mode
 from quantide.service.model_store import ModelArtifact, model_key, model_store
 from quantide.strategies.example import _ml_support
 from quantide.strategies.example._ml_explanation import MLExplanation
+from quantide.strategies.example._ml_rank import MLRank
 from quantide.strategies.example._ml_rebalance import MLRebalance
 from quantide.strategies.example._ml_selection import SelectionOptions
 from quantide.strategies.example._ml_support import (  # noqa: F401
@@ -39,6 +42,7 @@ from quantide.strategies.example._ml_support import (  # noqa: F401
     _PANEL_CACHE,
     _PANEL_CACHE_MAX,
     LABEL_KINDS,
+    UNIVERSE_MODES,
     _attach_historical_eligibility,
     _bars_fingerprint,
     _cap_universe,
@@ -63,6 +67,7 @@ from quantide.strategies.example._ml_support import (  # noqa: F401
     _training_return_labels,
     compute_future_close_return_labels,
     lgb,
+    universe_filter_for_mode,
 )
 
 
@@ -103,9 +108,17 @@ def _cache_backtest_feature_panel(
 PIPELINE_VERSION = _pipeline_version(__file__)
 
 
-class MLMomentumReversalStrategy(MLRebalance, MLExplanation, BaseStrategy):
-    """A股动量与趋势反转机器学习选股策略 (LightGBM 截面排序)"""
+class MLMomentumReversalStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
+    """把选定的因子交给机器学习模型训练，按预测分数排序选出当日股票。"""
 
+    #: User-visible name.  The class name stays ``MLMomentumReversalStrategy``
+    #: on purpose: it is a persisted identifier (``strategy_info.name`` cache
+    #: rows, runtime specs, preset ``strategy_id``, ModelStore keys, CLI and
+    #: docs).  A rename without a migration - explicitly out of scope - would
+    #: leave existing rows unloadable, so only the display name and the period
+    #: label are localized.
+    DISPLAY_NAME = "机器学习选股"
+    STRATEGY_ID = "MLMomentumReversalStrategy"
     _pipeline_version = PIPELINE_VERSION
     VERSION = "v1.0.0"
     BAR_INTERVAL = "1d"
@@ -117,23 +130,21 @@ class MLMomentumReversalStrategy(MLRebalance, MLExplanation, BaseStrategy):
         "top_k": 5,
         "universe_size": 2000,
         "universe_mode": "market_cap_trim",
+        "universe_seed": 42,
         "market_cap_trim_pct": 0.05,
         "universe_rebalance_days": 20,
         "train_window": 45,
         "future_return_horizon": 3,
         "label_kind": "raw_return",
         "retrain_days": 5,
-        "slippage_pct": 0.001,
-        "use_lightgbm": True,
         "bar_interval": "1d",
-        "fill_timing": "auction_close",
-        "auction_epsilon": 0.001,
+        "fill_mode": "next_open",
+        "slippage": 0.001,
         "index_pool_codes": ["000300.SH", "000905.SH", "000852.SH"],
         "exclude_st": True,
         "min_listing_days": 60,
         "exclude_suspended": True,
         "exclude_limit_locked_on_close": True,
-        "max_universe_size": 2000,
     }
     params = PARAMS
 
@@ -147,13 +158,29 @@ class MLMomentumReversalStrategy(MLRebalance, MLExplanation, BaseStrategy):
         if config and "future_return_horizon" not in config and "horizon" in config:
             merged["future_return_horizon"] = config["horizon"]
         super().__init__(broker, merged)
+        self._apply_config(config)
+        self._init_ranking_state()
+
+    def _apply_config(self, config: dict[str, Any] | None) -> None:
+        """Resolve every configurable attribute once, with the documented range."""
         self.bar_interval = str(self.config.get("bar_interval") or self.BAR_INTERVAL)
         self.top_k = max(1, int(self.config.get("top_k", 5)))
         self.universe_size = max(self.top_k, int(self.config.get("universe_size", 2000)))
         self.universe_mode = str(self.config.get("universe_mode", "market_cap_trim")).strip()
+        if self.universe_mode not in UNIVERSE_MODES:
+            raise ValueError(
+                f"不支持的股票池模式: {self.universe_mode}；"
+                f"可选 {', '.join(sorted(UNIVERSE_MODES))}"
+            )
+        self.universe_seed = int(self.config.get("universe_seed", 42))
+        raw_codes = self.config.get("index_pool_codes")
+        if raw_codes is None:
+            raw_codes = ["000300.SH", "000905.SH", "000852.SH"]
         self.index_pool_codes = list(
-            self.config.get("index_pool_codes") or ["000300.SH", "000905.SH", "000852.SH"]
+            dict.fromkeys(str(code).strip() for code in raw_codes if str(code).strip())
         )
+        if self.universe_mode == "index_pit" and not self.index_pool_codes:
+            raise ValueError("按指数成分选池时请至少选择一个指数。")
         self.live_min_quote_coverage = float(self.config.get("live_min_quote_coverage", 0.90))
         self.market_cap_trim_pct = min(
             0.5,
@@ -167,7 +194,8 @@ class MLMomentumReversalStrategy(MLRebalance, MLExplanation, BaseStrategy):
             raise ValueError(f"不支持的 label_kind: {self.label_kind}")
         self.seed = int(self.config.get("seed", 42))
         self.retrain_days = max(1, int(self.config.get("retrain_days", 5)))
-        self.use_lightgbm = bool(self.config.get("use_lightgbm", True))
+        #: Millionaire 的机器学习策略固定使用 LightGBM，不开放用户开关。
+        self.use_lightgbm = True
         self.selected_features: list[str] = resolve_feature_selection(
             self.config.get("features"), self.bar_interval
         )
@@ -175,13 +203,19 @@ class MLMomentumReversalStrategy(MLRebalance, MLExplanation, BaseStrategy):
         filter_values = dict(self.config)
         if isinstance(self.config.get("universe_filter"), dict):
             filter_values.update(self.config["universe_filter"])
-        self.universe_filter = UniverseFilterConfig.from_mapping(
-            filter_values, max_universe_size=None
+        self.universe_filter = universe_filter_for_mode(
+            UniverseFilterConfig.from_mapping(filter_values, max_universe_size=None),
+            self.universe_mode,
         )
-        self.fill_timing = str(self.config.get("fill_timing", "auction_close")).strip().lower()
+        self.execution = _resolve_execution(config, type(self))
+        self.fill_mode = self.execution.mode
+        #: 选池过滤器只需要区分「当日收盘可见」与「次日开盘可见」。
+        self.fill_timing = "close" if self.fill_mode == "cheat_on_close" else "next_open"
         #: dry-run 影子模式：只加载模型，不训练
         self._shadow_mode = bool(self.config.get("_shadow_mode", False))
 
+    def _init_ranking_state(self) -> None:
+        """Reset every per-run field so a new instance never inherits old state."""
         self._model: object | None = None
         self._model_ref: str = ""
         self._model_engine: str = "LightGBM" if self.use_lightgbm else "Prior-Ridge"
@@ -208,6 +242,15 @@ class MLMomentumReversalStrategy(MLRebalance, MLExplanation, BaseStrategy):
         self._last_train_day: datetime.date | None = None
         #: 已执行决策的信号日（实盘按日去重，避免重复下单）
         self._last_executed_signal_date: datetime.date | None = None
+        #: Data actually used by the ranking call (last bar date), for truthful
+        #: ``data_cutoff``; ``None`` means "unknown, do not pretend".
+        self._rank_data_cutoff: datetime.date | None = None
+        #: Outcome of the *current* ``on_bar`` call.  Reset on every call and set
+        #: only when the strategy actually attempted a decision, so a signal
+        #: record can never reuse an earlier call's ranking.
+        self._decision: dict[str, Any] | None = None
+        #: Why the current call could not decide yet (``""`` when it could).
+        self._decision_waiting_on: str = ""
         #: 实盘行情缺失标志（置 True 时本次 on_bar 不交易，下次重试）
         self._data_missing: bool = False
         self._last_data_missing_log: datetime.date | None = None
@@ -223,6 +266,7 @@ class MLMomentumReversalStrategy(MLRebalance, MLExplanation, BaseStrategy):
             f"MLMomentumReversalStrategy Initialized: top_k={self.top_k}, "
             f"universe_size={self.universe_size}, "
             f"universe_mode={self.universe_mode}, "
+            f"universe_seed={self.universe_seed}, "
             f"market_cap_trim_pct={self.market_cap_trim_pct}, "
             f"train_window={self.train_window}, "
             f"future_return_horizon={self.future_return_horizon}, "
@@ -460,10 +504,14 @@ class MLMomentumReversalStrategy(MLRebalance, MLExplanation, BaseStrategy):
                 mode=options.universe_mode,
                 trim_pct=options.trim_pct,
                 index_codes=cfg.get("index_pool_codes"),
-                universe_filter=UniverseFilterConfig.from_mapping(
-                    filter_cfg, max_universe_size=None
+                universe_filter=universe_filter_for_mode(
+                    UniverseFilterConfig.from_mapping(filter_cfg, max_universe_size=None),
+                    options.universe_mode,
                 ),
-                fill_timing=str(cfg.get("fill_timing", "auction_close")),
+                fill_timing="close"
+                if _resolve_fill_mode(config, cls) == "cheat_on_close"
+                else "next_open",
+                seed=int(cfg.get("universe_seed", 42)),
             )
         if not candidates:
             return []
@@ -530,10 +578,7 @@ class MLMomentumReversalStrategy(MLRebalance, MLExplanation, BaseStrategy):
         """
         if getattr(self.broker, "_bt_start", None) is not None:
             return True
-        if str(self.config.get("fill_timing", "")).strip().lower() in {
-            "next_open",
-            "open",
-        }:
+        if self.fill_mode == "next_open":
             try:
                 from quantide.service.execution_clock import execution_clock
 
@@ -565,6 +610,7 @@ class MLMomentumReversalStrategy(MLRebalance, MLExplanation, BaseStrategy):
             _coerce_date(bt_end),
             self.universe_size,
             self.universe_mode,
+            self.universe_seed,
             tuple(self.index_pool_codes),
             round(self.market_cap_trim_pct, 6),
             tuple(self.selected_features or all_factor_ids(self.bar_interval)),
@@ -679,6 +725,7 @@ class MLMomentumReversalStrategy(MLRebalance, MLExplanation, BaseStrategy):
                 universe_filter=self.universe_filter,
                 fill_timing=self.fill_timing,
                 diagnostics=self._universe_diagnostics,
+                seed=self.universe_seed,
             )
             self._live_universe_assets = set(universe_assets)
             self.log(
@@ -721,176 +768,6 @@ class MLMomentumReversalStrategy(MLRebalance, MLExplanation, BaseStrategy):
                 frames.append(hist)
         return frames
 
-    def _rank_small_universe(
-        self, tm: datetime.datetime, is_live: bool
-    ) -> tuple[list[dict[str, Any]], dict[str, float], dict[str, int]]:
-        """Pull and rank a small explicitly configured stock universe."""
-        # 轻量路径：不走 2000 只成分股的面板，直接按需拉取少量标的的日线，
-        # 现场算因子并打分。适用两种情形：
-        #   1) 全局行情数据层未就绪（单测 / 独立脚本 / 数据未连接），
-        #      此时只能通过 get_bars 取数；
-        #   2) 配置显式指定了 <=10 只标的（symbols / universe / symbol），
-        #      拉少量标的比构建整面板更省。
-        # 注意：本路径与回测路径必须保持同样的重训节奏（按交易日），
-        # 否则实盘行为与回测不一致。
-        frames = self._pull_factor_frames(tm)
-        if not frames:
-            return [], {}, {}
-
-        panel = pl.concat(frames, how="diagonal_relaxed").with_columns(pl.col("date").cast(pl.Date))
-        if panel.height < 5:
-            return [], {}, {}
-
-        feature_cols = self.selected_features or all_factor_ids(self.bar_interval)
-        feat_df = compute_feature_panel(panel, feature_cols, interval=self.bar_interval)
-        norm_df = _attach_historical_eligibility(self, standardize_features(feat_df, feature_cols))
-        target_date: datetime.date = norm_df["date"].max()  # type: ignore[assignment]
-        if is_live and self._model is None:
-            self._load_model_from_store(target_date)
-            if self._model is None:
-                self._model_pending = True
-                if self._model_due_logged != target_date:
-                    self._model_due_logged = target_date
-                    self.log(
-                        "模型未就绪，等待后台重训；本次不交易",
-                        level="WARNING",
-                    )
-                return [], {}, {}
-        if not is_live and self._should_retrain(target_date):
-            train_df = norm_df.filter(pl.col("date") < target_date)
-            self._model, self._model_engine = _fit_ml_model(
-                train_df,
-                train_window=self.train_window,
-                horizon=self.future_return_horizon,
-                use_lightgbm=self.use_lightgbm,
-                feature_cols=feature_cols,
-                label_kind=self.label_kind,
-                seed=self.seed,
-            )
-            self._save_model_artifact(
-                self._model,
-                self._model_engine,
-                train_df,
-                effective_from=target_date,
-            )
-        model, engine = self._model, self._model_engine
-        if model is None:
-            return [], {}, {}
-        cross_df = norm_df.filter(pl.col("date") == target_date)
-        return _ranked_prediction_result(
-            cross_df, model, engine, feature_cols, target_date, self.top_k
-        )
-
-    def _refresh_live_rank_model(self, signal_date: datetime.date) -> bool:
-        """Refresh the persisted model without retraining in a live decision callback."""
-        # 后台任务可能已写入新模型；决策前重新解析一次最新 artifact。
-        self._load_model_from_store(signal_date)
-        if self._model is None:
-            self._model_pending = True
-            if self._model_due_logged != signal_date:
-                self._model_due_logged = signal_date
-                self.log(
-                    "模型未就绪，等待后台重训；本次不交易",
-                    level="WARNING",
-                )
-            return False
-        if self._model_due(signal_date) and self._model_due_logged != signal_date:
-            self._model_due_logged = signal_date
-            self.log(
-                "模型已到重训周期，继续使用当前模型直至后台更新",
-                level="WARNING",
-            )
-        return True
-
-    def _missing_rank_data(self, day: datetime.date, message: str, severity: str) -> bool:
-        self._data_missing = True
-        if self._last_data_missing_log != day:
-            self._last_data_missing_log = day
-            self.log(message, level=severity)
-        return False
-
-    def _live_panel_ready(
-        self, hist_slice: pl.DataFrame, target_date: datetime.date, today: datetime.date
-    ) -> bool:
-        """Require today's bars for holdings and the configured universe coverage."""
-        if target_date != today:
-            return self._missing_rank_data(
-                today, f"实盘行情缺失：今日({today}) 无行情，最新 {target_date}，不交易", "WARNING"
-            )
-        rows = hist_slice.filter(pl.col("date") == today)
-        held = {
-            asset
-            for asset, position in self.broker.positions.items()
-            if float(getattr(position, "shares", 0) or 0) > 0
-        }
-        present = set(rows["asset"].to_list())
-        missing = sorted(asset for asset in held if asset not in present)
-        if missing:
-            return self._missing_rank_data(
-                today, f"实盘行情缺失：持仓 {missing} 今日无行情，不交易", "ERROR"
-            )
-        coverage = len(present) / max(1, len(self._live_universe_assets or []))
-        if coverage < self.live_min_quote_coverage:
-            return self._missing_rank_data(
-                today,
-                f"实盘行情覆盖不足：{coverage:.1%} < {self.live_min_quote_coverage:.0%}，不交易",
-                "ERROR",
-            )
-        return True
-
-    def _rank_for_bar(
-        self, tm: datetime.datetime
-    ) -> tuple[list[dict[str, Any]], dict[str, float], dict[str, int]]:
-        """Compute ranked stock candidates, latest close map, and full rank map."""
-        is_live = self._is_live_mode()
-        use_pull_bars = not getattr(daily_bars, "_initialized", False) or (
-            self.custom_assets is not None and len(self.custom_assets) <= 10
-        )
-
-        if use_pull_bars:
-            return self._rank_small_universe(tm, is_live)
-
-        signal_date = self._resolve_signal_date(tm)
-        self._ensure_backtest_panel(signal_date)
-        if self._cached_norm_panel is None or self._cached_norm_panel.is_empty():
-            return [], {}, {}
-
-        hist_slice = self._cached_norm_panel.filter(pl.col("date") <= signal_date)
-        if hist_slice.is_empty():
-            return [], {}, {}
-
-        target_date = cast(datetime.date, hist_slice["date"].max())
-        if is_live and not self._live_panel_ready(hist_slice, target_date, signal_date):
-            return [], {}, {}
-        if is_live and not self._refresh_live_rank_model(signal_date):
-            self._data_missing = True
-            return [], {}, {}
-        _retrain_replay_model(hist_slice, is_live, self, signal_date)
-        if self._model is None:
-            self._data_missing = True
-            return [], {}, {}
-
-        cross_filter = (
-            (pl.col("date") == target_date)
-            & (~pl.col("is_st"))
-            & (pl.col("volume") > 0)
-            & (pl.col("close") > 0)
-        )
-        if "_eligible" in hist_slice.columns:
-            cross_filter = cross_filter & pl.col("_eligible").fill_null(False)
-        cross_df = hist_slice.filter(cross_filter)
-        if cross_df.is_empty():
-            return [], {}, {}
-
-        return _ranked_prediction_result(
-            cross_df,
-            self._model,
-            self._model_engine,
-            self.selected_features or all_factor_ids(self.bar_interval),
-            target_date,
-            self.top_k,
-        )
-
     async def on_bar(self, tm: datetime.datetime) -> None:
         """Rebalance to today's top-K selection.
 
@@ -904,6 +781,10 @@ class MLMomentumReversalStrategy(MLRebalance, MLExplanation, BaseStrategy):
         horizon is unrelated to this execution policy.
         """
         self._data_missing = False
+        # Never let an earlier call's outcome leak into this one.
+        self._decision = None
+        self._rank_data_cutoff = None
+        self._decision_waiting_on = ""
         if not self._in_decision_window(tm):
             return
         signal_date = self._resolve_signal_date(tm)
@@ -911,8 +792,31 @@ class MLMomentumReversalStrategy(MLRebalance, MLExplanation, BaseStrategy):
             return
         ranked, _, _ = self._rank_for_bar(tm)
         if self._data_missing:
-            self._data_missing = False
+            # The slot is closed but data/model is not ready.  Publish a
+            # retryable outcome; a later tick can upgrade it to ready/empty.
+            # ``_data_missing`` stays set so the runtime data alarm reflects it.
+            self._decision = {
+                "signal_date": signal_date.isoformat(),
+                "status": "awaiting_data",
+                "candidates": [],
+                "targets": [],
+                "data_cutoff": self._cutoff_text(),
+                "waiting_on": self._decision_waiting_on,
+                "engine": self._model_engine,
+                "model_ref": self._model_ref,
+            }
             return
+        # Publish the selection this run actually computed, so the durable
+        # signal record is never reconstructed from fills or re-run by a page.
+        self._decision = {
+            "signal_date": signal_date.isoformat(),
+            "status": "ready" if ranked else "empty",
+            "candidates": list(ranked),
+            "targets": [str(item["asset"]) for item in ranked[: self.top_k]],
+            "data_cutoff": self._cutoff_text(),
+            "engine": self._model_engine,
+            "model_ref": self._model_ref,
+        }
         self._last_executed_signal_date = signal_date
 
         current_positions = dict(self.broker.positions)
@@ -923,6 +827,11 @@ class MLMomentumReversalStrategy(MLRebalance, MLExplanation, BaseStrategy):
         target_assets = {str(item["asset"]) for item in ranked[: self.top_k]}
         sold_assets = await self._sell_non_targets(current_positions, target_assets, tm)
         await self._buy_target_candidates(ranked, sold_assets, tm)
+
+    def _cutoff_text(self) -> str:
+        """Return the data actually visible to this decision, or ``""`` when unknown."""
+        cutoff = getattr(self, "_rank_data_cutoff", None)
+        return cutoff.isoformat() if isinstance(cutoff, datetime.date) else ""
 
 
 def _load_selection_bars(options: SelectionOptions) -> pl.DataFrame:

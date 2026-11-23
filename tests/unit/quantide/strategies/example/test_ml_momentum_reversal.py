@@ -30,6 +30,7 @@ from quantide.strategies.example.ml_momentum_reversal import (
     compute_future_close_return_labels,
 )
 from quantide.web.pages import strategy as strategy_page
+from quantide.web.pages import strategy_selection
 from tests.unit.quantide.factors.panel_builder import _make_synthetic_panel
 
 try:
@@ -113,7 +114,8 @@ def test_default_config_and_params_expose_required_keys() -> None:
         "train_window",
         "future_return_horizon",
         "retrain_days",
-        "use_lightgbm",
+        "fill_mode",
+        "slippage",
     }
     assert required <= set(MLMomentumReversalStrategy.PARAMS)
     assert required <= set(MLMomentumReversalStrategy.default_config())
@@ -411,7 +413,9 @@ class _FakeBroker:
 def _make_strategy(
     broker: _FakeBroker, config: dict[str, object] | None = None
 ) -> MLMomentumReversalStrategy:
-    strategy = MLMomentumReversalStrategy(broker, config)
+    # These cases drive ``on_bar`` inside the 14:57-15:00 auction window, which
+    # is the live decision window for the close-fill mode.
+    strategy = MLMomentumReversalStrategy(broker, {"fill_mode": "cheat_on_close", **(config or {})})
     strategy.logs = []
     strategy.log = lambda msg, *args, **kwargs: strategy.logs.append(str(msg))
     return strategy
@@ -553,7 +557,9 @@ def _install_selection_mocks(monkeypatch, picks, calls=None):
     )
 
 
-def test_build_strategy_rows_renders_stock_selection_button(monkeypatch) -> None:
+def test_build_strategy_rows_shows_display_name_and_interval_not_one_click_selection(
+    monkeypatch,
+) -> None:
     _install_selection_mocks(monkeypatch, _sample_picks())
     monkeypatch.setattr(
         strategy_page.db,
@@ -566,8 +572,12 @@ def test_build_strategy_rows_renders_stock_selection_button(monkeypatch) -> None
     )
     html = to_xml(rows[0])
 
-    assert "选股" in html
-    assert 'hx-get="/strategy/MLMomentumReversalStrategy/select/modal"' in html
+    # User-facing name and period; the ad-hoc one-click selection entry is gone.
+    assert "机器学习选股" in html
+    assert "日线" in html
+    assert "截面" not in html
+    assert "LightGBM" not in html
+    assert "/select/modal" not in html
 
 
 def test_strategy_select_modal_renders_future_return_target(monkeypatch) -> None:
@@ -581,7 +591,8 @@ def test_strategy_select_modal_renders_future_return_target(monkeypatch) -> None
     assert "低开阳线弱转强" in html
     assert "未来3日收盘收益（仅训练）" in html
     assert "0.812" in html
-    assert "模型引擎: LightGBM" in html
+    assert "模型引擎: 机器学习模型" in html
+    assert "LightGBM" not in html
 
 
 async def test_run_strategy_select_uses_submitted_params(monkeypatch) -> None:
@@ -612,8 +623,11 @@ def test_strategy_select_modal_warns_when_requested_date_exceeds_local_data(
     monkeypatch,
 ) -> None:
     _install_selection_mocks(monkeypatch, _sample_picks())
+    # ``strategy_page`` only re-exports this name; the modal resolves it from
+    # the defining module.  Patching the re-export made both modal tests depend
+    # on the global daily_bars being uninitialised at import time.
     monkeypatch.setattr(
-        strategy_page,
+        strategy_selection,
         "_get_default_selection_date",
         lambda: "2024-12-31",
     )
@@ -634,8 +648,11 @@ def test_strategy_select_modal_warns_when_requested_date_exceeds_local_data(
 
 def test_strategy_select_modal_exposes_loading_indicator(monkeypatch) -> None:
     _install_selection_mocks(monkeypatch, _sample_picks())
+    # ``strategy_page`` only re-exports this name; the modal resolves it from
+    # the defining module.  Patching the re-export made both modal tests depend
+    # on the global daily_bars being uninitialised at import time.
     monkeypatch.setattr(
-        strategy_page,
+        strategy_selection,
         "_get_default_selection_date",
         lambda: "2024-12-31",
     )
@@ -850,7 +867,12 @@ def _stub_strategy(monkeypatch, days: list[dt.date], **overrides):
     monkeypatch.setattr(module, "calendar", _StubCalendar(days))
     monkeypatch.setattr("quantide.strategies.example._ml_explanation.calendar", _StubCalendar(days))
     broker = SimpleNamespace(_bt_end=None, positions={}, cash=0.0)
-    config = {"universe_size": 10, "universe_rebalance_days": 5, "retrain_days": 2}
+    config = {
+        "universe_size": 10,
+        "universe_rebalance_days": 5,
+        "retrain_days": 2,
+        "fill_mode": "cheat_on_close",
+    }
     config.update(overrides)
     return module.MLMomentumReversalStrategy(broker, config)
 
@@ -996,6 +1018,47 @@ def test_instance_panel_cache_rechecks_factor_identity(monkeypatch) -> None:
         strategy._ensure_backtest_panel(signal_date)
 
 
+def test_ensure_backtest_panel_propagates_missing_index_snapshot(monkeypatch) -> None:
+    """回测建面板时 index_pit 缺快照必须上抛，不能吞成空面板/无信号。"""
+    from quantide.strategies.example import _ml_support
+
+    days = _weekdays(dt.date(2024, 1, 1), 30)
+    strategy = _stub_strategy(
+        monkeypatch,
+        days,
+        universe_mode="index_pit",
+        index_pool_codes=["000300.SH"],
+    )
+    bars = pl.DataFrame(
+        {
+            "date": [days[8]] * 2,
+            "asset": ["600001.SH", "600002.SH"],
+            "open": [10.0, 10.0],
+            "high": [10.5, 10.5],
+            "low": [9.5, 9.5],
+            "close": [10.0, 10.0],
+            "volume": [1000.0, 1000.0],
+            "amount": [10_000.0, 20_000.0],
+        }
+    )
+    from quantide.strategies.example import ml_momentum_reversal as module
+
+    monkeypatch.setattr(strategy, "_load_bars", lambda *args, **kwargs: bars)
+    monkeypatch.setattr(module.daily_basic, "attach", lambda frame: frame)
+
+    class _EmptyStore:
+        def constituents(self, index_code, as_of=None, include_weight=False):
+            return pl.DataFrame()
+
+    monkeypatch.setattr("quantide.data.get_index_weight_store", lambda: _EmptyStore())
+    _ml_support._INDEX_POOL_CACHE.clear()
+
+    with pytest.raises(_ml_support.IndexPitUnavailableError, match="000300.SH"):
+        strategy._ensure_backtest_panel(days[10])
+
+    assert strategy._cached_norm_panel is None
+
+
 def test_panel_cache_key_tracks_backtest_end_date(monkeypatch) -> None:
     """回测结束日不同（面板窗口不同）时缓存键必须不同。"""
     days = _weekdays(dt.date(2024, 1, 1), 20)
@@ -1115,9 +1178,10 @@ def test_filter_universe_index_pit_uses_constituents(monkeypatch):
     assert picked == ["000001.SZ", "600000.SH"]
 
 
-def test_filter_universe_index_pit_falls_back_when_empty(monkeypatch):
-    """成分数据缺失时退回市值/流动性裁剪，不返回空池。"""
+def test_filter_universe_index_pit_missing_snapshot_raises(monkeypatch):
+    """成分数据缺失时显式失败，不退回市值/流动性裁剪。"""
     import quantide.data as data_mod
+    from quantide.strategies.example._ml_support import IndexPitUnavailableError
     from quantide.strategies.example.ml_momentum_reversal import _filter_universe
 
     class _Store:
@@ -1135,14 +1199,14 @@ def test_filter_universe_index_pit_falls_back_when_empty(monkeypatch):
             "is_st": [False, False],
         }
     )
-    picked = _filter_universe(
-        bars,
-        dt.date(2024, 5, 6),
-        2000,
-        mode="index_pit",
-        index_codes=["000300.SH"],
-    )
-    assert picked == ["000001.SZ", "600000.SH"]
+    with pytest.raises(IndexPitUnavailableError, match="000300.SH"):
+        _filter_universe(
+            bars,
+            dt.date(2024, 5, 6),
+            2000,
+            mode="index_pit",
+            index_codes=["000300.SH"],
+        )
 
 
 async def test_on_bar_skips_decisions_before_auction_in_live_mode() -> None:

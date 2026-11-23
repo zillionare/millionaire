@@ -1,13 +1,13 @@
 """A股动量与趋势反转机器学习选股策略 (LightGBM 截面排序).
 
-Universe selection:
-- ``market_cap_trim`` (default): drop the largest and smallest 5% by
-  point-in-time ``total_mv``, then drop suspended/ST stocks.  All remaining
-  stocks are eligible. Market cap comes from the configured data home's daily_basic store.
-- ``liquidity``: legacy top-N by 20-day mean amount.
-- In backtest, the universe is re-selected every ``universe_rebalance_days``
-  (default 20) trading days; this bounds the cost of refetching the feature
-  panel while avoiding a fixed full-period universe.
+Universe selection (all applied to the point-in-time cross-section):
+- ``market_cap_trim`` (default): drop the largest and smallest share by
+  point-in-time ``total_mv``, then cap to ``universe_size``.
+- ``index_pit``: the full union of the selected indices' visible historical
+  constituents, intersected with the tradable PIT cross-section.  No random
+  seed and no ``universe_size`` truncation apply.
+- ``random_sample``: seed-stable blake2b ordering (never Python ``hash()``),
+  capped to ``universe_size``.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -46,10 +47,46 @@ from quantide.strategies.example._ml_labels import (
     compute_future_close_return_labels,
 )
 from quantide.strategies.example._ml_listing import _apply_listing_eligibility
+from quantide.strategies.example._ml_signals import (
+    describe_kline_pattern as _describe_kline_pattern,
+)
+from quantide.strategies.example._ml_universe import (
+    _INDEX_POOL_CACHE as _INDEX_POOL_CACHE,
+)
+from quantide.strategies.example._ml_universe import (
+    IndexPitUnavailableError as IndexPitUnavailableError,
+)
+from quantide.strategies.example._ml_universe import (
+    _index_pit_universe as _index_pit_universe,
+)
+from quantide.strategies.example._ml_universe import (
+    _require_index_pit_universe as _require_index_pit_universe,
+)
 
 
 class InsufficientTrainingDataError(RuntimeError):
     """Raised when a training frame has no realized forward-return labels."""
+
+
+#: Universe modes accepted by the ML example, all applied to the PIT cross-section.
+UNIVERSE_MODES = frozenset({"index_pit", "random_sample", "market_cap_trim"})
+
+#: These modes promise the whole market/index union before their own sampling or
+#: intersection step, so a legacy ``max_universe_size`` cap must not pre-truncate
+#: them by market cap or traded amount.
+UNCAPPED_UNIVERSE_MODES = frozenset({"index_pit", "random_sample"})
+
+
+def universe_filter_for_mode(
+    universe_filter: UniverseFilterConfig | None, mode: str
+) -> UniverseFilterConfig:
+    """Return the filter with the size cap removed for uncapped modes."""
+    if universe_filter is None:
+        return UniverseFilterConfig(max_universe_size=None, min_listing_days=0)
+    uncapped = str(mode).strip() in UNCAPPED_UNIVERSE_MODES
+    if uncapped and universe_filter.max_universe_size is not None:
+        return replace(universe_filter, max_universe_size=None)
+    return universe_filter
 
 
 def _label_content_digest(hist_df: pl.DataFrame) -> str:
@@ -274,6 +311,7 @@ def _pipeline_version(source_file: str | Path | None = None) -> str:
                 "_ml_rebalance.py",
                 "_ml_labels.py",
                 "_ml_listing.py",
+                "_ml_universe.py",
             )
         ),
         root / "factors/universe.py",
@@ -654,42 +692,6 @@ def _score_cross_section(
     raise RuntimeError(f"未知的模型引擎: {model_engine}")
 
 
-def _signal_value(row: Mapping[str, Any], key: str, default: float = 0.0) -> float:
-    return float(row.get(key) or default)
-
-
-def _reversal_pattern(row: Mapping[str, Any]) -> str | None:
-    if _signal_value(row, "low_open_bull") > 0.0004 or (
-        _signal_value(row, "overnight_gap") < -0.004 and _signal_value(row, "intraday_ret") > 0.012
-    ):
-        return "低开阳线弱转强"
-    if _signal_value(row, "ma20_support_bounce") > 0.5:
-        return "均线回踩支撑"
-    if _signal_value(row, "lower_shadow") >= 0.42 and _signal_value(row, "intraday_ret") >= -0.005:
-        return "长下影探底"
-    return None
-
-
-def _trend_pattern(row: Mapping[str, Any]) -> str | None:
-    if _signal_value(row, "ret_1d") >= 0.035 and _signal_value(row, "vol_ratio_5_20", 1.0) >= 1.15:
-        return "放量突破动量"
-    if (
-        _signal_value(row, "intraday_vs_overnight_5d") > 0.025
-        and _signal_value(row, "clv_money_flow") > 0.15
-    ):
-        return "日内主力推升"
-    if _signal_value(row, "rev_5d_shrink_vol") > 0.015 and _signal_value(row, "intraday_ret") > 0:
-        return "缩量回调企稳"
-    if _signal_value(row, "ma_alignment") >= 0.66 and _signal_value(row, "ma20_slope") > 0:
-        return "多头趋势稳健"
-    return None
-
-
-def _describe_kline_pattern(row: dict[str, Any]) -> str:
-    """Describe reversal signals first, then momentum and trend signals."""
-    return _reversal_pattern(row) or _trend_pattern(row) or "量价共振向上"
-
-
 def _describe_signal_reason(row: dict[str, Any]) -> str:
     """Build a concise 3-part explanation string for the selected stock."""
     parts: list[str] = []
@@ -734,53 +736,14 @@ def _format_candidate_rows(
     return results
 
 
-def _stable_universe_rank(asset: str, mode: str) -> str:
-    """返回资产的稳定随机序（与调仓日无关，仅依赖代码与模式）。
+def _stable_universe_rank(asset: str, mode: str, seed: int = 42) -> str:
+    """返回资产的稳定随机序（跨进程、跨回测/仿真/实盘一致）。
 
-    Args:
-        asset: 证券代码。
-        mode: 选池模式。
-
-    Returns:
-        str: 十六进制哈希串，可直接用于排序。
+    随机抽样只依赖 ``universe_seed`` 与证券代码，不使用 Python ``hash()``，
+    因此不会随进程或调仓日变化。
     """
-    digest = hashlib.blake2b(f"{mode}:{asset}".encode(), digest_size=8).hexdigest()
-    return digest
-
-
-_INDEX_POOL_CACHE: dict[tuple[tuple[str, ...], datetime.date], set[str]] = {}
-
-
-def _index_pit_universe(
-    target_date: datetime.date,
-    codes: list[str] | None,
-) -> set[str]:
-    """读取指数成分 PIT 快照（按代码+日期缓存）。"""
-    codes = [str(c).strip() for c in (codes or []) if str(c).strip()]
-    if not codes:
-        codes = ["000300.SH", "000905.SH", "000852.SH"]
-    key = (tuple(codes), target_date)
-    cached = _INDEX_POOL_CACHE.get(key)
-    if cached is not None:
-        return cached
-    pool: set[str] = set()
-    try:
-        from quantide.data import get_index_weight_store
-
-        store = get_index_weight_store()
-        for code in codes:
-            try:
-                frame = store.constituents(code, target_date, include_weight=False)
-            except Exception:
-                continue
-            if frame is not None and not frame.is_empty() and "con_code" in frame.columns:
-                pool.update(frame["con_code"].to_list())
-    except Exception:
-        pool = set()
-    if len(_INDEX_POOL_CACHE) >= 256:
-        _INDEX_POOL_CACHE.clear()
-    _INDEX_POOL_CACHE[key] = pool
-    return pool
+    key = f"{int(seed)}:{asset}" if mode == "random_sample" else f"{mode}:{asset}"
+    return hashlib.blake2b(key.encode(), digest_size=8).hexdigest()
 
 
 def _cap_universe(
@@ -788,6 +751,7 @@ def _cap_universe(
     universe_size: int,
     holdings: list[str] | None,
     mode: str,
+    seed: int = 42,
 ) -> list[str]:
     """按稳定哈希把可选池精确裁剪到 universe_size（持仓优先保留）。"""
     assets = sorted(cap["asset"].unique().to_list())
@@ -795,7 +759,7 @@ def _cap_universe(
         held = [a for a in (holdings or []) if a in set(assets)]
         ranked = sorted(
             [a for a in assets if a not in set(held)],
-            key=lambda asset: _stable_universe_rank(asset, mode),
+            key=lambda asset: _stable_universe_rank(asset, mode, seed),
         )
         picked = held + ranked[: max(0, universe_size - len(held))]
         cap = cap.filter(pl.col("asset").is_in(picked))
@@ -826,35 +790,55 @@ def _pit_on_date(
     )
 
 
+@dataclass(frozen=True)
+class _PitRequest:
+    """One point-in-time universe request, bundled to keep the selector small."""
+
+    target_date: datetime.date
+    universe_size: int
+    mode: str
+    trim_pct: float
+    holdings: list[str] | None
+    index_codes: list[str] | None
+    exclude_st: bool
+    seed: int
+    diagnostics: dict[str, Any] | None
+
+
 def _select_from_pit(
     bars_df: pl.DataFrame,
     on_date: pl.DataFrame,
     raw_on_date: pl.DataFrame,
-    target_date: datetime.date,
-    universe_size: int,
-    mode: str,
-    trim_pct: float,
-    holdings: list[str] | None,
-    index_codes: list[str] | None,
-    exclude_st: bool = True,
+    request: _PitRequest,
 ) -> list[str]:
+    """Apply one universe mode to the already PIT-filtered cross-section."""
+    mode, size = request.mode, request.universe_size
+    holdings, seed, exclude_st = request.holdings, request.seed, request.exclude_st
     if mode == "index_pit":
-        pool = _index_pit_universe(target_date, index_codes)
-        if pool:
-            cap = _eligible_universe(
-                on_date.filter(pl.col("asset").is_in(pool)), False, exclude_st=exclude_st
-            )
-            return _cap_universe(cap, universe_size, holdings, mode)
-        mode = "market_cap_trim"
+        # The full union of the selected indices is the requested pool: neither a
+        # random seed nor ``universe_size`` truncation applies. A missing snapshot
+        # raises ``IndexPitUnavailableError`` instead of degrading to another pool.
+        pool = _require_index_pit_universe(
+            request.target_date, request.index_codes, request.diagnostics
+        )
+        cap = _eligible_universe(
+            on_date.filter(pl.col("asset").is_in(sorted(pool))), False, exclude_st=exclude_st
+        )
+        return sorted(cap["asset"].unique().to_list())
+    if mode == "random_sample":
+        eligible = _eligible_universe(on_date, True, exclude_st=exclude_st)
+        if eligible.is_empty():
+            return []
+        return _cap_universe(eligible, size, holdings, mode, seed)
     if mode == "market_cap_trim" and "total_mv" in on_date.columns:
-        trimmed_cap = _trim_market_cap(raw_on_date, trim_pct, exclude_st=exclude_st)
-        if trimmed_cap is not None:
-            trimmed_cap = trimmed_cap.filter(pl.col("asset").is_in(on_date["asset"].to_list()))
-            return _cap_universe(trimmed_cap, universe_size, holdings, mode)
+        trimmed = _trim_market_cap(raw_on_date, request.trim_pct, exclude_st=exclude_st)
+        if trimmed is not None:
+            trimmed = trimmed.filter(pl.col("asset").is_in(on_date["asset"].to_list()))
+            return _cap_universe(trimmed, size, holdings, mode, seed)
     eligible = _eligible_universe(on_date, True, exclude_st=exclude_st)
     if eligible.is_empty():
         return []
-    return _liquidity_universe(bars_df, eligible, universe_size)
+    return _liquidity_universe(bars_df, eligible, size)
 
 
 def _filter_universe(
@@ -868,26 +852,32 @@ def _filter_universe(
     universe_filter: UniverseFilterConfig | None = None,
     fill_timing: str = "auction_close",
     diagnostics: dict[str, Any] | None = None,
+    seed: int = 42,
 ) -> list[str]:
     """Select a tradable point-in-time pool, retaining eligible held securities."""
+    universe_filter = universe_filter_for_mode(universe_filter, mode)
     raw_on_date = bars_df.filter(pl.col("date") == target_date)
     on_date, pit = _pit_on_date(bars_df, target_date, universe_filter, fill_timing)
     if diagnostics is not None and pit is not None:
         diagnostics[target_date.isoformat()] = pit.as_dict()
     if on_date.is_empty():
+        # An empty cross-section must not mask a missing index snapshot: the
+        # configured pool is still invalid, and the caller must see that failure.
+        if mode == "index_pit":
+            _require_index_pit_universe(target_date, index_codes, diagnostics)
         return []
-    return _select_from_pit(
-        bars_df,
-        on_date,
-        raw_on_date,
-        target_date,
-        universe_size,
-        mode,
-        trim_pct,
-        holdings,
-        index_codes,
+    request = _PitRequest(
+        target_date=target_date,
+        universe_size=universe_size,
+        mode=mode,
+        trim_pct=trim_pct,
+        holdings=holdings,
+        index_codes=index_codes,
         exclude_st=universe_filter.exclude_st if universe_filter is not None else True,
+        seed=seed,
+        diagnostics=diagnostics,
     )
+    return _select_from_pit(bars_df, on_date, raw_on_date, request)
 
 
 def _filter_liquid_universe(
