@@ -97,3 +97,12 @@
 - 修掉的真缺陷：`scripts/` 与 `tests/unit/test_runtime_script_paths.py` 的旧模块别名导致收集期 ImportError（我的首轮扫描漏了 `scripts/`）；选股弹窗标题直接显示类名而非 `DISPLAY_NAME`（改名后才暴露）。
 - 未做：`LightGBM1MStrategy` 新增、30m 真实 ML 决策/标签实现、策略风洞 S1–S5 服务、`millionaire strategy` CLI、策略 Skill 与文档。这些是 003 实现（M5）的剩余主体，按计划顺序留给后续。
 - 阻塞/待维护者：无。
+
+## 2026-11-24 06:10 LightGBM1MStrategy（M5 第二步）
+- 状态：完成（策略骨架与标签/特征/排序）
+- 提交：待提交
+- 检查：`tests/unit` + `tests/ground_truth` + `tests/quality` **5964 passed, 3 skipped**；`check_quality` 四项 PASS；`mypy quantide` 446 文件无错。
+- 已完成：`lightgbm_1m.py`（`BAR_INTERVAL="1M"`、`STRATEGY_ID="lightgbm_1m"`、`REQUIRED_DATASETS` 五项、月末决策 + 下月首日开盘执行、top-k 调仓、复用月度意图存储与 `next_open`）；`_ml_monthly.py`（月末特征、下月截面秩标签含 purge、确定性排序模型、共享 `monthly_identity`/`submit_monthly_intent`/`monthly_intent_payload`）；`MonthlyMAStrategy` 与新策略共用月度管道以消除重复；12 项手算 oracle + 10 项策略测试。
+- 说明：当前排序模型是可离线验证的确定性线性混合器，LightGBM 训练面板接入留待后续；标签、purge、执行与指纹契约已按 spec 落地并有手算对拍。
+- 未做：`LightGBM30mStrategy` 的真实 ML 决策/标签（现仍是均线择时骨架）、策略风洞 S1–S5 服务、`millionaire strategy` CLI、策略 Skill 与两份新文档。
+- 阻塞/待维护者：无。
