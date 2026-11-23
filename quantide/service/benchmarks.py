@@ -80,9 +80,7 @@ def benchmark_label(code: str) -> str:
     return normalized
 
 
-def _index_store_frame(
-    code: str, start: datetime.date, end: datetime.date
-) -> pl.DataFrame | None:
+def _index_store_frame(code: str, start: datetime.date, end: datetime.date) -> pl.DataFrame | None:
     try:
         from quantide.data import get_index_bars_store
 
@@ -97,9 +95,7 @@ def _index_store_frame(
     return None
 
 
-def _daily_bars_frame(
-    code: str, start: datetime.date, end: datetime.date
-) -> pl.DataFrame | None:
+def _daily_bars_frame(code: str, start: datetime.date, end: datetime.date) -> pl.DataFrame | None:
     try:
         raw = daily_bars.get_bars_in_range(start, end, assets=[code], adjust="hfq", eager_mode=True)
         if isinstance(raw, pl.LazyFrame):
@@ -186,9 +182,7 @@ def portfolio_benchmark(portfolio_id: str) -> str:
     return ""
 
 
-def load_benchmark_series(
-    code: str, start: datetime.date, end: datetime.date
-) -> BenchmarkSeries:
+def load_benchmark_series(code: str, start: datetime.date, end: datetime.date) -> BenchmarkSeries:
     """Resolve one benchmark's local close series strictly from local stores."""
     normalized = normalize_benchmark(code)
     if not normalized:
@@ -258,9 +252,7 @@ def benchmark_returns_frame(
     return returns, notice
 
 
-def validate_benchmark_selection(
-    code: str, start: datetime.date, end: datetime.date
-) -> str:
+def validate_benchmark_selection(code: str, start: datetime.date, end: datetime.date) -> str:
     """Validate an explicit benchmark against local stores before launching a backtest."""
     normalized = normalize_benchmark(code)
     if not normalized:

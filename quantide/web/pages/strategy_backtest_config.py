@@ -139,9 +139,7 @@ def _split_backtest_params(
         for key, value in default_params.items()
         if key not in TRADE_PARAM_KEYS and key not in legacy_keys
     }
-    trade_params = {
-        key: value for key, value in default_params.items() if key in TRADE_PARAM_KEYS
-    }
+    trade_params = {key: value for key, value in default_params.items() if key in TRADE_PARAM_KEYS}
     trade_params["fill_mode"] = resolve_execution(default_params, strategy_cls).mode
     trade_params["slippage"] = resolve_slippage(default_params)
     for key, value in BROKER_FEE_PARAM_DEFAULTS.items():

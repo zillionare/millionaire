@@ -178,9 +178,7 @@ def _render_page(
     layout = MainLayout(title="数据源")
     layout.set_sidebar_active("/system/datasource")
 
-    flashes = flash_banners(
-        success_message=success_message, error_message=error_message
-    )
+    flashes = flash_banners(success_message=success_message, error_message=error_message)
 
     page_content = Div(
         Div(

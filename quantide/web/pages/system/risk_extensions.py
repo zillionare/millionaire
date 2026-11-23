@@ -39,8 +39,6 @@ from quantide.web.theme import PRIMARY_COLOR, AppTheme
 system_risk_extensions_app, rt = fast_app(hdrs=AppTheme.headers())
 
 
-
-
 def _build_extension_card() -> Div:
     """Render the explicit, restart-scoped user risk extension switch."""
     try:
@@ -96,9 +94,7 @@ def _render_page(
     layout = MainLayout(title="风控扩展")
     layout.set_sidebar_active("/system/risk-extensions")
 
-    flashes = flash_banners(
-        success_message=success_message, error_message=error_message
-    )
+    flashes = flash_banners(success_message=success_message, error_message=error_message)
 
     page_content = Div(
         Div(

@@ -294,9 +294,7 @@ class BacktestOrders:
 
         return day_fill_prices(self, order, row, side, limit)
 
-    def _clamp_fill_to_limit(
-        self, order: Order, price: float, side: OrderSide
-    ) -> float:
+    def _clamp_fill_to_limit(self, order: Order, price: float, side: OrderSide) -> float:
         from quantide.service.backtest_fill_prices import clamp_fill_to_limit
 
         return clamp_fill_to_limit(order, price, side)

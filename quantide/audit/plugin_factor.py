@@ -267,9 +267,7 @@ def _warm_pipeline(checked: pl.DataFrame, plugin: FactorPlugin) -> Any:
             )
         return cast(
             pl.DataFrame,
-            _plugin_outcome_value(
-                outcome, timeout, memory_bytes=memory_bytes, rows=data.height
-            ),
+            _plugin_outcome_value(outcome, timeout, memory_bytes=memory_bytes, rows=data.height),
         )
 
     return pipeline
@@ -368,9 +366,7 @@ def _future_check(
         )
         return cast(
             pl.DataFrame,
-            _plugin_outcome_value(
-                outcome, timeout, memory_bytes=memory_bytes, rows=data.height
-            ),
+            _plugin_outcome_value(outcome, timeout, memory_bytes=memory_bytes, rows=data.height),
         )
 
     cold_checks: list[AuditCheck] = []

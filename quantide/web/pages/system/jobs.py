@@ -682,9 +682,7 @@ async def sync_all(req: Request) -> Any:
         message = await asyncio.to_thread(maintenance.maintain_data)
     except Exception as exc:
         duration_ms = int((time.time() - start) * 1000)
-        _save_job_history(
-            "daily_bars_sync", "每日数据维护", "error", str(exc), duration_ms
-        )
+        _save_job_history("daily_bars_sync", "每日数据维护", "error", str(exc), duration_ms)
         logger.error(f"Manual full sync failed: {exc}")
         return RedirectResponse(
             f"/system/jobs/?message={quote(f'同步失败：{exc}')}&tone=error",

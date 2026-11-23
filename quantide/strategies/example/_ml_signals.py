@@ -14,8 +14,7 @@ def signal_value(row: Mapping[str, Any], key: str, default: float = 0.0) -> floa
 def reversal_pattern(row: Mapping[str, Any]) -> str | None:
     """Describe a reversal setup in trading language, if present."""
     if signal_value(row, "low_open_bull") > 0.0004 or (
-        signal_value(row, "overnight_gap") < -0.004
-        and signal_value(row, "intraday_ret") > 0.012
+        signal_value(row, "overnight_gap") < -0.004 and signal_value(row, "intraday_ret") > 0.012
     ):
         return "低开阳线弱转强"
     if signal_value(row, "ma20_support_bounce") > 0.5:
@@ -27,10 +26,7 @@ def reversal_pattern(row: Mapping[str, Any]) -> str | None:
 
 def trend_pattern(row: Mapping[str, Any]) -> str | None:
     """Describe a momentum/trend setup in trading language, if present."""
-    if (
-        signal_value(row, "ret_1d") >= 0.035
-        and signal_value(row, "vol_ratio_5_20", 1.0) >= 1.15
-    ):
+    if signal_value(row, "ret_1d") >= 0.035 and signal_value(row, "vol_ratio_5_20", 1.0) >= 1.15:
         return "放量突破动量"
     if (
         signal_value(row, "intraday_vs_overnight_5d") > 0.025

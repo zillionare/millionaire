@@ -76,9 +76,7 @@ def _strategy_dialog_modal(
     max_height_cls = _MODAL_MAX_HEIGHTS.get(width_cls, "")
     is_chart = modal_id == "trade-kline-modal"
     title_node = (
-        title
-        if not isinstance(title, str)
-        else H3(title, cls="text-base leading-5 text-gray-900")
+        title if not isinstance(title, str) else H3(title, cls="text-base leading-5 text-gray-900")
     )
     return Div(
         Div(

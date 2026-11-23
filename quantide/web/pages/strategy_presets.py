@@ -300,9 +300,7 @@ def _new_combination_dialog() -> Any:
                     ),
                     Div(
                         Div(
-                            Span(
-                                "组合 ID", cls="text-sm font-medium text-gray-600 w-24 shrink-0"
-                            ),
+                            Span("组合 ID", cls="text-sm font-medium text-gray-600 w-24 shrink-0"),
                             Input(
                                 name="preset_id",
                                 placeholder="自动生成，可编辑",
@@ -316,9 +314,7 @@ def _new_combination_dialog() -> Any:
                             cls="ml-[6.5rem] mb-3 text-xs text-gray-500",
                         ),
                         Div(
-                            Span(
-                                "显示名称", cls="text-sm font-medium text-gray-600 w-24 shrink-0"
-                            ),
+                            Span("显示名称", cls="text-sm font-medium text-gray-600 w-24 shrink-0"),
                             Input(
                                 name="name", placeholder="例如：动量与反转", cls="q-input w-full"
                             ),

@@ -136,9 +136,7 @@ def _snapshot_members(
     snapshot_iso = snapshot.isoformat() if snapshot is not None else None
     if snapshot is not None and (target_date - snapshot).days > max_age:
         return [], f"最近快照 {snapshot_iso} 已过期（超过 {max_age} 天）", snapshot_iso
-    members = [
-        str(asset).strip() for asset in frame["con_code"].to_list() if str(asset).strip()
-    ]
+    members = [str(asset).strip() for asset in frame["con_code"].to_list() if str(asset).strip()]
     if not members:
         return [], "快照成分为空", snapshot_iso
     return members, "", snapshot_iso

@@ -55,10 +55,7 @@ def day_fill_prices(
     if (is_buy and match_price >= limit) or (not is_buy and match_price <= limit):
         broker._log(
             "WARNING",
-            (
-                f"资产 {order.asset} 滑点后价格 {match_price} "
-                f"超过{label}停价 {limit}，无法成交"
-            ),
+            (f"资产 {order.asset} 滑点后价格 {match_price} 超过{label}停价 {limit}，无法成交"),
             dt=order.tm,
         )
         raise LimitPrice(order.asset, match_price)

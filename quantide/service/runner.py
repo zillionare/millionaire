@@ -458,9 +458,7 @@ class BacktestRunner:
         start_date, end_date = self._align_backtest_dates(start_date, end_date, frame_type)
         validate_backtest_coverage(start_date, end_date, config=normalized)
         if frame_type == FrameType.MIN30:
-            validate_minute_backtest_coverage(
-                start_date, end_date, config=normalized
-            )
+            validate_minute_backtest_coverage(start_date, end_date, config=normalized)
         return normalized, start_date, end_date, resolved
 
     async def run(
@@ -516,9 +514,7 @@ class BacktestRunner:
             f"回测结束：portfolio_id={portfolio_id}",
             save_logs,
         )
-        metrics = self._run_metrics(
-            portfolio_id, config, start_date, end_date, benchmark=benchmark
-        )
+        metrics = self._run_metrics(portfolio_id, config, start_date, end_date, benchmark=benchmark)
         metrics["universe_diagnostics"] = getattr(strategy, "_universe_diagnostics", {})
         metrics["model_ref"] = str(getattr(strategy, "_model_ref", "") or "")
         return metrics

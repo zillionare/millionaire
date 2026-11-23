@@ -188,11 +188,7 @@ def _plugin_outcome_value(
         # failure surfaces as a Python MemoryError instead of the parent's RSS
         # sampler.  That is still a budget shortfall, not a formula defect.
         raise PluginBudgetError(f"插件计算触发内存分配失败（{error}）", resource="memory")
-    if (
-        memory_bytes
-        and outcome.status == FAILED
-        and "worker exited without a result" in error
-    ):
+    if memory_bytes and outcome.status == FAILED and "worker exited without a result" in error:
         raise PluginBudgetError(
             "插件进程在内存预算下异常退出（可能为内存不足或崩溃）",
             resource="memory_or_crash",

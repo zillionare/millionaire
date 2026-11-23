@@ -687,8 +687,7 @@ def _trade_parameter_group(trade_params: dict[str, Any], prefill: dict[str, Any]
             cls="cursor-pointer text-sm font-semibold text-gray-600",
         ),
         P(
-            "这些参数决定初始资金、成交模式、滑点与费用口径；"
-            "风控程序在后续步骤单独选择。",
+            "这些参数决定初始资金、成交模式、滑点与费用口径；风控程序在后续步骤单独选择。",
             cls="text-xs text-gray-500 mt-2 mb-2",
         ),
         Div(
@@ -701,9 +700,7 @@ def _trade_parameter_group(trade_params: dict[str, Any], prefill: dict[str, Any]
             ),
             cls="flex items-center gap-2 mb-2",
         ),
-        *_build_param_inputs(
-            trade_params, labeled=True, overrides=prefill.get("params") or {}
-        ),
+        *_build_param_inputs(trade_params, labeled=True, overrides=prefill.get("params") or {}),
         cls="mt-3 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2",
     )
 
@@ -728,15 +725,11 @@ def _build_backtest_step1(
     strategy_params.pop("bar_interval", None)
     if feature_selection:
         strategy_params = {
-            key: strategy_params[key]
-            for key in _ML_MODEL_PARAM_KEYS
-            if key in strategy_params
+            key: strategy_params[key] for key in _ML_MODEL_PARAM_KEYS if key in strategy_params
         }
     else:
         strategy_params = {
-            key: value
-            for key, value in strategy_params.items()
-            if key not in _FEATURE_PANEL_PARAMS
+            key: value for key, value in strategy_params.items() if key not in _FEATURE_PANEL_PARAMS
         }
     prefill_params = prefill.get("params") or {}
     param_inputs = _build_param_inputs(strategy_params, labeled=True, overrides=prefill_params)
@@ -759,14 +752,10 @@ def _build_universe_filter_step(cls: Any, prefill: dict[str, Any]) -> Any:
     default_params = _get_strategy_default_params(cls)
     prefill_params = prefill.get("params") or {}
     universe_params = {
-        key: default_params[key]
-        for key in _ML_UNIVERSE_PARAM_KEYS
-        if key in default_params
+        key: default_params[key] for key in _ML_UNIVERSE_PARAM_KEYS if key in default_params
     }
     filter_params = {
-        key: default_params[key]
-        for key in _ML_FILTER_PARAM_KEYS
-        if key in default_params
+        key: default_params[key] for key in _ML_FILTER_PARAM_KEYS if key in default_params
     }
     return Div(
         H4("股票池构建", cls="text-sm font-semibold text-gray-600 mb-1"),
@@ -883,9 +872,7 @@ def backtest_modal(name: str, req: Request | None = None) -> Any:
     prefill = _decode_backtest_prefill(req)
     supports_feature_selection = bool(getattr(cls, "SUPPORTS_FEATURE_SELECTION", False))
     steps, labels = _build_backtest_steps(
-        _build_backtest_step1(
-            cls, interval, prefill, feature_selection=supports_feature_selection
-        ),
+        _build_backtest_step1(cls, interval, prefill, feature_selection=supports_feature_selection),
         cls,
         interval,
         supports_feature_selection,

@@ -564,10 +564,7 @@ class StrategyTaskManager:
                 previous = day - datetime.timedelta(days=1)
             self._ensure_model_effective_today(runtime, day, previous)
             return
-        if (
-            _execution_plan(runtime).queued
-            and str(getattr(runtime, "interval", "1d")) == "1d"
-        ):
+        if _execution_plan(runtime).queued and str(getattr(runtime, "interval", "1d")) == "1d":
             self._process_shadow_intents(runtime, day)
         run = tracking_store.get_run(runtime_id) or {}
         last = str(run.get("last_tracking_date") or "")

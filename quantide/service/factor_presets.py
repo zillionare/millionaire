@@ -151,9 +151,9 @@ class FactorPreset:
             strategy_id=str(payload.get("strategy_id") or DEFAULT_STRATEGY_ID),
             bar_interval=str(payload.get("bar_interval") or "1d"),
             features=tuple(str(item) for item in payload.get("features") or []),
-            label_kind=None if payload.get("factor_only") else str(
-                payload.get("label_kind") or "raw_return"
-            ),
+            label_kind=None
+            if payload.get("factor_only")
+            else str(payload.get("label_kind") or "raw_return"),
             strategy_params=dict(payload.get("strategy_params") or {}),
             updated_at=str(payload.get("updated_at") or ""),
             preset_hash=str(payload.get("preset_hash") or ""),
@@ -424,9 +424,7 @@ def copy_example_preset(example_id: str) -> FactorPreset:
     while _path(candidate).exists():
         candidate = f"{base}{suffix}"
         suffix += 1
-    return create_factor_combination(
-        candidate, f"{example.name} 副本", example.features
-    )
+    return create_factor_combination(candidate, f"{example.name} 副本", example.features)
 
 
 __all__ = [

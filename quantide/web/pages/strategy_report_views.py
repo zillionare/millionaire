@@ -172,9 +172,7 @@ def _report_back_link(portfolio_id: str) -> Any:
     """返回报告页的“返回策略详情”链接，标签使用用户可见策略名。"""
     strategy_name, strategy_display_name = _report_strategy_identity(portfolio_id)
     return A(
-        f"← 返回策略详情（{strategy_display_name}）"
-        if strategy_display_name
-        else "← 返回策略详情",
+        f"← 返回策略详情（{strategy_display_name}）" if strategy_display_name else "← 返回策略详情",
         href=f"/strategy/{strategy_name}" if strategy_name else "/strategy",
         cls="text-gray-500 hover:text-gray-800 mb-4 inline-block",
     )

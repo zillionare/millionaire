@@ -66,17 +66,14 @@ PARAM_HELP: dict[str, str] = {
         "按指数成分构建、随机抽样或全市场按市值去极值选择股票池；"
         "所有模式都自动使用各交易日当时可见的历史数据，不会引入未来信息。"
     ),
-    "universe_seed": (
-        "随机抽样使用的固定种子；相同种子在回测、仿真和实盘得到同一股票池。"
-    ),
+    "universe_seed": ("随机抽样使用的固定种子；相同种子在回测、仿真和实盘得到同一股票池。"),
     "market_cap_trim_pct": "从当日总市值两端各剔除的比例，再进入后续筛选。",
     "universe_rebalance_days": "股票池重新计算的间隔交易日数。",
     "train_window": "每次训练使用的历史交易日数量。",
     "future_return_horizon": "训练标签使用的未来收益天数。",
     "retrain_days": "每隔多少个交易日重新训练一次模型。",
     "index_pool_codes": (
-        "勾选一个或多个指数，按各交易日当时的历史成分股合并去重，"
-        "自动剔除未来上市或已退市股票。"
+        "勾选一个或多个指数，按各交易日当时的历史成分股合并去重，自动剔除未来上市或已退市股票。"
     ),
     "exclude_st": "按历史 ST 状态快照剔除 ST 与退市整理股票。",
     "min_listing_days": "上市不足该交易日数的证券不参与选股。",
@@ -85,8 +82,7 @@ PARAM_HELP: dict[str, str] = {
     "max_universe_size": "所有模式共用的股票池硬上限。",
     "fill_mode": "选择次日开盘成交，或当日收盘成交。",
     "slippage": (
-        "按成交价比例模拟滑点成本，买入上浮、卖出下浮，"
-        "同时适用于次日开盘与当日收盘两种成交模式。"
+        "按成交价比例模拟滑点成本，买入上浮、卖出下浮，同时适用于次日开盘与当日收盘两种成交模式。"
     ),
     "use_alpha_exit": "开启后按最新 alpha 排名卖出已跌出持仓范围的股票。",
     "commission": "券商佣金比例，按成交金额单边收取。",
@@ -258,9 +254,7 @@ def param_field(
     current = (overrides or {}).get(key, value)
     control = param_control(key, current, field=field)
     help_text = PARAM_HELP.get(key)
-    layout_cls = (
-        "items-start" if key == "index_pool_codes" else "items-center"
-    )
+    layout_cls = "items-start" if key == "index_pool_codes" else "items-center"
     return Div(
         Div(
             Span(_label_text(key), cls="text-sm font-medium text-gray-500 w-48 shrink-0"),
@@ -280,11 +274,7 @@ def universe_param_field(
     overrides: dict[str, Any] | None = None,
 ) -> Any:
     """Render one mode-specific universe row with a linkage marker."""
-    modes = " ".join(
-        name
-        for name, keys in UNIVERSE_MODE_PARAMS.items()
-        if key in keys
-    )
+    modes = " ".join(name for name, keys in UNIVERSE_MODE_PARAMS.items() if key in keys)
     return Div(
         param_field(key, value, field=field, overrides=overrides),
         data_universe_only=modes,

@@ -337,9 +337,7 @@ def _account_signal_context(portfolio_id: str) -> tuple[str, str | None]:
         from quantide.service.strategy_tracking import tracking_store
 
         runs = [
-            run
-            for run in tracking_store.list_runs()
-            if run.get("portfolio_id") == portfolio_id
+            run for run in tracking_store.list_runs() if run.get("portfolio_id") == portfolio_id
         ]
         run = runs[0] if runs else None
         interval = str((run or {}).get("bar_interval") or "1d")
