@@ -33,3 +33,11 @@
 - 已完成：`discovery.py`（容错发现 + 6 类跳过原因）、`provider_service.py`（check/register/enable/list 共享服务层）、`provider_cli.py`（init/check/register/enable/list + sample install）、CLI 接线；修掉一个真实缺陷（expected 侧未按请求市场收窄，导致按市场分次校验时误报“样本键未被返回”）。
 - 下一步：内置 Tushare/BaoStock Provider 适配器 + 离线夹具；存储写入（日线合并列 + aux 分区）；消费侧完整性门禁。
 - 阻塞/待维护者：无。
+
+## 2026-11-24 02:35 标准存储写入与 sync
+- 状态：完成
+- 提交：待提交
+- 检查：`check_quality` 四项 PASS；`mypy quantide` 438 文件无错；数据集相关测试 162 passed；`provider sync` 端到端实测（写入 aux 分区、幂等、拒绝未启用键）通过。
+- 已完成：`data/datasets/store.py`（aux 分区写入/读取、幂等 upsert、按状态合并的四条规则、aux_shadowed）、`service/provider_sync.py`（注册+PASS 门禁、按启用键限权、`not_enabled` 拒绝、幂等）、`millionaire provider sync`。
+- 下一步：内置 Tushare/BaoStock Provider 适配器与离线夹具；消费侧完整性门禁 `REQUIRED_DATASETS`；Web 数据源页；Skill 与文档。
+- 阻塞/待维护者：无。

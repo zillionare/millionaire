@@ -174,6 +174,41 @@ def enable_command(args: Namespace) -> tuple[dict[str, Any], int]:
     return payload, 0
 
 
+def sync_command(args: Namespace) -> tuple[dict[str, Any], int]:
+    """Sync a registered PASS provider into the local standard storage."""
+    from quantide.service.provider_sync import SyncRefused, sync_provider
+
+    try:
+        plan = sync_provider(
+            args.provider_id,
+            start=getattr(args, "start", None),
+            end=getattr(args, "end", None),
+            datasets=list(getattr(args, "dataset", []) or []),
+            markets=list(getattr(args, "market", []) or []),
+            directory=getattr(args, "dir", None),
+        )
+    except SyncRefused as exc:
+        payload = envelope(
+            "provider.sync",
+            ok=False,
+            status="INCONCLUSIVE",
+            exit_code=EXIT_INSUFFICIENT,
+            diagnostics=[{"code": "SYNC_REFUSED", "message": str(exc)}],
+        )
+        return payload, EXIT_INSUFFICIENT
+    diagnostics = [{"code": item["code"], "message": item["message"]} for item in plan.refused]
+    data = plan.as_dict()
+    payload = envelope(
+        "provider.sync",
+        ok=not plan.refused,
+        status="OK" if not plan.refused else "PARTIAL",
+        exit_code=0 if not plan.refused else EXIT_CONTRACT,
+        data=data,
+        diagnostics=diagnostics,
+    )
+    return payload, 0 if not plan.refused else EXIT_CONTRACT
+
+
 def sample_install_command(args: Namespace) -> tuple[dict[str, Any], int]:
     """Install the verified sample set into the app config directory."""
     try:

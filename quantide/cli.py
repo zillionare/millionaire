@@ -162,6 +162,14 @@ def _add_provider_parsers(
     enable.add_argument("--market", required=True)
     enable.add_argument("--interval", default=None)
     enable.add_argument("--json", action="store_true")
+    sync = provider_commands.add_parser("sync", help="write provider data into local storage")
+    sync.add_argument("provider_id")
+    sync.add_argument("--start", metavar="YYYY-MM-DD")
+    sync.add_argument("--end", metavar="YYYY-MM-DD")
+    sync.add_argument("--dataset", action="append", default=[], metavar="DATASET")
+    sync.add_argument("--market", action="append", default=[], metavar="MARKET")
+    sync.add_argument("--dir")
+    sync.add_argument("--json", action="store_true")
 
 
 def _add_research_parsers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -380,6 +388,7 @@ _PROVIDER_COMMANDS = {
     ("provider", "check"): "check_command",
     ("provider", "register"): "register_command",
     ("provider", "enable"): "enable_command",
+    ("provider", "sync"): "sync_command",
 }
 
 
