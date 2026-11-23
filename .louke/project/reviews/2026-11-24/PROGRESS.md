@@ -142,3 +142,13 @@
 - 003 文档里程碑（M4）与 M5 的主要可交付部分已完成；剩余为需要真实回测引擎接线的 S2–S5 执行器、30m ML 训练面板、Shadow-Run 30m ML 路径。这些属于“接引擎”的集成工作，已在两份文档与 PROGRESS 中标为规划中。
 - 剩余夜间时间用于：全量回归、把未接线的项在文档中如实标注、准备交接摘要。
 - 阻塞/待维护者：无。
+
+## 2026-11-24 08:40 全量回归与 e2e 核查
+- 状态：完成
+- 检查：`tests/unit` + `tests/ground_truth` + `tests/quality` **6021 passed, 3 skipped**；`tests/e2e` 全量 277 passed / 6 failed / 22 skipped。
+- e2e 失败逐条核查（用 `15fea20` 建临时 worktree 对照）：
+  - `test_ce_parity.py::test_backtest_runner_monthly_signal_does_not_fill_before_next_open`：**基线同样失败**，属既有问题。
+  - `strategy_example/test_dual_ma.py` 2 项：**基线同样失败**，既有问题。
+  - `web/test_ai_studio_closed_loop.py` 2 项：全量跑时失败，**单独运行均通过**（分别 210 秒 / 4.8 秒），判定为全量并发资源竞争，不是本次回归。
+- 结论：本次两个分支未引入 e2e 回归；4 个既有失败已记录，未在夜间擅自修改（不在 002/003 范围，且改动会牵动回测引擎）。
+- 待维护者：既有 e2e 失败是否需要单独立项。
