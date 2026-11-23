@@ -42,6 +42,45 @@ S = f"{T}/service"
 F = f"{T}/factors"
 W = f"{T}/web/pages"
 
+
+@dataclass(frozen=True)
+class WithdrawnAcceptance:
+    """An acceptance criterion removed by an explicit maintainer decision.
+
+    Deleting the entry from ``ENTRIES`` alone silently loosens the release gate,
+    so every removal is recorded here and must also be marked as withdrawn in
+    the spec's ``acceptance.md``.
+    """
+
+    ac: str
+    withdrawn_on: str
+    reason: str
+    decision_record: str
+
+
+WITHDRAWN_ACCEPTANCE: tuple[WithdrawnAcceptance, ...] = (
+    WithdrawnAcceptance(
+        "AC-5009",
+        "2026-11-23",
+        "不再分发内置行情体验包，免 Token 起步改为 BaoStock 在线",
+        ".louke/project/reviews/2026-11-23/DEMO-BUNDLE-WITHDRAWAL.md",
+    ),
+    WithdrawnAcceptance(
+        "AC-5010",
+        "2026-11-23",
+        "不再分发内置行情体验包，免 Token 起步改为 BaoStock 在线",
+        ".louke/project/reviews/2026-11-23/DEMO-BUNDLE-WITHDRAWAL.md",
+    ),
+)
+
+
+def acceptance_keys() -> frozenset[str]:
+    """Every acceptance criterion, active or explicitly withdrawn."""
+    return frozenset(entry.ac for entry in ENTRIES) | frozenset(
+        entry.ac for entry in WITHDRAWN_ACCEPTANCE
+    )
+
+
 ENTRIES: tuple[AcceptanceEntry, ...] = (
     AcceptanceEntry(
         "AC-4001",
@@ -203,18 +242,6 @@ ENTRIES: tuple[AcceptanceEntry, ...] = (
         "FR-5004",
         "fixed-condition ablation and SHAP contribution",
         (f"{S}/test_v05_factor_presets.py", f"{S}/test_v05_ai_studio.py"),
-    ),
-    AcceptanceEntry(
-        "AC-5009",
-        "FR-5005/NFR-5001",
-        "offline demo bundle quick start",
-        (f"{S}/test_v05_demo_bundle.py", "tests/e2e/web/test_demo_bundle_flow.py"),
-    ),
-    AcceptanceEntry(
-        "AC-5010",
-        "FR-5005/NFR-5004",
-        "demo mode isolation and visible indicator",
-        ("tests/e2e/web/test_demo_bundle_flow.py", f"{T}/web/test_demo_bundle_pages.py"),
     ),
     AcceptanceEntry(
         "AC-5011",

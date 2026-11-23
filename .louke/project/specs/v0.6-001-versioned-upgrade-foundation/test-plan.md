@@ -1,6 +1,6 @@
 # 版本化升级与存储演进 — 测试与门禁计划（Test Plan）
 
-- **Spec ID**：`v0.5-002-versioned-upgrade-foundation`
+- **Spec ID**：`v0.6-001-versioned-upgrade-foundation`
 - **状态**：`Draft for review`。节点名为建议落点，实施时冻结为精确 `file::test` 并绑定 AC。
 - **关联**：[主规格](spec.md)、[接口契约](interfaces.md)、[验收标准](acceptance.md)。
 

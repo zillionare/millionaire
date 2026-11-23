@@ -1,6 +1,6 @@
 # 版本化升级与存储演进 — 主规格（Spec）
 
-- **Spec ID**：`v0.5-002-versioned-upgrade-foundation`
+- **Spec ID**：`v0.6-001-versioned-upgrade-foundation`
 - **状态**：`Draft for review`。本文定义待实现合同，不代表功能已交付。
 - **创建日期**：2026-11-18
 - **关联**：[用户故事](story.md)、[接口契约](interfaces.md)、[验收标准](acceptance.md)、[测试计划](test-plan.md)。

@@ -1,6 +1,6 @@
 # 版本化升级与存储演进 — 验收标准（Acceptance Criteria）
 
-- **Spec ID**：`v0.5-002-versioned-upgrade-foundation`
+- **Spec ID**：`v0.6-001-versioned-upgrade-foundation`
 - **状态**：`Draft for review`；以下 AC 为待实现合同，不是现有测试结果。
 - **规范来源**：[主规格](spec.md)、[接口契约](interfaces.md)、[测试计划](test-plan.md)。
 - **编号**：`AC-5101` ～ `AC-5118`。与 `v0.5-001` 的 `AC-5001`～`AC-5028` 不重叠。

@@ -1,6 +1,6 @@
 # 版本化升级与存储演进 — 接口契约
 
-- **Spec ID**：`v0.5-002-versioned-upgrade-foundation`
+- **Spec ID**：`v0.6-001-versioned-upgrade-foundation`
 - **状态**：`Draft for review`。模块路径和字段名为建议契约，Review 后可调整；语义不得回退。
 - **关联**：[主规格](spec.md)、[用户故事](story.md)、[验收标准](acceptance.md)、[测试计划](test-plan.md)。
 

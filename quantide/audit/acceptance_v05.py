@@ -94,24 +94,6 @@ _V05_EVIDENCE: dict[str, tuple[str, ...]] = {
         "test_ablation_variant_shap_keeps_only_changed_features",
         "test_effective_contract_uses_strategy_asset_alias_and_canonical_filter",
     ),
-    "AC-5009": _nodes(
-        f"{_U}/service/test_v05_demo_bundle.py",
-        "test_committed_bundle_is_under_budget_and_complete",
-        "test_activation_mounts_isolated_copy_without_touching_formal_home",
-    )
-    + _nodes(
-        f"{_E}/web/test_demo_bundle_flow.py",
-        "test_offline_demo_bundle_service_flow_runs_study_wind_tunnel_ml_and_shap",
-    ),
-    "AC-5010": _nodes(
-        f"{_U}/service/test_v05_demo_bundle.py",
-        "test_activation_mounts_isolated_copy_without_touching_formal_home",
-        "test_deactivation_restores_standard_mode_and_formal_home",
-    )
-    + _nodes(
-        f"{_U}/web/test_demo_bundle_pages.py",
-        "test_system_datasource_can_activate_and_exit_demo_mode",
-    ),
     "AC-5011": _nodes(
         f"{_U}/test_research_cli.py",
         "test_factor_check_passes_and_returns_standard_json",
@@ -295,7 +277,7 @@ _V05_EVIDENCE: dict[str, tuple[str, ...]] = {
     + _nodes(
         f"{_E}/web/test_ai_studio_closed_loop.py",
         "test_web_studio_repairs_factor_and_runs_preset",
-        "test_web_studio_real_tools_repair_against_demo_market",
+        "test_web_studio_real_tools_repair_against_local_market",
     ),
     "AC-5028": _nodes(
         f"{_U}/service/test_v05_ai_studio.py",

@@ -1,6 +1,6 @@
 # 版本化升级与存储演进 — Story
 
-- **Story ID**：`v0.5-002-versioned-upgrade-foundation`
+- **Story ID**：`v0.6-001-versioned-upgrade-foundation`
 - **状态**：`Draft for review`，仅描述需求与边界，不代表已实现。
 - **日期**：2026-11-18
 - **关联**：[主规格](spec.md)、[接口契约](interfaces.md)、[验收标准](acceptance.md)、[测试计划](test-plan.md)。

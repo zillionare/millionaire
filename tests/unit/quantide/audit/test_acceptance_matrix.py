@@ -162,12 +162,14 @@ def test_skipped_instance_cannot_be_overwritten_by_later_pass(tmp_path) -> None:
     assert statuses["AC-4302"] == "mapped"
 
 
-def test_v05_acceptance_declares_all_28_evidence_entries() -> None:
+def test_v05_acceptance_declares_all_26_evidence_entries() -> None:
+    """AC-5009/AC-5010 were withdrawn with the removed offline demo bundle."""
     from pathlib import Path
 
-    from quantide.audit.acceptance import ENTRIES
+    from quantide.audit.acceptance import ENTRIES, WITHDRAWN_ACCEPTANCE
 
-    expected = {f"AC-50{index:02d}" for index in range(1, 29)}
+    withdrawn = {entry.ac for entry in WITHDRAWN_ACCEPTANCE}
+    expected = {f"AC-50{index:02d}" for index in range(1, 29)} - withdrawn
     entries = {entry.ac: entry for entry in ENTRIES}
     assert expected <= set(entries)
     for ac in sorted(expected):
@@ -244,12 +246,12 @@ def test_matrix_with_declared_v05_manifest_requires_exact_instance_set(tmp_path)
     )
     statuses = {entry["ac"]: entry["status"] for entry in payload["entries"]}
     assert statuses["AC-5016"] == "mapped"
-    assert payload["total"] == 28
+    assert payload["total"] == 26
 
 
 def test_v05_scope_covered_count_matches_selected_entries() -> None:
     payload = matrix(scope="v05")
-    assert payload["total"] == 28
+    assert payload["total"] == 26
     assert payload["covered"] == 0
     assert payload["total"] == payload["covered"] + len(payload["pending"])
 

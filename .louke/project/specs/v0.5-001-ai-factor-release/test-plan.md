@@ -8,10 +8,10 @@
 | 层次 | 测试目录与运行约束 | 覆盖目标与核心证据 |
 | --- | --- | --- |
 | **L1 独立手算 Oracle** | `tests/ground_truth/`，纯离线，严禁调用生产计算函数构造期望值 | 外部因子计算与复权供给、截面 Spearman 秩相关、PIT 股票池按日过滤、`excess_mean` / `cs_rank` 标签成熟边界、单票权重上限风控整手截断、30m Shadow-Run 8 槽位人工账本（对应 `AC-5004/5006/5016/5017/5018/5020`） |
-| **L2 模块与安全隔离单测** | `tests/unit/`，`tmp_path` 完全隔离配置与数据库，`--disable-socket` | 向导三目录默认预填与读写探针校验、可选 AI 配置跳过与 `api_key` 全链路脱敏、Web Agent 路径沙箱防逃逸（`../`/软链/外目录拦截）、坏插件容错枚举、指纹失效、预设缺失因子阻断、Demo 数据包隔离挂载、BaoStock 日线适配器解析、五态风洞徽章视图、用户自定义附加列与自定义缓冲带策略开放性验证（对应 `AC-5001～5003/5007/5009/5010/5013/5015/5022/5025/5026/5028`） |
+| **L2 模块与安全隔离单测** | `tests/unit/`，`tmp_path` 完全隔离配置与数据库，`--disable-socket` | 向导三目录默认预填与读写探针校验、可选 AI 配置跳过与 `api_key` 全链路脱敏、Web Agent 路径沙箱防逃逸（`../`/软链/外目录拦截）、坏插件容错枚举、指纹失效、预设缺失因子阻断、BaoStock 日线适配器解析、五态风洞徽章视图、用户自定义附加列与自定义缓冲带策略开放性验证（对应 `AC-5001～5003/5007/5013/5015/5022/5025/5026/5028`；`AC-5009/5010` 已于 2026-11-23 随 Demo Bundle 撤销） |
 | **L3 跨组件流水线与 Web AI 会话闭环** | `tests/e2e/`，允许本机回环 `127.0.0.1`（含本地 Mock OpenAI 兼容服务）与子进程 worker，禁公网 | Web `/factors/studio` 自然语言会话全闭环（Mock 模型第 1 轮故意返回跨证券串算代码 → 风洞拦截 → 自动回喂 `first_difference` → 第 2 轮修复后 `PASS` → 出 IC/正交性卡片 → 一键生成预设跑消融回测 + 达到 `max_repair_rounds` 受控终止 + 中途点击停止取消）、30m Shadow-Run 跨午休/跨日/缺口补齐/子进程强杀恢复、教学风控双路径一致性（对应 `AC-5008/5018/5019/5020/5027/5028`） |
 | **L4 关键变异门禁** | `quantide/audit/mutations.py` 扩展变异集 | 针对新增时间穿越点、路径沙箱与修复轮次上限植入语义变异，验证 100% 被对应目标断言杀死（对应 `AC-5005/5016/5017/5019/5024/5027/5028`） |
-| **L5 Agent CLI/Skill、边界与仓库布局门禁** | `tests/quality/` + 外部构建产物验证 | `millionaire` 全套 `--json` CLI schema 与退出码校验、外部 Agent Auto-Quant 闭环回归、CE 官方不预置 pro 模块且不封堵用户扩展的双面契约检查、Demo Bundle 体积预算、`mkdocs build --strict`、`scripts/check_quality.py` 与 `--check-layout`（对应 `AC-5011/5012/5014/5021～5024`） |
+| **L5 Agent CLI/Skill、边界与仓库布局门禁** | `tests/quality/` + 外部构建产物验证 | `millionaire` 全套 `--json` CLI schema 与退出码校验、外部 Agent Auto-Quant 闭环回归、CE 官方不预置 pro 模块且不封堵用户扩展的双面契约检查、`mkdocs build --strict`、`scripts/check_quality.py` 与 `--check-layout`（对应 `AC-5011/5012/5014/5021～5024`） |
 
 ## 2. 核心金标准小样本设计（L1 Oracles）
 

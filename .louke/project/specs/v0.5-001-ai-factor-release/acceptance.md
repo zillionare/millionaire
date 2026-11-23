@@ -15,12 +15,12 @@
 | AC-5006 | FR-5003 | 单因子检验报告与 `factor check --json` 输出候选因子与已注册同周期因子的截面 Spearman 秩相关 Top-5；构造一个与 `ma20_slope` 单调同向变换的冗余因子时，`max_abs_rank_corr > 0.85` 且触发 `HIGH_COLLINEARITY` 提示；某个无关对照因子存在缺失值不改变其余因子相关性数值。 |
 | AC-5007 | FR-5004 | 用户可将不同因子子集、训练标签与策略超参保存为多个具名 `FactorPreset`；删除或破坏某预设引用的外部因子后，运行该预设会明确报错阻断，不会静默删列继续运行。 |
 | AC-5008 | FR-5004 | 对 Baseline 预设与新增 1 个 AI 因子的 Variant 预设执行一键消融对比（Ablation），两次运行自动锁定相同日期区间、初始资金、费用、PIT 选池与随机种子，报告准确输出超额净值差、回撤差、换手率差与差异因子的平均绝对 SHAP 贡献占比。 |
-| AC-5009 | FR-5005 / NFR-5001 / NFR-5005 | 在无网络（`--disable-socket`）且未配置任何 Tushare Token 的全新环境中，通过向导选择“内置离线体验数据包”可在数秒内完成初始化，顺利跑通因子检验报告、LightGBM 回测与 K 线单笔 SHAP 预测解释；静态资源增量 `≤ 15 MB`。 |
-| AC-5010 | FR-5005 / NFR-5004 | 启用、使用及退出内置体验数据包全过程不写入、不覆盖用户正式 `data_home` 目录，不触发后台外部爬虫同步；体验模式下全局顶栏显示体验数据标识与切换正式源入口。 |
+| AC-5009 | FR-5005 / NFR-5001 / NFR-5005 | **已撤销（2026-11-23，维护者决定，原因：不分发内置行情体验包，免 Token 起步改为 BaoStock 在线）。** 原标准：在无网络环境中选择“内置离线体验数据包”完成初始化并跑通因子检验、LightGBM 回测与 SHAP 解释，静态资源增量 `≤ 15 MB`。决策记录见 [DEMO-BUNDLE-WITHDRAWAL.md](../../reviews/2026-11-23/DEMO-BUNDLE-WITHDRAWAL.md)。 |
+| AC-5010 | FR-5005 / NFR-5004 | **已撤销（2026-11-23，维护者决定，原因：不分发内置行情体验包，免 Token 起步改为 BaoStock 在线）。** 原标准：体验数据包不写入正式 `data_home`、不触发外部同步，并显示体验数据标识。决策记录见 [DEMO-BUNDLE-WITHDRAWAL.md](../../reviews/2026-11-23/DEMO-BUNDLE-WITHDRAWAL.md)。 |
 | AC-5011 | FR-5006 | `millionaire` 新增的 `data status`、`factor list/init/check/study`、`preset list/save`、`backtest run` 命令在 `--json` 模式下均输出合法标准 JSON（无 `NaN`/`Infinity`、无未脱敏 Token），退出码严格符合 `0/2/3/4` 语义约定。 |
 | AC-5012 | FR-5006 | 仓库包含官方 Agent `SKILL.md` 及 `docs/ai-development.md` 挂载说明；按 Skill 指引驱动端到端测试脚本（创建插件 → 风洞拦截坏实现 → 修复重检 `PASS` → 查正交性 → 保存预设并消融回测）闭环通过，且研究 CLI 不修改任何运行中仿真账户状态。 |
 | AC-5013 | FR-5007 | Web「因子详情页」与「策略回测报告页」准确渲染五态风洞体检徽章（`PASS` / `FAIL` / `INCONCLUSIVE` / `STALE` / `UNVERIFIED`）；篡改已通过因子的源码或底层行情文件后刷新页面，徽章立即由 `PASS` 变为 `STALE`。 |
-| AC-5014 | FR-5008 | 根目录 `README.md` 与 `docs/index.md` 叙事一致，包含 3 分钟免 Token 快速体验指引、四大核心能力视觉图示与客观竞品能力对照表；`mkdocs build --strict` 零警告通过。 |
+| AC-5014 | FR-5008 | 根目录 `README.md` 与 `docs/index.md` 叙事一致，包含免 Token（BaoStock 在线日线）快速起步指引、四大核心能力视觉图示与客观竞品能力对照表；`mkdocs build --strict` 零警告通过。 |
 | AC-5015 | FR-5009 | 未配置 Tushare Token 时，选择免积分历史日线源（BaoStock 日线适配器）可拉取并落库符合 SQEP 口径的日线 OHLCV、复权因子、交易日历与证券列表；缺少市值列时选池自动按配置降级为成交额流动性截断并显式标注，不伪造零市值。 |
 | AC-5016 | FR-5009 | PIT 股票池过滤严格使用信号日 `t0` 当时已知的上市天数、当日停牌、当日历史 ST 状态与当日收盘涨跌停状态；对“2022 年正常交易、2024 年才被 ST 或退市”的测试样本，回测 2022 年时绝不将其误剔除；若数据源缺失历史 ST 表则明确输出 `st_history_unavailable` 警告。 |
 | AC-5017 | FR-5010 | 内置日线 ML 策略支持 `raw_return`、`excess_mean`、`cs_rank` 三种训练标签，在 3×10 手算面板上与独立公式计算结果逐位一致；未成熟交易日整日不进入截面均值或截面秩计算；切换 `label_kind` 会生成独立的 `model_key` 且 SHAP 解释可准确复现。 |

@@ -123,11 +123,13 @@ class WindTunnelBadgeView:
 - 输入：`baseline_preset_id`、`variant_preset_ids: list[str]`（1～5 个）、共享固定的 `start_date`、`end_date`、`principal`、`commission`、`stamp_tax`、`seed`、`universe_filter`。
 - 输出：每个预设对应的 `backtest_id`、净值序列、核心指标（总收益、年化收益、相对 Baseline 年化超额、最大回撤、Sharpe、Calmar、双边年化换手率、累计费用）以及新增/差异特征的平均绝对 SHAP 权重占比表。
 
-## 4. 免 Token 离线体验数据包契约（对应 FR-5005）
+## 4. 免 Token 离线体验数据包契约（对应 FR-5005）——已撤销（2026-11-23）
 
-- 内置只读资源路径：`quantide/assets/demo_bundle/`（含 `manifest.json`、`calendar.parquet`、`stocks.parquet`、`daily_bars.parquet`、`limit_prices.parquet`、`daily_basic.parquet`、`stock_status_pit.parquet`）。
-- `manifest.json` 包含：`bundle_version`、`start_date`、`end_date`、`asset_count`、各文件 SHA-256 与字段单位说明。
-- 激活时挂载路径：`ensure_app_config_dir() / "demo_market"`（或只读指向经校验的外部缓存副本），通过配置项 `data_source_mode = "demo_bundle" | "standard"` 切换，严禁改动用户已保存的正式 `data_home` 路径。
+> **状态：已撤销。** 不再分发内置行情体验包，免 Token 起步改为 BaoStock 在线日线；
+> 本节原契约（`quantide/assets/demo_bundle/`、`manifest.json`、`data_source_mode = "demo_bundle"`）
+> 不再实现，也不再作为验收依据。决策记录见
+> [DEMO-BUNDLE-WITHDRAWAL.md](../../reviews/2026-11-23/DEMO-BUNDLE-WITHDRAWAL.md)。
+> 当前 `data_source_mode` 只有 `"standard"`，历史数据来自用户在向导中选择的 Tushare 或 BaoStock。
 
 ## 5. AI Agent CLI 与 JSON 输出契约（对应 FR-5006）
 
