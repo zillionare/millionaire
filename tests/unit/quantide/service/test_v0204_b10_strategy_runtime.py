@@ -166,10 +166,11 @@ def test_apply_live_broker_config_handles_strategy_loader_exception():
     runtime.broker = broker
     with patch.object(sr_mod.strategy_loader, "load_from_cache", side_effect=RuntimeError("cache error")):
         mgr._apply_live_broker_config(runtime)
-    # setter should have been called with cheat_on_close=False (default)
+    # With no declaration the runtime is next-open: the durable intent queue does
+    # the delay, so the gateway's own deferred queue must be off.
     broker.set_strategy_runtime_config.assert_called_once()
     call_kwargs = broker.set_strategy_runtime_config.call_args.kwargs
-    assert call_kwargs["cheat_on_close"] is False
+    assert call_kwargs["cheat_on_close"] is True
 
 
 # ---------------------------------------------------------------------------

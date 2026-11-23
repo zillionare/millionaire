@@ -56,7 +56,13 @@ def test_load_closed_bar_frame_ignores_forming_bucket():
     class _Minutes:
         @staticmethod
         def get_bars_in_range(start, end=None, assets=None, adjust=None, eager_mode=True):
-            return pl.concat([_frame(_slot(27, 10, 0)), _frame(target), _frame(target + datetime.timedelta(minutes=30))])
+            return pl.concat(
+                [
+                    _frame(_slot(27, 10, 0)),
+                    _frame(target),
+                    _frame(target + datetime.timedelta(minutes=30)),
+                ]
+            )
 
     frame = load_closed_bar_frame(target, ["000001.SZ"], minute_model=_Minutes())
     assert frame is not None
@@ -107,12 +113,21 @@ def test_30m_ledger_replays_full_day_t1_gap_and_restart(tmp_path, monkeypatch):
         def __init__(self, broker, config):
             self.broker = broker
             self.config = config
+            self._decision = None
 
         async def init(self):
             return None
 
         async def on_bar(self, bar):
+            self._decision = None
             if bar == _slot(27, 14, 30):
+                self._decision = {
+                    "signal_date": bar.date().isoformat(),
+                    "status": "ready",
+                    "candidates": [{"rank": 1, "asset": "000001.SZ"}],
+                    "targets": ["000001.SZ"],
+                    "data_cutoff": bar.isoformat(),
+                }
                 await self.broker.buy_amount("000001.SZ", 10000)
             if bar == _slot(28, 10, 0):
                 await self.broker.sell("000001.SZ", 100)
@@ -167,6 +182,23 @@ def test_30m_ledger_replays_full_day_t1_gap_and_restart(tmp_path, monkeypatch):
     ]
     assert len(day2) == 5
     assert len({bar["bar_slot"] for bar in day2}) == 5
+
+    # Each replayed closed slot also carries the shadow instance's own signal.
+    from quantide.service.strategy_signals import SHADOW, store_for
+
+    recorded = {
+        signal.slot
+        for signal in store_for(store.path).recent(
+            "paper:p1", source=SHADOW, bar_interval="30m", limit=50
+        )
+    }
+    assert {bar_slot_text(item) for item in slots[:8]} <= recorded
+    assert all(
+        signal.source == SHADOW
+        for signal in store_for(store.path).recent(
+            "paper:p1", source=SHADOW, bar_interval="30m", limit=5
+        )
+    )
 
 
 def test_latest_closed_session_slot_falls_back_to_closed_session(monkeypatch):
@@ -351,3 +383,94 @@ def test_anchor_never_invents_weekday_slots_without_authoritative_calendar(monke
     monkeypatch.setattr(module.calendar, "is_trade_day", lambda _day: False)
 
     assert module.first_slot_at_or_after(_slot(27, 10, 15)) is None
+
+
+def test_30m_slot_without_a_selection_is_recorded_as_unsupported(tmp_path) -> None:
+    """The generic 30m path ranks nothing, so it must not claim a ready signal."""
+    from quantide.service import shadow_intraday as module
+    from quantide.service.strategy_signals import (
+        SHADOW,
+        UNSUPPORTED,
+        UNSUPPORTED_REASON,
+        store_for,
+    )
+
+    store = TrackingStore(tmp_path / "shadow-30m-unsupported.db")
+    plain = SimpleNamespace()  # neither a ``_decision`` nor a selection
+
+    module._record_shadow_signal(_runtime(), plain, _slot(27, 10, 0), store=store)
+    module._record_shadow_signal(_runtime(), None, _slot(27, 10, 30), store=store)
+
+    signal = store_for(store.path).get(
+        "paper:p1", source=SHADOW, slot=bar_slot_text(_slot(27, 10, 0)), bar_interval="30m"
+    )
+    assert signal is not None
+    assert signal.status == UNSUPPORTED
+    assert signal.status != "ready"
+    assert signal.error == UNSUPPORTED_REASON
+    assert signal.candidates == ()
+    assert signal.targets == ()
+
+
+def test_30m_still_records_runtime_failures_as_failed(tmp_path) -> None:
+    from quantide.service import shadow_intraday as module
+    from quantide.service.strategy_signals import FAILED, SHADOW, store_for
+
+    store = TrackingStore(tmp_path / "shadow-30m-failed.db")
+
+    module._record_shadow_signal(
+        _runtime(), None, _slot(27, 10, 0), store=store, error="策略未就绪"
+    )
+
+    signal = store_for(store.path).get(
+        "paper:p1", source=SHADOW, slot=bar_slot_text(_slot(27, 10, 0)), bar_interval="30m"
+    )
+    assert signal is not None
+    assert signal.status == FAILED
+    assert signal.error
+
+
+def test_shadow_signal_record_does_not_change_the_bar_ledger(tmp_path) -> None:
+    """Diagnostics must not alter matching / replay bookkeeping for the slot."""
+    from quantide.service import shadow_intraday as module
+
+    store = TrackingStore(tmp_path / "shadow-30m-ledger.db")
+    slot = _slot(27, 10, 0)
+    module._record_shadow_signal(_runtime(), None, slot, store=store, error="boom")
+
+    assert store.get_bar("paper:p1", bar_slot_text(slot), source="dry_run") is None
+    assert store.get_bar("paper:p1", bar_slot_text(slot), source="actual") is None
+
+
+def test_30m_shadow_reads_fill_mode_for_next_open(tmp_path, monkeypatch):
+    """A wizard config declares ``fill_mode``; the 30m shadow must still queue."""
+    store = TrackingStore(tmp_path / "shadow-mode.db")
+    slot = _slot(27, 10, 0)
+    store.ensure_run(
+        "paper:p1", "p1", start_date=slot.date(), fill_timing="next_open", bar_interval="30m"
+    )
+    store.save_shadow_state("paper:p1", "p1", cash=100000, positions=[])
+    runtime = _runtime()
+    runtime.config = {"fill_mode": "next_open", "slippage_pct": 0.0}
+    seen: dict[str, str] = {}
+
+    class _Strategy:
+        def __init__(self, broker, config):
+            self.broker = broker
+
+        async def init(self):
+            return None
+
+        async def on_bar(self, bar):
+            seen["broker"] = type(self.broker).__name__
+
+    class _Loader:
+        @staticmethod
+        def load_from_cache():
+            return {"Dummy30m": _Strategy}
+
+    monkeypatch.setattr("quantide.service.discovery.strategy_loader", _Loader())
+    runner = IntradayShadowRunner(store)
+
+    assert runner._replay(runtime, slot, _frame(slot)) is not None
+    assert seen["broker"] == "NextOpenBarBrokerProxy"

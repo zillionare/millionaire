@@ -44,9 +44,9 @@ def _make_bars_with_closes(closes: list[float], symbol: str = "000001.SZ") -> pl
 
 
 def test_default_config_returns_expected_dict() -> None:
-    """AC-FR0700-322: DualMAStrategy.default_config returns fast=5, slow=20."""
+    """AC-FR0700-322: DualMAStrategy.default_config returns symbol, fast=5, slow=20."""
     cfg = DualMAStrategy.default_config()
-    assert cfg == {"fast": 5, "slow": 20}
+    assert cfg == {"symbol": "000001.SZ", "fast": 5, "slow": 20}
 
 
 def test_init_uses_config_overrides() -> None:

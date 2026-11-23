@@ -15,10 +15,59 @@ from quantide.service.model_store import model_store
 from quantide.service.shadow_broker import ShadowBroker
 from quantide.service.shadow_intraday import first_slot_at_or_after, intraday_shadow_runner
 from quantide.service.shadow_support import build_shadow_strategy, position_snapshots
+from quantide.service.strategy_signals import (
+    FAILED,
+    SHADOW,
+    safe_record,
+    safe_record_decision,
+    store_for,
+)
 from quantide.service.strategy_tracking import bar_slot_text, tracking_store
 
 if TYPE_CHECKING:
     from quantide.service.strategy_runtime import StrategyRuntime
+
+
+def _record_signal(
+    runtime: StrategyRuntime,
+    strategy: Any,
+    day: datetime.date,
+    *,
+    source: str,
+    interval: str,
+    error: str = "",
+) -> None:
+    """Persist one instance's own selection for ``day``; never merges sources."""
+    store = store_for(tracking_store.path)
+    if error:
+        safe_record(
+            store,
+            runtime_id=runtime.runtime_id,
+            portfolio_id=runtime.portfolio_id,
+            source=source,
+            slot=day.isoformat(),
+            signal_date=day.isoformat(),
+            status=FAILED,
+            bar_interval=interval,
+            strategy_id=str(getattr(runtime, "strategy_id", "") or ""),
+            error=error,
+        )
+        return
+    decision = getattr(strategy, "_decision", None)
+    decided = str(decision.get("signal_date") or "") if isinstance(decision, dict) else ""
+    if decided and decided != day.isoformat():
+        # Never file another day's decision into this slot.
+        return
+    safe_record_decision(
+        strategy,
+        runtime_id=runtime.runtime_id,
+        portfolio_id=runtime.portfolio_id,
+        source=source,
+        slot=day.isoformat(),
+        strategy_id=str(getattr(runtime, "strategy_id", "") or ""),
+        bar_interval=interval,
+        store=store,
+    )
 
 
 def _replay_previous_shadow_session(
@@ -45,14 +94,21 @@ _EOD_HOUR = 18
 _EOD_MINUTE = 45
 _MORNING_HOUR = 8
 _MORNING_MINUTE = 30
-_SUPPORTED_FILL_TIMINGS = {
-    "auction_close",
-    "close",
-    "auction",
-    "cheat_on_close",
-    "next_open",
-    "open",
-}
+#: Next-open decisions are formed after the close; the order waits for the open.
+_SHADOW_NEXT_OPEN_DECISION_TIME = datetime.time(15, 0)
+
+
+def _execution_plan(runtime: StrategyRuntime, config: dict[str, Any] | None = None) -> Any:
+    """Resolve the shared execution contract for this runtime."""
+    from quantide.service.backtest_options import resolve_execution
+    from quantide.service.discovery import strategy_loader
+
+    name = str(getattr(runtime, "strategy_name", "") or "")
+    try:
+        strategy_cls = strategy_loader.load_from_cache().get(name)
+    except Exception:
+        strategy_cls = None
+    return resolve_execution(config if config is not None else (runtime.config or {}), strategy_cls)
 
 
 def _job_prefix(runtime_id: str) -> str:
@@ -169,12 +225,13 @@ class StrategyTaskManager:
         if runtime_id in self._attached:
             return
         interval, start_slot = self._interval_and_slot(runtime)
+        plan = _execution_plan(runtime)
         tracking_store.ensure_run(
             runtime_id,
             runtime.portfolio_id,
             backtest_id=str(getattr(runtime, "source_backtest_portfolio_id", "") or ""),
             start_date=market_now().date(),
-            fill_timing=str((runtime.config or {}).get("fill_timing", "auction_close")),
+            fill_timing=plan.variant,
             dry_run_enabled=True,
             bar_interval=interval,
             start_slot=start_slot,
@@ -184,8 +241,7 @@ class StrategyTaskManager:
             self._add_base_jobs(runtime_id)
             if interval == "30m":
                 self._add_intraday_job(runtime_id)
-            fill_timing = str((runtime.config or {}).get("fill_timing", "")).lower()
-            if interval == "1d" and fill_timing in {"next_open", "open"}:
+            if interval == "1d" and plan.queued:
                 self._add_next_open_job(runtime_id)
         except Exception as exc:  # pragma: no cover - 调度器未启动
             logger.warning("注册策略任务失败 {}: {}", runtime_id, exc)
@@ -290,14 +346,7 @@ class StrategyTaskManager:
 
     def _run_shadow(self, runtime: StrategyRuntime, day: datetime.date) -> dict[str, Any] | None:
         config = dict(runtime.config or {})
-        fill_timing = str(config.get("fill_timing", "auction_close"))
-        if fill_timing not in _SUPPORTED_FILL_TIMINGS:
-            logger.info(
-                "dry-run 暂不支持 fill_timing={}，跳过 {}",
-                fill_timing,
-                runtime.runtime_id,
-            )
-            return None
+        plan = _execution_plan(runtime, config)
         state = tracking_store.get_shadow_state(runtime.runtime_id) or {}
         broker = ShadowBroker(
             portfolio_id=runtime.portfolio_id,
@@ -312,9 +361,10 @@ class StrategyTaskManager:
 
         strategy = build_shadow_strategy(runtime, broker, day, config)
         if strategy is None:
+            _record_signal(runtime, None, day, source=SHADOW, interval="1d", error="策略未就绪")
             return None
         try:
-            if fill_timing in {"next_open", "open"}:
+            if plan.queued:
                 from quantide.service.strategy_runtime import NextOpenBrokerProxy
 
                 strategy.broker = NextOpenBrokerProxy(
@@ -324,16 +374,25 @@ class StrategyTaskManager:
                     strategy_id=f"{getattr(runtime, 'strategy_id', '')}:shadow",
                     signal_date=day,
                 )
-                decision_time = datetime.time(15, 0)
+                # next-open decides after the bar closes; the legacy close
+                # variants decide inside their own execution window.
+                decision_time = _SHADOW_NEXT_OPEN_DECISION_TIME
             else:
-                decision_time = datetime.time(14, 57)
+                hour, minute = plan.decision_time
+                decision_time = datetime.time(hour, minute)
             asyncio.run(strategy.on_bar(datetime.datetime.combine(day, decision_time)))
             if getattr(strategy, "_data_missing", False):
                 logger.warning("dry-run 行情缺失，记为缺口: {} {}", runtime.runtime_id, day)
+                # Still record the slot so the page can show "waiting for data"
+                # instead of an indistinguishable "no record".
+                _record_signal(runtime, strategy, day, source=SHADOW, interval="1d")
                 return None
         except Exception as exc:
             logger.exception("dry-run 运行失败 {}: {}", runtime.runtime_id, exc)
+            _record_signal(runtime, None, day, source=SHADOW, interval="1d", error=str(exc))
             return None
+
+        _record_signal(runtime, strategy, day, source=SHADOW, interval="1d")
 
         positions = position_snapshots(broker)
         tracking_store.save_shadow_state(
@@ -486,7 +545,7 @@ class StrategyTaskManager:
         tracking_store.update_run(
             runtime_id,
             last_tracking_date=day.isoformat(),
-            fill_timing=str((runtime.config or {}).get("fill_timing", "auction_close")),
+            fill_timing=_execution_plan(runtime).variant,
             gap_dates=gaps,
         )
 
@@ -506,7 +565,7 @@ class StrategyTaskManager:
             self._ensure_model_effective_today(runtime, day, previous)
             return
         if (
-            str((runtime.config or {}).get("fill_timing", "")).lower() in {"next_open", "open"}
+            _execution_plan(runtime).queued
             and str(getattr(runtime, "interval", "1d")) == "1d"
         ):
             self._process_shadow_intents(runtime, day)

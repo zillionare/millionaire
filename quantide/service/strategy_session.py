@@ -8,6 +8,14 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
+from quantide.service.strategy_signals import (
+    ACTUAL,
+    FAILED,
+    RETRYABLE_STATUSES,
+    safe_record,
+    safe_record_decision,
+    store_for,
+)
 from quantide.service.strategy_tracking import bar_slot_text
 
 if TYPE_CHECKING:
@@ -17,13 +25,22 @@ if TYPE_CHECKING:
 
 
 def fill_timing(strategy_cls: type[Any], config: dict[str, Any] | None) -> str:
-    """Resolve the documented configuration/class/default precedence once."""
-    value = (config or {}).get("fill_timing", getattr(strategy_cls, "fill_timing", None))
-    if value is None:
-        defaults = getattr(strategy_cls, "default_config", None)
-        if callable(defaults):
-            value = defaults().get("fill_timing")
-    return str(value or "").strip().lower()
+    """Return the resolved execution variant for this session.
+
+    Paper and live sessions must read the same contract as the backtest engine,
+    so this delegates to :func:`quantide.service.backtest_options.resolve_execution`
+    instead of reading ``fill_timing`` on its own.
+    """
+    from quantide.service.backtest_options import resolve_execution
+
+    return resolve_execution(config, strategy_cls).variant
+
+
+def execution_plan(strategy_cls: type[Any], config: dict[str, Any] | None) -> Any:
+    """Return the resolved execution plan shared by every trading path."""
+    from quantide.service.backtest_options import resolve_execution
+
+    return resolve_execution(config, strategy_cls)
 
 
 class StrategySession:
@@ -46,7 +63,8 @@ class StrategySession:
         self.risks = risks
         self.broker = broker
         self.interval = interval
-        self.queued = timing in {"next_open", "open"}
+        self.timing = str(timing or "").strip().lower()
+        self.queued = self.timing in {"next_open", "open"}
         self.daily_proxy, self.bar_proxy = proxies
         self.risk_day: datetime.date | None = None
         self.last_bar: datetime.datetime | None = None
@@ -86,16 +104,27 @@ class StrategySession:
         if self.interval == "30m":
             await self._minute_signal(now)
         elif self.interval == "1M":
-            await self.strategy.on_bar(now)
+            await self._run_direct(now)
         elif self.queued:
             await self._daily_signal(now)
         else:
-            await self.strategy.on_bar(now)
+            await self._run_direct(now)
         window = getattr(self.strategy, "_in_decision_window", None)
         if window is None or window(now):
             self.manager._sync_strategy_data_alarm(
                 self.runtime, bool(getattr(self.strategy, "_data_missing", False))
             )
+
+    async def _run_direct(self, now: datetime.datetime) -> None:
+        """Call ``on_bar`` in-process, keeping any failure signal but re-raising."""
+        try:
+            await self.strategy.on_bar(now)
+        except Exception as exc:
+            # Only a decision this call actually published is recorded; the slot
+            # is not known on this path, so no ``failed`` slot is invented.
+            self._record_actual_signal(error=exc)
+            raise
+        self._record_actual_signal()
 
     async def _check_risk(self, now: datetime.datetime) -> None:
         if self.risks and self.risk_day != now.date():
@@ -131,10 +160,25 @@ class StrategySession:
         store = self.manager.tracking_store
         slot = bar_slot_text(completed)
         if store.get_bar(self.runtime.runtime_id, slot, source="actual") is not None:
-            return True
+            # A factual bar snapshot alone is not a finished decision: a slot
+            # that is still waiting for data or failed must be retried.
+            return not self._signal_retryable(slot)
         run = store.get_run(self.runtime.runtime_id) or {}
         previous = str(run.get("last_signal_slot") or "")
         return bool(previous and previous >= slot)
+
+    def _signal_retryable(self, slot: str) -> bool:
+        try:
+            signal = store_for(self.manager.tracking_store.path).get(
+                self.runtime.runtime_id,
+                source="actual",
+                slot=slot,
+                bar_interval=self.interval,
+            )
+        except Exception as exc:  # noqa: BLE001 - a diagnostic read must not decide trading
+            logger.warning("选股信号查询失败 {}: {}", self.runtime.runtime_id, exc)
+            return False
+        return signal is not None and signal.status in RETRYABLE_STATUSES
 
     def _mark_late_missing(self, completed: datetime.datetime, now: datetime.datetime) -> bool:
         from quantide.service.shadow_intraday import latest_closed_session_slot
@@ -163,16 +207,39 @@ class StrategySession:
         if self._mark_late_missing(completed, now):
             self.last_bar = completed
             return
-        if self.queued:
-            await self._dispatch(completed, self._proxy(self.bar_proxy, signal_bar=completed))
-        else:
-            self.strategy._current_time = completed
-            await self.strategy.on_bar(completed)
-        self._record_actual_bar(completed)
-        self.manager.tracking_store.update_run(
-            self.runtime.runtime_id, last_signal_slot=bar_slot_text(completed)
-        )
+        slot = bar_slot_text(completed)
+        signal_date = completed.date().isoformat()
+        await self._bar_on_bar(completed, slot=slot, signal_date=signal_date)
+        # A slot that is still waiting for data is retried on a later tick and
+        # may trade then, so its snapshot must stay updatable; a concluded slot
+        # is guarded by ``_signal_already_processed`` above and needs no
+        # second write-once barrier.
+        self._record_actual_bar(completed, write_once=False)
+        self._record_actual_signal(slot=slot, signal_date=signal_date)
+        decision = getattr(self.strategy, "_decision", None)
+        status = str(decision.get("status") or "") if isinstance(decision, dict) else ""
+        if status in RETRYABLE_STATUSES:
+            # The bar is not decided yet: leave ``last_bar`` so a later tick
+            # retries it and a successful run can upgrade the durable record.
+            return
+        self.manager.tracking_store.update_run(self.runtime.runtime_id, last_signal_slot=slot)
         self.last_bar = completed
+
+    async def _bar_on_bar(
+        self, completed: datetime.datetime, *, slot: str, signal_date: str
+    ) -> None:
+        """Run one closed bar's ``on_bar``; keep its failure signal, then raise."""
+        try:
+            if self.queued:
+                await self._dispatch(completed, self._proxy(self.bar_proxy, signal_bar=completed))
+            else:
+                self.strategy._current_time = completed
+                await self.strategy.on_bar(completed)
+        except Exception as exc:
+            # A published decision is kept (an order failure is not a selection
+            # failure); a known slot with no decision is recorded as failed.
+            self._record_actual_signal(slot=slot, signal_date=signal_date, error=exc)
+            raise
 
     def _previous_actual_trade_ids(self, runtime_id: str) -> set[str]:
         rows = self.manager.tracking_store.list_bars(runtime_id, source="actual")
@@ -219,14 +286,23 @@ class StrategySession:
             )
         ]
 
-    def _record_actual_bar(self, completed: datetime.datetime) -> None:
-        """Persist the factual account after this real paper bar, once per bar."""
+    def _record_actual_bar(self, completed: datetime.datetime, *, write_once: bool = True) -> None:
+        """Persist the factual account after this real paper bar.
+
+        ``write_once`` makes the snapshot immutable for an ordinary bar.  A
+        retried 30m slot passes ``write_once=False`` because its first attempt
+        may legitimately have ended ``awaiting_data`` and the successful retry
+        owns the fills recorded here.
+        """
         broker = getattr(self, "broker", None)
         if broker is None:
             return
         slot_text = bar_slot_text(completed)
         store = self.manager.tracking_store
-        if store.get_bar(self.runtime.runtime_id, slot_text, source="actual") is not None:
+        if (
+            write_once
+            and store.get_bar(self.runtime.runtime_id, slot_text, source="actual") is not None
+        ):
             return
         try:
             asset = broker.asset
@@ -249,7 +325,7 @@ class StrategySession:
                 trades=trades,
                 model_hash=model_hash,
                 model_ref=model_ref,
-                write_once=True,
+                write_once=write_once,
             )
         except Exception as exc:
             logger.warning("实际 30m 快照失败 {}: {}", self.runtime.runtime_id, exc)
@@ -258,10 +334,92 @@ class StrategySession:
         day = self.manager._next_open_decision_day(now)
         if day is None or day == self.last_decision:
             return
-        await self._dispatch(now, self._proxy(self.daily_proxy, signal_date=day))
+        try:
+            await self._dispatch(now, self._proxy(self.daily_proxy, signal_date=day))
+        except Exception as exc:
+            # The closed slot is known: keep a published decision, otherwise
+            # record this attempt as failed, then preserve the original raise.
+            self._record_actual_signal(slot=day.isoformat(), signal_date=day.isoformat(), error=exc)
+            raise
+        self._record_actual_signal(slot=day.isoformat(), signal_date=day.isoformat())
+        decision = getattr(self.strategy, "_decision", None)
+        status = str(decision.get("status") or "") if isinstance(decision, dict) else ""
+        if status in RETRYABLE_STATUSES:
+            # The slot is not decided yet.  Leave ``last_decision`` untouched so
+            # a later tick retries and the successful run can upgrade the record.
+            return
         self.last_decision = day
         with self.manager._lock:
             spec = self.manager._runtime_specs.get(self.runtime.runtime_id)
             if spec is not None:
                 spec["last_decision_date"] = day.isoformat()
                 self.manager._save_specs()
+
+    def _published_signal_date(self) -> str:
+        """Return the slot date the strategy published for the current call, if any."""
+        decision = getattr(self.strategy, "_decision", None)
+        if not isinstance(decision, dict):
+            return ""
+        return str(decision.get("signal_date") or "")
+
+    def _record_actual_signal(
+        self,
+        *,
+        slot: str | None = None,
+        signal_date: str | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        """Persist this instance's own selection for the closed slot it decided on.
+
+        The selection is whatever ``on_bar`` published for *this* call; nothing is
+        inferred from fills, and the shadow instance writes only its own
+        ``source`` key.  When ``on_bar`` raised, a decision published before the
+        failure is kept (an order failure is not a selection failure); only a
+        known slot with no published decision is recorded as ``failed``.
+
+        Signal bookkeeping is diagnostic: a store initialisation/query error is
+        logged and never allowed to escape into matching or replay.
+        """
+        published = self._published_signal_date()
+        resolved = signal_date or published
+        if not resolved:
+            # No closed slot is known and nothing was published.
+            return
+        if published and published != resolved:
+            # The decision belongs to another slot, so it is never filed here.
+            # The attempt on this known slot still genuinely failed, though.
+            if error is None:
+                return
+            published = ""
+        try:
+            store = store_for(self.manager.tracking_store.path)
+            self._write_actual_signal(store, slot or resolved, resolved, published, error)
+        except Exception as exc:  # noqa: BLE001 - diagnostics must not break trading
+            logger.warning("选股信号记录失败 {}: {}", self.runtime.runtime_id, exc)
+
+    def _write_actual_signal(
+        self,
+        store: Any,
+        slot: str,
+        signal_date: str,
+        published: str,
+        error: Exception | None,
+    ) -> None:
+        common = {
+            "runtime_id": self.runtime.runtime_id,
+            "portfolio_id": self.runtime.portfolio_id,
+            "source": ACTUAL,
+            "slot": slot,
+            "signal_date": signal_date,
+            "strategy_id": str(getattr(self.runtime, "strategy_id", "") or ""),
+            "bar_interval": self.interval,
+        }
+        if published:
+            safe_record_decision(self.strategy, store=store, **common)
+        elif error is not None:
+            safe_record(
+                store,
+                status=FAILED,
+                error=f"{type(error).__name__}: {error}"[:500],
+                **common,
+            )

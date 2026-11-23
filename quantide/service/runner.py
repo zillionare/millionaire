@@ -24,6 +24,7 @@ from quantide.data.models.minute_bars import minute_bars
 from quantide.data.sqlite import db
 from quantide.service.backtest_broker import BacktestBroker
 from quantide.service.backtest_logs import record_backtest_log
+from quantide.service.backtest_options import resolve_slippage
 from quantide.service.metrics import metrics
 from quantide.service.risk_programs import (
     ALLOW_SAME_BAR_REPURCHASE_KEY,
@@ -163,32 +164,20 @@ class BacktestRunner:
         strategy_cls: type[BaseStrategy],
         config: dict[str, Any],
     ) -> tuple[str, bool, tuple[int, int]]:
-        """解析成交时点。
+        """解析成交时点（与仿真/实盘/影子共用同一份解析结果）。
 
-        支持：
-        - ``next_open``（默认）：次日开盘成交；
-        - ``auction_close``：14:57 用当日数据算信号，按收盘/竞价价成交；
-        - ``close``：收盘价成交（沿用 cheat_on_close_time）。
+        返回值分别为旧接口的成交标签、是否收盘撮合、以及策略 bar 的时刻。
+        ``auction_close``（14:57）与 ``close``（``cheat_on_close_time``）不再被
+        合并，旧配置的 ``fill_timing``、``cheat_on_close`` 及策略类属性仍可读取。
         """
-        raw = config.get("fill_timing", getattr(strategy_cls, "fill_timing", None))
-        if raw is None:
-            defaults = getattr(strategy_cls, "default_config", None)
-            if callable(defaults):
-                raw = defaults().get("fill_timing")
-        fill_timing = str(raw).strip().lower() if raw is not None else ""
-        if fill_timing in {"auction_close", "auction"}:
-            return "auction_close", True, (14, 57)
-        if fill_timing in {"close", "cheat_on_close"}:
-            return "close", True, cls._resolve_cheat_on_close_time(True)
-        if fill_timing in {"next_open", "open"}:
+        from quantide.service.backtest_options import resolve_execution
+
+        plan = resolve_execution(config, strategy_cls)
+        if plan.mode == "next_open":
             return "next_open", False, (9, 30)
-        # 未显式指定时保持旧行为：尊重 cheat_on_close 配置。
-        cheat = cls._resolve_cheat_on_close(strategy_cls, config)
-        return (
-            ("close", True, cls._resolve_cheat_on_close_time(True))
-            if cheat
-            else ("next_open", False, (9, 30))
-        )
+        if plan.variant == "auction_close":
+            return "auction_close", True, (14, 57)
+        return "close", True, plan.decision_time
 
     def _align_backtest_dates(
         self,
@@ -259,6 +248,7 @@ class BacktestRunner:
         portfolio_id: str | None,
         db_path: str | None,
         save_logs: bool,
+        benchmark: str = "",
     ) -> tuple[str, BacktestBroker, BaseStrategy]:
         """初始化回测环境，包括 Broker、Strategy 和数据库。
 
@@ -300,10 +290,14 @@ class BacktestRunner:
             transfer_fee=float(config.get("transfer_fee", 1e-5)),
             match_level="day" if frame_type in {FrameType.DAY, FrameType.MONTH} else "minute",
             portfolio_name=strategy_cls.__name__,
-            desc=json.dumps({"config": dict(config or {})}, ensure_ascii=False),
+            desc=json.dumps(
+                {"config": dict(config or {}), "benchmark": str(benchmark or "")},
+                ensure_ascii=False,
+            ),
             save_logs=save_logs,
             risk_overlay=risk_overlay,
             auction_epsilon=float(config.get("auction_epsilon", 0.001)),
+            slippage=resolve_slippage(config),
             allow_same_bar_repurchase=bool(config.get(ALLOW_SAME_BAR_REPURCHASE_KEY, True)),
         )
 
@@ -375,28 +369,11 @@ class BacktestRunner:
         start_date: datetime.date,
         end_date: datetime.date,
     ) -> pl.DataFrame | None:
-        """读取指数日线并计算基准日收益率；不可用时返回 None。"""
-        code = str(benchmark).strip() if benchmark else ""
-        if not code:
-            return None
-        try:
-            from quantide.data import get_index_bars_store
+        """读取本地比较基准日线并计算收益率；未设置或不可用时返回 None。"""
+        from quantide.service.benchmarks import benchmark_returns_frame
 
-            store = get_index_bars_store()
-            frame = store.get([code], start_date, end_date)
-            if not isinstance(frame, pl.DataFrame) or frame.is_empty():
-                return None
-            frame = frame.sort("date")
-            dates = frame["date"].to_list()
-            if not dates or dates[0] > start_date or dates[-1] < end_date:
-                return None
-            returns = frame.select(
-                pl.col("date").alias("dt"),
-                (pl.col("close") / pl.col("close").shift(1) - 1).alias("returns"),
-            ).drop_nulls()
-            return returns
-        except Exception:  # pragma: no cover - 缺数据时静默跳过基准
-            return None
+        returns, _ = benchmark_returns_frame(str(benchmark or ""), start_date, end_date)
+        return returns
 
     def _resolve_day_signal_date(
         self,
@@ -458,6 +435,34 @@ class BacktestRunner:
             pass
         return quote
 
+    def _prepare_run_inputs(
+        self,
+        strategy_cls: type[BaseStrategy],
+        config: dict[str, Any],
+        start_date: datetime.date,
+        end_date: datetime.date,
+        frame_type: FrameType,
+        benchmark: str | None,
+    ) -> tuple[dict[str, Any], datetime.date, datetime.date, str]:
+        from quantide.service.benchmarks import normalize_benchmark
+        from quantide.service.data_coverage import (
+            validate_backtest_coverage,
+            validate_minute_backtest_coverage,
+        )
+
+        raw_config = dict(config or {})
+        resolved = normalize_benchmark(
+            raw_config.pop("benchmark", "") if benchmark is None else benchmark
+        )
+        normalized = self._normalized_run_config(strategy_cls, raw_config, frame_type)
+        start_date, end_date = self._align_backtest_dates(start_date, end_date, frame_type)
+        validate_backtest_coverage(start_date, end_date, config=normalized)
+        if frame_type == FrameType.MIN30:
+            validate_minute_backtest_coverage(
+                start_date, end_date, config=normalized
+            )
+        return normalized, start_date, end_date, resolved
+
     async def run(
         self,
         strategy_cls: type[BaseStrategy],
@@ -469,13 +474,12 @@ class BacktestRunner:
         portfolio_id: str | None = None,
         db_path: str | None = None,
         save_logs: bool = False,
+        benchmark: str | None = None,
     ) -> dict[str, Any]:
         """Run the strategy through setup, clock replay, closing and metrics calculation."""
-        config = self._normalized_run_config(strategy_cls, config, frame_type)
-        start_date, end_date = self._align_backtest_dates(start_date, end_date, frame_type)
-        from quantide.service.data_coverage import validate_backtest_coverage
-
-        validate_backtest_coverage(start_date, end_date, config=config)
+        config, start_date, end_date, benchmark = self._prepare_run_inputs(
+            strategy_cls, config, start_date, end_date, frame_type, benchmark
+        )
         portfolio_id, broker, strategy = self._init_backtest(
             strategy_cls,
             config,
@@ -486,6 +490,7 @@ class BacktestRunner:
             portfolio_id,
             db_path,
             save_logs,
+            benchmark=benchmark,
         )
         try:
             await strategy.init()
@@ -511,7 +516,9 @@ class BacktestRunner:
             f"回测结束：portfolio_id={portfolio_id}",
             save_logs,
         )
-        metrics = self._run_metrics(portfolio_id, config, start_date, end_date)
+        metrics = self._run_metrics(
+            portfolio_id, config, start_date, end_date, benchmark=benchmark
+        )
         metrics["universe_diagnostics"] = getattr(strategy, "_universe_diagnostics", {})
         metrics["model_ref"] = str(getattr(strategy, "_model_ref", "") or "")
         return metrics
@@ -542,8 +549,17 @@ class BacktestRunner:
             FrameType.MIN30,
             FrameType.MIN60,
         }:
+            # ``first_min_frame`` floors a non-trading start (for example the
+            # 2024-01-01 holiday) to the previous session, which then replays
+            # bars before ``bt_start`` and raises ``ClockBeforeStart`` (1002).
+            # Start from the first session on/after the requested date.
+            first_day = (
+                start_date
+                if calendar.is_trade_day(start_date)
+                else calendar.day_shift(start_date, 1)
+            )
             return self._clock.iter_frames(
-                calendar.first_min_frame(start_date, frame_type),
+                calendar.first_min_frame(first_day, frame_type),
                 calendar.last_min_frame(end_date, frame_type),
                 frame_type,
             )
@@ -563,26 +579,17 @@ class BacktestRunner:
         frame_type: FrameType,
         broker: BacktestBroker,
     ) -> tuple[_BacktestNextOpenBrokerProxy | None, tuple[int, int]]:
-        fill_timing, _, cheat_tm = self._resolve_fill_timing(strategy_cls, config)
-        declared = getattr(strategy_cls, "fill_timing", None)
-        if not isinstance(declared, str):
-            defaults = getattr(strategy_cls, "default_config", None)
-            if callable(defaults):
-                declared = defaults().get("fill_timing")
-        explicit = str(config.get("fill_timing", "")).lower() in {"next_open", "open"} or (
-            isinstance(declared, str) and declared.lower() in {"next_open", "open"}
-        )
-        enabled = (
-            frame_type in {FrameType.DAY, FrameType.MIN30}
-            and fill_timing == "next_open"
-            and explicit
-        )
+        from quantide.service.backtest_options import resolve_execution
+
+        plan = resolve_execution(config, strategy_cls)
+        enabled = frame_type in {FrameType.DAY, FrameType.MIN30} and plan.queued and plan.explicit
         proxy = (
             _BacktestNextOpenBrokerProxy(broker, mark_next_open=frame_type == FrameType.MIN30)
             if enabled
             else None
         )
-        self.logger.info(f"回测成交时点: {fill_timing}")
+        cheat_tm = (9, 30) if plan.mode == "next_open" else plan.decision_time
+        self.logger.info(f"回测成交时点: {plan.variant}")
         return proxy, cheat_tm
 
     async def _run_clock_frames(
@@ -726,16 +733,24 @@ class BacktestRunner:
         config: dict[str, Any],
         start_date: datetime.date,
         end_date: datetime.date,
+        *,
+        benchmark: str = "",
     ) -> dict[str, Any]:
-        baseline = self._benchmark_returns(
-            config.get("benchmark", "000300.SH"), start_date, end_date
-        )
+        del config
+        baseline = self._benchmark_returns(benchmark, start_date, end_date)
         try:
-            stats = metrics(portfolio_id, baseline_returns=baseline, start=start_date, end=end_date)
+            stats = metrics(
+                portfolio_id,
+                baseline_returns=baseline,
+                start=start_date,
+                end=end_date,
+                allow_partial=True,
+            )
         except ValueError as exc:
             self.logger.warning(f"基准对齐失败，跳过超额指标: {exc}")
             stats = metrics(portfolio_id, start=start_date, end=end_date)
         return {
             "portfolio_id": portfolio_id,
+            "benchmark": benchmark,
             "metrics": stats.to_dict() if stats is not None else {},
         }

@@ -19,13 +19,14 @@ from quantide.core.strategy import BaseStrategy, RiskStrategy, Strategy
 from quantide.data.models.calendar import calendar
 from quantide.data.models.daily_bars import daily_bars
 from quantide.data.sqlite import db
+from quantide.service.backtest_options import resolve_slippage
 from quantide.service.discovery import strategy_loader
 from quantide.service.factor_audit import feature_audit_binding
 from quantide.service.registry import BrokerRegistry
 from quantide.service.risk_programs import build_live_risk_strategies
 from quantide.service.runtime_config import _float_or
 from quantide.service.runtime_intents import RuntimeIntentExecution
-from quantide.service.runtime_models import BacktestRun, StrategyRuntime
+from quantide.service.runtime_models import BacktestRun, StrategyRuntime, build_backtest_spec
 from quantide.service.runtime_proxies import (
     NextOpenBarBrokerProxy,
     NextOpenBrokerProxy,
@@ -47,6 +48,21 @@ def _independent_strategy(strategy_cls: type[Strategy]) -> type[BaseStrategy]:
     # Discovery admits independent BaseStrategy classes and risk classes;
     # callable test/extension factories are also supported at this boundary.
     return cast(type[BaseStrategy], strategy_cls)
+
+
+def _backtest_execution(config: dict[str, Any], strategy_name: str) -> tuple[bool, str]:
+    """Resolve the cheat-on-close metadata for a new backtest run."""
+    from quantide.service.backtest_options import resolve_execution
+
+    strategy_cls = None
+    try:
+        strategy_cls = strategy_loader.load_from_cache().get(strategy_name)
+    except Exception:
+        strategy_cls = None
+    plan = resolve_execution(config, strategy_cls)
+    if plan.mode != "cheat_on_close":
+        return False, ""
+    return True, f"{plan.decision_time[0]:02d}:{plan.decision_time[1]:02d}"
 
 
 def _runtime_row_block(
@@ -123,7 +139,7 @@ def _runtime_block_reason(
 
 class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, RuntimeIntentExecution):
     def __init__(self, tracking: TrackingStore | None = None) -> None:
-        self._tracking_store = tracking or tracking_store
+        self._tracking_store = tracking
         self._lock = threading.RLock()
         self._shutting_down = False
         self._account_runtimes: dict[str, StrategyRuntime] = {}
@@ -145,7 +161,10 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
     @property
     def tracking_store(self) -> TrackingStore:
         """Durable signal repository, injectable by SDK users and deterministic tests."""
-        return getattr(self, "_tracking_store", tracking_store)
+        injected: TrackingStore | None = getattr(self, "_tracking_store", None)
+        if injected is not None:
+            return injected
+        return cast(TrackingStore, tracking_store)
 
     def bootstrap_from_runtime(self, runtime: RuntimeContext) -> None:
         """使用正式 RuntimeContext 初始化运行时管理器。"""
@@ -199,28 +218,15 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         end_date: str,
         initial_cash: float,
         save_logs: bool = False,
+        benchmark: str = "",
     ) -> None:
+        from quantide.service.benchmarks import normalize_benchmark
+
         interval = normalize_interval(interval)
         if interval not in {"1d", "30m", "1M"}:
             raise ValueError(f"不支持的策略周期: {interval!r}")
-        strategy_cls = strategy_loader.load_from_cache().get(strategy_name)
-        if strategy_cls is not None:
-            strategy_cls = _independent_strategy(strategy_cls)
-        config = dict(config or {})
-        if "risk_programs" in config:
-            from quantide.service.risk_programs import normalize_risk_programs
-
-            config["risk_programs"] = normalize_risk_programs(
-                config["risk_programs"],
-                host_strategy_cls=strategy_cls,
-                frame_type=interval,
-            )
-        if strategy_cls is not None:
-            from quantide.service.runner import BacktestRunner
-
-            BacktestRunner.validate_strategy_interval(strategy_cls, config, interval)
-        cheat = bool(config.get("cheat_on_close", False))
-        cheat_tm = get_cheat_on_close_time() if cheat else ""
+        config = self._validate_backtest_config(strategy_name, dict(config or {}), interval)
+        cheat, cheat_tm = _backtest_execution(config, strategy_name)
         run = BacktestRun(
             runtime_id=f"backtest:{portfolio_id}",
             portfolio_id=portfolio_id,
@@ -235,34 +241,40 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             log_path=str(get_backtest_log_path(portfolio_id)),
             cheat_on_close=cheat,
             cheat_on_close_time=cheat_tm,
+            benchmark=normalize_benchmark(benchmark),
+        )
+        audit = feature_audit_binding(
+            config,
+            interval,
+            strategy_name=strategy_name,
+            start_date=start_date,
+            end_date=end_date,
+            run_id=run.runtime_id,
         )
         with self._lock:
             self._backtest_runtimes[portfolio_id] = run
             self._backtest_history[portfolio_id] = run
-            self._runtime_specs[run.runtime_id] = {
-                "runtime_id": run.runtime_id,
-                "mode": "backtest",
-                "strategy_name": strategy_name,
-                "strategy_id": "",
-                "portfolio_id": portfolio_id,
-                "source_backtest_portfolio_id": "",
-                "account_kind": "bt",
-                "status": run.status,
-                "config": dict(config or {}),
-                "symbols": [],
-                "principal": initial_cash,
-                "interval": interval,
-                "cheat_on_close": cheat,
-                "cheat_on_close_time": cheat_tm,
-                "feature_audit": feature_audit_binding(
-                    config,
-                    interval,
-                    start_date=start_date,
-                    end_date=end_date,
-                    run_id=run.runtime_id,
-                ),
-            }
+            self._runtime_specs[run.runtime_id] = build_backtest_spec(run, audit)
             self._save_specs()
+
+    @staticmethod
+    def _validate_backtest_config(
+        strategy_name: str, config: dict[str, Any], interval: str
+    ) -> dict[str, Any]:
+        strategy_cls = strategy_loader.load_from_cache().get(strategy_name)
+        if strategy_cls is not None:
+            strategy_cls = _independent_strategy(strategy_cls)
+        if "risk_programs" in config:
+            from quantide.service.risk_programs import normalize_risk_programs
+
+            config["risk_programs"] = normalize_risk_programs(
+                config["risk_programs"], host_strategy_cls=strategy_cls, frame_type=interval
+            )
+        if strategy_cls is not None:
+            from quantide.service.runner import BacktestRunner
+
+            BacktestRunner.validate_strategy_interval(strategy_cls, config, interval)
+        return config
 
     def complete_backtest_runtime(self, portfolio_id: str, error: str = "") -> None:
         with self._lock:
@@ -341,7 +353,7 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             stamp_tax=_float_or(config.get("stamp_duty"), 5e-4),
             transfer_fee=_float_or(config.get("transfer_fee"), 1e-5),
             min_commission=_float_or(config.get("min_commission"), 5.0),
-            slippage=_float_or(config.get("slippage_pct"), 0.001),
+            slippage=resolve_slippage(config),
             market_data=market_data,
         )
         runtime = self._runtime
@@ -584,7 +596,9 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         runtime_id = f"backtest:{portfolio_id}"
         spec = self._runtime_specs.get(runtime_id)
         config, cheat, cheat_tm, strategy_cls = _restored_backtest_config(spec, strategy_name)
-        resolved_interval = _persisted_backtest_interval(strategy_name, spec, strategy_cls)
+        from quantide.service.backtest_restore import persisted_backtest_interval
+
+        resolved_interval = persisted_backtest_interval(strategy_name, spec, strategy_cls)
         return BacktestRun(
             runtime_id=runtime_id,
             portfolio_id=portfolio_id,
@@ -600,6 +614,7 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             log_path=str(get_backtest_log_path(portfolio_id)),
             cheat_on_close=cheat,
             cheat_on_close_time=cheat_tm,
+            benchmark=str((spec or {}).get("benchmark") or ""),
         )
 
     @staticmethod
@@ -718,22 +733,20 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         否则把 cheat_on_close=True 类属性策略强制改成 deferred-order 路径, 违反 #46 契约.
         """
         config = runtime.config or {}
-        if "cheat_on_close" in config:
-            cheat_on_close = bool(config["cheat_on_close"])
-        else:
-            try:
-                strategy_cls = strategy_loader.load_from_cache().get(runtime.strategy_name)
-            except Exception:
-                strategy_cls = None
-            cheat_on_close = bool(getattr(strategy_cls, "cheat_on_close", False))
-        if str(config.get("fill_timing", "")).strip().lower() in {
-            "next_open",
-            "open",
-        }:
-            # The runtime-owned durable queue already controls the delay.  The
-            # gateway must submit when the queue is drained rather than put
-            # the same order into its legacy in-memory deferred queue again.
-            cheat_on_close = True
+        from quantide.service.backtest_options import resolve_execution
+
+        strategy_cls = None
+        try:
+            strategy_cls = strategy_loader.load_from_cache().get(runtime.strategy_name)
+        except Exception:
+            strategy_cls = None
+        plan = resolve_execution(config, strategy_cls)
+        # Every order that reaches the gateway is already at its executable
+        # moment: next-open orders are held by the runtime's durable intent
+        # queue, and cheat-on-close orders are submitted inside the close
+        # window.  The gateway's own deferred queue must not add a second delay,
+        # which is exactly the inversion this flag used to cause.
+        cheat_on_close = plan.queued or plan.mode == "cheat_on_close"
         live_execution_window = str(config.get("live_execution_window", "auction"))
         live_execution_slippage = float(config.get("live_execution_slippage", 0.001))
         setter = getattr(runtime.broker, "set_strategy_runtime_config", None)
@@ -943,44 +956,38 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
 strategy_runtime_manager = StrategyRuntimeManager()
 
 
-def _persisted_backtest_interval(
-    strategy_name: str, spec: dict[str, Any] | None, strategy_cls: type[Strategy] | None
-) -> str:
-    """Validate period declarations before restoring a saved backtest."""
-    if spec is not None:
-        if "interval" not in spec or not str(spec.get("interval") or "").strip():
-            raise RuntimeError("无法验证持久化策略周期：记录缺少 interval")
-        resolved_interval = normalize_interval(spec["interval"])
-    elif strategy_cls is not None:
-        try:
-            from quantide.service.runner import BacktestRunner
-
-            resolved_interval = BacktestRunner.strategy_interval(strategy_cls)
-        except Exception as exc:
-            raise RuntimeError(f"无法验证策略 {strategy_name!r} 的周期声明") from exc
-    else:
-        raise RuntimeError(f"无法验证策略 {strategy_name!r} 的周期声明")
-    if resolved_interval not in {"1d", "30m", "1M"}:
-        raise RuntimeError(f"无法验证持久化策略周期: {resolved_interval!r}")
-    return resolved_interval
-
-
 def _restored_backtest_config(
     spec: dict[str, Any] | None, strategy_name: str
 ) -> tuple[dict[str, Any], bool, str, type[Strategy] | None]:
     """Restore persisted parameters or the strategy defaults for a legacy record."""
+    from quantide.service.backtest_options import resolve_execution
+
     strategy_cls = None
     if spec is not None:
         config = dict(spec.get("config") or {})
-        cheat = bool(spec.get("cheat_on_close", False))
+        plan = resolve_execution(config, strategy_cls)
+        cheat = plan.mode == "cheat_on_close"
         cheat_tm = str(spec.get("cheat_on_close_time") or "")
     else:
         strategies = strategy_loader.load_from_cache()
         strategy_cls = strategies.get(strategy_name)
         config = dict(getattr(strategy_cls, "PARAMS", {})) if strategy_cls else {}
-        cheat = bool(config.get("cheat_on_close", False))
-        cheat_tm = get_cheat_on_close_time() if cheat else ""
+        plan = resolve_execution(config, strategy_cls)
+        cheat = plan.mode == "cheat_on_close"
+        cheat_tm = _close_variant_time(plan) if cheat else ""
     return config, cheat, cheat_tm, strategy_cls
+
+
+def _close_variant_time(plan: Any) -> str:
+    """Format the close-mode decision time.
+
+    ``auction_close`` is always 14:57; plain ``close`` follows the configured
+    ``cheat_on_close_time``, which is read through this module's binding so the
+    setting stays overridable at this seam.
+    """
+    if getattr(plan, "variant", "") == "auction_close":
+        return "14:57"
+    return get_cheat_on_close_time()
 
 
 def _attach_runtime_tasks(runtime: StrategyRuntime) -> None:

@@ -125,7 +125,9 @@ async def test_run_daily():
         # Mock strategy_cls
         MockStrategyCls = MagicMock(return_value=strategy)
         MockStrategyCls.__name__ = "SimpleStrategy"
-        MockStrategyCls.cheat_on_close = False  # 默认非 cheat 模式, 9:30 触发
+        # ``cheat_on_close = False`` is an explicit next-open declaration, so the
+        # runner queues orders and runs the bar at the close of the day.
+        MockStrategyCls.cheat_on_close = False
 
         await runner.run(MockStrategyCls, {}, start_date, end_date, frame_type=FrameType.DAY)
 
@@ -142,10 +144,12 @@ async def test_run_daily():
 
         strategy.on_day_open.assert_any_call(open_tm1)
         strategy.on_day_close.assert_any_call(close_tm1)
-        # SC-04: bar callback receives only the bar timestamp.
+        # SC-04: bar callback receives only the bar timestamp.  Next-open
+        # execution decides on the completed daily bar (15:00) and fills at the
+        # following open, so the callback time is the close of the day.
         bar_args = strategy.on_bar.call_args_list[0]
         assert len(bar_args.args) == 1
-        assert bar_args.args[0] == datetime.datetime(2024, 1, 1, 9, 30)
+        assert bar_args.args[0] == datetime.datetime(2024, 1, 1, 15, 0)
 
         # SC-04: runner must set strategy.interval to the frame_type value.
         assert strategy.interval == FrameType.DAY.value

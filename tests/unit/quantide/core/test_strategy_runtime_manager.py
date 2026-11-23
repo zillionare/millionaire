@@ -230,7 +230,10 @@ def test_apply_live_broker_config_wires_cheat_off_to_wrapper():
     assert len(spy.calls) == 1, (
         f"set_strategy_runtime_config 应被调一次, got {spy.calls}"
     )
-    assert spy.calls[0]["cheat_on_close"] is False
+    # ``cheat_on_close=False`` means "decide after the bar, execute next open".
+    # The runtime's durable intent queue performs that delay, so the gateway's
+    # legacy deferred queue must stay off (otherwise the order is deferred twice).
+    assert spy.calls[0]["cheat_on_close"] is True
     assert spy.calls[0]["live_execution_window"] == "post_auction"
     assert spy.calls[0]["live_execution_slippage"] == 0.005
 
@@ -268,7 +271,9 @@ def test_apply_live_broker_config_defaults_when_strategy_omits_params():
         )
         manager._apply_live_broker_config(runtime)
 
-        assert spy.calls[0]["cheat_on_close"] is False
+        # No close-mode declaration means next-open, which is queued by the
+        # runtime rather than by the gateway's own deferred queue.
+        assert spy.calls[0]["cheat_on_close"] is True
         assert spy.calls[0]["live_execution_window"] == "auction"
         assert spy.calls[0]["live_execution_slippage"] == 0.001
     finally:
@@ -451,8 +456,10 @@ def test_strategy_loop_live_wires_broker_config_and_uses_real_time(monkeypatch):
         portfolio_id="gateway",
         account_kind="gateway",
         status="running",
+        # Close mode runs ``on_bar`` directly on each tick; next-open would wait
+        # for the post-close decision window and never fire in this loop test.
         config={
-            "cheat_on_close": False,
+            "cheat_on_close": True,
             "live_execution_window": "auction",
             "live_execution_slippage": 0.001,
         },
@@ -494,7 +501,9 @@ def test_strategy_loop_live_wires_broker_config_and_uses_real_time(monkeypatch):
     assert len(spy.set_strategy_runtime_config_called) == 1, (
         f"live loop 必须先调 set_strategy_runtime_config, got {spy.set_strategy_runtime_config_called}"
     )
-    assert spy.set_strategy_runtime_config_called[0]["cheat_on_close"] is False
+    # Next-open is queued by the runtime's durable intent queue, so the gateway's
+    # own deferred queue stays off and the order is not delayed twice.
+    assert spy.set_strategy_runtime_config_called[0]["cheat_on_close"] is True
 
     strategy_instance = strategy_holder["instance"]
     assert len(strategy_instance.on_bar_calls) == 1, (

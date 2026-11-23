@@ -5,6 +5,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from quantide.service.strategy_tasks import StrategyTaskManager
 from quantide.service.strategy_tracking import TrackingStore
 
@@ -149,7 +151,12 @@ def test_run_shadow_writes_daily_snapshot(tmp_path, monkeypatch):
     assert rows[0]["trades"]
 
 
-def test_next_open_shadow_queues_then_fills_at_target_open(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "fill_config", [{"fill_timing": "next_open"}, {"fill_mode": "next_open"}]
+)
+def test_next_open_shadow_queues_then_fills_at_target_open(
+    tmp_path, monkeypatch, fill_config
+):
     import datetime
 
     import polars as pl
@@ -206,7 +213,7 @@ def test_next_open_shadow_queues_then_fills_at_target_open(tmp_path, monkeypatch
         mode="paper",
         status="running",
         interval="1d",
-        config={"fill_timing": "next_open", "slippage_pct": 0.0},
+        config={**fill_config, "slippage_pct": 0.0},
         principal=100000.0,
     )
 

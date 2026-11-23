@@ -14,6 +14,7 @@ from quantide.config.paths import get_strategy_runtime_state_path
 from quantide.core.atomic_files import write_json
 from quantide.core.enums import BrokerKind
 from quantide.core.intervals import normalize_interval
+from quantide.service.backtest_options import resolve_slippage
 from quantide.service.runtime_config import _optional_float
 from quantide.service.runtime_models import StrategyRuntime
 
@@ -55,7 +56,7 @@ def _restore_paper_fees(account_kind: str, broker: Any, spec: dict[str, Any]) ->
                 stamp_tax=_optional_float(config.get("stamp_duty")),
                 transfer_fee=_optional_float(config.get("transfer_fee")),
                 min_commission=_optional_float(config.get("min_commission")),
-                slippage=_optional_float(config.get("slippage_pct")),
+                slippage=resolve_slippage(config),
             )
 
 

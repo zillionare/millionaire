@@ -39,7 +39,76 @@ SESSION_SLOT_TIMES = {
     datetime.time(14, 30),
     datetime.time(15, 0),
 }
-_NEXT_OPEN_TIMINGS = {"next_open", "open"}
+
+
+def _record_shadow_signal(
+    runtime: StrategyRuntime,
+    strategy: Any,
+    bar_slot: datetime.datetime,
+    *,
+    store: TrackingStore,
+    error: str = "",
+) -> None:
+    """Persist the 30m shadow's own selection for one closed slot.
+
+    Only a strategy that actually publishes a per-bar selection has a 30m
+    signal; the generic 30m path does not re-rank stocks at every bar, so it is
+    recorded as ``unsupported`` instead of pretending the daily line ran.
+    """
+    from quantide.service.strategy_signals import (
+        FAILED,
+        SHADOW,
+        UNSUPPORTED,
+        UNSUPPORTED_REASON,
+        safe_record,
+        safe_record_decision,
+        store_for,
+    )
+
+    target = store_for(store.path)
+    slot = bar_slot_text(bar_slot)
+    if error:
+        safe_record(
+            target,
+            runtime_id=runtime.runtime_id,
+            portfolio_id=runtime.portfolio_id,
+            source=SHADOW,
+            slot=slot,
+            signal_date=bar_slot.date().isoformat(),
+            status=FAILED,
+            bar_interval="30m",
+            strategy_id=str(getattr(runtime, "strategy_id", "") or ""),
+            error=error,
+        )
+        return
+    decision = getattr(strategy, "_decision", None)
+    if isinstance(decision, dict) and str(decision.get("signal_date") or "") == (
+        bar_slot.date().isoformat()
+    ):
+        safe_record_decision(
+            strategy,
+            runtime_id=runtime.runtime_id,
+            portfolio_id=runtime.portfolio_id,
+            source=SHADOW,
+            slot=slot,
+            strategy_id=str(getattr(runtime, "strategy_id", "") or ""),
+            bar_interval="30m",
+            store=target,
+        )
+        return
+    safe_record(
+        target,
+        runtime_id=runtime.runtime_id,
+        portfolio_id=runtime.portfolio_id,
+        source=SHADOW,
+        slot=slot,
+        signal_date=bar_slot.date().isoformat(),
+        status=UNSUPPORTED,
+        bar_interval="30m",
+        strategy_id=str(getattr(runtime, "strategy_id", "") or ""),
+        data_cutoff=slot,
+        error=UNSUPPORTED_REASON,
+    )
 
 
 def parse_bar_slot(value: str) -> datetime.datetime | None:
@@ -285,9 +354,12 @@ class IntradayShadowRunner:
         intent_ids = self._process_intents(runtime, broker, bar_slot)
         strategy = build_shadow_strategy(runtime, broker, bar_slot.date(), config)
         if strategy is None:
+            _record_shadow_signal(runtime, None, bar_slot, store=self.store, error="策略未就绪")
             return None
         try:
-            if str(config.get("fill_timing", "")).lower() in _NEXT_OPEN_TIMINGS:
+            from quantide.service.backtest_options import resolve_execution
+
+            if resolve_execution(config, type(strategy)).queued:
                 from quantide.service.runtime_proxies import NextOpenBarBrokerProxy
 
                 strategy.broker = NextOpenBarBrokerProxy(
@@ -300,10 +372,13 @@ class IntradayShadowRunner:
                 )
             asyncio.run(strategy.on_bar(bar_slot))
             if getattr(strategy, "_data_missing", False):
+                _record_shadow_signal(runtime, strategy, bar_slot, store=self.store)
                 return None
         except Exception as exc:
             logger.exception("30m dry-run 运行失败 {} {}: {}", runtime.runtime_id, bar_slot, exc)
+            _record_shadow_signal(runtime, None, bar_slot, store=self.store, error=str(exc))
             return None
+        _record_shadow_signal(runtime, strategy, bar_slot, store=self.store)
         positions = position_snapshots(broker)
         state_bar = {
             "source": "dry_run",

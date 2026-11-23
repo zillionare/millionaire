@@ -17,6 +17,7 @@ from quantide.core.errors import (
 from quantide.core.ports.broker import ExecutionResult
 from quantide.data.models import Asset, Position, Trade
 from quantide.data.models.daily_bars import daily_bars
+from quantide.service.backtest_options import resolve_execution, resolve_slippage
 from quantide.service.bar_views import HistBarView
 
 
@@ -74,7 +75,7 @@ class ShadowBroker:
         self._stamp_tax = _config_float(config, "stamp_duty", 5e-4)
         self._transfer_fee = _config_float(config, "transfer_fee", 1e-5)
         self._min_commission = _config_float(config, "min_commission", 5.0)
-        self._slippage = _config_float(config, "slippage_pct", 0.001)
+        self._slippage = resolve_slippage(config)
         self._auction_epsilon = _config_float(config, "auction_epsilon", 0.001)
         self.trades: list[dict[str, Any]] = []
         for item in positions or []:
@@ -235,10 +236,7 @@ class ShadowBroker:
     def _execution_reference_price(self, asset: str) -> float:
         """Use the target day's open only for next-open shadow orders."""
         self._close_price(asset)
-        if str(self._config.get("fill_timing", "")).lower() in {
-            "next_open",
-            "open",
-        }:
+        if resolve_execution(self._config).queued:
             return self._open_cache.get(asset, 0.0)
         return self._price_cache.get(asset, 0.0)
 
