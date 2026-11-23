@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import sqlite3
+import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ from typing import Any
 
 from quantide.config.output_paths import external_runtime_path
 from quantide.config.paths import get_app_db_path
+from quantide.service.sqlite_support import open_connection
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS strategy_tracking_daily (
@@ -142,14 +144,8 @@ class TrackingStore:
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         """Own both the transaction and connection; SQLite's context alone stays open."""
-        connection = sqlite3.connect(self.path, timeout=10)
-        try:
-            connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA journal_mode=WAL")
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+        with open_connection(self.path) as connection:
+            yield connection
 
     def ensure_schema(self) -> None:
         with self._connect() as connection:
@@ -853,6 +849,29 @@ class TrackingStore:
         return value.replace(tzinfo=None).isoformat(timespec="seconds")
 
 
-tracking_store = TrackingStore()
+_tracking_store: TrackingStore | None = None
+_tracking_lock = threading.Lock()
 
-__all__ = ["TrackingStore", "tracking_store"]
+
+def default_tracking_store() -> TrackingStore:
+    """Return the app-wide tracking store, opening it on first use (not import)."""
+    global _tracking_store
+    with _tracking_lock:
+        if _tracking_store is None:
+            _tracking_store = TrackingStore()
+        return _tracking_store
+
+
+class _DefaultStoreProxy:
+    """Import-safe handle for the app-wide tracking store."""
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(default_tracking_store(), name)
+
+    def __repr__(self) -> str:  # pragma: no cover - debug aid
+        return f"<lazy TrackingStore {default_tracking_store().path}>"
+
+
+tracking_store: Any = _DefaultStoreProxy()
+
+__all__ = ["TrackingStore", "default_tracking_store", "tracking_store"]

@@ -35,7 +35,9 @@ def source_environment(tmp_path, monkeypatch):
     monkeypatch.setattr(factor_tracking, "trading_days", _days)
     monkeypatch.setattr(factor_tracking, "_latest_market_day", lambda: None)
     monkeypatch.setattr(factor_tracking, "load_factor_panel", lambda start, end: _panel())
-    monkeypatch.setattr(factor_study, "load_factor_panel", lambda start, end: _panel())
+    monkeypatch.setattr(
+        factor_study, "load_factor_panel", lambda start, end, **_kwargs: _panel()
+    )
     monkeypatch.setattr(factor_study, "trading_days", _days)
     return data, assets
 

@@ -943,7 +943,13 @@ def _warm_summaries() -> None:
 
 
 def _startup_catch_up(stop: threading.Event | None = None) -> None:
+    from quantide.service.factor_tracking_worker import worker_slot_closed
+
     if stop is not None and stop.is_set():
+        return
+    if worker_slot_closed():
+        # Shutdown already began: catch-up must not rewrite state or restart
+        # pollers under a config root the process is tearing down.
         return
     try:
         _recover_interrupted()
