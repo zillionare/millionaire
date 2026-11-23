@@ -115,3 +115,12 @@
 - 说明：`purge_mask` 用 UTC 归一后再比较，避免 aware/naive 混用；这轮踩了 polars 时区比较的三个坑，已记入经验。
 - 未做：把该标签接入 `LightGBM30mStrategy` 的真实 ML 决策（当前 30m 策略仍是均线择时骨架）、策略风洞 S1–S5 服务、`millionaire strategy` CLI、`rule_30m`/`rule_rotation` 模板、策略 Skill 与两份新文档。
 - 阻塞/待维护者：无。
+
+## 2026-11-24 07:05 策略风洞 S1–S5 与仿真门禁
+- 状态：完成（检查框架与门禁；S2–S5 的执行器由调用方注入）
+- 提交：待提交
+- 检查：`tests/unit` + `tests/ground_truth` + `tests/quality` **6004 passed, 3 skipped**；`check_quality` 四项 PASS；`mypy quantide` 448 文件无错；MUT-5301/5302/5306/5307 全部 killed。
+- 已完成：`service/strategy_wind_tunnel.py`——S1 契约与静态禁网/禁系统时间/禁 forming bar 扫描、S2 零成交判 `INCONCLUSIVE`、S3 截断扰动首个差异、S4 成交时点超卖 `FAIL` 与账户守恒、S5 两次运行一致性；`compose_status` 聚合；`strategy_fingerprint` 纳入因子/标签/对齐/预设/区间；`badge_for` 的 `STALE` 判定；`require_paper_eligible` 仿真硬门禁；28 项测试；4 个变异用例。
+- 说明：`STRATEGY_ID` 保持仓库既有的类名约定（`LightGBM1DStrategy` 等），S1 同时接受类名与 snake_case；这与 DECISIONS D-19 初稿相反，已记为新决定。
+- 未做：把 S2–S5 接到真实回测引擎（当前注入式，离线可测）、`millionaire strategy` CLI、`rule_30m`/`rule_rotation` 模板、策略 Skill 与两份新文档、30m 策略的真实 ML 决策替换均线择时。
+- 阻塞/待维护者：无。

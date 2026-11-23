@@ -173,3 +173,103 @@ def case_mut_5208() -> dict[str, Any]:
         "single-market keys cannot collapse two markets into one owner",
         baseline_ok=True,
     )
+
+
+def case_mut_5301() -> dict[str, Any]:
+    """Prove the T+1 label rejects the intraday round trip."""
+    import datetime as dt
+
+    import polars as pl
+
+    from quantide.strategies.example._ml_intraday_labels import compute_minute_labels
+
+    tz = dt.timezone(dt.timedelta(hours=8))
+    day1 = dt.date(2024, 5, 15)
+    day2 = dt.date(2024, 5, 16)
+    slots = [dt.time(10, 0), dt.time(10, 30), dt.time(15, 0)]
+    rows = [
+        {"date": dt.datetime.combine(day1, slot, tzinfo=tz), "asset": "A", "open": price}
+        for slot, price in zip(slots, [10.0, 10.1, 10.8], strict=True)
+    ] + [{"date": dt.datetime.combine(day2, dt.time(10, 0), tzinfo=tz), "asset": "A", "open": 11.0}]
+    labels = compute_minute_labels(pl.DataFrame(rows))
+    first = labels.sort("date").row(0, named=True)
+    t_plus_one = 11.0 / 10.1 - 1.0
+    intraday = 10.8 / 10.1 - 1.0
+    return _killed(
+        first["label"] == t_plus_one and first["label"] != intraday,
+        "label uses the next-day first open, not the same-day round trip",
+        baseline_ok=first["label"] == t_plus_one,
+    )
+
+
+def case_mut_5302() -> dict[str, Any]:
+    """Prove a same-day lot is not sellable at the fill time."""
+    import datetime as dt
+
+    from quantide.strategies.example._ml_intraday_labels import (
+        available_to_sell,
+        sell_is_legal,
+    )
+
+    tz = dt.timezone(dt.timedelta(hours=8))
+    position = {"shares": 100, "bought_on": dt.date(2024, 5, 15)}
+    same_day = dt.datetime.combine(dt.date(2024, 5, 15), dt.time(15, 0), tzinfo=tz)
+    next_day = dt.datetime.combine(dt.date(2024, 5, 16), dt.time(10, 0), tzinfo=tz)
+    return _killed(
+        available_to_sell(position, fill_time=same_day) == 0
+        and not sell_is_legal(position=position, sell_shares=100, fill_time=same_day)
+        and sell_is_legal(position=position, sell_shares=100, fill_time=next_day),
+        "same-day lot blocked, next-day lot allowed at fill time",
+        baseline_ok=True,
+    )
+
+
+def case_mut_5306() -> dict[str, Any]:
+    """Prove the simulation gate rejects every non-PASS badge."""
+    from quantide.service.strategy_wind_tunnel import (
+        SimulationGateError,
+        Status,
+        require_paper_eligible,
+    )
+
+    blocked = []
+    for badge in (Status.FAIL, Status.INCONCLUSIVE, Status.STALE, Status.UNVERIFIED):
+        try:
+            require_paper_eligible("probe", badge)
+        except SimulationGateError:
+            blocked.append(badge)
+    allowed = True
+    try:
+        require_paper_eligible("probe", Status.PASS)
+    except SimulationGateError:
+        allowed = False
+    return _killed(
+        len(blocked) == 4 and allowed,
+        "only PASS clears the simulation gate; FAIL/INCONCLUSIVE/STALE/UNVERIFIED do not",
+        baseline_ok=allowed,
+    )
+
+
+def case_mut_5307() -> dict[str, Any]:
+    """Prove a missing exit bar yields null, not a carried-forward label."""
+    import datetime as dt
+
+    import polars as pl
+
+    from quantide.strategies.example._ml_intraday_labels import compute_minute_labels
+
+    tz = dt.timezone(dt.timedelta(hours=8))
+    day1 = dt.date(2024, 5, 15)
+    day2 = dt.date(2024, 5, 16)
+    rows = [
+        {"date": dt.datetime.combine(day1, dt.time(10, 0), tzinfo=tz), "asset": "A", "open": 10.0},
+        {"date": dt.datetime.combine(day1, dt.time(10, 30), tzinfo=tz), "asset": "A", "open": 10.1},
+        {"date": dt.datetime.combine(day2, dt.time(10, 0), tzinfo=tz), "asset": "A", "open": 11.0},
+    ]
+    labels = compute_minute_labels(pl.DataFrame(rows))
+    last_day = labels.filter(pl.col("signal_day") == day2)
+    return _killed(
+        last_day["label"].null_count() == last_day.height,
+        "signals with no exit day are null, not carried forward",
+        baseline_ok=last_day.height > 0,
+    )

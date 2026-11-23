@@ -55,7 +55,7 @@ def _strategy(**config):
 
 
 def test_identity_matches_the_contract():
-    assert LightGBM1MStrategy.STRATEGY_ID == "lightgbm_1m"
+    assert LightGBM1MStrategy.STRATEGY_ID == "LightGBM1MStrategy"
     assert LightGBM1MStrategy.BAR_INTERVAL == "1M"
 
 

@@ -817,6 +817,34 @@ CASES: tuple[MutationCase, ...] = (
         "provider enable key",
         "Two markets collapse into one enable key, allowing a silent double owner.",
     ),
+    MutationCase(
+        "MUT-5301",
+        "FR-5304",
+        "AC-5305/AC-5306",
+        "30m T+1 label",
+        "The label uses the same-day round trip instead of the next-day open.",
+    ),
+    MutationCase(
+        "MUT-5302",
+        "FR-5305",
+        "AC-5308/AC-5309",
+        "30m fill-time availability",
+        "A sell is judged by the decision-time quantity instead of the fill time.",
+    ),
+    MutationCase(
+        "MUT-5306",
+        "FR-5311",
+        "AC-5318",
+        "strategy simulation gate",
+        "The gate admits a strategy whose current verdict is not PASS.",
+    ),
+    MutationCase(
+        "MUT-5307",
+        "FR-5304",
+        "AC-5306",
+        "30m label coverage",
+        "A missing exit bar is carried forward instead of yielding null.",
+    ),
 )
 _RUNNERS: dict[str, CaseRunner] = {
     "future_shift": _case_future_shift,
@@ -842,6 +870,10 @@ _RUNNERS: dict[str, CaseRunner] = {
     "MUT-5205": dataset_mutations.case_mut_5205,
     "MUT-5207": dataset_mutations.case_mut_5207,
     "MUT-5208": dataset_mutations.case_mut_5208,
+    "MUT-5301": dataset_mutations.case_mut_5301,
+    "MUT-5302": dataset_mutations.case_mut_5302,
+    "MUT-5306": dataset_mutations.case_mut_5306,
+    "MUT-5307": dataset_mutations.case_mut_5307,
 }
 
 

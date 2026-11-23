@@ -1,0 +1,418 @@
+"""Strategy wind tunnel: S1–S5 checks, fingerprints and the simulation gate.
+
+The gate is deliberately stricter than the factor gate: any strategy entering
+paper trading must hold a PASS for *its current fingerprint*, on the exact
+preset and date range being deployed.  Backtests may still run when the verdict
+is not PASS, but the report must carry the badge.
+
+Checks are pure functions over an injected strategy/evaluator so the tunnel is
+offline-testable without a full backtest engine.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+from quantide.data.datasets.schema import ALL_DATASETS, DatasetId
+from quantide.data.datasets.wind_tunnel import Status
+
+CHECKER_VERSION = "1.0.0"
+#: Strategy IDs follow the existing loader/preset convention: either a class
+#: name (``LightGBM1DStrategy``) or a lower snake_case key (``lightgbm_1d``).
+_STRATEGY_ID = re.compile(r"^(?:[A-Z][A-Za-z0-9]{2,63}|[a-z][a-z0-9_]{2,63})$")
+_VALID_INTERVALS = {"1d", "30m", "1M"}
+#: Source text patterns that would let a strategy cheat the contract.
+FORBIDDEN_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"\brequests\.", "策略不得发起网络请求"),
+    (r"\bhttpx\.", "策略不得发起网络请求"),
+    (r"\burllib\b", "策略不得发起网络请求"),
+    (r"\bdatetime\.now\(", "策略不得读取当前系统时间"),
+    (r"\btime\.time\(", "策略不得读取当前系统时间"),
+    (r"include_forming_bar\s*=\s*True", "策略不得使用未闭合 bar"),
+    (r"\bopen\(\s*['\"]/", "策略不得直接读写本地文件"),
+)
+
+
+@dataclass(frozen=True)
+class StrategyDeclaration:
+    """What S1 reads from a strategy class or a static description of one."""
+
+    strategy_id: str
+    version: str
+    display_name: str
+    bar_interval: str
+    params: dict[str, Any] = field(default_factory=dict)
+    required_datasets: tuple[DatasetId, ...] = ()
+    source: str = ""
+
+
+@dataclass(frozen=True)
+class StrategyCheck:
+    check_id: str
+    required: bool
+    status: Status
+    message: str = ""
+    first_difference: dict[str, Any] | None = None
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "check_id": self.check_id,
+            "required": self.required,
+            "status": self.status.value,
+            "message": self.message,
+            "first_difference": self.first_difference,
+            "details": self.details,
+        }
+
+
+@dataclass(frozen=True)
+class StrategyWindTunnelReport:
+    run_id: str | None
+    strategy_id: str
+    preset_id: str | None
+    start: str
+    end: str
+    fingerprint: str
+    status: Status
+    checks: tuple[StrategyCheck, ...]
+    first_difference: dict[str, Any] | None
+    generated_at: str | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "strategy_id": self.strategy_id,
+            "preset_id": self.preset_id,
+            "start": self.start,
+            "end": self.end,
+            "fingerprint": self.fingerprint,
+            "status": self.status.value,
+            "checks": [check.as_dict() for check in self.checks],
+            "first_difference": self.first_difference,
+            "generated_at": self.generated_at,
+        }
+
+
+# ----------------------------------------------------------------- S1 contract
+
+
+def check_declaration(declaration: StrategyDeclaration) -> StrategyCheck:
+    """S1: the declaration is complete, valid and free of forbidden patterns."""
+    problems: list[str] = []
+    if not _STRATEGY_ID.match(declaration.strategy_id or ""):
+        problems.append(f"STRATEGY_ID 非法：{declaration.strategy_id!r}")
+    if not str(declaration.version or "").strip():
+        problems.append("缺少 VERSION")
+    if not str(declaration.display_name or "").strip():
+        problems.append("缺少 DISPLAY_NAME")
+    if declaration.bar_interval not in _VALID_INTERVALS:
+        problems.append(f"BAR_INTERVAL 非法：{declaration.bar_interval!r}")
+    for dataset in declaration.required_datasets:
+        if dataset not in ALL_DATASETS:
+            problems.append(f"未知数据集：{dataset!r}")
+    for pattern, reason in FORBIDDEN_PATTERNS:
+        if re.search(pattern, declaration.source):
+            problems.append(reason)
+    if problems:
+        return StrategyCheck(
+            check_id="S1.contract",
+            required=True,
+            status=Status.FAIL,
+            message="；".join(problems),
+            details={"problems": problems},
+        )
+    return StrategyCheck(
+        check_id="S1.contract",
+        required=True,
+        status=Status.PASS,
+        details={"required_datasets": list(declaration.required_datasets)},
+    )
+
+
+# ----------------------------------------------------------------- S2–S5 hooks
+
+
+class SmokeRunner(Protocol):
+    def __call__(self, start: dt.date, end: dt.date) -> dict[str, Any]: ...
+
+
+class FutureRunner(Protocol):
+    def __call__(self, cutoff: dt.date) -> dict[str, Any]: ...
+
+
+class AccountRunner(Protocol):
+    def __call__(self) -> dict[str, Any]: ...
+
+
+@dataclass(frozen=True)
+class TunnelInputs:
+    """Injectables so the tunnel can run offline with deterministic fakes."""
+
+    smoke: SmokeRunner | None = None
+    future: FutureRunner | None = None
+    account: AccountRunner | None = None
+    rerun: Callable[[], Any] | None = None
+    cutoffs: tuple[dt.date, ...] = ()
+
+
+def _smoke_check(inputs: TunnelInputs, start: dt.date, end: dt.date) -> StrategyCheck:
+    if inputs.smoke is None:
+        return StrategyCheck("S2.smoke", True, Status.NOT_APPLICABLE, "未提供回测执行器")
+    try:
+        outcome = inputs.smoke(start, end)
+    except Exception as exc:
+        return StrategyCheck("S2.smoke", True, Status.FAIL, f"回测异常：{exc}")
+    trades = int(outcome.get("trades", 0) or 0)
+    if outcome.get("error"):
+        return StrategyCheck("S2.smoke", True, Status.FAIL, str(outcome["error"]))
+    if trades <= 0:
+        return StrategyCheck("S2.smoke", True, Status.INCONCLUSIVE, "样本区间零成交，无法判定")
+    return StrategyCheck("S2.smoke", True, Status.PASS, details={"trades": trades})
+
+
+def _future_check(inputs: TunnelInputs) -> StrategyCheck:
+    if inputs.future is None or not inputs.cutoffs:
+        return StrategyCheck("S3.future", True, Status.NOT_APPLICABLE, "未提供截断扰动输入")
+    for cutoff in inputs.cutoffs:
+        outcome = inputs.future(cutoff)
+        if outcome.get("error"):
+            return StrategyCheck("S3.future", True, Status.FAIL, str(outcome["error"]))
+        if outcome.get("changed"):
+            return StrategyCheck(
+                "S3.future",
+                True,
+                Status.FAIL,
+                "截断点之前的信号或订单发生变化",
+                first_difference=outcome.get("first_difference") or {"cutoff": cutoff.isoformat()},
+            )
+    return StrategyCheck("S3.future", True, Status.PASS, details={"cutoffs": len(inputs.cutoffs)})
+
+
+def _account_check(inputs: TunnelInputs) -> StrategyCheck:
+    if inputs.account is None:
+        return StrategyCheck("S4.account", True, Status.NOT_APPLICABLE, "未提供账户账本")
+    outcome = inputs.account()
+    if outcome.get("error"):
+        return StrategyCheck("S4.account", True, Status.FAIL, str(outcome["error"]))
+    oversized = int(outcome.get("oversold", 0) or 0)
+    if oversized:
+        return StrategyCheck(
+            "S4.account",
+            True,
+            Status.FAIL,
+            f"成交时点超出可卖数量的卖单 {oversized} 笔",
+            first_difference=outcome.get("first_difference"),
+        )
+    if not outcome.get("cash_conserved", True):
+        return StrategyCheck("S4.account", True, Status.FAIL, "现金或持仓不守恒")
+    return StrategyCheck("S4.account", True, Status.PASS)
+
+
+def _determinism_check(inputs: TunnelInputs) -> StrategyCheck:
+    if inputs.rerun is None:
+        return StrategyCheck("S5.determinism", True, Status.NOT_APPLICABLE, "未提供重跑入口")
+    first, second = inputs.rerun(), inputs.rerun()
+    if first != second:
+        return StrategyCheck(
+            "S5.determinism", True, Status.FAIL, "两次运行结果不一致，需固定种子与单线程"
+        )
+    return StrategyCheck("S5.determinism", True, Status.PASS)
+
+
+def compose_status(checks: Iterable[StrategyCheck]) -> Status:
+    """Any required FAIL fails; otherwise unresolved required checks are inconclusive."""
+    items = list(checks)
+    if any(check.required and check.status is Status.FAIL for check in items):
+        return Status.FAIL
+    required = [check for check in items if check.required]
+    if not required:
+        return Status.INCONCLUSIVE
+    if any(check.status in {Status.INCONCLUSIVE, Status.NOT_APPLICABLE} for check in required):
+        return Status.INCONCLUSIVE
+    return Status.PASS
+
+
+# ----------------------------------------------------------------- fingerprint
+
+
+def strategy_fingerprint(
+    *,
+    declaration: StrategyDeclaration,
+    preset_id: str | None,
+    start: str,
+    end: str,
+    data_hash: str,
+    feature_ids: Iterable[str] = (),
+    feature_intervals: dict[str, str] | None = None,
+    label_spec: dict[str, Any] | None = None,
+    alignment_rules: dict[str, str] | None = None,
+) -> str:
+    """Fingerprint everything a verdict depends on."""
+    payload = {
+        "source_hash": hashlib.sha256(declaration.source.encode("utf-8")).hexdigest(),
+        "params": declaration.params,
+        "version": declaration.version,
+        "bar_interval": declaration.bar_interval,
+        "required_datasets": list(declaration.required_datasets),
+        "feature_ids": sorted(feature_ids),
+        "feature_intervals": dict(sorted((feature_intervals or {}).items())),
+        "label_spec": label_spec or {},
+        "alignment_rules": dict(sorted((alignment_rules or {}).items())),
+        "preset_id": preset_id,
+        "start": start,
+        "end": end,
+        "data_hash": data_hash,
+        "checker_version": CHECKER_VERSION,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+# ----------------------------------------------------------------- reports
+
+
+@dataclass(frozen=True)
+class TunnelScope:
+    """The preset and range a verdict covers; part of the fingerprint."""
+
+    start: dt.date
+    end: dt.date
+    preset_id: str | None = None
+    data_hash: str = ""
+    feature_ids: tuple[str, ...] = ()
+    feature_intervals: dict[str, str] = field(default_factory=dict)
+    label_spec: dict[str, Any] = field(default_factory=dict)
+    alignment_rules: dict[str, str] = field(default_factory=dict)
+
+
+def evaluate_strategy(
+    *,
+    declaration: StrategyDeclaration,
+    inputs: TunnelInputs,
+    scope: TunnelScope,
+    now: dt.datetime | None = None,
+) -> StrategyWindTunnelReport:
+    """Run S1–S5, fingerprint the inputs and compose the verdict."""
+    checks = [
+        check_declaration(declaration),
+        _smoke_check(inputs, scope.start, scope.end),
+        _future_check(inputs),
+        _account_check(inputs),
+        _determinism_check(inputs),
+    ]
+    fingerprint = strategy_fingerprint(
+        declaration=declaration,
+        preset_id=scope.preset_id,
+        start=scope.start.isoformat(),
+        end=scope.end.isoformat(),
+        data_hash=scope.data_hash,
+        feature_ids=scope.feature_ids,
+        feature_intervals=scope.feature_intervals,
+        label_spec=scope.label_spec,
+        alignment_rules=scope.alignment_rules,
+    )
+    digest = hashlib.sha256((declaration.strategy_id + fingerprint).encode()).hexdigest()
+    return StrategyWindTunnelReport(
+        run_id=f"strategy-{digest[:16]}",
+        strategy_id=declaration.strategy_id,
+        preset_id=scope.preset_id,
+        start=scope.start.isoformat(),
+        end=scope.end.isoformat(),
+        fingerprint=fingerprint,
+        status=compose_status(checks),
+        checks=tuple(checks),
+        first_difference=next(
+            (check.first_difference for check in checks if check.status is Status.FAIL), None
+        ),
+        generated_at=(now or dt.datetime.now(dt.UTC)).isoformat(),
+    )
+
+
+def unverified_report(
+    strategy_id: str, *, start: str = "", end: str = ""
+) -> StrategyWindTunnelReport:
+    return StrategyWindTunnelReport(
+        run_id=None,
+        strategy_id=strategy_id,
+        preset_id=None,
+        start=start,
+        end=end,
+        fingerprint="",
+        status=Status.UNVERIFIED,
+        checks=(),
+        first_difference=None,
+        generated_at=None,
+    )
+
+
+def badge_for(
+    report: StrategyWindTunnelReport | None,
+    *,
+    current_fingerprint: str,
+) -> Status:
+    """Recompute the badge from a stored report and the current fingerprint."""
+    if report is None:
+        return Status.UNVERIFIED
+    if report.fingerprint != current_fingerprint:
+        return Status.STALE
+    return report.status
+
+
+def may_enter_paper(badge: Status) -> bool:
+    """Only a current PASS clears the simulation gate."""
+    return badge is Status.PASS
+
+
+class SimulationGateError(RuntimeError):
+    """Raised when a non-PASS strategy is about to enter paper trading."""
+
+
+def require_paper_eligible(strategy_id: str, badge: Status) -> None:
+    if may_enter_paper(badge):
+        return
+    raise SimulationGateError(
+        f"{strategy_id} 的当前风洞状态为 {badge.value}，只有当前指纹 PASS 可进入仿真；"
+        "请先运行 millionaire strategy check"
+    )
+
+
+def declaration_from_class(strategy_class: type) -> StrategyDeclaration:
+    """Read a live strategy class into the static declaration S1 checks."""
+    import inspect
+
+    source = ""
+    try:
+        source = inspect.getsource(strategy_class)
+    except (OSError, TypeError):
+        source = ""
+    return StrategyDeclaration(
+        strategy_id=str(getattr(strategy_class, "STRATEGY_ID", "")),
+        version=str(getattr(strategy_class, "VERSION", "")),
+        display_name=str(getattr(strategy_class, "DISPLAY_NAME", "")),
+        bar_interval=str(getattr(strategy_class, "BAR_INTERVAL", "")),
+        params=dict(getattr(strategy_class, "PARAMS", {}) or {}),
+        required_datasets=tuple(getattr(strategy_class, "REQUIRED_DATASETS", ()) or ()),
+        source=source,
+    )
+
+
+def badge_label(status: Status) -> str:
+    return {
+        Status.PASS: "通过",
+        Status.FAIL: "未通过",
+        Status.INCONCLUSIVE: "证据不足",
+        Status.STALE: "已过期",
+        Status.UNVERIFIED: "未检验",
+        Status.WARN: "警告",
+        Status.NOT_APPLICABLE: "不适用",
+    }.get(status, "未检验")
+
+
+BadgeStatus = Literal["PASS", "FAIL", "INCONCLUSIVE", "STALE", "UNVERIFIED"]

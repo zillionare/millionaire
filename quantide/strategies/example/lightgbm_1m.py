@@ -43,7 +43,7 @@ class LightGBM1MStrategy(BaseStrategy):
     """月线机器学习选股：在已闭合月末排序标的池，下月首个交易日开盘调仓。"""
 
     BAR_INTERVAL = "1M"
-    STRATEGY_ID = "lightgbm_1m"
+    STRATEGY_ID = "LightGBM1MStrategy"
     VERSION = "1.0.0"
     DISPLAY_NAME = "月线机器学习选股"
     fill_timing = "next_open"

@@ -133,3 +133,9 @@
 - 选择：策略路径固定 `deterministic=True`、`num_threads=1`、`force_row_wise=True`。
 - 理由：可复现优先于训练速度；30m 默认池 30 只、窗口 480 根 bar 的规模下单线程可接受。
 - 可逆性：中。若后续需要并行，需要改为“同种子同线程数”的可复现约定。
+
+## D-23 `STRATEGY_ID` 维持类名约定（取代 D-19 的选择）
+- 背景：实现时发现 `DEFAULT_STRATEGY_ID = "LightGBM1DStrategy"`、`strategy_loader` 缓存键、预设文件与大量 Web/测试代码都以类名为键；改成 snake_case 会波及 80+ 处并改变已存预设的解析结果。
+- 选择：`STRATEGY_ID` 继续用类名（`LightGBM1DStrategy`/`LightGBM30mStrategy`/`LightGBM1MStrategy`）；策略风洞 S1 的 ID 正则同时接受类名与 snake_case，`factor_presets._strategy_class` 已有的双形态兼容保持不变。
+- 理由：story 只要求“类名、`STRATEGY_ID`、文件名直接改名”，未要求改 ID 命名风格；最小改动且不破坏既有预设/发现路径。
+- 可逆性：中。若后续统一为 snake_case，需要一次预设与发现键的迁移。
