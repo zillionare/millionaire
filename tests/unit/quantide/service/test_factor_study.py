@@ -33,7 +33,9 @@ def _trading_days(start, end):
 
 
 def test_custom_study_is_marked_temporary(monkeypatch) -> None:
-    monkeypatch.setattr(factor_study, "load_factor_panel", lambda start, end: _panel())
+    monkeypatch.setattr(
+        factor_study, "load_factor_panel", lambda start, end, **_kwargs: _panel()
+    )
     monkeypatch.setattr(factor_study, "trading_days", _trading_days)
     study = factor_study.run_custom_study(
         "bias_5",
@@ -62,7 +64,9 @@ def test_calendar_version_is_content_sensitive() -> None:
 
 
 def test_custom_study_rejects_invalid_input(monkeypatch) -> None:
-    monkeypatch.setattr(factor_study, "load_factor_panel", lambda start, end: _panel())
+    monkeypatch.setattr(
+        factor_study, "load_factor_panel", lambda start, end, **_kwargs: _panel()
+    )
     monkeypatch.setattr(factor_study, "trading_days", _trading_days)
     with pytest.raises(KeyError):
         factor_study.run_custom_study("missing", dt.date(2024, 1, 2), dt.date(2024, 1, 8), [1])
@@ -102,7 +106,9 @@ def test_external_30m_study_loads_native_bars_and_aggregates_daily(monkeypatch) 
         "quantide.service.factor_wind_tunnel.load_wind_tunnel_frame",
         lambda _start, _end, interval=None, price_adjustment=None: native,
     )
-    monkeypatch.setattr(factor_study, "load_factor_panel", lambda _start, _end: daily)
+    monkeypatch.setattr(
+        factor_study, "load_factor_panel", lambda _start, _end, **_kwargs: daily
+    )
     monkeypatch.setattr(
         factor_study,
         "trading_days",

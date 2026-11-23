@@ -73,6 +73,7 @@ from quantide.web.pages.system.market import system_market_app
 from quantide.web.pages.system.network import system_network_app
 from quantide.web.pages.system.realtime import system_realtime_app
 from quantide.web.pages.system.risk_events import system_risk_events_app
+from quantide.web.pages.system.risk_extensions import system_risk_extensions_app
 from quantide.web.pages.system.runtime_monitor import system_runtime_monitor_app
 from quantide.web.pages.system.stocks import system_stocks_app
 from quantide.web.pages.tracking import toggle_tracking, tracking_page
@@ -174,6 +175,7 @@ def _attach_runtime_to_app_states(runtime: RuntimeBootstrap) -> None:
         system_market_app,
         system_realtime_app,
         system_risk_events_app,
+        system_risk_extensions_app,
         system_runtime_monitor_app,
         system_stocks_app,
     ):
@@ -204,6 +206,7 @@ def _attach_root_app_to_app_states(root_app: FastHTML) -> None:
         system_market_app,
         system_realtime_app,
         system_risk_events_app,
+        system_risk_extensions_app,
         system_runtime_monitor_app,
         system_stocks_app,
     ):
@@ -259,10 +262,14 @@ def create_app(
     # These singletons are imported before create_app() is called.  Rebind
     # them after the per-test/per-instance config directory is selected so
     # durable next-open intents and model artifacts use this app's database.
+    # The signal store only records a destination here; its table is created on
+    # the first signal read/write, outside matching and replay paths.
     from quantide.service.model_store import model_store
+    from quantide.service.strategy_signals import rebind_default
     from quantide.service.strategy_tracking import tracking_store
 
     tracking_store.rebind(get_app_db_path())
+    rebind_default(get_app_db_path())
     model_store.rebind(get_app_config_dir() / "models")
     db_path = _initialize_app_database()
     recover_interrupted_tasks()
@@ -563,6 +570,12 @@ def create_app(
                 methods=["GET"],
             ),
             Mount("/system/risk-events", system_risk_events_app),
+            Route(
+                "/system/risk-extensions",
+                lambda req: RedirectResponse("/system/risk-extensions/", status_code=303),
+                methods=["GET"],
+            ),
+            Mount("/system/risk-extensions", system_risk_extensions_app),
             Route(
                 "/system/runtime-monitor",
                 lambda req: RedirectResponse("/system/runtime-monitor/", status_code=303),

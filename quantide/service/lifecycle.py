@@ -98,15 +98,6 @@ def start_runtime_services(app: Starlette) -> None:
         scheduler.stop(wait=True)
         factor_tracking_service.stop()
         return
-    from quantide.config.settings import get_settings
-
-    if get_settings().data_source_mode == "demo_bundle":
-        from quantide.core.scheduler import scheduler
-        from quantide.service.factor_tracking import factor_tracking_service
-
-        scheduler.stop(wait=True)
-        factor_tracking_service.stop()
-        return
     from quantide.service.data_readiness import data_readiness_monitor
 
     data_readiness_monitor.start()

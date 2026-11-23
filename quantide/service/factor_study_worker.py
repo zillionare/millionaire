@@ -99,8 +99,18 @@ def ensure_worker() -> FactorRunWorker:
     return _SLOT.ensure()
 
 
+def reopen_worker() -> None:
+    """Re-arm the slot for a fresh app lifespan after a previous shutdown."""
+    _SLOT.reopen()
+
+
 def stop_worker() -> None:
     _SLOT.stop()
+
+
+def shutdown_worker() -> None:
+    """Terminal stop used when the owning service begins shutdown."""
+    _SLOT.shutdown()
 
 
 def submit_study(

@@ -275,7 +275,7 @@ def load_native_daily_panel(
     if plugin is None or plugin.bar_interval == "1d":
         return None
     signals = _native_signal_frame(factor_id, plugin, start, end)
-    daily = load_factor_panel(start, end)
+    daily = load_factor_panel(start, end, feature_cols=[])
     if daily.is_empty():
         raise ValueError("指定区间没有可用日线行情")
     columns = ["asset", "date", factor_id]
@@ -323,11 +323,23 @@ def _load_study_panel(
     plugin = discover_factor_plugins().by_id(factor_id)
     if plugin is not None and plugin.bar_interval != "1d":
         panel = load_native_daily_panel(factor_id, plugin, load_start, load_end)
+        if panel is None:
+            raise ValueError(f"因子 {factor_id} 没有原生信号")
     else:
-        panel = load_factor_panel(load_start, load_end)
+        # A study needs one factor plus the price spine: compute exactly that
+        # plugin (and keep a budget failure visible) instead of every built-in
+        # feature and every registered plugin on the full window.
+        panel = load_factor_panel(
+            load_start,
+            load_end,
+            feature_cols=[factor_id] if plugin is not None else [],
+            strict_plugins=True,
+        )
     assert panel is not None
     if panel.is_empty():
         raise ValueError("指定区间没有可用行情")
+    if factor_id not in panel.columns:
+        raise ValueError(f"因子 {factor_id} 在指定区间没有可用数值")
     data_cutoff = panel["date"].max()
     if not isinstance(data_cutoff, dt.date) or data_cutoff < start:
         raise ValueError("指定区间没有可用行情")

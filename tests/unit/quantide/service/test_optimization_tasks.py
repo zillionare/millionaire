@@ -102,6 +102,51 @@ def test_start_optimization_marks_failed_on_exception(opt_db):
     assert "boom" in task["error"]
 
 
+def test_all_failed_combinations_mark_task_failed(opt_db):
+    """所有组合都失败时任务必须报错，而不是「已完成，共 0 个组合」。"""
+    results = [
+        {
+            "params": {"top_k": 5},
+            "error": "指数成分快照缺失：2024-03-04 无法取得 000300.SH 截至该日的历史成分",
+        }
+    ]
+    with patch("quantide.service.optimization_tasks.ParamOptimizer") as mock_cls:
+        mock_cls.return_value.run.return_value = results
+        mock_cls.return_value.cancelled = False
+        task_id = start_optimization(_spec())
+
+    task = _wait_task(task_id)
+    assert task["status"] == STATUS_FAILED
+    assert "000300.SH" in task["error"]
+    assert task["results"] == []
+    stored = opt_db[OPTIMIZATION_TABLE].get(task_id)
+    assert stored["status"] == STATUS_FAILED
+    assert "000300.SH" in stored["error"]
+
+
+def test_partial_failure_keeps_task_done(opt_db):
+    """只有部分组合失败时仍算完成，失败行由 rank_results 剔除。"""
+    results = [
+        {
+            "objective": 1.0,
+            "out_objective": 0.5,
+            "params": {"top_k": 5},
+            "in_sample": {},
+            "out_sample": {},
+        },
+        {"params": {"top_k": 6}, "error": "单个组合失败"},
+    ]
+    with patch("quantide.service.optimization_tasks.ParamOptimizer") as mock_cls:
+        mock_cls.return_value.run.return_value = results
+        mock_cls.return_value.cancelled = False
+        task_id = start_optimization(_spec())
+
+    task = _wait_task(task_id)
+    assert task["status"] == STATUS_DONE
+    assert task["error"] == ""
+    assert len(task["results"]) == 1
+
+
 def test_cancel_optimization_requests_interrupt(opt_db):
     """中断运行中的任务返回 True。"""
     release = []

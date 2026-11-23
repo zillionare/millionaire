@@ -112,6 +112,7 @@ def _add_backtest_parsers(commands: argparse._SubParsersAction[argparse.Argument
     backtest_run.add_argument("--end", required=True, metavar="YYYY-MM-DD")
     backtest_run.add_argument("--ablation-vs", metavar="BASELINE_PRESET_ID")
     backtest_run.add_argument("--initial-cash", type=float, default=1_000_000.0)
+    backtest_run.add_argument("--benchmark", default="", metavar="CODE")
     backtest_run.add_argument("--json", action="store_true")
 
 
@@ -301,6 +302,7 @@ def _backtest_run_command(args: argparse.Namespace) -> tuple[dict[str, Any], int
         params=_params_json(args.params),
         ablation_vs=args.ablation_vs,
         initial_cash=args.initial_cash,
+        benchmark=args.benchmark,
     )
     return envelope("backtest.run", ok=True, status="OK", exit_code=0, data=data), 0
 
@@ -322,8 +324,10 @@ _COMMANDS = {
 
 def _error_payload(command: str, exc: Exception) -> tuple[dict[str, Any], int]:
     message = str(exc)
-    insufficient = isinstance(exc, ValueError) and any(
-        marker in message for marker in ("没有可用行情", "日线为空", "样本不足")
+    declared_code = str(getattr(exc, "cli_diagnostic_code", "") or "")
+    insufficient = declared_code == "INSUFFICIENT_DATA" or (
+        isinstance(exc, ValueError)
+        and any(marker in message for marker in ("没有可用行情", "日线为空", "样本不足"))
     )
     exit_code = 4 if insufficient else 2
     payload = envelope(
@@ -333,7 +337,8 @@ def _error_payload(command: str, exc: Exception) -> tuple[dict[str, Any], int]:
         exit_code=exit_code,
         diagnostics=[
             {
-                "code": "INSUFFICIENT_DATA" if insufficient else "INVALID_REQUEST",
+                "code": declared_code
+                or ("INSUFFICIENT_DATA" if insufficient else "INVALID_REQUEST"),
                 "message": message,
             }
         ],
@@ -362,6 +367,13 @@ def _run_research(args: argparse.Namespace) -> int:
     try:
         payload, exit_code = handler(args)
     except (KeyError, ValueError, FileNotFoundError) as exc:
+        payload, exit_code = _error_payload(command, exc)
+    except Exception as exc:
+        # Domain errors that declare a CLI diagnostic code (for example a
+        # missing PIT index snapshot) must surface as an error envelope instead
+        # of an unhandled traceback. Everything else keeps its traceback.
+        if not str(getattr(exc, "cli_diagnostic_code", "") or ""):
+            raise
         payload, exit_code = _error_payload(command, exc)
     _emit(payload, getattr(args, "json", False))
     return exit_code

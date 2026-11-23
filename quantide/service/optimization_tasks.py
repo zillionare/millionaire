@@ -160,6 +160,20 @@ def _save_to_db(
     )
 
 
+def _all_failed_message(results: list[dict[str, Any]], ranked: list[dict[str, Any]]) -> str:
+    """Surface a search where every parameter combination failed.
+
+    ``rank_results`` drops error rows, so an all-failure run would otherwise look
+    like a completed task with zero combinations. Missing PIT index snapshots in
+    particular must not be reported as a vague success.
+    """
+    if not results or ranked:
+        return ""
+    messages = [str(row.get("error") or "").strip() for row in results]
+    messages = [message for message in messages if message]
+    return messages[0] if messages else "全部参数组合均未产出结果"
+
+
 def start_optimization(spec: OptimizationSpec) -> str:
     """启动一个参数优化任务（后台线程）。
 
@@ -186,7 +200,14 @@ def start_optimization(spec: OptimizationSpec) -> str:
             _save(task_id, spec, STATUS_RUNNING, 0, 0, [])
             results = running.optimizer.run(on_progress=_progress)
             ranked = rank_results(results, spec.objective)
-            status = STATUS_CANCELLED if running.optimizer.cancelled else STATUS_DONE
+            all_failed = _all_failed_message(results, ranked)
+            status = (
+                STATUS_FAILED
+                if all_failed
+                else STATUS_CANCELLED
+                if running.optimizer.cancelled
+                else STATUS_DONE
+            )
             _save(
                 task_id,
                 spec,
@@ -194,6 +215,7 @@ def start_optimization(spec: OptimizationSpec) -> str:
                 running.total or len(results),
                 len(results),
                 ranked,
+                error=all_failed,
                 finished_at=datetime.datetime.now().isoformat(),
             )
             with _LOCK:
@@ -208,7 +230,7 @@ def start_optimization(spec: OptimizationSpec) -> str:
                     "results": ranked,
                     "started_at": "",
                     "finished_at": datetime.datetime.now().isoformat(),
-                    "error": running.error,
+                    "error": all_failed or running.error,
                 }
         except Exception as exc:  # pragma: no cover - 后台任务兜底
             logger.error(f"参数优化任务失败: {exc}\n{traceback.format_exc()}")

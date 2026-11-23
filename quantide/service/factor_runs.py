@@ -743,6 +743,15 @@ class FactorRunWorker:
 
     def _execute(self, run: FactorRun) -> None:
         cancel = threading.Event()
+        # Register before any setup: a claim is already RUNNING in the store, so
+        # ``stop()`` must be able to cancel it even during timer/heartbeat setup.
+        with self._lock:
+            self._active[run.run_id] = cancel
+            stopping = self._stop.is_set()
+        if stopping:
+            # ``stop()`` ran before this claim registered.  Mirror ``_loop``'s
+            # post-claim guard: cancel immediately instead of doing new work.
+            cancel.set()
         deadline = time.monotonic() + self.budget.max_seconds
         timer = threading.Timer(max(0.0, deadline - time.monotonic()), cancel.set)
         timer.daemon = True
@@ -762,8 +771,6 @@ class FactorRunWorker:
         )
         heartbeat.start()
         checkpoint = _checkpoint_writer(self.store, run.run_id, self.owner, self.budget, cancel)
-        with self._lock:
-            self._active[run.run_id] = cancel
         try:
             status = (
                 CANCELLED

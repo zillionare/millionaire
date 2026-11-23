@@ -43,8 +43,12 @@ if getattr(_process_memory_worker, "_RESERVED", None) is not None:
 
 @pytest.fixture(autouse=True)
 def _stop_worker_after_test():
+    # A previous module may have exercised an app lifespan, whose shutdown is
+    # terminal for the shared slot.  Re-arm it so this module owns its worker.
+    worker.reopen_worker()
     yield
     worker.stop_worker()
+    worker.reopen_worker()
 
 
 def _wait(predicate, timeout: float = 5.0) -> bool:

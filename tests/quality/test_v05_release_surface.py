@@ -66,6 +66,30 @@ class ReleaseSurfaceTest(unittest.TestCase):
         ):
             self.assertIn(command, text)
 
+    def test_removed_demo_bundle_is_not_advertised(self) -> None:
+        """The bundled offline demo data pack was withdrawn on 2026-11-23.
+
+        The roadmap may still explain that it was removed, so a line that
+        explicitly records the removal is allowed; anything else must not
+        advertise the pack as a feature.
+        """
+        paths = [ROOT / "README.md", *(ROOT / "docs").rglob("*.md")]
+        banned = (
+            "体验数据包",
+            "体验包",
+            "demo bundle",
+            "Demo Bundle",
+            "离线体验",
+        )
+        for path in paths:
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if "已移除" in line or "已撤销" in line or "撤销" in line:
+                    continue
+                for phrase in banned:
+                    self.assertNotIn(
+                        phrase, line, f"{path}:{number} still advertises {phrase!r}"
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
