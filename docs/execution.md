@@ -14,8 +14,8 @@
 
 | 模型 | 回测中的含义 | 仿真中的对应行为 |
 | --- | --- | --- |
-| cheat-on-close / `auction_close` | 用本 bar 数据形成信号，按同一 bar 的收盘模型撮合 | 收盘前用当时可见行情计算并提交，日线默认关注 14:57 起的收盘集合竞价窗口 |
-| 显式 `fill_timing="next_open"` | 在信号 bar 结束后保留意图，于下一 bar 开盘模型执行 | 通过持久化意图队列等待下一可交易时段，覆盖午休和跨交易日 |
+| `fill_mode="next_open"`（默认） | 在信号 bar 结束后保留意图，于下一 bar 开盘模型执行 | 通过持久化意图队列等待下一可交易时段，覆盖午休和跨交易日 |
+| `fill_mode="cheat_on_close"` | 用本 bar 数据形成信号，按同一 bar 的收盘模型撮合 | 收盘前用当时可见行情计算并提交，日线关注 14:57 起的收盘集合竞价窗口 |
 
 日线收盘模型示意：
 
@@ -26,7 +26,9 @@
 
 cheat-on-close 是一个明确的建模假设。最终收盘价事前并不可知，实盘排队成交也无法保证；因此不能用此模型证明策略可以提前知道收盘价或保证按该价格成交。模型训练标签只能用于已完成训练样本，不能成为决策时的输入特征。
 
-新策略建议明确设置 `fill_timing`，不要依赖旧策略未声明时的兼容行为。`cheat_on_close` 是已有兼容配置；ML 日线示例默认 `auction_close`。30 分钟收盘信号使用对应 bar 的窗口，不能套用日线的 14:57 时刻。
+新策略建议明确设置 `fill_mode`，不要依赖旧策略未声明时的兼容行为。旧配置中的 `cheat_on_close`、`fill_timing`、`slippage_pct` 与 `auction_epsilon` 仍可读取，但界面统一只暴露 `fill_mode` 与 `slippage`；滑点在两种成交模式下都按买入上浮、卖出下浮计入成交价。
+
+`fill_mode`/`fill_timing` 的解析优先级为：显式 `fill_mode` > `fill_timing` > `cheat_on_close` > 策略类属性 > `default_config()`。回测、仿真、实盘和影子盘共用同一份解析结果。`fill_timing="auction_close"` 对应 14:57 的收盘集合竞价，`fill_timing="close"` 对应 `cheat_on_close_time`，两者不再合并。`auction_epsilon` 原本是竞价限价缓冲，为了不改动历史回测的数值，`resolve_slippage` 在缺少 `slippage`/`slippage_pct` 时仍把它作为最后的滑点回退；实验契约与执行路径读取同一个值。30 分钟收盘信号使用对应 bar 的窗口，不能套用日线的 14:57 时刻。
 
 ## 框架检查什么
 

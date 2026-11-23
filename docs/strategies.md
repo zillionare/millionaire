@@ -28,7 +28,7 @@ class MyDailyMAStrategy(DualMAStrategy):
             "slow": 20,
             "symbol": "000001.SZ",
             "invest": 100000,
-            "fill_timing": "next_open",
+            "fill_mode": "next_open",
             "bar_interval": "1d",
         }
 ```
@@ -36,6 +36,8 @@ class MyDailyMAStrategy(DualMAStrategy):
 扫描后应出现 `MyDailyMAStrategy`，回测向导能看到这些默认参数。运行时保留日线，按[回测教程](backtesting.md)准备均线预热数据。`next_open` 表示将信号意图放到下一可交易 bar 执行；不要把这个类运行成 30 分钟策略。
 
 ## 自己编写逻辑时
+
+内置策略分别声明 `STRATEGY_ID`、`VERSION` 和 `DISPLAY_NAME`：稳定标识用于配置与记录，版本用于区分实现，中文显示名用于页面。插件加载器仍通过 Python 类名定位实现，因此现阶段请让 `STRATEGY_ID` 与类名一致；只调整显示名不需要改动策略标识。
 
 常用生命周期是 `init()`、`on_start()`、`on_bar(tm)`、`on_day_open(tm)`、`on_day_close(tm)` 和 `on_stop()`。异步下单要 `await`，使用传入的 `tm`，不要在回测决策里调用电脑当前日期。
 

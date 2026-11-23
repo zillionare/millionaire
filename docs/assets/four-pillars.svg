@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="300" viewBox="0 0 1120 300" role="img" aria-labelledby="title desc">
   <title id="title">Millionaire 四大差异化支柱</title>
-  <desc id="desc">AI 因子工坊与确定性风洞、因子预设与 SHAP、三模式一致与开放柜台、日线与 30 分钟 Shadow-Run。</desc>
+  <desc id="desc">AI 因子工坊与确定性风洞、因子组合与 SHAP、三模式一致与开放柜台、日线与 30 分钟 Shadow-Run。</desc>
   <rect width="1120" height="300" fill="#f8fafc"/>
   <g font-family="Inter, 'PingFang SC', 'Microsoft YaHei', sans-serif">
     <text x="40" y="46" font-size="26" font-weight="700" fill="#0f172a">Millionaire 四大差异化支柱</text>
@@ -20,8 +20,8 @@
       <rect x="306" y="100" width="240" height="160" rx="16" fill="#eef2ff" stroke="#c7d2fe"/>
       <circle cx="338" cy="136" r="18" fill="#4f46e5"/>
       <text x="338" y="142" text-anchor="middle" font-size="13" font-weight="700" fill="#ffffff">ML</text>
-      <text x="368" y="141" font-size="18" font-weight="700" fill="#312e81">预设裂变与 SHAP</text>
-      <text x="328" y="176" font-size="14" fill="#3730a3">因子组合生成 LightGBM 预设</text>
+      <text x="368" y="141" font-size="18" font-weight="700" fill="#312e81">组合裂变与 SHAP</text>
+      <text x="328" y="176" font-size="14" fill="#3730a3">因子组合生成 LightGBM 回测</text>
       <text x="328" y="200" font-size="14" fill="#3730a3">基准与变体消融回测</text>
       <text x="328" y="224" font-size="13" fill="#4338ca">单笔选股可查看 SHAP 归因</text>
     </g>
