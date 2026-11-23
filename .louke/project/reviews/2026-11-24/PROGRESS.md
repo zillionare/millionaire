@@ -106,3 +106,12 @@
 - 说明：当前排序模型是可离线验证的确定性线性混合器，LightGBM 训练面板接入留待后续；标签、purge、执行与指纹契约已按 spec 落地并有手算对拍。
 - 未做：`LightGBM30mStrategy` 的真实 ML 决策/标签（现仍是均线择时骨架）、策略风洞 S1–S5 服务、`millionaire strategy` CLI、策略 Skill 与两份新文档。
 - 阻塞/待维护者：无。
+
+## 2026-11-24 06:35 30 分钟 T+1 标签与成交时点可卖判定
+- 状态：完成（标签/可卖模块 + 手算 oracle）
+- 提交：待提交
+- 检查：`check_quality` 四项 PASS；`mypy quantide` 447 文件无错；`tests/ground_truth/datasets` + `tests/unit/quantide/strategies` 193 passed；`--check-layout` 通过。
+- 已完成：`_ml_intraday_labels.py`——`ReturnLabelSpec`（`next_bar_open` 入场、次日首根 bar 开盘退出）、`compute_minute_labels`（退出日无 bar → `null`，不顺延）、`purge_mask`（只保留退出时点已成熟的样本）、`available_to_sell`/`sell_is_legal`（按**成交时点**判定 T+1 可卖）；12 项手算 oracle，含“日内往返不是标签”的反例断言。
+- 说明：`purge_mask` 用 UTC 归一后再比较，避免 aware/naive 混用；这轮踩了 polars 时区比较的三个坑，已记入经验。
+- 未做：把该标签接入 `LightGBM30mStrategy` 的真实 ML 决策（当前 30m 策略仍是均线择时骨架）、策略风洞 S1–S5 服务、`millionaire strategy` CLI、`rule_30m`/`rule_rotation` 模板、策略 Skill 与两份新文档。
+- 阻塞/待维护者：无。
