@@ -18,6 +18,7 @@ from quantide.data.sqlite import db
 from quantide.data.stores.minute_bars import MinuteBarsStore
 from quantide.service.backtest_broker import BacktestBroker
 from quantide.service.data_coverage import DataCoverageError
+from quantide.service.datafeed import BarsFeedImpl
 from quantide.service.runner import BacktestRunner
 
 
@@ -173,8 +174,11 @@ class _TwoDayDailyAux(_DailyAux):
         )
 
 
-class _MinuteAuxFeed:
+class _MinuteAuxFeed(BarsFeedImpl):
+    """Minute matching feed: the broker only needs these four capabilities."""
+
     def __init__(self) -> None:
+        super().__init__()
         self.limits = (9.5, 11.5)
 
     def get_price_for_match(self, asset: str, tm: datetime.datetime) -> pl.DataFrame:
@@ -222,7 +226,7 @@ def test_30m_broker_matches_buy_from_closed_minute_bar(tmp_path, loaded_calendar
         bt_start=datetime.date(2024, 1, 2),
         bt_end=datetime.date(2024, 1, 3),
         portfolio_id="bt-30m-match",
-        data_feed=feed,  # type: ignore[arg-type]
+        data_feed=feed,
         minute_bars=model,
         match_level="minute",
         principal=1_000_000,
@@ -253,7 +257,7 @@ def test_30m_broker_does_not_fall_back_to_daily_when_minute_bar_missing(
         bt_start=datetime.date(2024, 1, 2),
         bt_end=datetime.date(2024, 1, 3),
         portfolio_id="bt-30m-no-fallback",
-        data_feed=feed,  # type: ignore[arg-type]
+        data_feed=feed,
         minute_bars=model,
         match_level="minute",
         principal=1_000_000,
@@ -315,7 +319,7 @@ def test_30m_real_broker_respects_t_plus_1_across_two_days(
         bt_start=datetime.date(2024, 1, 2),
         bt_end=datetime.date(2024, 1, 4),
         portfolio_id="bt-30m-t1",
-        data_feed=_MinuteAuxFeed(),  # type: ignore[arg-type]
+        data_feed=_MinuteAuxFeed(),
         minute_bars=model,
         match_level="minute",
         principal=1_000_000,
