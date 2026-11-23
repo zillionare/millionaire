@@ -41,3 +41,12 @@
 - 已完成：`data/datasets/store.py`（aux 分区写入/读取、幂等 upsert、按状态合并的四条规则、aux_shadowed）、`service/provider_sync.py`（注册+PASS 门禁、按启用键限权、`not_enabled` 拒绝、幂等）、`millionaire provider sync`。
 - 下一步：内置 Tushare/BaoStock Provider 适配器与离线夹具；消费侧完整性门禁 `REQUIRED_DATASETS`；Web 数据源页；Skill 与文档。
 - 阻塞/待维护者：无。
+
+## 2026-11-24 03:10 内置 Provider 适配器与离线夹具
+- 状态：完成
+- 提交：待提交
+- 检查：`tests/unit` + `tests/ground_truth` 全量 **5855 passed, 3 skipped**（312 秒，无回归）；`check_quality` 四项 PASS；`mypy quantide` 440 文件无错。
+- 已完成：`builtin.py`（Tushare 六项核心 + BaoStock 30m 的纯映射函数，单位/时区/缺失语义按契约）、`builtin_fetch.py`（九类错误分类，token 缺失 → `invalid_credential`）、`tests/assets/datasets/` 录制夹具 7 份、`test_builtin.py` 19 项离线回放。
+- 修掉的真缺陷：BaoStock 映射丢 `asset` 列；`with_columns` 内条件 `pl.lit(None).alias()` 丢别名导致 `security_list` 缺列；BaoStock `time` 用 `%f` 触发 chrono 警告，改为前 14 位解析。
+- 下一步：消费侧完整性门禁（`REQUIRED_DATASETS` / 市场路由）、Web 数据源页、Skill 与文档。
+- 阻塞/待维护者：无。

@@ -1,0 +1,185 @@
+"""Built-in Tushare/BaoStock mappings replayed from recorded vendor fixtures.
+
+The fixtures under ``tests/assets/datasets`` are raw vendor responses recorded
+once; these tests drive the production mapping functions offline.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from quantide.data.datasets.builtin import (
+    BAOSTOCK_CAPABILITIES,
+    TUSHARE_CAPABILITIES,
+    bao_stock_code,
+    map_baostock_minute,
+    map_tushare_adjust,
+    map_tushare_calendar,
+    map_tushare_daily,
+    map_tushare_limit,
+    map_tushare_security_list,
+    map_tushare_st,
+)
+from quantide.data.datasets.builtin_fetch import classify_vendor_error
+from quantide.data.datasets.errors import (
+    InvalidCredentialError,
+    NoPermissionError,
+    RateLimitedError,
+)
+from quantide.data.datasets.schema import ALL_DATASETS
+from quantide.data.datasets.validation import validate_frame
+
+FIXTURES = Path(__file__).resolve().parents[5] / "tests" / "assets" / "datasets"
+
+
+def _fixture(name: str) -> pl.DataFrame:
+    return pl.read_parquet(FIXTURES / f"{name}.parquet")
+
+
+def test_fixtures_are_present():
+    for name in (
+        "tushare_daily",
+        "tushare_adj_factor",
+        "tushare_stk_limit",
+        "tushare_trade_cal",
+        "tushare_stock_basic",
+        "tushare_stock_st",
+        "baostock_30m",
+    ):
+        assert (FIXTURES / f"{name}.parquet").exists()
+
+
+def test_tushare_capabilities_cover_six_core_datasets():
+    datasets = {capability.dataset for capability in TUSHARE_CAPABILITIES}
+    assert datasets == {
+        "calendar",
+        "security_list",
+        "bars:1d",
+        "st_status",
+        "limit_price",
+        "adj_factor",
+    }
+    assert all("BJ" in capability.markets for capability in TUSHARE_CAPABILITIES)
+
+
+def test_baostock_declares_only_30m_and_no_limit():
+    datasets = {capability.dataset for capability in BAOSTOCK_CAPABILITIES}
+    assert datasets == {"bars:30m"}
+    assert "limit_price" not in datasets
+    assert all(set(capability.markets) == {"SH", "SZ"} for capability in BAOSTOCK_CAPABILITIES)
+
+
+def test_tushare_daily_mapping_passes_contract():
+    frame = map_tushare_daily(_fixture("tushare_daily"))
+    assert validate_frame("bars:1d", frame) == []
+    assert frame.height == 7
+    row = frame.filter(pl.col("date") == dt.date(2024, 1, 10)).row(0, named=True)
+    # Tushare vol is already in lots and amount in thousand CNY.
+    assert row["volume"] == pytest.approx(17350.67)
+    assert row["amount"] == pytest.approx(2856120.718)
+    assert row["close"] == pytest.approx(1641.5)
+
+
+def test_tushare_daily_is_sorted_and_unique():
+    frame = map_tushare_daily(_fixture("tushare_daily"))
+    assert frame["date"].to_list() == sorted(frame["date"].to_list())
+    assert frame.select(["date", "asset"]).is_duplicated().sum() == 0
+
+
+def test_tushare_limit_mapping_passes_contract():
+    frame = map_tushare_limit(_fixture("tushare_stk_limit"))
+    assert validate_frame("limit_price", frame) == []
+    row = frame.row(0, named=True)
+    assert row["status"] == "ok"
+    assert row["up_limit"] > row["down_limit"] > 0
+    assert row["source"] == "tushare.stk_limit"
+
+
+def test_tushare_limit_missing_value_is_null_not_zero():
+    raw = _fixture("tushare_stk_limit").with_columns(pl.lit(None, dtype=pl.Float64).alias("up_limit"))
+    frame = map_tushare_limit(raw)
+    assert frame["up_limit"].null_count() == frame.height
+    assert set(frame["status"].to_list()) == {"unpublished"}
+
+
+def test_tushare_adjust_mapping_passes_contract():
+    frame = map_tushare_adjust(_fixture("tushare_adj_factor"))
+    assert validate_frame("adj_factor", frame) == []
+    assert (frame["adjust"] > 0).all()
+    assert set(frame["factor_type"].to_list()) == {"cumulative"}
+
+
+def test_tushare_adjust_missing_value_is_null_not_one():
+    raw = _fixture("tushare_adj_factor").with_columns(
+        pl.lit(None, dtype=pl.Float64).alias("adj_factor")
+    )
+    frame = map_tushare_adjust(raw)
+    assert frame["adjust"].null_count() == frame.height
+    assert set(frame["status"].to_list()) == {"unpublished"}
+
+
+def test_tushare_st_mapping_marks_listed_rows():
+    frame = map_tushare_st(_fixture("tushare_stock_st"))
+    assert validate_frame("st_status", frame) == []
+    assert frame["is_st"].all()
+    assert frame.height > 0
+
+
+def test_tushare_calendar_mapping_passes_contract():
+    frame = map_tushare_calendar(_fixture("tushare_trade_cal"))
+    assert validate_frame("calendar", frame) == []
+    assert frame["is_open"].any()
+    # No fabricated close_time: Tushare's calendar has no early-close metadata.
+    assert frame["close_time"].null_count() == frame.height
+
+
+def test_tushare_security_list_mapping_passes_contract():
+    raw = _fixture("tushare_stock_basic").with_columns(pl.lit("L").alias("list_status"))
+    frame = map_tushare_security_list(raw)
+    assert validate_frame("security_list", frame) == []
+    assert frame.height > 1000
+    assert set(frame["exchange"].unique().to_list()) <= {"SH", "SZ", "BJ"}
+
+
+def test_baostock_30m_mapping_converts_units_and_timezone():
+    frame = map_baostock_minute(_fixture("baostock_30m"), asset="600519.SH")
+    assert validate_frame("bars:30m", frame) == []
+    first = frame.sort("date").row(0, named=True)
+    assert first["date"].tzinfo is not None
+    assert first["date"].hour == 10 and first["date"].minute == 0
+    # Raw volume 992000 shares -> 9920 lots; amount 1689937852 CNY -> kCNY.
+    assert first["volume"] == pytest.approx(9920.0)
+    assert first["amount"] == pytest.approx(1689937.852)
+
+
+def test_baostock_slots_skip_lunch_break():
+    frame = map_baostock_minute(_fixture("baostock_30m"), asset="600519.SH")
+    times = {(item.hour, item.minute) for item in frame["date"].to_list()}
+    assert (12, 0) not in times
+    assert (11, 30) in times and (13, 30) in times
+
+
+def test_bao_stock_code_conversion():
+    assert bao_stock_code("600519.SH") == "sh.600519"
+    assert bao_stock_code("000001.SZ") == "sz.000001"
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("抱歉，您没有接口(daily)访问权限", NoPermissionError),
+        ("您的token不对，请确认后重试", InvalidCredentialError),
+        ("抱歉，您每分钟最多访问该接口200次", RateLimitedError),
+    ],
+)
+def test_vendor_errors_are_classified(message, expected):
+    assert isinstance(classify_vendor_error(Exception(message)), expected)
+
+
+def test_every_capability_dataset_is_canonical():
+    for capability in TUSHARE_CAPABILITIES + BAOSTOCK_CAPABILITIES:
+        assert capability.dataset in ALL_DATASETS
