@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import datetime
-import shutil
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
@@ -22,10 +22,9 @@ from quantide.service.strategy_runtime import strategy_runtime_manager
 from quantide.web.auth.manager import AuthManager
 from quantide.web.pages import init_wizard as init_wizard_page
 from tests.e2e.support.auth_fixture import ensure_test_admin
+from tests.e2e.support.market_seed import seed_market_data
 from tests.e2e.support.sqlite_state import capture_sqlite_state, restore_sqlite_state
 
-TESTS_ROOT = Path(__file__).resolve().parents[2]
-ASSETS_ROOT = TESTS_ROOT / "assets"
 
 
 _SYNC_STATUS_TEMPLATE = {
@@ -94,24 +93,49 @@ def _login_as_admin(client: TestClient) -> None:
 
 
 @contextmanager
+def offline_startup_maintenance():
+    """Keep app startup from contacting a real datasource.
+
+    The seeded app state carries a placeholder Tushare token, and the startup
+    ``data_maintenance_startup`` job would otherwise call ``maintain_data`` and
+    issue real network requests with it.  Patching the shared entry point also
+    covers the scheduler path, so individual tests do not each need their own
+    patch.
+    """
+    with patch(
+        "quantide.service.maintenance.maintain_data",
+        return_value="e2e startup maintenance disabled",
+    ):
+        yield
+
+
+@contextmanager
 def open_system_settings_client(app_config_dir: Path, market_home: Path | None = None):
     """Open an authenticated client against an existing app config dir."""
     if market_home is not None:
         _seed_market_data(market_home)
-    app = create_app(
-        app_config_dir=app_config_dir,
-        enforce_single_instance=False,
-    )
-    ensure_test_admin()
-    if market_home is not None:
-        _seed_initialized_state(market_home)
-        runtime = RuntimeBootstrap().bootstrap()
-        strategy_runtime_manager.bootstrap_from_runtime(runtime)
-        app.state.runtime = runtime
-        _attach_runtime_to_app_states(runtime)
-    with TestClient(app) as client:
-        _login_as_admin(client)
-        yield client
+    with offline_startup_maintenance():
+        app = create_app(
+            app_config_dir=app_config_dir,
+            enforce_single_instance=False,
+        )
+        ensure_test_admin()
+        if market_home is not None:
+            _seed_initialized_state(market_home)
+            # The app was created before the seeded state existed, so its own
+            # bootstrap skipped ``init_data``.  Bind the data layer to the
+            # seeded market home explicitly; otherwise stores stay at /dev/null.
+            from quantide.config.settings import get_data_home
+            from quantide.data import init_data
+
+            init_data(get_data_home(), init_db=False)
+            runtime = RuntimeBootstrap().bootstrap()
+            strategy_runtime_manager.bootstrap_from_runtime(runtime)
+            app.state.runtime = runtime
+            _attach_runtime_to_app_states(runtime)
+        with TestClient(app) as client:
+            _login_as_admin(client)
+            yield client
 
 
 def _seed_initialized_state(market_home: Path) -> None:
@@ -135,12 +159,7 @@ def _seed_market_data(market_home: Path) -> None:
     Args:
         market_home: Temporary market-data home used by the reopened app.
     """
-    data_dir = market_home / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-
-    calendar_path = data_dir / "calendar.parquet"
-    if not calendar_path.exists():
-        shutil.copy2(ASSETS_ROOT / "baseline_calendar.parquet", calendar_path)
+    seed_market_data(market_home)
 
 
 @contextmanager

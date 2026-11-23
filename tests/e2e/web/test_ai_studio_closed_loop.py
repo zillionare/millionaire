@@ -19,7 +19,6 @@ import pytest
 from quantide.config.settings import get_factor_dir
 from quantide.service import ai_agent
 from quantide.service.ai_studio_store import get_session, latest_assistant_cards
-from quantide.service.demo_bundle import activate_demo_bundle
 from quantide.service.factor_audit import factor_wind_tunnel_badge
 from quantide.service.factor_presets import save_preset
 from quantide.service.research_cli import _template
@@ -176,7 +175,7 @@ def test_web_studio_repairs_factor_and_runs_preset(monkeypatch) -> None:
             "RankIC",
             "D1-D10",
             "最高相关现有因子",
-            "加入策略预设做消融回测",
+            "加入因子组合做消融回测",
         ):
             assert text in panel.text
         assert wind_calls == ["ai_reversal", "ai_reversal"]
@@ -189,8 +188,8 @@ def test_web_studio_repairs_factor_and_runs_preset(monkeypatch) -> None:
         )
         assert preset.status_code == 303
         refreshed = session.client.get(f"/factors/studio/sessions/{session_id}/panel")
-        assert "已保存因子预设。" in refreshed.text
-        assert "预设：ai_ai_reversal" in refreshed.text
+        assert "已保存因子组合。" in refreshed.text
+        assert "因子组合：ai_ai_reversal" in refreshed.text
 
 
 def test_web_studio_cancel_stops_background_round(monkeypatch) -> None:
@@ -270,7 +269,7 @@ def _save_workspace(session, factor_dir: Path) -> None:
 
 
 @pytest.mark.timeout(300)
-def test_web_studio_real_tools_repair_against_demo_market() -> None:
+def test_web_studio_real_tools_repair_against_local_market() -> None:
     good = _template("ai_web_real", "自定义因子")
     # 未来函数变体：语法合法、required_columns 是 tuple、无 NaN/Inf、
     # 含 .over("asset")、预热期 warmup_bars=1 内为 null，因此可通过小样本
@@ -305,7 +304,6 @@ def test_web_studio_real_tools_repair_against_demo_market() -> None:
         _assistant(content="真实风洞、IC 与修复链路已完成。"),
     ]
     with OpenAIStub(responses) as server, system_settings_e2e_session() as session:
-        activate_demo_bundle()
         _save_ai_config(session, server.base_url, server.api_key)
         custom_factor_dir = session.app_config_dir.parent / "custom-factors"
         _save_workspace(session, custom_factor_dir)
@@ -377,8 +375,8 @@ def test_web_studio_real_tools_repair_against_demo_market() -> None:
         preset_card = latest_assistant_cards(session_id)[-1]
         assert "消融回测结果" in refreshed.text
         for text in (
-            "已保存因子预设。",
-            "预设：ai_ai_web_real",
+            "已保存因子组合。",
+            "因子组合：ai_ai_web_real",
             "消融回测结果",
             "基准年化",
             "变体年化",
@@ -419,7 +417,6 @@ def test_web_studio_cancel_stops_real_wind_tunnel() -> None:
         _assistant(content="不应执行到这里。"),
     ]
     with OpenAIStub(responses) as server, system_settings_e2e_session() as session:
-        activate_demo_bundle()
         _save_ai_config(session, server.base_url, server.api_key)
         session_id = _start_conversation(session)
         _wait_until(lambda: server.request_count >= 2, timeout=30)

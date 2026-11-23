@@ -20,7 +20,6 @@ from quantide.core.market_time import market_now
 from quantide.data.models import Asset, Order, Position, Trade
 from quantide.data.sqlite import db
 from quantide.factors.registry import catalog_version
-from quantide.service.demo_bundle import activate_demo_bundle
 from quantide.service.factor_presets import FactorPreset, load_preset
 from quantide.service.init_wizard import init_wizard
 from quantide.service.model_store import ModelArtifact, ModelStore
@@ -31,6 +30,7 @@ from quantide.strategies.example.ml_momentum_reversal import (
     PIPELINE_VERSION,
     MLMomentumReversalStrategy,
 )
+from tests.e2e.support.market_seed import seed_market_data
 
 pytestmark = [pytest.mark.e2e, pytest.mark.release_gate]
 
@@ -302,18 +302,20 @@ def test_skill_cli_completes_real_ablation_without_touching_paper(
     config_home = tmp_path / "config"
     previous = set_app_config_dir_override(config_home)
     db.init(get_app_db_path())
+    market_home = seed_market_data(tmp_path / "market-data")
     state = init_wizard.get_state()
-    state.app_home = str(tmp_path / "formal")
+    # The research CLI reads local bars from the configured data home, so the
+    # seeded market directory must be the app home (not an empty placeholder).
+    state.app_home = str(market_home)
     state.init_completed = True
     state.init_step = 6
     state.tushare_token = ""
     init_wizard.save_state(state)
-    demo = activate_demo_bundle()
     expected_factor_dir = (
         tmp_path / "custom-factors" if custom_factor_dir else config_home / "factors"
     )
     init_wizard.save_runtime_config(
-        str(tmp_path / "formal"),
+        str(market_home),
         "127.0.0.1",
         8130,
         "/quantide",
@@ -331,7 +333,7 @@ def test_skill_cli_completes_real_ablation_without_touching_paper(
     env = {
         **os.environ,
         "QUANTIDE_CONFIG_HOME": str(config_home),
-        "QUANTIDE_DATA_HOME": str(demo["demo_home"]),
+        "QUANTIDE_DATA_HOME": str(market_home),
         "QUANTIDE_LOG_HOME": str(tmp_path / "logs"),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PHASEB_FAKE_API_KEY": _FAKE_KEY,
