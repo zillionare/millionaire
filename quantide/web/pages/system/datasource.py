@@ -37,6 +37,7 @@ from quantide.data.sqlite import db
 from quantide.service.init_wizard import init_wizard
 from quantide.web.application import fast_app
 from quantide.web.layouts.main import MainLayout
+from quantide.web.pages.provider_panel import enable_from_form, provider_listing, provider_panel
 from quantide.web.pages.system._flash import flash_banner, flash_banners
 from quantide.web.theme import PRIMARY_COLOR, AppTheme
 
@@ -198,6 +199,7 @@ def _render_page(
         ),
         *flashes,
         Div(_build_config_card(config), cls="mb-6"),
+        Div(provider_panel(provider_listing()), cls="mb-6", data_provider_section="1"),
         cls="p-8",
     )
 
@@ -210,6 +212,28 @@ async def index(req: Request) -> Any:
     """数据源页面"""
     config = _load_datasource_config()
     return _render_page(req, config)
+
+
+@rt("/provider/enable", methods=["POST"])
+async def enable_provider(req: Request) -> Any:
+    """Enable a checked provider for one dataset/market; shares the CLI service."""
+    form = await req.form()
+    provider_id = str(form.get("provider_id", "")).strip()
+    dataset = str(form.get("dataset", "")).strip()
+    market = str(form.get("market", "")).strip()
+    interval = str(form.get("interval", "") or "").strip() or None
+    if not provider_id or not dataset or not market:
+        config = _load_datasource_config()
+        return _render_page(req, config, error_message="启用 Provider 缺少必要参数")
+    message = enable_from_form(provider_id, dataset, market, interval)
+    config = _load_datasource_config()
+    failed = message.startswith("启用失败")
+    return _render_page(
+        req,
+        config,
+        success_message=None if failed else message,
+        error_message=message if failed else None,
+    )
 
 
 @rt("/save", methods=["POST"])

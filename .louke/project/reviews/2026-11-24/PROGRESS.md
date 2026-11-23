@@ -58,3 +58,13 @@
 - 已完成：`example_pool.py`（固定 30 只标的 + 三档模式）、`readiness.py`（REQUIRED_DATASETS、市场路由、完整性、本地覆盖）、MUT-5201/5202/5204/5205/5207/5208、`skills/millionaire-provider-authoring/SKILL.md`（含 `.github` 副本）、`docs/data-providers.md`、`docs/data-wind-tunnel.md`、`docs/ai-development.md` 增补、`mkdocs.yml` 导航。
 - 下一步：Web 数据源页（`artifact_kind` 与向导三档）；之后转 003 文档。
 - 阻塞/待维护者：无。
+
+## 2026-11-24 04:05 Web 数据源页
+- 状态：完成
+- 提交：待提交
+- 检查：`tests/unit/quantide/web` 2689 passed, 2 skipped；`check_quality` 四项 PASS；`mypy quantide` 444 文件无错。
+- 已完成：`quantide/web/pages/provider_panel.py`（按（数据集,市场,周期）列出现有 Provider 与五态徽章、当前启用者、跳过诊断；不渲染 token、不提供源码编辑）、`/system/datasource` 页面接入与 `/provider/enable` 路由（与 CLI 共用 `provider_service.enable`）、15 项面板单测。
+- 修掉的真缺陷：`DATASET_ORDER` 手写清单与 `CORE_DATASETS` 重复触发 R0801，改为从 schema 派生。
+- 说明：一次 `tests/unit/quantide/web` 全量跑出现 474 errors，排查是我漏了 `--allow-hosts` 回环参数，不是回归；按仓库标准参数重跑 2689 passed。
+- 下一步：初始化向导 30 分钟线三档；`artifact_kind` 会话字段；随后转 003 文档。
+- 阻塞/待维护者：无。
