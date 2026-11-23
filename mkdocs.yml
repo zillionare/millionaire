@@ -20,6 +20,8 @@ nav:
       - 因子与 LightGBM: factors-and-ml.md
       - 因子研究: factor-analysis.md
       - 因子风洞机制: wind-tunnel.md
+      - 多周期机器学习策略: multi-interval-strategies.md
+      - 策略风洞: strategy-wind-tunnel.md
       - 月线均线策略: monthly-strategy.md
       - 参数优化: optimization.md
       - 预测解释与收益归因: prediction-explanation.md

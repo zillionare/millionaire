@@ -40,6 +40,21 @@ AI 生成代码后，至少要求它给出以下证据，而不是只给“已�
 
 单次模型请求的 HTTP 超时与工具工作流预算分别计算。缩短模型连接的等待时间，不会缩短正常因子研究可用的计算时间；工具步数、修复轮次和各次计算仍有独立上限。每次请求模型前，系统还会检查本轮时间预算，超出时受控结束。
 
+## 官方策略 Skill 与 CLI 闭环
+
+仓库在 `.github/skills/millionaire-strategy-authoring/SKILL.md`（并在
+`skills/millionaire-strategy-authoring/SKILL.md` 提供同一技能包）给出“写策略并过策略风洞”的
+官方流程，含 A 股陷阱清单（T+1 成交时点可卖判定、`next_open` 重复挂单、forming bar、
+涨跌停不可成交、跨周期对齐、标签泄漏）：
+
+```bash
+millionaire strategy init my_breakout --template rule_30m --json
+millionaire strategy check my_breakout --start 2024-01-01 --end 2024-12-31 --json
+```
+
+只有当前指纹 `PASS` 的策略能进入仿真；回测可在非 `PASS` 下运行，但报告必须标注徽章。
+细节见[多周期机器学习策略](multi-interval-strategies.md)与[策略风洞](strategy-wind-tunnel.md)。
+
 ## 官方数据 Provider Skill 与 CLI 闭环
 
 仓库在 `.github/skills/millionaire-provider-authoring/SKILL.md`（并在

@@ -133,3 +133,12 @@
 - 修掉的真缺陷：脚手架生成的类名直接用了 snake_case（`class my_breakout`），S1 会拒绝；改为 PascalCase 派生。
 - 未做：`docs/multi-interval-strategies.md`、`docs/strategy-wind-tunnel.md`、`skills/millionaire-strategy-authoring/SKILL.md`、`millionaire-factor-mining` 的策略名同步、`docs/strategies.md` 等既有文档更新、把 S2–S5 接入真实回测引擎、30m 策略的真实 ML 决策。
 - 阻塞/待维护者：无。
+
+## 2026-11-24 08:00 策略 Skill 与文档
+- 状态：完成
+- 提交：待提交
+- 检查：`check_quality` 四项 PASS；`mypy quantide` 455 文件无错；`mkdocs build --strict` 通过；`--check-layout` 通过；`git diff --check` 干净。
+- 已完成：`skills/millionaire-strategy-authoring/SKILL.md`（含 A 股陷阱清单，`.github` 副本）、`docs/multi-interval-strategies.md`、`docs/strategy-wind-tunnel.md`、`docs/ai-development.md` 增补、`mkdocs.yml` 导航。`millionaire-factor-mining` Skill 的策略名在改名提交中已同步。
+- 003 文档里程碑（M4）与 M5 的主要可交付部分已完成；剩余为需要真实回测引擎接线的 S2–S5 执行器、30m ML 训练面板、Shadow-Run 30m ML 路径。这些属于“接引擎”的集成工作，已在两份文档与 PROGRESS 中标为规划中。
+- 剩余夜间时间用于：全量回归、把未接线的项在文档中如实标注、准备交接摘要。
+- 阻塞/待维护者：无。
