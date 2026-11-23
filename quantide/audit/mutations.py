@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import polars as pl
 
+from quantide.audit import dataset_mutations
 from quantide.audit.account import AccountLedger
 from quantide.audit.checks import future_invariance_check
 from quantide.audit.models import AuditStatus
@@ -774,6 +775,48 @@ CASES: tuple[MutationCase, ...] = (
         "Web Agent sandbox and wind tunnel",
         "Agent can follow a symlink outside factor_dir or bypass a FAIL badge.",
     ),
+    MutationCase(
+        "MUT-5201",
+        "FR-5202",
+        "AC-5203",
+        "dataset missing-value semantics",
+        "An unknown limit price is written as 0.0 instead of NULL.",
+    ),
+    MutationCase(
+        "MUT-5202",
+        "FR-5202",
+        "AC-5203",
+        "dataset missing-value semantics",
+        "An unknown adjust factor is written as 1.0 instead of NULL.",
+    ),
+    MutationCase(
+        "MUT-5204",
+        "FR-5202",
+        "AC-5204",
+        "provider unit conversion",
+        "Share volume is stored as lots without dividing by 100.",
+    ),
+    MutationCase(
+        "MUT-5205",
+        "FR-5205",
+        "AC-5208",
+        "provider fingerprint",
+        "The fingerprint ignores the sample file digest, so edits do not go STALE.",
+    ),
+    MutationCase(
+        "MUT-5207",
+        "FR-5203",
+        "AC-5208",
+        "provider registration gate",
+        "Registration or enablement accepts a provider whose verdict is not PASS.",
+    ),
+    MutationCase(
+        "MUT-5208",
+        "FR-5203",
+        "AC-5209",
+        "provider enable key",
+        "Two markets collapse into one enable key, allowing a silent double owner.",
+    ),
 )
 _RUNNERS: dict[str, CaseRunner] = {
     "future_shift": _case_future_shift,
@@ -793,6 +836,12 @@ _RUNNERS: dict[str, CaseRunner] = {
     "MUT-5005": _case_mut_5005,
     "MUT-5006": _case_mut_5006,
     "MUT-5007": _case_mut_5007,
+    "MUT-5201": dataset_mutations.case_mut_5201,
+    "MUT-5202": dataset_mutations.case_mut_5202,
+    "MUT-5204": dataset_mutations.case_mut_5204,
+    "MUT-5205": dataset_mutations.case_mut_5205,
+    "MUT-5207": dataset_mutations.case_mut_5207,
+    "MUT-5208": dataset_mutations.case_mut_5208,
 }
 
 

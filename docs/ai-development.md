@@ -40,6 +40,23 @@ AI 生成代码后，至少要求它给出以下证据，而不是只给“已�
 
 单次模型请求的 HTTP 超时与工具工作流预算分别计算。缩短模型连接的等待时间，不会缩短正常因子研究可用的计算时间；工具步数、修复轮次和各次计算仍有独立上限。每次请求模型前，系统还会检查本轮时间预算，超出时受控结束。
 
+## 官方数据 Provider Skill 与 CLI 闭环
+
+仓库在 `.github/skills/millionaire-provider-authoring/SKILL.md`（并在
+`skills/millionaire-provider-authoring/SKILL.md` 提供同一技能包）给出“把外部数据源接成
+数据集 Provider”的官方流程。命令与实际 CLI 一致：
+
+```bash
+millionaire provider init my_st --dataset st_status --market SH,SZ --json
+millionaire provider check my_st --json
+millionaire provider register my_st --json
+millionaire provider sync my_st --start 2024-01-01 --end 2024-12-31 --json
+```
+
+纪律与因子 Skill 相同：不得修改检验阈值、容差或样本集；`FAIL` 时先读第一条差异再修复；
+声明覆盖必须与实际一致；改动代码即 `STALE` 需重检。字段、单位、时间与缺失语义清单见
+[数据集与 Provider](data-providers.md)，检验细节见[数据风洞](data-wind-tunnel.md)。
+
 ## 官方因子研究 Skill 与 CLI 闭环
 
 仓库在 `.github/skills/millionaire-factor-mining/SKILL.md`（并在

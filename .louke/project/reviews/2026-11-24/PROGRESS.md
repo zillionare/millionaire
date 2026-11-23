@@ -50,3 +50,11 @@
 - 修掉的真缺陷：BaoStock 映射丢 `asset` 列；`with_columns` 内条件 `pl.lit(None).alias()` 丢别名导致 `security_list` 缺列；BaoStock `time` 用 `%f` 触发 chrono 警告，改为前 14 位解析。
 - 下一步：消费侧完整性门禁（`REQUIRED_DATASETS` / 市场路由）、Web 数据源页、Skill 与文档。
 - 阻塞/待维护者：无。
+
+## 2026-11-24 03:40 消费侧门禁、变异用例、Skill 与文档
+- 状态：完成
+- 提交：待提交
+- 检查：`check_quality` 四项 PASS（mutations.py 曾因新增用例超 1000 行，已把数据集用例抽到 `quantide/audit/dataset_mutations.py`）；`mypy quantide` 443 文件无错；数据/质量/金标准 239 passed；`mkdocs build --strict` 通过；`--check-layout` 通过；6 个 MUT-52xx 全部 killed。
+- 已完成：`example_pool.py`（固定 30 只标的 + 三档模式）、`readiness.py`（REQUIRED_DATASETS、市场路由、完整性、本地覆盖）、MUT-5201/5202/5204/5205/5207/5208、`skills/millionaire-provider-authoring/SKILL.md`（含 `.github` 副本）、`docs/data-providers.md`、`docs/data-wind-tunnel.md`、`docs/ai-development.md` 增补、`mkdocs.yml` 导航。
+- 下一步：Web 数据源页（`artifact_kind` 与向导三档）；之后转 003 文档。
+- 阻塞/待维护者：无。

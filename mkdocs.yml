@@ -30,6 +30,8 @@ nav:
       - 常见问题与故障处理: troubleshooting.md
   - 接入与扩展:
       - 标准行情交换协议: SQEP.md
+      - 数据集与 Provider: data-providers.md
+      - 数据风洞: data-wind-tunnel.md
       - 实时行情与用户扩展: quote-extensions.md
       - 用户风控扩展: risk-extensions.md
       - 自行适配交易柜台: broker-adapters.md
