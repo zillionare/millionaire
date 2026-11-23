@@ -77,3 +77,12 @@
 - 说明：`init_wizard.py` 因新增接线达到 1006 行（>1000），把字段规整函数移到 `wizard_state.py::_normalize_minute30_mode`，并把一处三行构造压成两行，回到 999 行；未放宽阈值。
 - 下一步：`artifact_kind = data_provider` 会话字段；然后开 003 分支写文档。
 - 阻塞/待维护者：无。
+
+## 2026-11-24 04:55 工作台 artifact_kind
+- 状态：完成
+- 提交：待提交
+- 检查：`tests/unit/quantide/service` 1381 passed；`tests/unit/quantide/web` 2698 passed；`check_quality` 四项 PASS；`mypy quantide` 444 文件无错。
+- 已完成：`ai_studio_store` 会话增加 `artifact_kind`（`factor`/`data_provider`），创建时校验，创建后不可改；5 项测试。
+- 002 实现里程碑 M3 的主体已完成（数据集契约、样本集、风洞、CLI、注册/同步、内置适配器、消费侧门禁、Web 页、向导三档、Skill、文档、工作台类型）。未做：数据源工坊的四工具运行时循环（复用因子工坊内核的接线），留给后续；已在 PROGRESS 记为待办。
+- 下一步：开 `codex/v05-003-multi-interval`，写 003 四份文档并评审。
+- 阻塞/待维护者：无。

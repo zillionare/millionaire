@@ -12,6 +12,8 @@ from quantide.data.sqlite import db
 SESSION_TABLE = "ai_studio_sessions"
 MESSAGE_TABLE = "ai_studio_messages"
 SESSION_STATUSES = {"idle", "running", "cancelling", "cancelled", "failed", "completed"}
+#: Workbench artifact families; a session keeps its kind for its whole life.
+ARTIFACT_KINDS = {"factor", "data_provider"}
 MESSAGE_ROLES = {"system", "user", "assistant", "tool"}
 
 
@@ -28,6 +30,7 @@ def ensure_ai_studio_tables() -> None:
             "title": str,
             "active_factor_id": str,
             "status": str,
+            "artifact_kind": str,
             "created_at": str,
             "updated_at": str,
         },
@@ -52,15 +55,21 @@ def ensure_ai_studio_tables() -> None:
 
 
 def create_session(
-    title: str = "新的 AI 因子会话", *, active_factor_id: str = ""
+    title: str = "新的 AI 因子会话",
+    *,
+    active_factor_id: str = "",
+    artifact_kind: str = "factor",
 ) -> dict[str, Any]:
     ensure_ai_studio_tables()
+    if artifact_kind not in ARTIFACT_KINDS:
+        raise ValueError(f"非法工作台类型: {artifact_kind}")
     stamp = _now()
     row = {
         "session_id": uuid.uuid4().hex[:16],
         "title": str(title or "新的 AI 因子会话").strip()[:80],
         "active_factor_id": str(active_factor_id or "").strip(),
         "status": "idle",
+        "artifact_kind": artifact_kind,
         "created_at": stamp,
         "updated_at": stamp,
     }
@@ -82,6 +91,8 @@ def get_session(session_id: str) -> dict[str, Any] | None:
 
 def update_session(session_id: str, **fields: Any) -> dict[str, Any] | None:
     ensure_ai_studio_tables()
+    # ``artifact_kind`` is deliberately not updatable: a session never changes
+    # family mid-flight, so its template, tools and gates stay coherent.
     allowed = {"title", "active_factor_id", "status"}
     payload = {key: value for key, value in fields.items() if key in allowed}
     if "status" in payload and payload["status"] not in SESSION_STATUSES:
@@ -159,6 +170,7 @@ def latest_factor_id(session_id: str) -> str:
 
 
 __all__ = [
+    "ARTIFACT_KINDS",
     "MESSAGE_TABLE",
     "SESSION_TABLE",
     "append_message",
