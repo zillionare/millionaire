@@ -38,19 +38,7 @@ from quantide.data.datasets.wind_tunnel import (
     evaluate_provider,
     provider_fingerprint,
 )
-
-EXIT_OK = 0
-EXIT_CONTRACT = 2
-EXIT_FAIL = 3
-EXIT_INSUFFICIENT = 4
-
-STATUS_EXIT = {
-    Status.PASS: EXIT_OK,
-    Status.FAIL: EXIT_FAIL,
-    Status.INCONCLUSIVE: EXIT_INSUFFICIENT,
-    Status.STALE: EXIT_INSUFFICIENT,
-    Status.UNVERIFIED: EXIT_INSUFFICIENT,
-}
+from quantide.service.cli_exit import STATUS_EXIT
 
 
 @dataclass(frozen=True)

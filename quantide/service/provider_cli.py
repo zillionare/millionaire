@@ -15,9 +15,8 @@ from quantide.data.datasets.errors import ProviderError, classify
 from quantide.data.datasets.registry import PROVIDER_ID_PATTERN, provider_dir
 from quantide.data.datasets.samples import SampleSetError, install_samples
 from quantide.data.datasets.schema import ALL_DATASETS, DatasetId
+from quantide.service.cli_exit import EXIT_CONTRACT, EXIT_INSUFFICIENT
 from quantide.service.provider_service import (
-    EXIT_CONTRACT,
-    EXIT_INSUFFICIENT,
     CheckOutcome,
     check_provider,
     enable,

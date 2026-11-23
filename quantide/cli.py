@@ -172,6 +172,26 @@ def _add_provider_parsers(
     sync.add_argument("--json", action="store_true")
 
 
+def _add_strategy_parsers(
+    commands: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    strategy = commands.add_parser("strategy", help="create, check and list strategies")
+    strategy_commands = strategy.add_subparsers(dest="strategy_command")
+    listing = strategy_commands.add_parser("list", help="list strategies and badges")
+    listing.add_argument("--json", action="store_true")
+    init = strategy_commands.add_parser("init", help="create a strategy from a template")
+    init.add_argument("strategy_id")
+    init.add_argument("--template", required=True)
+    init.add_argument("--dir")
+    init.add_argument("--json", action="store_true")
+    check = strategy_commands.add_parser("check", help="run the strategy wind tunnel")
+    check.add_argument("strategy")
+    check.add_argument("--preset")
+    check.add_argument("--start", metavar="YYYY-MM-DD")
+    check.add_argument("--end", metavar="YYYY-MM-DD")
+    check.add_argument("--json", action="store_true")
+
+
 def _add_research_parsers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     _add_data_parsers(commands)
     _add_factor_parsers(commands)
@@ -179,6 +199,7 @@ def _add_research_parsers(commands: argparse._SubParsersAction[argparse.Argument
     _add_backtest_parsers(commands)
     _add_risk_extension_parsers(commands)
     _add_provider_parsers(commands)
+    _add_strategy_parsers(commands)
 
 
 def _params_json(value: str | None) -> dict[str, Any]:
@@ -255,6 +276,8 @@ def _command_name(args: argparse.Namespace) -> str:
         return f"sample.{args.sample_command}"
     if args.command == "provider":
         return f"provider.{args.provider_command}"
+    if args.command == "strategy":
+        return f"strategy.{args.strategy_command}"
     return f"factor.{args.factor_command}"
 
 
@@ -375,11 +398,18 @@ _COMMANDS = {
 def _provider_handler(
     name: str,
 ) -> Callable[[argparse.Namespace], tuple[dict[str, Any], int]]:
-    from quantide.service import provider_cli
+    from quantide.service import provider_cli, strategy_cli
 
-    handler = getattr(provider_cli, name)
+    module = strategy_cli if hasattr(strategy_cli, name) else provider_cli
+    handler = getattr(module, name)
     return cast(Callable[[argparse.Namespace], tuple[dict[str, Any], int]], handler)
 
+
+_STRATEGY_COMMANDS = {
+    ("strategy", "list"): "list_strategies",
+    ("strategy", "init"): "init_strategy",
+    ("strategy", "check"): "check_strategy",
+}
 
 _PROVIDER_COMMANDS = {
     ("sample", "install"): "sample_install_command",
@@ -431,11 +461,14 @@ def _run_research(args: argparse.Namespace) -> int:
         "risk-extension": getattr(args, "action", None),
         "sample": getattr(args, "sample_command", None),
         "provider": getattr(args, "provider_command", None),
+        "strategy": getattr(args, "strategy_command", None),
     }.get(args.command)
     key = (str(args.command), str(subcommand or ""))
     handler: Callable[[argparse.Namespace], tuple[dict[str, Any], int]] | None = _COMMANDS.get(key)
     if handler is None and key in _PROVIDER_COMMANDS:
         handler = _provider_handler(_PROVIDER_COMMANDS[key])
+    if handler is None and key in _STRATEGY_COMMANDS:
+        handler = _provider_handler(_STRATEGY_COMMANDS[key])
     if handler is None:
         print("缺少子命令", file=sys.stderr)
         return 2
@@ -513,6 +546,7 @@ def main(argv: list[str] | None = None) -> int:
         "risk-extension",
         "sample",
         "provider",
+        "strategy",
     }:
         return _run_research(args)
     if args.command == "web-url":

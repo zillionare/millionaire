@@ -124,3 +124,12 @@
 - 说明：`STRATEGY_ID` 保持仓库既有的类名约定（`LightGBM1DStrategy` 等），S1 同时接受类名与 snake_case；这与 DECISIONS D-19 初稿相反，已记为新决定。
 - 未做：把 S2–S5 接到真实回测引擎（当前注入式，离线可测）、`millionaire strategy` CLI、`rule_30m`/`rule_rotation` 模板、策略 Skill 与两份新文档、30m 策略的真实 ML 决策替换均线择时。
 - 阻塞/待维护者：无。
+
+## 2026-11-24 07:45 策略 CLI 与规则模板
+- 状态：完成
+- 提交：待提交
+- 检查：`check_quality` 四项 PASS；`mypy quantide` 455 文件无错；service/strategies/ground_truth/quality 1673 passed。
+- 已完成：`millionaire strategy init/check/list`（JSON 信封、`0/2/3/4` 退出码、`paper_eligible`）；`quantide/strategies/templates/`（`rule_30m` 由原 30 分钟均线择时改写、`rule_rotation` 新增、`scaffold` 生成自包含文件、`_pending` 共享挂单检查）；`service/cli_exit.py` 统一退出码；17 项 CLI/模板测试（含“生成的模板原样通过 S1”）。
+- 修掉的真缺陷：脚手架生成的类名直接用了 snake_case（`class my_breakout`），S1 会拒绝；改为 PascalCase 派生。
+- 未做：`docs/multi-interval-strategies.md`、`docs/strategy-wind-tunnel.md`、`skills/millionaire-strategy-authoring/SKILL.md`、`millionaire-factor-mining` 的策略名同步、`docs/strategies.md` 等既有文档更新、把 S2–S5 接入真实回测引擎、30m 策略的真实 ML 决策。
+- 阻塞/待维护者：无。
