@@ -105,6 +105,8 @@ class BacktestBroker(BacktestSnapshots, BacktestOrders, AbstractBroker):
         self._risk_overlay_in_progress = False
         self._risk_overlay_sold_assets: set[str] = set()
         self._auction_epsilon = max(0.0, float(options.auction_epsilon))
+        #: Proportional execution cost applied to both fill modes.
+        self._slippage = max(0.0, float(options.slippage))
         prev = calendar.day_shift(bt_start, -1)
         if prev >= bt_start:
             frames = getattr(calendar, "day_frames", None)
@@ -129,14 +131,26 @@ class BacktestBroker(BacktestSnapshots, BacktestOrders, AbstractBroker):
         """是否处于集合竞价窗口（14:57-15:00）。"""
         return datetime.time(14, 57) <= tm.time() <= datetime.time(15, 0)
 
+    def _apply_slippage(self, price: float, side: OrderSide) -> float:
+        """Apply the configured proportional slippage to one matched price."""
+        if price <= 0 or self._slippage <= 0:
+            return price
+        direction = 1.0 if side == OrderSide.BUY else -1.0
+        return round(price * (1.0 + self._slippage * direction), 4)
+
     def _auction_bid_price(self, bars: pl.DataFrame, side: OrderSide) -> float:
-        """集合竞价限价：竞价价（日线用收盘价近似）×(1±eps)。"""
+        """集合竞价限价：竞价价（日线用收盘价近似）×(1±eps)。
+
+        The fill price is ``base × (1 ± slippage)``, so the protective limit must
+        never be tighter than the slippage the broker will actually apply.
+        """
         row = bars.row(0, named=True)
         base = float(row.get("close", 0.0) or 0.0)
         if base <= 0:
             return 0.0
+        buffer = max(float(self._auction_epsilon), float(self._slippage))
         direction = 1.0 if side == OrderSide.BUY else -1.0
-        return round(base * (1.0 + self._auction_epsilon * direction), 4)
+        return round(base * (1.0 + buffer * direction), 4)
 
     def _log(
         self,

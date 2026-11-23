@@ -299,3 +299,117 @@ def validate_backtest_coverage(
                 gap.count,
             )
     return report
+
+
+@dataclass(frozen=True)
+class MinuteCoverageReport:
+    """Per-symbol closed minute-bar coverage for one backtest range."""
+
+    start: datetime.date
+    end: datetime.date
+    symbols: tuple[str, ...]
+    sessions: tuple[datetime.date, ...]
+    covered: tuple[str, ...]
+    missing: tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.missing
+
+    def message(self) -> str:
+        if self.ok:
+            return ""
+        detail = "、".join(self.missing)
+        return (
+            f"30 分钟回测缺少已收盘分钟行情：{detail} 在 {self.start}~{self.end} "
+            "区间没有任何已收盘的 30 分钟 K 线。请先在同区间同步分钟行情，"
+            "或调整回测标的/区间；系统不会用日线或未收盘 K 线代替。"
+        )
+
+
+def _minute_store(store: Any | None) -> Any:
+    if store is not None:
+        return store
+    from quantide.data import get_minute_bars_store
+
+    try:
+        return get_minute_bars_store()
+    except RuntimeError as exc:
+        raise DataCoverageError(
+            "30 分钟回测需要分钟行情，但本地分钟行情存储尚未初始化。"
+            "请先完成数据初始化并同步 30 分钟历史行情。"
+        ) from exc
+
+
+def build_minute_coverage_report(
+    start: datetime.date,
+    end: datetime.date,
+    *,
+    symbols: Sequence[str] = (),
+    store: Any | None = None,
+    calendar_obj: Any | None = None,
+) -> MinuteCoverageReport | None:
+    """Check that each requested symbol has closed minute bars in the range.
+
+    Returns ``None`` when there is nothing to check (no configured symbols).
+    The report itself is observational: a symbol only counts as missing when
+    the whole requested range has no completed bar, so ordinary suspensions do
+    not block a 30m backtest. Partial coverage is logged as a warning.
+    """
+    resolved = tuple(
+        dict.fromkeys(str(symbol).strip() for symbol in symbols if str(symbol).strip())
+    )
+    if not resolved or start > end:
+        return None
+    minute_store = _minute_store(store)
+    available = minute_store.available_sessions(list(resolved), start, end)
+    covered = tuple(symbol for symbol in resolved if available.get(symbol))
+    missing = tuple(symbol for symbol in resolved if not available.get(symbol))
+    try:
+        sessions = expected_sessions(start, end, calendar_obj=calendar_obj)
+    except Exception:
+        # Presence is the blocking contract; the session count is only a warning.
+        sessions = ()
+    for symbol in covered:
+        if len(available[symbol]) < len(sessions):
+            logger.warning(
+                "30 分钟行情部分覆盖：{} 在 {}~{} 只有 {} / {} 个交易日有数据",
+                symbol,
+                start,
+                end,
+                len(available[symbol]),
+                len(sessions),
+            )
+    return MinuteCoverageReport(start, end, resolved, sessions, covered, missing)
+
+
+def validate_minute_backtest_coverage(
+    start: datetime.date,
+    end: datetime.date,
+    *,
+    config: dict[str, Any] | None = None,
+    symbols: Sequence[str] | None = None,
+    store: Any | None = None,
+    calendar_obj: Any | None = None,
+) -> MinuteCoverageReport | None:
+    """Raise a Chinese error when a 30m run has no closed minute bars.
+
+    Symbols are read from the same strategy config aliases used by shadow
+    execution, so the preflight sees exactly the symbols the strategy would
+    trade. A strategy that only picks symbols at runtime is skipped: there is
+    no static target list to verify.
+    """
+    if symbols is None:
+        from quantide.service.shadow_support import config_symbols
+
+        symbols = config_symbols(config, include_universe=True)
+    report = build_minute_coverage_report(
+        start,
+        end,
+        symbols=symbols,
+        store=store,
+        calendar_obj=calendar_obj,
+    )
+    if report is None or report.ok:
+        return report
+    raise DataCoverageError(report.message(), None)

@@ -57,6 +57,11 @@ class ScanSource:
     module_prefix: str | None = None
 
 
+def _doc_summary(doc: str) -> str:
+    """Return the single-line summary used for the strategy list description."""
+    return (doc or "").strip().split("\n", 1)[0].strip()
+
+
 @dataclass(frozen=True)
 class ExampleCopyResult:
     """示例策略复制结果。"""
@@ -217,9 +222,34 @@ class StrategyLoader:
             if module is None or self._module_changed(module_name, module, expected):
                 module = self._import_or_reload(module_name, module, expected)
                 self._module_signatures[module_name] = self._module_signature(module)
-            _cache_strategy_metadata(class_name, loaded, getattr(module, class_name, None))
+            cls = getattr(module, class_name, None)
+            _cache_strategy_metadata(class_name, loaded, cls)
+            self._sync_cached_description(row, cls)
         except Exception as e:
             logger.error(f"Failed to load strategy from cache: {row.get('name', 'unknown')}: {e}")
+
+    @staticmethod
+    def _sync_cached_description(row: Mapping[str, Any], cls: Any) -> None:
+        """Refresh a cached description when the live ``__doc__`` changed.
+
+        The scan stores ``description`` once.  Editing a shipped example's
+        docstring (or a user module's) must not leave ``list_strategies`` serving
+        the old text until someone triggers a manual rescan, so loading a cached
+        row also reconciles the stored summary with the imported class.
+        """
+        if cls is None:
+            return
+        stored = str(row.get("description") or "")
+        live = str(getattr(cls, "__doc__", "") or "")
+        if _doc_summary(stored) == _doc_summary(live):
+            return
+        row_id = row.get("id")
+        if not row_id:
+            return
+        try:
+            db["strategy_info"].update(row_id, {"description": _doc_summary(live)})
+        except Exception as e:
+            logger.warning(f"Failed to refresh cached description: {row.get('name', '?')}: {e}")
 
     @staticmethod
     def _import_or_reload(
@@ -706,7 +736,7 @@ def _enumerated_class(
     return StrategyMetadata(
         strategy_id=strategy_id,
         name=getattr(obj, "__display_name__", None) or name,
-        description=(obj.__doc__ or "").strip().split("\n", 1)[0] if obj.__doc__ else "",
+        description=_doc_summary(obj.__doc__ or ""),
         strategy_type=strategy_type,
         module=obj.__module__,
         is_builtin=is_builtin,
@@ -737,8 +767,8 @@ def _cached_class_info(
         name=name,
         module_path=module_name,
         file_path=file_path,
-        description=getattr(obj, "__doc__", "") or "",
-        version=getattr(obj, "version", "1.0.0"),
+        description=_doc_summary(getattr(obj, "__doc__", "") or ""),
+        version=getattr(obj, "VERSION", "") or getattr(obj, "version", "1.0.0"),
         params=json.dumps(params, ensure_ascii=False),
         scan_dir=scan_dir,
         scanned_at=datetime.now(),

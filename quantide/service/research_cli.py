@@ -147,7 +147,6 @@ def data_status() -> dict[str, Any]:
             }
         )
     return {
-        "mode": settings.data_source_mode,
         "data_source": get_data_source(),
         "data_home": str(data_home),
         "formal_data_home": settings.app_home,
@@ -481,6 +480,7 @@ def backtest_run_payload(
     params: dict[str, Any] | None = None,
     ablation_vs: str | None = None,
     initial_cash: float = 1_000_000.0,
+    benchmark: str | None = None,
 ) -> dict[str, Any]:
     """Run one backtest or a baseline-vs-variant ablation."""
     from quantide.service.factor_presets import load_preset
@@ -510,6 +510,7 @@ def backtest_run_payload(
         preset=preset,
         params=params,
         initial_cash=initial_cash,
+        benchmark=benchmark,
     )
 
 

@@ -31,11 +31,9 @@ def clean_state(db):
         except Exception:
             pass  # 表未初始化;忽略
     strategy_loader._strategies = {}
-    # Evict any dynamically-loaded strategy modules from sys.modules so the
-    # next scan_and_cache() re-imports them from a clean slate.
-    to_evict = [name for name in sys.modules
-                if name.startswith("quantide.strategies.example.")
-                or name.startswith("user_strategy_")]
+    # Only evict test-loaded user modules. Built-in modules are shared with
+    # test collection and remain referenced by their package and strategy classes.
+    to_evict = [name for name in sys.modules if name.startswith("user_strategy_")]
     for name in to_evict:
         sys.modules.pop(name, None)
     yield
@@ -46,9 +44,7 @@ def clean_state(db):
             pass
     strategy_loader._strategies = {}
     # Same eviction at teardown.
-    to_evict = [name for name in sys.modules
-                if name.startswith("quantide.strategies.example.")
-                or name.startswith("user_strategy_")]
+    to_evict = [name for name in sys.modules if name.startswith("user_strategy_")]
     for name in to_evict:
         sys.modules.pop(name, None)
 

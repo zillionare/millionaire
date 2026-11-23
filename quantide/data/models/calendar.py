@@ -37,6 +37,31 @@ def _calendar_fetch_start() -> datetime.date:
 Frame = datetime.datetime | datetime.date
 
 
+def _market_wall_and_tz(
+    moment: datetime.datetime | Arrow,
+) -> tuple[datetime.datetime, datetime.tzinfo | None]:
+    """Return market wall-clock fields and the timezone to attach to results.
+
+    ``Arrow`` values are interpreted by their wall-clock fields: the project
+    treats a calendar timestamp such as ``arrow.get("2020-03-26 09:45")`` as a
+    market wall time, even though Arrow defaults its tzinfo to UTC.  A Python
+    aware ``datetime`` is a true instant, so it is converted to the market
+    timezone first.
+    """
+    if isinstance(moment, Arrow):
+        value = moment.datetime
+        return value.replace(tzinfo=None), value.tzinfo
+    if moment.utcoffset() is not None:
+        value = moment.astimezone(get_timezone())
+        return value.replace(tzinfo=None), value.tzinfo
+    return moment, None
+
+
+def _market_datetime(moment: datetime.datetime | Arrow) -> datetime.datetime:
+    """Return market wall time (naive) for calendar frame arithmetic."""
+    return _market_wall_and_tz(moment)[0]
+
+
 def _calendar_frames_by_count(
     self: Calendar, end: Frame, n: int, frame_type: FrameType
 ) -> list[Frame]:
@@ -615,6 +640,7 @@ class Calendar(CalendarFrameOperations):
                 end, (Arrow, datetime.datetime)
             ):
                 raise TypeError("分钟周期需要 datetime 时间")
+            start, end = _market_datetime(start), _market_datetime(end)
             tm_start = start.hour * 60 + start.minute
             tm_end = end.hour * 60 + end.minute
             days = self.count_day_frames(start.date(), end.date()) - 1
@@ -735,7 +761,8 @@ class Calendar(CalendarFrameOperations):
     ) -> list[datetime.date | datetime.datetime]:
         """取以end为结束点,周期为frame_type的n个frame
 
-        调用前请将`end`对齐到`frame_type`的边界
+        分钟帧只返回已结束的 bar。带时区的输入按市场时区计算并返回；
+        不带时区的输入视为市场本地时间，返回值也不带时区。
 
         Examples:
             >>> end = datetime.datetime(2020, 1, 6, 14, 30, tzinfo=get_timezone())
@@ -762,33 +789,31 @@ class Calendar(CalendarFrameOperations):
         }:
             if not isinstance(end, datetime.datetime):
                 raise TypeError("分钟周期需要 datetime 时间")
-            n_days = n // len(self.ticks[frame_type]) + 2
-            ticks = self.ticks[frame_type] * n_days
-
-            days = self.get_frames_by_count(
-                end.date() if isinstance(end, datetime.datetime) else end,
-                n_days,
-                FrameType.DAY,
-            )
-            repeated_days = np.repeat(
-                np.asarray(days, dtype="datetime64[ms]"), len(self.ticks[frame_type])
-            )
-
-            np_timedeltas = [np.timedelta64(t, "m") for t in ticks]
-
-            buckets = repeated_days + np_timedeltas
-
-            # a[i-] < v <= a[i]
-            pos = int(buckets.searchsorted(np.datetime64(end))) + 1
-            result = buckets[max(0, pos - n + 1) : pos + 1]
-
-            if end.tzinfo is None:
-                return cast(list[Frame], result.tolist())
-
-            # 回补时区信息
-            return [x.astype(datetime.datetime).replace(tzinfo=end.tzinfo) for x in result]
+            return self._minute_frames_by_count(end, n, frame_type)
         else:  # pragma: no cover
             raise ValueError(f"{frame_type} not support yet")
+
+    def _minute_frames_by_count(
+        self, end: datetime.datetime, n: int, frame_type: FrameType
+    ) -> list[Frame]:
+        if n <= 0:
+            return []
+        wall, tz = _market_wall_and_tz(end)
+        ticks = self.ticks[frame_type]
+        days = _calendar_frames_by_count(self, wall.date(), n // len(ticks) + 2, FrameType.DAY)
+        day_starts = np.asarray(days, dtype="datetime64[ms]")
+        offsets = np.asarray(ticks, dtype="timedelta64[m]")
+        buckets = (day_starts[:, None] + offsets).ravel()
+
+        # These buckets are market wall times, not UTC instants.  Comparing an
+        # aware datetime directly would shift the cutoff to UTC and pull in the
+        # previous session's bars (the 1002 clock-before-start bug).
+        cutoff = np.datetime64(wall)
+        stop = int(buckets.searchsorted(cutoff, side="right"))
+        frames: list[datetime.datetime] = buckets[max(0, stop - n) : stop].tolist()
+        if tz is None:
+            return cast(list[Frame], frames)
+        return [frame.replace(tzinfo=tz) for frame in frames]
 
     def replace_time(
         self,

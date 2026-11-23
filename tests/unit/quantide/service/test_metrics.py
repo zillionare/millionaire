@@ -301,3 +301,38 @@ def test_metrics_flat_equity_curve_reports_zero_volatility(setup_db):
     assert stats.loc["Sharpe Ratio", "Value"] == "N/A"
     assert stats.loc["Max Drawdown", "Value"] == "0.00%"
     assert stats.loc["Win Rate (Daily)", "Value"] == "0.00%"
+
+
+def test_benchmark_statistics_use_the_aligned_window_on_both_sides() -> None:
+    """A late-starting benchmark must not be compared with full-sample CAGR."""
+    from quantide.service.metrics import _benchmark_statistics
+
+    index = pd.date_range("2024-01-01", periods=60, freq="D")
+    returns = pd.Series([0.004] * 30 + [0.001] * 30, index=index)
+    late_benchmark = pd.Series([0.002] * 30, index=index[30:])
+
+    full: dict[str, object] = {}
+    _benchmark_statistics(full, returns, late_benchmark)
+
+    trimmed: dict[str, object] = {}
+    _benchmark_statistics(trimmed, returns.iloc[30:], late_benchmark)
+
+    assert full == trimmed
+    assert full["Excess Return (ann.)"] != "N/A"
+
+
+def test_benchmark_statistics_with_full_coverage_match_the_legacy_values() -> None:
+    """A benchmark covering the whole sample keeps the original numbers."""
+    from quantide.service.metrics import _benchmark_statistics
+
+    index = pd.date_range("2024-01-01", periods=40, freq="D")
+    returns = pd.Series([0.003] * 40, index=index)
+    benchmark = pd.Series([0.001] * 40, index=index)
+
+    stats: dict[str, object] = {}
+    _benchmark_statistics(stats, returns, benchmark)
+
+    years = len(returns) / 252
+    cagr = ((1 + 0.003) ** len(returns)) ** (1 / years) - 1
+    benchmark_cagr = ((1 + 0.001) ** len(returns)) ** (1 / years) - 1
+    assert stats["Excess Return (ann.)"] == f"{cagr - benchmark_cagr:.2%}"

@@ -20,6 +20,12 @@ from quantide.service.factor_presets import (
 from quantide.service.research_backtest import AblationStudySpec, run_ablation
 
 
+@pytest.fixture(autouse=True)
+def _no_market_bootstrap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ablation tests replace ``run_single_backtest``; never touch market data."""
+    monkeypatch.setattr(research_cli, "_ensure_data", lambda: None)
+
+
 @pytest.fixture
 def preset_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(factor_presets, "ensure_app_config_dir", lambda: tmp_path)
@@ -50,7 +56,7 @@ def test_preset_roundtrip_keeps_stable_hash_and_atomic_payload(preset_home: Path
     assert (preset_home / "presets" / "demo_preset.json").is_file()
     assert delete_preset("demo_preset") is True
     assert delete_preset("demo_preset") is False
-    with pytest.raises(KeyError, match="预设不存在"):
+    with pytest.raises(KeyError, match="组合不存在"):
         load_preset("demo_preset")
 
 
@@ -331,3 +337,24 @@ def test_effective_contract_uses_strategy_asset_alias_and_canonical_filter():
     assert right["symbols"] == ["B"]
     assert left["symbols"] != right["symbols"]
     assert nested == flat
+
+
+def test_effective_contract_matches_uncapped_universe_modes():
+    """The ablation contract must record the same cap the strategy applies."""
+    from quantide.service.research_backtest import _effective_contract
+    from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+
+    base = MLMomentumReversalStrategy.default_config()
+    index_contract = _effective_contract(
+        {**base, "universe_mode": "index_pit", "max_universe_size": 3}
+    )
+    sample_contract = _effective_contract(
+        {**base, "universe_mode": "random_sample", "max_universe_size": 3}
+    )
+    trim_contract = _effective_contract(
+        {**base, "universe_mode": "market_cap_trim", "max_universe_size": 3}
+    )
+
+    assert index_contract["max_universe_size"] is None
+    assert sample_contract["max_universe_size"] is None
+    assert trim_contract["max_universe_size"] == 3

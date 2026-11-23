@@ -6,7 +6,7 @@ import asyncio
 import datetime as dt
 import math
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 import polars as pl
@@ -51,8 +51,19 @@ def _parse_number(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _metrics_payload(portfolio_id: str, start: dt.date, end: dt.date) -> dict[str, Any]:
-    stats = metrics(portfolio_id, start=start, end=end)
+def _metrics_payload(
+    portfolio_id: str,
+    start: dt.date,
+    end: dt.date,
+    *,
+    benchmark: str = "",
+) -> dict[str, Any]:
+    from quantide.service.benchmarks import benchmark_returns_frame
+
+    baseline, _ = benchmark_returns_frame(benchmark, start, end) if benchmark else (None, "")
+    stats = metrics(
+        portfolio_id, baseline_returns=baseline, start=start, end=end, allow_partial=True
+    )
     values: dict[str, Any] = {}
     if stats is not None and "Value" in stats.columns:
         values = cast(dict[str, Any], stats["Value"].to_dict())
@@ -64,6 +75,9 @@ def _metrics_payload(portfolio_id: str, start: dt.date, end: dt.date) -> dict[st
         "sharpe": _parse_number(values.get("Sharpe Ratio")),
         "sortino": _parse_number(values.get("Sortino Ratio")),
         "calmar": _parse_number(values.get("Calmar Ratio")),
+        "alpha": _parse_pct(values.get("Alpha (ann.)")),
+        "beta": _parse_number(values.get("Beta")),
+        "information_ratio": _parse_number(values.get("Information Ratio")),
         "raw": values,
     }
 
@@ -106,19 +120,21 @@ def _annualized_turnover(turnover: float, start: dt.date, end: dt.date) -> float
 
 
 _EXECUTION_CONTRACT_KEYS = {
+    "fill_mode",
+    "slippage",
     "fill_timing",
     "slippage_pct",
     "commission",
     "stamp_duty",
     "transfer_fee",
     "min_commission",
-    "auction_epsilon",
     "seed",
 }
 
 _FIXED_CONTRACT_KEYS: tuple[str, ...] = (
     "universe_mode",
     "universe_size",
+    "universe_seed",
     "index_pool_codes",
     "market_cap_trim_pct",
     "universe_rebalance_days",
@@ -127,13 +143,14 @@ _FIXED_CONTRACT_KEYS: tuple[str, ...] = (
     "exclude_suspended",
     "exclude_limit_locked_on_close",
     "max_universe_size",
+    "fill_mode",
+    "slippage",
     "fill_timing",
     "slippage_pct",
     "commission",
     "stamp_duty",
     "transfer_fee",
     "min_commission",
-    "auction_epsilon",
     "seed",
 )
 
@@ -141,7 +158,16 @@ _FIXED_CONTRACT_KEYS: tuple[str, ...] = (
 def _canonical_filter(config: dict[str, Any]) -> dict[str, Any]:
     nested = config.get("universe_filter")
     merged = {**config, **(nested if isinstance(nested, dict) else {})}
-    return UniverseFilterConfig.from_mapping(merged, max_universe_size=None).as_dict()
+    filter_values = UniverseFilterConfig.from_mapping(merged, max_universe_size=None)
+    # ``index_pit``/``random_sample`` promise the whole index union or a seeded
+    # sample of the tradable cross-section; a legacy ``max_universe_size`` cap
+    # must not pre-truncate them by market cap or traded amount.
+    from quantide.strategies.example._ml_support import UNCAPPED_UNIVERSE_MODES
+
+    mode = str(merged.get("universe_mode") or "").strip()
+    if mode in UNCAPPED_UNIVERSE_MODES and filter_values.max_universe_size is not None:
+        filter_values = replace(filter_values, max_universe_size=None)
+    return filter_values.as_dict()
 
 
 def _number(value: Any, default: float) -> float:
@@ -158,6 +184,26 @@ def _integer(value: Any, default: int) -> int:
         return default
 
 
+def _fill_mode(config: dict[str, Any]) -> str:
+    from quantide.service.backtest_options import resolve_fill_mode
+
+    return resolve_fill_mode(config)
+
+
+def _fill_variant(config: dict[str, Any]) -> str:
+    """Record the precise variant so ``auction_close`` and ``close`` differ."""
+    from quantide.service.backtest_options import resolve_execution
+
+    return resolve_execution(config).variant
+
+
+def _slippage(config: dict[str, Any]) -> float:
+    """Use the same slippage resolver as the execution path."""
+    from quantide.service.backtest_options import resolve_slippage
+
+    return resolve_slippage(config)
+
+
 def _effective_contract(config: dict[str, Any]) -> dict[str, Any]:
     """Resolve the same effective selection/execution values the strategy consumes."""
     filter_values = _canonical_filter(config)
@@ -171,18 +217,19 @@ def _effective_contract(config: dict[str, Any]) -> dict[str, Any]:
         {
             "universe_mode": str(config.get("universe_mode", "market_cap_trim")).strip(),
             "universe_size": max(top_k, _integer(config.get("universe_size"), 2000)),
+            "universe_seed": _integer(config.get("universe_seed"), 42),
             "index_pool_codes": [str(item) for item in config.get("index_pool_codes") or []],
             "market_cap_trim_pct": min(
                 0.5, max(0.0, _number(config.get("market_cap_trim_pct"), 0.05))
             ),
             "universe_rebalance_days": max(1, _integer(config.get("universe_rebalance_days"), 20)),
-            "fill_timing": str(config.get("fill_timing", "auction_close")).strip().lower(),
-            "slippage_pct": _number(config.get("slippage_pct"), 0.0),
+            "fill_mode": _fill_mode(config),
+            "fill_variant": _fill_variant(config),
+            "slippage": _slippage(config),
             "commission": _number(config.get("commission"), 0.0),
             "stamp_duty": _number(config.get("stamp_duty", config.get("stamp_tax")), 0.0),
             "transfer_fee": _number(config.get("transfer_fee"), 0.0),
             "min_commission": _number(config.get("min_commission"), 0.0),
-            "auction_epsilon": _number(config.get("auction_epsilon"), 0.0),
             "seed": _integer(config.get("seed"), 0),
             "symbols": config_symbols(config, include_universe=True) or None,
         }
@@ -207,7 +254,7 @@ def _config_for(
     if preset is not None:
         if preset.strategy_id != strategy_id:
             raise ValueError(
-                f"预设 {preset.preset_id} 绑定策略 {preset.strategy_id}，不能用于 {strategy_id}"
+                f"组合 {preset.preset_id} 绑定策略 {preset.strategy_id}，不能用于 {strategy_id}"
             )
         config.update(preset.to_config())
     if params:
@@ -343,6 +390,8 @@ def _execute_backtest(
     initial_cash: float,
     run_id: str,
     interval: str,
+    *,
+    benchmark: str = "",
 ) -> dict[str, Any]:
     runner = BacktestRunner()
     return asyncio.run(
@@ -355,6 +404,7 @@ def _execute_backtest(
             initial_cash=initial_cash,
             portfolio_id=run_id,
             save_logs=False,
+            benchmark=benchmark,
         )
     )
 
@@ -369,14 +419,16 @@ def _backtest_payload(
     run_id: str,
     config: dict[str, Any],
     cls: type,
+    benchmark: str = "",
 ) -> dict[str, Any]:
-    metrics_payload = _metrics_payload(run_id, start, end)
+    metrics_payload = _metrics_payload(run_id, start, end, benchmark=benchmark)
     costs = _trade_cost_summary(run_id)
     shap_features, shap_diagnostics = _shap_top_features(run_id, start, end, cls, config)
     return {
         "portfolio_id": run_id,
         "strategy_id": strategy_id,
         "preset_id": preset.preset_id if preset is not None else None,
+        "benchmark": benchmark or None,
         "start": start.isoformat(),
         "end": end.isoformat(),
         "initial_cash": initial_cash,
@@ -393,11 +445,18 @@ def _backtest_payload(
 
 
 def _freeze_experiment_binding(
-    config: dict[str, Any], interval: str, start: dt.date, end: dt.date, run_id: str
+    config: dict[str, Any],
+    interval: str,
+    start: dt.date,
+    end: dt.date,
+    run_id: str,
+    *,
+    strategy_name: str = "",
 ) -> None:
     binding = feature_audit_binding(
         config,
         interval,
+        strategy_name=strategy_name,
         start_date=start.isoformat(),
         end_date=end.isoformat(),
         run_id=run_id,
@@ -427,6 +486,25 @@ def _record_experiment_result(
     return diagnostics
 
 
+def _prepare_single_config(
+    strategy_id: str,
+    preset: FactorPreset | None,
+    params: dict[str, Any] | None,
+    fixed: dict[str, Any] | None,
+    benchmark: str | None,
+    start: dt.date,
+    end: dt.date,
+) -> tuple[dict[str, Any], str]:
+    from quantide.service.benchmarks import validate_benchmark_selection
+
+    config = _config_for(strategy_id, preset, params)
+    if fixed:
+        config.update(fixed)
+    raw = benchmark if benchmark is not None else config.get("benchmark", "")
+    config.pop("benchmark", None)
+    return config, validate_benchmark_selection(str(raw or ""), start, end)
+
+
 def run_single_backtest(
     strategy_id: str,
     *,
@@ -437,28 +515,29 @@ def run_single_backtest(
     initial_cash: float = 1_000_000.0,
     portfolio_id: str | None = None,
     fixed: dict[str, Any] | None = None,
+    benchmark: str | None = None,
 ) -> dict[str, Any]:
     """Execute one isolated backtest and return metrics, fees and equity curve."""
     from quantide.service.research_cli import _ensure_data
 
     _ensure_data()
-    config = _config_for(strategy_id, preset, params)
-    if fixed:
-        config.update(fixed)
-    cls = resolve_strategy(strategy_id)
-    run_id = portfolio_id or uuid.uuid4().hex
-    _freeze_experiment_binding(config, strategy_interval(strategy_id), start, end, run_id)
+    config, benchmark = _prepare_single_config(
+        strategy_id, preset, params, fixed, benchmark, start, end
+    )
+    portfolio_id = portfolio_id or uuid.uuid4().hex
+    interval = strategy_interval(strategy_id)
+    _freeze_experiment_binding(
+        config, interval, start, end, portfolio_id, strategy_name=strategy_id
+    )
     execution = _execute_backtest(
-        cls,
+        resolve_strategy(strategy_id),
         config,
         start,
         end,
         initial_cash,
-        run_id,
-        strategy_interval(strategy_id),
-    )
-    universe_diagnostics = _record_experiment_result(
-        config, strategy_interval(strategy_id), start, end, run_id, execution
+        portfolio_id,
+        interval,
+        benchmark=benchmark,
     )
     payload = _backtest_payload(
         strategy_id=strategy_id,
@@ -466,11 +545,14 @@ def run_single_backtest(
         start=start,
         end=end,
         initial_cash=initial_cash,
-        run_id=run_id,
+        run_id=portfolio_id,
         config=config,
-        cls=cls,
+        cls=resolve_strategy(strategy_id),
+        benchmark=benchmark,
     )
-    payload["universe_diagnostics"] = universe_diagnostics
+    payload["universe_diagnostics"] = _record_experiment_result(
+        config, interval, start, end, portfolio_id, execution
+    )
     payload["model_ref"] = str(execution.get("model_ref") or "")
     return payload
 
@@ -504,9 +586,9 @@ class AblationStudySpec:
 
     def __post_init__(self) -> None:
         if not 1 <= len(self.variant_preset_ids) <= 5:
-            raise ValueError("消融对比需要 1~5 个 Variant 预设")
+            raise ValueError("消融对比需要 1~5 个 Variant 组合")
         if len(set(self.variant_preset_ids)) != len(self.variant_preset_ids):
-            raise ValueError("Variant 预设不能重复")
+            raise ValueError("Variant 组合不能重复")
         if self.baseline_preset_id in self.variant_preset_ids:
             raise ValueError("Baseline 不能同时作为 Variant")
         if self.start > self.end:
