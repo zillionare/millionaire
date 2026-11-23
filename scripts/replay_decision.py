@@ -30,7 +30,7 @@ from quantide.data.models.daily_bars import daily_bars  # noqa: E402
 from quantide.data.models.stocks import stock_list  # noqa: E402
 from quantide.service.bar_views import LiveBarView  # noqa: E402
 from quantide.service.model_store import model_store  # noqa: E402
-from quantide.strategies.example import ml_momentum_reversal as ml  # noqa: E402
+from quantide.strategies.example import lightgbm_1d as lightgbm
 
 
 def _load_runtime_config(path: Path | None, runtime_id: str | None) -> tuple[dict, str]:
@@ -121,7 +121,7 @@ def build_report(
 ) -> dict:
     market_data = _MarketData(quotes)
     broker = _Broker(market_data, day)
-    strategy = ml.MLMomentumReversalStrategy(broker, config)
+    strategy = lightgbm.LightGBM1DStrategy(broker, config)
     model, meta = model_store.load(strategy._model_key)
     if model is not None and meta is not None:
         strategy._model = model
@@ -185,7 +185,7 @@ def main() -> int:
     hour, minute = (int(x) for x in args.time.split(":", 1))
     tm = datetime.time(hour, minute)
     init_data(args.data_home)
-    ml._ensure_data_connected()
+    lightgbm._ensure_data_connected()
     config, runtime_id = _load_runtime_config(
         Path(args.runtime_state).expanduser()
         if args.runtime_state

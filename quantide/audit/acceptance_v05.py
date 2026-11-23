@@ -163,7 +163,7 @@ _V05_EVIDENCE: dict[str, tuple[str, ...]] = {
         "test_tracking_source_identity_detects_auxiliary_file_revision",
     )
     + _nodes(
-        f"{_U}/strategies/example/test_ml_momentum_reversal.py",
+        f"{_U}/strategies/example/test_lightgbm_1d.py",
         "test_select_stocks_excludes_st_stocks",
         "test_select_stocks_excludes_up_limit_locked_stocks",
         "test_top_k_is_only_an_upper_bound_after_eligibility_filtering",
@@ -182,7 +182,7 @@ _V05_EVIDENCE: dict[str, tuple[str, ...]] = {
         "test_unavailable_calendar_fails_closed_without_row_shift",
     )
     + _nodes(
-        f"{_U}/strategies/example/test_ml_momentum_reversal.py",
+        f"{_U}/strategies/example/test_lightgbm_1d.py",
         "test_training_target_frozen_three_label_oracle",
         "test_fit_ml_model_threads_shared_seed_into_lightgbm",
         "test_strategy_seed_attribute_reaches_model_fit",
@@ -310,7 +310,7 @@ _REPAIR_EVIDENCE: dict[str, tuple[str, ...]] = {
         "test_isolated_result_file_handles_large_payload",
     ),
     "AC-5003": _nodes(
-        f"{_U}/strategies/example/test_ml_momentum_reversal.py",
+        f"{_U}/strategies/example/test_lightgbm_1d.py",
         "test_panel_cache_key_tracks_selected_factor_versions",
         "test_instance_panel_cache_rechecks_factor_identity",
         "test_explain_cache_keys_include_build_signal",

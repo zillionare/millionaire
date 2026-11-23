@@ -21,7 +21,7 @@ from quantide.service.factor_audit import factor_wind_tunnel_badge
 
 _PRESET_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 LABEL_KINDS = {"raw_return", "excess_mean", "cs_rank"}
-DEFAULT_STRATEGY_ID = "MLMomentumReversalStrategy"
+DEFAULT_STRATEGY_ID = "LightGBM1DStrategy"
 
 
 def _preset_root() -> Path:
@@ -37,12 +37,12 @@ def _path(preset_id: str) -> Path:
 
 
 def _strategy_class(strategy_id: str) -> Any:
-    if strategy_id in {"MLMomentumReversalStrategy", "ml_momentum_reversal"}:
-        from quantide.strategies.example.ml_momentum_reversal import (
-            MLMomentumReversalStrategy,
+    if strategy_id in {"LightGBM1DStrategy", "lightgbm_1d"}:
+        from quantide.strategies.example.lightgbm_1d import (
+            LightGBM1DStrategy,
         )
 
-        return MLMomentumReversalStrategy
+        return LightGBM1DStrategy
     try:
         from quantide.service.discovery import strategy_loader
 

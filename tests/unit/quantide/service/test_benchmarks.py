@@ -15,8 +15,8 @@ from quantide.data.sqlite import db
 from quantide.service import benchmarks
 from quantide.service.metrics import metrics
 from quantide.strategies.example.dual_ma import DualMAStrategy
-from quantide.strategies.example.ml_30m_smoke import LightGBM30mSmokeStrategy
-from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
+from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 from quantide.strategies.example.monthly_ma import MonthlyMAStrategy
 
 
@@ -24,8 +24,8 @@ def test_builtin_strategies_declare_id_version_and_chinese_display_name() -> Non
     expected = {
         DualMAStrategy: ("DualMAStrategy", "1.0.0", "双均线择时"),
         MonthlyMAStrategy: ("MonthlyMAStrategy", "1.0.0", "月线均线择时"),
-        LightGBM30mSmokeStrategy: ("LightGBM30mSmokeStrategy", "1.1.0", "30 分钟短线择时"),
-        MLMomentumReversalStrategy: ("MLMomentumReversalStrategy", "v1.0.0", "机器学习选股"),
+        LightGBM30mStrategy: ("LightGBM30mStrategy", "1.1.0", "30 分钟短线择时"),
+        LightGBM1DStrategy: ("LightGBM1DStrategy", "v1.0.0", "机器学习选股"),
     }
     for cls, (strategy_id, version, display_name) in expected.items():
         assert cls.STRATEGY_ID == strategy_id

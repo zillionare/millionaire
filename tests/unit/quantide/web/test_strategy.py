@@ -759,14 +759,14 @@ async def test_run_backtest_blocks_30m_without_minute_data(monkeypatch):
     monkeypatch.setattr(
         strategy_page.strategy_loader,
         "load_from_cache",
-        lambda: {"LightGBM30mSmokeStrategy": _Smoke30m},
+        lambda: {"LightGBM30mStrategy": _Smoke30m},
     )
     monkeypatch.setattr(
         "quantide.service.data_coverage.validate_backtest_coverage", lambda *args, **kwargs: None
     )
     monkeypatch.setattr("quantide.data.get_minute_bars_store", lambda: _EmptyStore())
 
-    out = await strategy_page.run_backtest(FakeRequest(form), name="LightGBM30mSmokeStrategy")
+    out = await strategy_page.run_backtest(FakeRequest(form), name="LightGBM30mStrategy")
     html = to_xml(out)
 
     assert "30 分钟回测缺少已收盘分钟行情" in html
@@ -1773,10 +1773,10 @@ def test_strategy_dialog_uses_golden_ratio_max_height():
 
 
 def test_backtest_step1_leaves_feature_panel_controls_to_step_two():
-    from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
     html = to_xml(
-        strategy_backtest_views._build_backtest_step1(MLMomentumReversalStrategy, "1d", {})
+        strategy_backtest_views._build_backtest_step1(LightGBM1DStrategy, "1d", {})
     )
 
     assert 'name="param_label_kind"' not in html

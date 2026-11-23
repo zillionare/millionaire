@@ -20,7 +20,7 @@ from quantide.service.strategy_signals import (
     StrategySignalStore,
     record_decision,
 )
-from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
 SIGNAL_DATE = dt.date(2026, 11, 20)
 SLOT = "2026-11-20"
@@ -41,8 +41,8 @@ class _Broker:
         return SimpleNamespace(trades=[], asset=asset)
 
 
-def _strategy(data_ready: asyncio.Event) -> MLMomentumReversalStrategy:
-    strategy = MLMomentumReversalStrategy(
+def _strategy(data_ready: asyncio.Event) -> LightGBM1DStrategy:
+    strategy = LightGBM1DStrategy(
         _Broker(), {"top_k": 2, "fill_timing": "next_open", "symbol": "000001.SZ"}
     )
     strategy._in_decision_window = lambda tm: True  # type: ignore[method-assign]
@@ -68,7 +68,7 @@ def _strategy(data_ready: asyncio.Event) -> MLMomentumReversalStrategy:
     return strategy
 
 
-def _set_cutoff(strategy: MLMomentumReversalStrategy, value: dt.date) -> None:
+def _set_cutoff(strategy: LightGBM1DStrategy, value: dt.date) -> None:
     """Parameterise the stub ranking's visible data cutoff (test helper)."""
     rank = strategy._rank_for_bar
 
@@ -85,7 +85,7 @@ def store(tmp_path) -> StrategySignalStore:
     return StrategySignalStore(tmp_path / "signals.db")
 
 
-def _tick(strategy: MLMomentumReversalStrategy) -> None:
+def _tick(strategy: LightGBM1DStrategy) -> None:
     asyncio.run(strategy.on_bar(dt.datetime(2026, 11, 20, 14, 57)))
 
 

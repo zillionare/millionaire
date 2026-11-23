@@ -18,14 +18,14 @@ from quantide.config.features import supports_live_trading
 from quantide.factors.registry import FEATURE_COLS
 from quantide.factors.universe import UniverseFilterConfig
 from quantide.service.risk_programs import RiskProgramRegistry, risk_program_registry
-from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 class CeBoundaryTest(unittest.TestCase):
     def test_official_ce_surface_does_not_bundle_pro_only_controls(self) -> None:
-        config = MLMomentumReversalStrategy.default_config()
+        config = LightGBM1DStrategy.default_config()
         self.assertFalse({"hold_buffer", "buffer_k", "stop_loss", "take_profit"} & set(config))
         self.assertFalse({"pe_ttm", "pb", "turnover_rate", "industry"} & set(FEATURE_COLS))
         self.assertEqual(RiskProgramRegistry().list(), [])

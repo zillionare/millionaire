@@ -285,7 +285,7 @@ ENTRIES: tuple[AcceptanceEntry, ...] = (
         "three label kinds, independent oracle and model keys",
         (
             f"{T}/strategies/test_v05_pit_and_labels.py",
-            f"{T}/strategies/example/test_ml_momentum_reversal.py",
+            f"{T}/strategies/example/test_lightgbm_1d.py",
         ),
     ),
     AcceptanceEntry(

@@ -26,9 +26,9 @@ from quantide.service.model_store import ModelArtifact, ModelStore
 from quantide.service.research_backtest import _config_for
 from quantide.service.sim_broker import PaperBroker
 from quantide.service.strategy_tracking import tracking_store
-from quantide.strategies.example.ml_momentum_reversal import (
+from quantide.strategies.example.lightgbm_1d import (
     PIPELINE_VERSION,
-    MLMomentumReversalStrategy,
+    LightGBM1DStrategy,
 )
 from tests.e2e.support.market_seed import seed_market_data
 
@@ -111,13 +111,13 @@ def _run(env: dict[str, str], *args: str) -> tuple[int, dict[str, object]]:
 
 
 def _seed_model(preset: FactorPreset) -> tuple[str, dict[str, object]]:
-    baseline_config = _config_for("MLMomentumReversalStrategy", preset, None)
-    strategy = MLMomentumReversalStrategy(None, baseline_config)
+    baseline_config = _config_for("LightGBM1DStrategy", preset, None)
+    strategy = LightGBM1DStrategy(None, baseline_config)
     key = strategy._model_key
-    expected = MLMomentumReversalStrategy(
+    expected = LightGBM1DStrategy(
         None,
         {
-            **MLMomentumReversalStrategy.default_config(),
+            **LightGBM1DStrategy.default_config(),
             "features": ["ma20_slope", "bias_5"],
             "factor_catalog_version": catalog_version(),
             "pipeline_version": PIPELINE_VERSION,
@@ -131,7 +131,7 @@ def _seed_model(preset: FactorPreset) -> tuple[str, dict[str, object]]:
         model={"phaseb": "running-model"},
         metadata=ModelArtifact(
             model_key=key,
-            strategy_name="MLMomentumReversalStrategy",
+            strategy_name="LightGBM1DStrategy",
             config_hash="phaseb-config",
             train_end="2024-12-31",
             effective_from="2024-12-31",
@@ -427,7 +427,7 @@ def test_skill_cli_completes_real_ablation_without_touching_paper(
             "backtest",
             "run",
             "--strategy",
-            "MLMomentumReversalStrategy",
+            "LightGBM1DStrategy",
             "--preset",
             "skill_ai",
             "--ablation-vs",
@@ -455,7 +455,7 @@ def test_skill_cli_completes_real_ablation_without_touching_paper(
             "backtest",
             "run",
             "--strategy",
-            "MLMomentumReversalStrategy",
+            "LightGBM1DStrategy",
             "--preset",
             "missing_preset",
             "--start",

@@ -110,10 +110,10 @@ def test_shadow_panel_reports_missing_record_for_a_slot(store) -> None:
 
 def test_panels_do_not_recompute_any_selection(store, monkeypatch) -> None:
     """Rendering must never call a strategy selection path."""
-    import quantide.strategies.example.ml_momentum_reversal as ml
+    import quantide.strategies.example.lightgbm_1d as ml
 
     monkeypatch.setattr(
-        ml.MLMomentumReversalStrategy,
+        ml.LightGBM1DStrategy,
         "select_stocks",
         classmethod(lambda cls, *a, **k: pytest.fail("page re-ran the selection")),
     )

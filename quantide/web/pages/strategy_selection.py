@@ -373,7 +373,8 @@ def _render_stock_selection_modal(
     )
 
     return _strategy_dialog_modal(
-        f"一键选股 - {name}",
+        # Prefer the human display name; fall back to the strategy key.
+        f"一键选股 - {getattr(strategy_cls, 'DISPLAY_NAME', '') or name}",
         body,
         footer,
         modal_id="stock-selection-modal",

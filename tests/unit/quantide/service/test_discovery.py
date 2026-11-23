@@ -146,7 +146,7 @@ def test_automatic_builtin_registration_keeps_user_override(db: Any, tmp_path: P
     loader.ensure_builtin_strategies()
     result = loader.load_from_cache()
     assert result["DualMAStrategy"].__module__ == "custom_dual"
-    assert "MLMomentumReversalStrategy" in result
+    assert "LightGBM1DStrategy" in result
     sys.modules.pop("custom_dual", None)
 
 

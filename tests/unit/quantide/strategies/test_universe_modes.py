@@ -339,21 +339,21 @@ def test_random_sample_keeps_holdings_first() -> None:
 
 
 def test_unknown_universe_mode_is_rejected() -> None:
-    from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
     with pytest.raises(ValueError, match="不支持的股票池模式"):
-        MLMomentumReversalStrategy(broker=object(), config={"universe_mode": "magic"})
+        LightGBM1DStrategy(broker=object(), config={"universe_mode": "magic"})
 
 
 def test_panel_cache_key_tracks_universe_seed() -> None:
     """Two seeds select different samples, so they must not share a panel cache."""
-    from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
     day = dt.date(2024, 3, 4)
-    first = MLMomentumReversalStrategy(
+    first = LightGBM1DStrategy(
         broker=object(), config={"universe_seed": 1, "universe_mode": "random_sample"}
     )
-    second = MLMomentumReversalStrategy(
+    second = LightGBM1DStrategy(
         broker=object(), config={"universe_seed": 2, "universe_mode": "random_sample"}
     )
 

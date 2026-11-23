@@ -9,21 +9,21 @@ from typing import Any
 import pytest
 
 from quantide.service.model_store import ModelArtifact, ModelStore
-from quantide.strategies.example import ml_momentum_reversal as ml
-from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+from quantide.strategies.example import lightgbm_1d as ml
+from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
 
-def _strategy(**overrides: Any) -> MLMomentumReversalStrategy:
-    return MLMomentumReversalStrategy(
+def _strategy(**overrides: Any) -> LightGBM1DStrategy:
+    return LightGBM1DStrategy(
         None,  # type: ignore[arg-type]
-        {**MLMomentumReversalStrategy.default_config(), **overrides},
+        {**LightGBM1DStrategy.default_config(), **overrides},
     )
 
 
 def _artifact(key: str, *, pipeline_version: str) -> ModelArtifact:
     return ModelArtifact(
         model_key=key,
-        strategy_name="MLMomentumReversalStrategy",
+        strategy_name="LightGBM1DStrategy",
         config_hash="cfg",
         train_end="2024-12-31",
         effective_from="2024-12-31",

@@ -24,7 +24,7 @@ import polars as pl
 
 if TYPE_CHECKING:
     from quantide.strategies.example._ml_explanation import MLExplanation
-    from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
 from quantide.config.settings import get_data_home
 from quantide.data.models.calendar import calendar
@@ -296,9 +296,7 @@ except ImportError:  # pragma: no cover
 def _pipeline_version(source_file: str | Path | None = None) -> str:
     """Invalidate model artifacts when any implementation component changes."""
     digest = hashlib.sha256()
-    source = (
-        Path(source_file) if source_file else Path(__file__).with_name("ml_momentum_reversal.py")
-    )
+    source = Path(source_file) if source_file else Path(__file__).with_name("lightgbm_1d.py")
     digest.update(source.read_bytes())
     root = Path(__file__).resolve().parents[2]
     for path in (
@@ -437,7 +435,7 @@ def _resolve_explanation_training_windows(
 def _retrain_replay_model(
     hist_slice: pl.DataFrame,
     is_live: bool,
-    self: MLMomentumReversalStrategy,
+    self: LightGBM1DStrategy,
     signal_date: datetime.date,
 ) -> None:
     """Retrain replay model, deferring warm-up until labels are realized."""

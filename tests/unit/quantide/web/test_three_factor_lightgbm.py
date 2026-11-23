@@ -5,7 +5,7 @@ covers the chain a studio user actually drives:
 
     FactorPreset (3 external factors)
         -> preset.to_config()["features"]
-        -> MLMomentumReversalStrategy.select_stocks(...)
+        -> LightGBM1DStrategy.select_stocks(...)
         -> LightGBM fit + cross-sectional ranking
 
 The wind-tunnel PASS gate has its own coverage (``test_v05_ai_studio.py`` plus
@@ -24,7 +24,7 @@ import pytest
 
 from quantide.factors.plugins import FactorPlugin, clear_plugin_cache
 from quantide.service.factor_presets import FactorPreset
-from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
 try:
     import lightgbm as _lightgbm  # noqa: F401
@@ -174,7 +174,7 @@ def _preset(features: tuple[str, ...] = FACTORS) -> FactorPreset:
         preset_id="accept_probe_combo",
         name="验收三因子日线组合",
         description="",
-        strategy_id="MLMomentumReversalStrategy",
+        strategy_id="LightGBM1DStrategy",
         bar_interval="1d",
         features=features,
         label_kind="raw_return",
@@ -182,7 +182,7 @@ def _preset(features: tuple[str, ...] = FACTORS) -> FactorPreset:
 
 
 def _selection_config(preset: FactorPreset) -> dict[str, object]:
-    config = dict(MLMomentumReversalStrategy.default_config())
+    config = dict(LightGBM1DStrategy.default_config())
     config.update(preset.to_config())
     config.update(
         {
@@ -198,7 +198,7 @@ def _selection_config(preset: FactorPreset) -> dict[str, object]:
 
 
 def _ranked(config: dict[str, object]) -> list[dict[str, object]]:
-    return MLMomentumReversalStrategy.select_stocks(bars_df=_bars(), config=config)
+    return LightGBM1DStrategy.select_stocks(bars_df=_bars(), config=config)
 
 
 def test_preset_carries_exactly_the_three_factors_into_strategy_config() -> None:

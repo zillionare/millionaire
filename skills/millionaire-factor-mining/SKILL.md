@@ -50,7 +50,7 @@ millionaire preset save --id ai_momentum_v1 --name "量价+AI动量" \
 # 6. Run the same preset and lock baseline/variant to one interval, cash,
 #    fee model, PIT universe rule and seed. `--preset` is the Variant.
 millionaire preset list --json
-millionaire backtest run --strategy MLMomentumReversalStrategy \
+millionaire backtest run --strategy LightGBM1DStrategy \
   --preset ai_momentum_v1 --ablation-vs baseline_25 \
   --start 2020-01-01 --end 2024-12-31 --initial-cash 1000000 --json
 ```

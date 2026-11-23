@@ -51,7 +51,7 @@ def test_local_market_runs_study_wind_tunnel_ml_and_shap() -> None:
         assert tunnel.report.status.value == "PASS"
 
         backtest = run_single_backtest(
-            "MLMomentumReversalStrategy",
+            "LightGBM1DStrategy",
             # Start late enough that the attribution replay's panel build has
             # the ~80 trading days of history it needs (the fixture covers 2024).
             start=dt.date(2024, 2, 1),

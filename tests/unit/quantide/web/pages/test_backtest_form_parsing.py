@@ -105,9 +105,9 @@ def test_universe_mode_and_seed_are_rendered_with_help():
 
 
 def test_trade_params_render_fill_mode_slippage_and_initial_cash():
-    from quantide.strategies.example.ml_30m_smoke import LightGBM30mSmokeStrategy
+    from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
 
-    html = to_xml(views._build_backtest_step1(LightGBM30mSmokeStrategy, "30m", {}))
+    html = to_xml(views._build_backtest_step1(LightGBM30mStrategy, "30m", {}))
 
     assert 'name="initial_cash"' in html
     assert "交易参数" in html

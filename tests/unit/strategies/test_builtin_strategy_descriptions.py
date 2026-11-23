@@ -14,7 +14,7 @@ import re
 import quantide.strategies.example as example_package
 from quantide.core.strategy import BaseStrategy
 from quantide.strategies.example.dual_ma import DualMAStrategy
-from quantide.strategies.example.ml_30m_smoke import LightGBM30mSmokeStrategy
+from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
 from quantide.strategies.example.monthly_ma import MonthlyMAStrategy
 
 _CJK = re.compile(r"[\u4e00-\u9fff]")
@@ -58,7 +58,7 @@ def test_builtin_strategy_descriptions_match_product_copy() -> None:
     assert DualMAStrategy.__doc__ == (
         "按日线收盘价计算快慢双均线（默认 5 日与 20 日），金叉买入、死叉卖出。"
     )
-    assert LightGBM30mSmokeStrategy.__doc__ == (
+    assert LightGBM30mStrategy.__doc__ == (
         "按已收盘 30 分钟 K 线计算短期快慢均线（默认 4 根与 12 根）。\n\n"
         "金叉买入、死叉卖出，并严格遵守 A 股 T+1 规则。\n"
     )

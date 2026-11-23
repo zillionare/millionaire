@@ -78,7 +78,7 @@ def _filter_universe(*args: Any, **kwargs: Any) -> list[str]:
 
 
 def _cache_backtest_feature_panel(
-    self: MLMomentumReversalStrategy,
+    self: LightGBM1DStrategy,
     raw_panel: pl.DataFrame,
     signal_date: datetime.date,
     fetch_end: datetime.date,
@@ -108,17 +108,17 @@ def _cache_backtest_feature_panel(
 PIPELINE_VERSION = _pipeline_version(__file__)
 
 
-class MLMomentumReversalStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
+class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
     """把选定的因子交给机器学习模型训练，按预测分数排序选出当日股票。"""
 
-    #: User-visible name.  The class name stays ``MLMomentumReversalStrategy``
+    #: User-visible name.  The class name stays ``LightGBM1DStrategy``
     #: on purpose: it is a persisted identifier (``strategy_info.name`` cache
     #: rows, runtime specs, preset ``strategy_id``, ModelStore keys, CLI and
     #: docs).  A rename without a migration - explicitly out of scope - would
     #: leave existing rows unloadable, so only the display name and the period
     #: label are localized.
     DISPLAY_NAME = "机器学习选股"
-    STRATEGY_ID = "MLMomentumReversalStrategy"
+    STRATEGY_ID = "LightGBM1DStrategy"
     _pipeline_version = PIPELINE_VERSION
     VERSION = "v1.0.0"
     BAR_INTERVAL = "1d"
@@ -151,7 +151,7 @@ class MLMomentumReversalStrategy(MLRank, MLRebalance, MLExplanation, BaseStrateg
     @staticmethod
     def default_config() -> dict[str, Any]:
         """Return default strategy parameters."""
-        return dict(MLMomentumReversalStrategy.PARAMS)
+        return dict(LightGBM1DStrategy.PARAMS)
 
     def __init__(self, broker: StrategyBroker, config: dict[str, Any] | None = None) -> None:
         merged = {**self.default_config(), **(config or {})}
@@ -263,7 +263,7 @@ class MLMomentumReversalStrategy(MLRank, MLRebalance, MLExplanation, BaseStrateg
     async def init(self) -> None:
         """Initialize strategy state and log configuration."""
         self.log(
-            f"MLMomentumReversalStrategy Initialized: top_k={self.top_k}, "
+            f"LightGBM1DStrategy Initialized: top_k={self.top_k}, "
             f"universe_size={self.universe_size}, "
             f"universe_mode={self.universe_mode}, "
             f"universe_seed={self.universe_seed}, "

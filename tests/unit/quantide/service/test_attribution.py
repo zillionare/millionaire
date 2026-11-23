@@ -11,8 +11,8 @@ from quantide.core.enums import BrokerKind
 from quantide.data.models.entities import Portfolio
 from quantide.factors import FEATURE_COLS
 from quantide.service import attribution as attribution_service
-from quantide.strategies.example import ml_momentum_reversal
-from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+from quantide.strategies.example import lightgbm_1d
+from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
 
 class _AttributionStrategy:
@@ -58,8 +58,8 @@ def test_attribution_kind_requires_explain_implementation() -> None:
 
 
 def test_ml_strategy_declares_shap_attribution() -> None:
-    assert MLMomentumReversalStrategy.ATTRIBUTION == "shap"
-    assert callable(MLMomentumReversalStrategy.explain_prediction)
+    assert LightGBM1DStrategy.ATTRIBUTION == "shap"
+    assert callable(LightGBM1DStrategy.explain_prediction)
 
 
 def test_load_backtest_config_reads_portfolio_info(monkeypatch) -> None:
@@ -70,7 +70,7 @@ def test_load_backtest_config_reads_portfolio_info(monkeypatch) -> None:
             portfolio_id=portfolio_id,
             kind=BrokerKind.BACKTEST,
             start=dt.date(2024, 1, 2),
-            name="MLMomentumReversalStrategy",
+            name="LightGBM1DStrategy",
             info='{"config": {"top_k": 3}}',
         ),
     )
@@ -111,14 +111,14 @@ def test_explain_prediction_delegates_to_strategy(monkeypatch) -> None:
             portfolio_id=portfolio_id,
             kind=BrokerKind.BACKTEST,
             start=dt.date(2024, 1, 2),
-            name="MLMomentumReversalStrategy",
+            name="LightGBM1DStrategy",
             info='{"config": {"top_k": 3}}',
         ),
     )
     monkeypatch.setattr(
         attribution_service.strategy_loader,
         "load_from_cache",
-        lambda: {"MLMomentumReversalStrategy": _AttributionStrategy},
+        lambda: {"LightGBM1DStrategy": _AttributionStrategy},
     )
 
     result = attribution_service.explain_prediction(
@@ -156,7 +156,7 @@ def _synthetic_norm_panel() -> pl.DataFrame:
 def test_explain_prediction_sums_to_final_score(monkeypatch) -> None:
     """模型贡献 + 先验贡献 + 基线 必须精确还原最终得分。"""
     panel = _synthetic_norm_panel()
-    strategy = MLMomentumReversalStrategy(
+    strategy = LightGBM1DStrategy(
         SimpleNamespace(_bt_end=None, positions={}, cash=0.0), {"use_lightgbm": True}
     )
     monkeypatch.setattr(
@@ -196,14 +196,14 @@ def test_explain_prediction_uses_result_cache(monkeypatch) -> None:
             portfolio_id=portfolio_id,
             kind=BrokerKind.BACKTEST,
             start=dt.date(2024, 1, 2),
-            name="MLMomentumReversalStrategy",
+            name="LightGBM1DStrategy",
             info='{"config": {"top_k": 3}}',
         ),
     )
     monkeypatch.setattr(
         attribution_service.strategy_loader,
         "load_from_cache",
-        lambda: {"MLMomentumReversalStrategy": _AttributionStrategy},
+        lambda: {"LightGBM1DStrategy": _AttributionStrategy},
     )
     calls: list[str] = []
 
@@ -221,7 +221,7 @@ def test_explain_prediction_uses_result_cache(monkeypatch) -> None:
     monkeypatch.setattr(
         attribution_service.strategy_loader,
         "load_from_cache",
-        lambda: {"MLMomentumReversalStrategy": _CountingStrategy},
+        lambda: {"LightGBM1DStrategy": _CountingStrategy},
     )
     attribution_service._EXPLAIN_RESULT_CACHE.clear()
 

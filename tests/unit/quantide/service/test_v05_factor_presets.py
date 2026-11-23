@@ -323,9 +323,9 @@ def test_ablation_rejects_nested_universe_contract_conflict(preset_home: Path) -
 
 def test_effective_contract_uses_strategy_asset_alias_and_canonical_filter():
     from quantide.service.research_backtest import _effective_contract
-    from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
-    base = MLMomentumReversalStrategy.default_config()
+    base = LightGBM1DStrategy.default_config()
     left = _effective_contract({**base, "universe": ["A"]})
     right = _effective_contract({**base, "universe": ["B"]})
     nested = _effective_contract(
@@ -342,9 +342,9 @@ def test_effective_contract_uses_strategy_asset_alias_and_canonical_filter():
 def test_effective_contract_matches_uncapped_universe_modes():
     """The ablation contract must record the same cap the strategy applies."""
     from quantide.service.research_backtest import _effective_contract
-    from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
-    base = MLMomentumReversalStrategy.default_config()
+    base = LightGBM1DStrategy.default_config()
     index_contract = _effective_contract(
         {**base, "universe_mode": "index_pit", "max_universe_size": 3}
     )

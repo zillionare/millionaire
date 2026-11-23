@@ -103,3 +103,33 @@
 - 选择：样本集不伪造 `suspended_listing` 行；该 status 仍是合法枚举值，但 `security_history` 的必测 case 只要求 `rename`、`code_change`（以及实际存在的 `st_on`/`st_off`/`delisting_period`）。interfaces §3.4 的必测 case 表相应收窄。
 - 理由：零精度损失与“缺失有语义”同样适用于样本集本身——编造一条不存在的历史状态会让所有 Provider 被迫复刻假数据。
 - 可逆性：高。将来若数据源提供真实记录，补一行并升级 `sample_version` 即可。
+
+## D-18 策略重命名只改当前源码与现行文档，历史材料留旧名
+- 背景：`MLMomentumReversalStrategy` → `LightGBM1DStrategy`、`LightGBM30mSmokeStrategy` → `LightGBM30mStrategy` 波及 41 个文件，其中 `.louke/project/reviews/` 与 v0.2-001/v0.5-001 已定稿规格属于历史证据。
+- 选择：机械重命名覆盖 `quantide/`、`tests/`、`docs/`、`skills/`、`mkdocs.yml` 与 `quantide/assets`（共 35 个文件）；`.louke/project/reviews/` 与既有已定稿 spec 保持原样，只在 v0.5-003 spec 中说明“历史材料保留旧名”。
+- 理由：审查记录与已发布规格是事实存档，改写它们会让历史证据失真；story §3.1 的“约 30 个源码、测试与文档文件”指的是现行代码与文档。
+- 可逆性：高。若要统一历史材料，可加一份索引而不改原文。
+
+## D-19 `STRATEGY_ID` 取值用 snake_case
+- 背景：现有 `STRATEGY_ID` 是 `"MLMomentumReversalStrategy"`（类名风格），但发现流程实际用 `module.ClassName` 作为内部 ID。
+- 选择：新的 `STRATEGY_ID` 取 `lightgbm_1d`/`lightgbm_30m`/`lightgbm_1m`，与 `provider_id`/`factor_id` 的 snake_case 约定一致；内部发现键不变。
+- 理由：human-facing ID 与类名解耦后，改名不再牵动预设/模型键；snake_case 与 `^[a-z][a-z0-9_]{2,63}$` 校验复用同一正则。
+- 可逆性：中。v0.6 前无迁移负担，但预设中已写入的 `strategy_id` 需同步更新（本版一并处理）。
+
+## D-20 30 分钟“当日盘中卖出”的口径
+- 背景：story §4.3 只写“持仓在最早可卖时点，即次日首根 bar 开盘”的去留，评审指出盘中槽位跌出 top-k 时是否卖出没有定义。
+- 选择：当日盘中允许卖出，用 `next_open` 在该槽位下一根 bar 开盘成交，并用成交时点 `avail` 判定；当日买入的仓位 `avail=0`，因此卖单根本不发出（而不是发出后被 Broker 拒）。
+- 理由：story §4.3 的“最早可卖时点”指 T+1 解锁后的最早时点；当日买入当日不可卖是 A 股规则，不需要额外禁止“发单”这一步，只要 `avail` 判定正确就不会违规。
+- 可逆性：高。
+
+## D-21 30 分钟特征预算取“单槽位 p95 ≤ 5 秒”
+- 背景：story §3.2.5 要求 spec 按默认标的池给出耗时预算，但未给数值。
+- 选择：默认 30 只标的、默认窗口下，单槽位特征+推理 p95 ≤ 5 秒，整日 8 槽位 ≤ 40 秒；超预算记 `timing_budget_exceeded` 诊断。
+- 理由：下一根 30 分钟 bar 的开盘在 30 分钟后，5 秒留出两个数量级余量；数值可按实测校准，先固定一个可验收的口径。
+- 可逆性：高。数值可在后续版本调整，不改变判定结构。
+
+## D-22 LightGBM 强制单线程确定性
+- 背景：NFR-5301 要求逐位一致的 S5 确定性，但 LightGBM 多线程下浮点求和顺序可变。
+- 选择：策略路径固定 `deterministic=True`、`num_threads=1`、`force_row_wise=True`。
+- 理由：可复现优先于训练速度；30m 默认池 30 只、窗口 480 根 bar 的规模下单线程可接受。
+- 可逆性：中。若后续需要并行，需要改为“同种子同线程数”的可复现约定。

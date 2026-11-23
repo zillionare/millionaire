@@ -11,7 +11,7 @@ import pytest
 pytest.importorskip("lightgbm")
 
 from quantide.core.enums import FrameType
-from quantide.strategies.example.ml_30m_smoke import LightGBM30mSmokeStrategy
+from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
 
 
 class _FakeBroker:
@@ -62,10 +62,10 @@ class _SharesOnly:
         self.shares = shares
 
 
-def _strategy(broker: _FakeBroker, **overrides: object) -> LightGBM30mSmokeStrategy:
+def _strategy(broker: _FakeBroker, **overrides: object) -> LightGBM30mStrategy:
     config = {"symbols": ["000001.SZ"], "fast": 2, "slow": 4, "invest": 100_000}
     config.update(overrides)
-    strategy = LightGBM30mSmokeStrategy(broker, config)
+    strategy = LightGBM30mStrategy(broker, config)
     strategy.log = lambda *args, **kwargs: None
     return strategy
 
@@ -216,7 +216,7 @@ def test_declares_fixed_30m_contract_and_defaults() -> None:
     strategy = _strategy(broker)
 
     assert strategy.BAR_INTERVAL == "30m"
-    assert strategy.STRATEGY_ID == "LightGBM30mSmokeStrategy"
+    assert strategy.STRATEGY_ID == "LightGBM30mStrategy"
     assert strategy.DISPLAY_NAME == "30 分钟短线择时"
     assert strategy.config["fill_mode"] == "next_open"
     assert strategy.config["slippage"] == pytest.approx(0.001)

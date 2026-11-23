@@ -22,9 +22,9 @@ from fasthtml.common import to_xml
 from quantide.core.strategy import BaseStrategy
 from quantide.core.strategy_discovery import StrategyDiscovery
 from quantide.factors.alpha import compute_alpha_features, standardize_features
-from quantide.strategies.example import ml_momentum_reversal
-from quantide.strategies.example.ml_momentum_reversal import (
-    MLMomentumReversalStrategy,
+from quantide.strategies.example import lightgbm_1d
+from quantide.strategies.example.lightgbm_1d import (
+    LightGBM1DStrategy,
     _fit_ml_model,
     _format_candidate_rows,
     compute_future_close_return_labels,
@@ -87,18 +87,18 @@ def _lock_up_limit(panel: pl.DataFrame, asset: str) -> pl.DataFrame:
 
 
 def test_strategy_is_a_base_strategy_subclass() -> None:
-    assert issubclass(MLMomentumReversalStrategy, BaseStrategy)
+    assert issubclass(LightGBM1DStrategy, BaseStrategy)
 
 
 def test_strategy_discovery_finds_clean_metadata() -> None:
-    root = Path(ml_momentum_reversal.__file__).parent
+    root = Path(lightgbm_1d.__file__).parent
     result = StrategyDiscovery.discover(root)
 
-    matches = [s for s in result.strategies if s.name == "MLMomentumReversalStrategy"]
+    matches = [s for s in result.strategies if s.name == "LightGBM1DStrategy"]
     assert len(matches) == 1
     metadata = matches[0]
     assert metadata.strategy_type == "independent"
-    assert metadata.default_config == MLMomentumReversalStrategy.default_config()
+    assert metadata.default_config == LightGBM1DStrategy.default_config()
 
     not_a_strategy = [d for d in result.diagnostics if d.reason.value == "NotAStrategy"]
     invalid_config = [d for d in result.diagnostics if d.reason.value == "InvalidConfig"]
@@ -117,10 +117,10 @@ def test_default_config_and_params_expose_required_keys() -> None:
         "fill_mode",
         "slippage",
     }
-    assert required <= set(MLMomentumReversalStrategy.PARAMS)
-    assert required <= set(MLMomentumReversalStrategy.default_config())
-    assert MLMomentumReversalStrategy.default_config() == (MLMomentumReversalStrategy.PARAMS)
-    assert MLMomentumReversalStrategy.default_config() is not (MLMomentumReversalStrategy.PARAMS)
+    assert required <= set(LightGBM1DStrategy.PARAMS)
+    assert required <= set(LightGBM1DStrategy.default_config())
+    assert LightGBM1DStrategy.default_config() == (LightGBM1DStrategy.PARAMS)
+    assert LightGBM1DStrategy.default_config() is not (LightGBM1DStrategy.PARAMS)
 
 
 # ---------------------------------------------------------------------------
@@ -209,7 +209,7 @@ _CANDIDATE_KEYS = {
 
 def test_select_stocks_lightgbm_contract_has_no_exit_metadata() -> None:
     panel = _make_synthetic_panel()
-    picks = MLMomentumReversalStrategy.select_stocks(bars_df=panel, config=_SELECTION_CONFIG)
+    picks = LightGBM1DStrategy.select_stocks(bars_df=panel, config=_SELECTION_CONFIG)
 
     assert len(picks) == _SELECTION_CONFIG["top_k"]
     assert [item["rank"] for item in picks] == list(range(1, len(picks) + 1))
@@ -233,7 +233,7 @@ def test_select_stocks_lightgbm_contract_has_no_exit_metadata() -> None:
 
 def test_select_stocks_prior_ridge_when_lightgbm_disabled() -> None:
     panel = _make_synthetic_panel()
-    picks = MLMomentumReversalStrategy.select_stocks(
+    picks = LightGBM1DStrategy.select_stocks(
         bars_df=panel,
         config={**_SELECTION_CONFIG, "use_lightgbm": False},
     )
@@ -269,7 +269,7 @@ def test_fit_ml_model_reuses_labels_without_dropping_selected_features() -> None
 
 def test_select_stocks_accepts_missing_optional_limit_inputs() -> None:
     panel = _make_synthetic_panel().drop(["up_limit", "down_limit"])
-    picks = MLMomentumReversalStrategy.select_stocks(
+    picks = LightGBM1DStrategy.select_stocks(
         bars_df=panel,
         config={
             **_SELECTION_CONFIG,
@@ -285,7 +285,7 @@ def test_select_stocks_excludes_st_stocks() -> None:
     panel = _make_synthetic_panel().with_columns(
         pl.when(pl.col("asset") == "600001.SH").then(True).otherwise(pl.col("is_st")).alias("is_st")
     )
-    picks = MLMomentumReversalStrategy.select_stocks(
+    picks = LightGBM1DStrategy.select_stocks(
         bars_df=panel,
         config={**_SELECTION_CONFIG, "top_k": 20},
     )
@@ -297,7 +297,7 @@ def test_select_stocks_excludes_st_stocks() -> None:
 
 def test_select_stocks_excludes_up_limit_locked_stocks() -> None:
     panel = _lock_up_limit(_make_synthetic_panel(), "300001.SZ")
-    picks = MLMomentumReversalStrategy.select_stocks(
+    picks = LightGBM1DStrategy.select_stocks(
         bars_df=panel,
         config={**_SELECTION_CONFIG, "top_k": 20},
     )
@@ -326,7 +326,7 @@ def test_top_k_is_only_an_upper_bound_after_eligibility_filtering() -> None:
 
 
 def test_filter_universe_market_cap_trim_then_st_and_suspension(monkeypatch) -> None:
-    monkeypatch.setattr(ml_momentum_reversal.stock_list, "_data", pl.DataFrame())
+    monkeypatch.setattr(lightgbm_1d.stock_list, "_data", pl.DataFrame())
     monkeypatch.setattr(
         "quantide.strategies.example._ml_support.load_st_status_frame", lambda: None
     )
@@ -354,7 +354,7 @@ def test_filter_universe_market_cap_trim_then_st_and_suspension(monkeypatch) -> 
         .alias("volume"),
     )
 
-    selected = ml_momentum_reversal._filter_universe(
+    selected = lightgbm_1d._filter_universe(
         panel,
         last_date,
         universe_size=300,
@@ -369,9 +369,9 @@ def test_filter_universe_market_cap_trim_then_st_and_suspension(monkeypatch) -> 
 def test_filter_universe_falls_back_to_liquidity_without_market_cap(
     monkeypatch,
 ) -> None:
-    monkeypatch.setattr(ml_momentum_reversal.stock_list, "_data", pl.DataFrame())
+    monkeypatch.setattr(lightgbm_1d.stock_list, "_data", pl.DataFrame())
     panel = _make_synthetic_panel(n_assets=20)
-    selected = ml_momentum_reversal._filter_universe(
+    selected = lightgbm_1d._filter_universe(
         panel,
         panel["date"].max(),
         universe_size=5,
@@ -412,10 +412,10 @@ class _FakeBroker:
 
 def _make_strategy(
     broker: _FakeBroker, config: dict[str, object] | None = None
-) -> MLMomentumReversalStrategy:
+) -> LightGBM1DStrategy:
     # These cases drive ``on_bar`` inside the 14:57-15:00 auction window, which
     # is the live decision window for the close-fill mode.
-    strategy = MLMomentumReversalStrategy(broker, {"fill_mode": "cheat_on_close", **(config or {})})
+    strategy = LightGBM1DStrategy(broker, {"fill_mode": "cheat_on_close", **(config or {})})
     strategy.logs = []
     strategy.log = lambda msg, *args, **kwargs: strategy.logs.append(str(msg))
     return strategy
@@ -492,7 +492,7 @@ async def test_on_bar_keeps_selected_holding_and_buys_new_top_k_asset() -> None:
 
 
 def test_strategy_has_no_risk_overlay_or_barrier_parameters() -> None:
-    strategy_cls = ml_momentum_reversal.MLMomentumReversalStrategy
+    strategy_cls = lightgbm_1d.LightGBM1DStrategy
     assert not hasattr(strategy_cls, "RISK_OVERLAY")
     assert not {
         "keep_top_n",
@@ -542,7 +542,7 @@ def _install_selection_mocks(monkeypatch, picks, calls=None):
     monkeypatch.setattr(
         strategy_page.strategy_loader,
         "load_from_cache",
-        lambda: {"MLMomentumReversalStrategy": MLMomentumReversalStrategy},
+        lambda: {"LightGBM1DStrategy": LightGBM1DStrategy},
     )
 
     def _fake_select(**kwargs):
@@ -551,7 +551,7 @@ def _install_selection_mocks(monkeypatch, picks, calls=None):
         return list(picks)
 
     monkeypatch.setattr(
-        MLMomentumReversalStrategy,
+        LightGBM1DStrategy,
         "select_stocks",
         staticmethod(_fake_select),
     )
@@ -568,7 +568,7 @@ def test_build_strategy_rows_shows_display_name_and_interval_not_one_click_selec
     )
 
     rows = strategy_page._build_strategy_rows(
-        {"MLMomentumReversalStrategy": MLMomentumReversalStrategy}
+        {"LightGBM1DStrategy": LightGBM1DStrategy}
     )
     html = to_xml(rows[0])
 
@@ -576,14 +576,15 @@ def test_build_strategy_rows_shows_display_name_and_interval_not_one_click_selec
     assert "机器学习选股" in html
     assert "日线" in html
     assert "截面" not in html
-    assert "LightGBM" not in html
+    # The class name may appear in URLs, but never as the visible label.
+    assert ">LightGBM1DStrategy<" not in html
     assert "/select/modal" not in html
 
 
 def test_strategy_select_modal_renders_future_return_target(monkeypatch) -> None:
     _install_selection_mocks(monkeypatch, _sample_picks())
 
-    html = to_xml(strategy_page.strategy_select_modal("MLMomentumReversalStrategy"))
+    html = to_xml(strategy_page.strategy_select_modal("LightGBM1DStrategy"))
 
     assert 'id="stock-selection-table"' in html
     assert "600001.SH" in html
@@ -592,7 +593,8 @@ def test_strategy_select_modal_renders_future_return_target(monkeypatch) -> None
     assert "未来3日收盘收益（仅训练）" in html
     assert "0.812" in html
     assert "模型引擎: 机器学习模型" in html
-    assert "LightGBM" not in html
+    # Visible title uses the display name; the class name only appears in URLs.
+    assert "一键选股 - LightGBM1DStrategy" not in html
 
 
 async def test_run_strategy_select_uses_submitted_params(monkeypatch) -> None:
@@ -609,7 +611,7 @@ async def test_run_strategy_select_uses_submitted_params(monkeypatch) -> None:
         }
     )
 
-    html = to_xml(await strategy_page.run_strategy_select(request, "MLMomentumReversalStrategy"))
+    html = to_xml(await strategy_page.run_strategy_select(request, "LightGBM1DStrategy"))
 
     assert calls[0]["config"]["top_k"] == 3
     assert calls[0]["config"]["use_lightgbm"] is True
@@ -634,8 +636,8 @@ def test_strategy_select_modal_warns_when_requested_date_exceeds_local_data(
 
     html = to_xml(
         strategy_page._render_stock_selection_modal(
-            "MLMomentumReversalStrategy",
-            MLMomentumReversalStrategy,
+            "LightGBM1DStrategy",
+            LightGBM1DStrategy,
             as_of_date="2026-10-20",
             auto_run=True,
         )
@@ -657,7 +659,7 @@ def test_strategy_select_modal_exposes_loading_indicator(monkeypatch) -> None:
         lambda: "2024-12-31",
     )
 
-    html = to_xml(strategy_page.strategy_select_modal("MLMomentumReversalStrategy"))
+    html = to_xml(strategy_page.strategy_select_modal("LightGBM1DStrategy"))
 
     assert 'id="select-loading"' in html
     assert 'hx-indicator="#select-loading"' in html
@@ -686,7 +688,7 @@ def test_build_strategy_rows_marks_global_loading_indicator(monkeypatch) -> None
     )
 
     rows = strategy_page._build_strategy_rows(
-        {"MLMomentumReversalStrategy": MLMomentumReversalStrategy}
+        {"LightGBM1DStrategy": LightGBM1DStrategy}
     )
     html = to_xml(rows[0])
 
@@ -695,14 +697,14 @@ def test_build_strategy_rows_marks_global_loading_indicator(monkeypatch) -> None
 
 def test_filter_universe_respects_universe_size_in_market_cap_trim_mode(monkeypatch):
     """market_cap_trim 模式必须遵守 universe_size（之前被忽略，导致截面是全市场）。"""
-    monkeypatch.setattr(ml_momentum_reversal.stock_list, "_data", pl.DataFrame())
+    monkeypatch.setattr(lightgbm_1d.stock_list, "_data", pl.DataFrame())
     panel = _make_synthetic_panel(n_assets=20, n_days=3)
     total_date = panel["date"].max()
     panel = panel.with_columns(
         (pl.col("close") * (pl.arange(pl.len()).cast(pl.Float64) + 1.0)).alias("total_mv")
     )
 
-    assets = ml_momentum_reversal._filter_universe(
+    assets = lightgbm_1d._filter_universe(
         panel, total_date, 5, mode="market_cap_trim", trim_pct=0.0
     )
 
@@ -711,7 +713,7 @@ def test_filter_universe_respects_universe_size_in_market_cap_trim_mode(monkeypa
 
 def test_filter_universe_market_cap_trim_draws_random_sample(monkeypatch):
     """裁剪后随机抽取 N 只（种子与日期绑定，可复现）。"""
-    monkeypatch.setattr(ml_momentum_reversal.stock_list, "_data", pl.DataFrame())
+    monkeypatch.setattr(lightgbm_1d.stock_list, "_data", pl.DataFrame())
     panel = _make_synthetic_panel(n_assets=20, n_days=3)
     total_date = panel["date"].max()
     market_caps = {
@@ -722,10 +724,10 @@ def test_filter_universe_market_cap_trim_draws_random_sample(monkeypatch):
         pl.col("asset").replace_strict(market_caps, default=0.0).alias("total_mv")
     )
 
-    assets = ml_momentum_reversal._filter_universe(
+    assets = lightgbm_1d._filter_universe(
         panel, total_date, 3, mode="market_cap_trim", trim_pct=0.0
     )
-    again = ml_momentum_reversal._filter_universe(
+    again = lightgbm_1d._filter_universe(
         panel, total_date, 3, mode="market_cap_trim", trim_pct=0.0
     )
 
@@ -739,7 +741,7 @@ def test_filter_universe_market_cap_trim_draws_random_sample(monkeypatch):
 
 def test_filter_universe_membership_is_stable_across_rebalance_dates(monkeypatch):
     """稳定哈希抽样：成员不随调仓日轮换（避免持仓被"未入池"强制卖出）。"""
-    monkeypatch.setattr(ml_momentum_reversal.stock_list, "_data", pl.DataFrame())
+    monkeypatch.setattr(lightgbm_1d.stock_list, "_data", pl.DataFrame())
     panel = _make_synthetic_panel(n_assets=20, n_days=3)
     market_caps = {
         asset: float(index + 1) * 1e8
@@ -750,10 +752,10 @@ def test_filter_universe_membership_is_stable_across_rebalance_dates(monkeypatch
     )
     dates = sorted(panel["date"].unique().to_list())
 
-    first = ml_momentum_reversal._filter_universe(
+    first = lightgbm_1d._filter_universe(
         panel, dates[0], 5, mode="market_cap_trim", trim_pct=0.0
     )
-    last = ml_momentum_reversal._filter_universe(
+    last = lightgbm_1d._filter_universe(
         panel, dates[-1], 5, mode="market_cap_trim", trim_pct=0.0
     )
 
@@ -763,7 +765,7 @@ def test_filter_universe_membership_is_stable_across_rebalance_dates(monkeypatch
 
 def test_filter_universe_always_keeps_current_holdings(monkeypatch):
     """持仓优先入池，其余按稳定哈希补足，保证持仓不会被"未入池"强卖。"""
-    monkeypatch.setattr(ml_momentum_reversal.stock_list, "_data", pl.DataFrame())
+    monkeypatch.setattr(lightgbm_1d.stock_list, "_data", pl.DataFrame())
     panel = _make_synthetic_panel(n_assets=20, n_days=3)
     market_caps = {
         asset: float(index + 1) * 1e8
@@ -777,10 +779,10 @@ def test_filter_universe_always_keeps_current_holdings(monkeypatch):
     # 选一个"哈希排序靠后"的股票作为持仓，它本不该被随机抽到
     held = [all_assets[-1]]
 
-    without = ml_momentum_reversal._filter_universe(
+    without = lightgbm_1d._filter_universe(
         panel, total_date, 5, mode="market_cap_trim", trim_pct=0.0
     )
-    with_holding = ml_momentum_reversal._filter_universe(
+    with_holding = lightgbm_1d._filter_universe(
         panel, total_date, 5, mode="market_cap_trim", trim_pct=0.0, holdings=held
     )
 
@@ -791,13 +793,13 @@ def test_filter_universe_always_keeps_current_holdings(monkeypatch):
 
 def test_filter_universe_holdings_do_not_change_size(monkeypatch):
     """持仓入池后仍要补足到 universe_size。"""
-    monkeypatch.setattr(ml_momentum_reversal.stock_list, "_data", pl.DataFrame())
+    monkeypatch.setattr(lightgbm_1d.stock_list, "_data", pl.DataFrame())
     panel = _make_synthetic_panel(n_assets=20, n_days=3)
     panel = panel.with_columns((pl.col("close") * 1000.0).alias("total_mv"))
     total_date = panel["date"].max()
     all_assets = sorted(panel["asset"].unique().to_list())
 
-    assets = ml_momentum_reversal._filter_universe(
+    assets = lightgbm_1d._filter_universe(
         panel,
         total_date,
         8,
@@ -815,8 +817,8 @@ def test_explain_cache_keys_include_versions_and_holdings(monkeypatch) -> None:
     strategy = _make_strategy(_FakeBroker(cash=0.0, positions={}), {"use_lightgbm": False})
     cross_key, model_key = strategy._explain_cache_keys(dt.date(2024, 6, 3))
 
-    assert ml_momentum_reversal.PIPELINE_VERSION in cross_key
-    assert ml_momentum_reversal.FACTOR_VERSION in cross_key
+    assert lightgbm_1d.PIPELINE_VERSION in cross_key
+    assert lightgbm_1d.FACTOR_VERSION in cross_key
     assert () in cross_key  # 持仓元组
     assert cross_key != model_key  # 模型键额外含 use_lightgbm
 
@@ -862,7 +864,7 @@ class _StubCalendar:
 
 
 def _stub_strategy(monkeypatch, days: list[dt.date], **overrides):
-    from quantide.strategies.example import ml_momentum_reversal as module
+    from quantide.strategies.example import lightgbm_1d as module
 
     monkeypatch.setattr(module, "calendar", _StubCalendar(days))
     monkeypatch.setattr("quantide.strategies.example._ml_explanation.calendar", _StubCalendar(days))
@@ -874,7 +876,7 @@ def _stub_strategy(monkeypatch, days: list[dt.date], **overrides):
         "fill_mode": "cheat_on_close",
     }
     config.update(overrides)
-    return module.MLMomentumReversalStrategy(broker, config)
+    return module.LightGBM1DStrategy(broker, config)
 
 
 def _weekdays(start: dt.date, count: int) -> list[dt.date]:
@@ -931,7 +933,7 @@ def test_replay_retrain_defers_until_realized_labels(monkeypatch) -> None:
         }
     )
 
-    ml_momentum_reversal._retrain_replay_model(hist, False, strategy, signal_date)
+    lightgbm_1d._retrain_replay_model(hist, False, strategy, signal_date)
 
     assert strategy._model is None
     assert strategy._model_pending is True
@@ -1041,7 +1043,7 @@ def test_ensure_backtest_panel_propagates_missing_index_snapshot(monkeypatch) ->
             "amount": [10_000.0, 20_000.0],
         }
     )
-    from quantide.strategies.example import ml_momentum_reversal as module
+    from quantide.strategies.example import lightgbm_1d as module
 
     monkeypatch.setattr(strategy, "_load_bars", lambda *args, **kwargs: bars)
     monkeypatch.setattr(module.daily_basic, "attach", lambda frame: frame)
@@ -1145,7 +1147,7 @@ def test_on_bar_is_idempotent_within_same_signal_day(monkeypatch) -> None:
 def test_filter_universe_index_pit_uses_constituents(monkeypatch):
     """index_pit 只保留目标日指数成分（PIT）。"""
     import quantide.data as data_mod
-    from quantide.strategies.example.ml_momentum_reversal import _filter_universe
+    from quantide.strategies.example.lightgbm_1d import _filter_universe
 
     class _Store:
         def constituents(self, code, as_of, include_weight=True):
@@ -1182,7 +1184,7 @@ def test_filter_universe_index_pit_missing_snapshot_raises(monkeypatch):
     """成分数据缺失时显式失败，不退回市值/流动性裁剪。"""
     import quantide.data as data_mod
     from quantide.strategies.example._ml_support import IndexPitUnavailableError
-    from quantide.strategies.example.ml_momentum_reversal import _filter_universe
+    from quantide.strategies.example.lightgbm_1d import _filter_universe
 
     class _Store:
         def constituents(self, code, as_of, include_weight=True):
@@ -1222,10 +1224,10 @@ def test_research_model_artifact_does_not_move_paper_latest(tmp_path, monkeypatc
     from quantide.service.model_store import ModelArtifact, ModelStore
 
     store = ModelStore(tmp_path)
-    monkeypatch.setattr(ml_momentum_reversal, "model_store", store)
-    config = {**MLMomentumReversalStrategy.default_config(), "features": ["ma20_slope"]}
-    live = MLMomentumReversalStrategy(SimpleNamespace(portfolio_id="paper:owned"), dict(config))
-    research = MLMomentumReversalStrategy(
+    monkeypatch.setattr(lightgbm_1d, "model_store", store)
+    config = {**LightGBM1DStrategy.default_config(), "features": ["ma20_slope"]}
+    live = LightGBM1DStrategy(SimpleNamespace(portfolio_id="paper:owned"), dict(config))
+    research = LightGBM1DStrategy(
         SimpleNamespace(portfolio_id="research:owned", _bt_start=dt.date(2024, 1, 2)),
         dict(config),
     )
@@ -1234,7 +1236,7 @@ def test_research_model_artifact_does_not_move_paper_latest(tmp_path, monkeypatc
         model={"weights": "active-paper"},
         metadata=ModelArtifact(
             model_key=live._model_key,
-            strategy_name="MLMomentumReversalStrategy",
+            strategy_name="LightGBM1DStrategy",
             config_hash="active",
             train_end="2024-01-15",
             effective_from="2024-01-16",
@@ -1293,9 +1295,9 @@ def test_strategy_seed_attribute_reaches_model_fit(monkeypatch) -> None:
         seen.append(int(kwargs.get("seed", 42)))
         raise Captured
 
-    monkeypatch.setattr(ml_momentum_reversal, "_fit_ml_model", capture)
+    monkeypatch.setattr(lightgbm_1d, "_fit_ml_model", capture)
     with pytest.raises(Captured):
-        MLMomentumReversalStrategy.select_stocks(
+        LightGBM1DStrategy.select_stocks(
             bars_df=_make_synthetic_panel(),
             config={**_SELECTION_CONFIG, "seed": 99, "use_lightgbm": False},
         )

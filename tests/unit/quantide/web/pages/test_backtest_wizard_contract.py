@@ -12,25 +12,25 @@ from quantide.web.pages import strategy_param_meta as meta
 
 
 def _ml_html() -> str:
-    from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
     return to_xml(
         views._build_backtest_step1(
-            MLMomentumReversalStrategy, "1d", {}, feature_selection=True
+            LightGBM1DStrategy, "1d", {}, feature_selection=True
         )
     )
 
 
 def _ml_modal_html(monkeypatch) -> str:
-    from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
     from quantide.web.pages import strategy as strategy_page
 
     monkeypatch.setattr(
         strategy_page.strategy_loader,
         "load_from_cache",
-        lambda: {"MLMomentumReversalStrategy": MLMomentumReversalStrategy},
+        lambda: {"LightGBM1DStrategy": LightGBM1DStrategy},
     )
-    return to_xml(strategy_page.backtest_modal("MLMomentumReversalStrategy"))
+    return to_xml(strategy_page.backtest_modal("LightGBM1DStrategy"))
 
 
 def test_universe_modes_expose_only_three_user_facing_choices() -> None:

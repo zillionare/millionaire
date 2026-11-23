@@ -622,7 +622,7 @@ def _preset_source(arguments: dict[str, Any], factor_id: str) -> tuple[str, list
     baseline_id = str(arguments.get("baseline_preset_id") or "").strip()
     if not baseline_id:
         features = [value for value in all_factor_ids() if value != factor_id][:10]
-        return "", features, "MLMomentumReversalStrategy"
+        return "", features, "LightGBM1DStrategy"
     baseline = load_preset(baseline_id)
     return baseline_id, list(baseline.features), baseline.strategy_id
 

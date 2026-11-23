@@ -21,14 +21,14 @@ except ImportError:  # pragma: no cover - exercised in minimal installations
     lgb = None  # type: ignore[assignment]
 
 
-class LightGBM30mSmokeStrategy(BaseStrategy):
+class LightGBM30mStrategy(BaseStrategy):
     """按已收盘 30 分钟 K 线计算短期快慢均线（默认 4 根与 12 根）。
 
     金叉买入、死叉卖出，并严格遵守 A 股 T+1 规则。
     """
 
     BAR_INTERVAL = "30m"
-    STRATEGY_ID = "LightGBM30mSmokeStrategy"
+    STRATEGY_ID = "LightGBM30mStrategy"
     VERSION = "1.1.0"
     DISPLAY_NAME = "30 分钟短线择时"
     PARAMS: dict[str, Any] = {
@@ -43,13 +43,13 @@ class LightGBM30mSmokeStrategy(BaseStrategy):
 
     @staticmethod
     def default_config() -> dict[str, Any]:
-        return dict(LightGBM30mSmokeStrategy.PARAMS)
+        return dict(LightGBM30mStrategy.PARAMS)
 
     def __init__(self, broker: Any, config: dict[str, Any] | None = None) -> None:
         super().__init__(broker, {**self.default_config(), **(config or {})})
         if lgb is None:
             raise RuntimeError(
-                "LightGBM30mSmokeStrategy requires the lightgbm package; "
+                "LightGBM30mStrategy requires the lightgbm package; "
                 "install the project's ml30m optional dependency before running it"
             )
         self.engine = "lightgbm"
@@ -166,4 +166,4 @@ class LightGBM30mSmokeStrategy(BaseStrategy):
         raise RuntimeError(f"Unsupported model engine: {self.engine}")
 
 
-__all__ = ["LightGBM30mSmokeStrategy"]
+__all__ = ["LightGBM30mStrategy"]

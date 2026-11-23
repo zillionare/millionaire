@@ -86,3 +86,14 @@
 - 002 实现里程碑 M3 的主体已完成（数据集契约、样本集、风洞、CLI、注册/同步、内置适配器、消费侧门禁、Web 页、向导三档、Skill、文档、工作台类型）。未做：数据源工坊的四工具运行时循环（复用因子工坊内核的接线），留给后续；已在 PROGRESS 记为待办。
 - 下一步：开 `codex/v05-003-multi-interval`，写 003 四份文档并评审。
 - 阻塞/待维护者：无。
+
+## 2026-11-24 05:35 003 文档 + 策略重命名（M4 + M5 第一步）
+- 状态：完成
+- 提交：待提交
+- 检查：`tests/unit` + `tests/ground_truth` + `tests/quality` **5942 passed, 3 skipped**；`check_quality` 四项 PASS；`mypy quantide` 444 文件无错。
+- 已完成：
+  - 003 四份文档（spec/interfaces/acceptance/test-plan），经 neon 评审后修订：补 30m 默认池与耗时预算、拆分 30m 收益标签与 1M 截面秩标签、补盘中槽位卖出口径、补 5 个 30m 因子契约、补报告聚合规则与徽章入参、补退出码语义、补实战/Shadow-Run/重启幂等/跨周期消融/PIT 与费用验收、修正 FR/AC 编号与变异-AC 映射。
+  - 策略重命名：`MLMomentumReversalStrategy` → `LightGBM1DStrategy`、`LightGBM30mSmokeStrategy` → `LightGBM30mStrategy`，含 3 个源文件、5 个测试文件、2 个设计文档与 35 处引用；`scripts/replay_decision.py` 同步。
+- 修掉的真缺陷：`scripts/` 与 `tests/unit/test_runtime_script_paths.py` 的旧模块别名导致收集期 ImportError（我的首轮扫描漏了 `scripts/`）；选股弹窗标题直接显示类名而非 `DISPLAY_NAME`（改名后才暴露）。
+- 未做：`LightGBM1MStrategy` 新增、30m 真实 ML 决策/标签实现、策略风洞 S1–S5 服务、`millionaire strategy` CLI、策略 Skill 与文档。这些是 003 实现（M5）的剩余主体，按计划顺序留给后续。
+- 阻塞/待维护者：无。
