@@ -146,6 +146,7 @@ from quantide.web.pages.wizard_state import (
     GATEWAY_FORM_FIELDS,
     RUNTIME_FIELD_ALIASES,
     RUNTIME_FORM_FIELDS,
+    _normalize_minute30_mode,
     _request_in_force_mode,
     _set_download_error,
     _set_reconfigure_mode,
@@ -540,9 +541,8 @@ def _save_custom_gateway(form_dict: Mapping[str, object]) -> FT | None:
 async def _save_history_step(form_dict: Mapping[str, object], step: int) -> FT | None:
     """Validate and save the historical source before any bulk download."""
     state = init_wizard.get_state(force_refresh=True)
-    state_dict = _merge_state(
-        state.to_dict(), _extract_form_updates(form_dict, DATA_INIT_FIELD_ALIASES)
-    )
+    updates = _extract_form_updates(form_dict, DATA_INIT_FIELD_ALIASES)
+    state_dict = _merge_state(state.to_dict(), updates)
     if DATA_INIT_FORM_FIELDS["data_source"] in form_dict:
         state_dict["data_source_selected"] = True
     epoch_str = str(state_dict[DATA_INIT_FORM_FIELDS["epoch"]]).strip()
@@ -609,6 +609,7 @@ async def _save_history_step(form_dict: Mapping[str, object], step: int) -> FT |
             data_source=data_source,
             tushare_token=token,
             history_years=history_years,
+            minute30_mode=_normalize_minute30_mode(state_dict),
         )
     except Exception as e:
         step_content = Step5_DataSetup(state_dict)
@@ -811,9 +812,8 @@ async def handle_update_data_source(request: Request) -> Any:
     _set_reconfigure_mode(_request_in_force_mode(request))
     form_dict = dict(await request.form())
     state = init_wizard.get_state(force_refresh=True)
-    state_dict = _merge_state(
-        state.to_dict(), _extract_form_updates(form_dict, DATA_INIT_FIELD_ALIASES)
-    )
+    updates = _extract_form_updates(form_dict, DATA_INIT_FIELD_ALIASES)
+    state_dict = _merge_state(state.to_dict(), updates)
     if DATA_INIT_FORM_FIELDS["data_source"] in form_dict:
         state_dict["data_source_selected"] = True
     source = str(state_dict.get(DATA_INIT_FORM_FIELDS["data_source"]) or "").strip().lower()
@@ -890,6 +890,7 @@ async def handle_download(request: Request) -> Any:
                 data_source=data_source,
                 tushare_token=token,
                 history_years=years,
+                minute30_mode=_normalize_minute30_mode(state_dict),
             )
             state = init_wizard.get_state(force_refresh=True)
         except Exception as e:

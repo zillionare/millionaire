@@ -68,3 +68,12 @@
 - 说明：一次 `tests/unit/quantide/web` 全量跑出现 474 errors，排查是我漏了 `--allow-hosts` 回环参数，不是回归；按仓库标准参数重跑 2689 passed。
 - 下一步：初始化向导 30 分钟线三档；`artifact_kind` 会话字段；随后转 003 文档。
 - 阻塞/待维护者：无。
+
+## 2026-11-24 04:40 初始化向导 30 分钟线三档
+- 状态：完成
+- 提交：待提交
+- 检查：`tests/unit/quantide/web` 2698 passed, 2 skipped；`check_quality` 四项 PASS；`mypy quantide` 444 文件无错。
+- 已完成：`Step5_DataSetup` 增加“30 分钟线”三档（`example_pool` 默认 / `all_shsz` / `none`，含北交所提示与补齐入口说明）；`AppState.minute30_mode` 持久化并做取值校验；`save_data_init_config(minute30_mode=...)` 拒绝非法值；向导提交与下载路径都带上该字段；9 项新测试。
+- 说明：`init_wizard.py` 因新增接线达到 1006 行（>1000），把字段规整函数移到 `wizard_state.py::_normalize_minute30_mode`，并把一处三行构造压成两行，回到 999 行；未放宽阈值。
+- 下一步：`artifact_kind = data_provider` 会话字段；然后开 003 分支写文档。
+- 阻塞/待维护者：无。

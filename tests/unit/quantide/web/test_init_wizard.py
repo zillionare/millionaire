@@ -136,6 +136,7 @@ class FakeInitWizard:
         data_source: str,
         tushare_token: str,
         history_years: int,
+        minute30_mode: str = "example_pool",
     ):
         self.data_calls.append(
             {
@@ -143,6 +144,7 @@ class FakeInitWizard:
                 "data_source": data_source,
                 "tushare_token": tushare_token,
                 "history_years": history_years,
+                "minute30_mode": minute30_mode,
             }
         )
         if data_source == "tushare" and not str(tushare_token).strip():
@@ -488,6 +490,7 @@ async def test_handle_step_data_setup_uses_canonical_field_names(monkeypatch):
             "data_source": "tushare",
             "tushare_token": "ts-token",
             "history_years": 3,
+            "minute30_mode": "example_pool",
         }
     ]
     assert fake_wizard.updated_step == 6
@@ -573,6 +576,7 @@ async def test_handle_step_data_setup_uses_dev_stub_token_and_imports_samples(mo
             "epoch": datetime.date(2024, 1, 1),
             "data_source": "tushare",
             "tushare_token": init_wizard_page.DEV_STUB_TUSHARE_TOKEN,
+            "minute30_mode": "example_pool",
             "history_years": 1,
         }
     ]
@@ -605,6 +609,7 @@ async def test_handle_download_skips_progress_dialog_in_dev_stub(monkeypatch):
             "epoch": datetime.date(2024, 1, 1),
             "data_source": "tushare",
             "tushare_token": init_wizard_page.DEV_STUB_TUSHARE_TOKEN,
+            "minute30_mode": "example_pool",
             "history_years": 1,
         }
     ]

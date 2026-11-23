@@ -187,6 +187,9 @@ class AppState(Entity):
     history_years: int = 3
     """首次历史数据下载年数"""
 
+    minute30_mode: str = "example_pool"
+    """初始化时 30 分钟线下载档位：example_pool/all_shsz/none"""
+
     # ========== 历史数据下载配置 ==========
     history_start_date: datetime.date | None = None
     """历史数据起始日期"""
@@ -220,6 +223,8 @@ class AppState(Entity):
                 self.history_years = max(1, int(self.history_years))
             except Exception:
                 self.history_years = 3
+        if self.minute30_mode not in {"example_pool", "all_shsz", "none"}:
+            self.minute30_mode = "example_pool"
         if not self.data_source_selected and _has_explicit_data_source(self):
             # Persisted states created before this flag existed already have an
             # explicit source; only a pristine wizard state should use the default.

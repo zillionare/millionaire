@@ -431,6 +431,35 @@ def _data_source_description(source: Any) -> Any:
     return P(descriptions[source], style=FONT_STYLES["description"], cls="mb-4")
 
 
+_MINUTE30_OPTIONS = (
+    ("example_pool", "仅示例标的（默认勾选，约 30 只沪深标的、最近 1 年）"),
+    ("all_shsz", "全部沪深标的（后台下载，可中断续传；北交所不在覆盖内）"),
+    ("none", "暂不下载（30 分钟策略页显示补齐入口）"),
+)
+
+
+def _minute30_form_row(values: dict[str, Any]) -> Any:
+    """Render the three documented 30-minute download choices."""
+    current = str(values.get(DATA_INIT_FORM_FIELDS["minute30_mode"]) or "example_pool")
+    return FormRow(
+        "30 分钟线",
+        PlainSelect(
+            *(
+                Option(label, value=value, selected=current == value)
+                for value, label in _MINUTE30_OPTIONS
+            ),
+            name=DATA_INIT_FORM_FIELDS["minute30_mode"],
+            id="minute30-mode-select",
+            cls="uk-input w-full",
+        ),
+        required=False,
+        tooltip=(
+            "30 分钟线是可选数据集：仅示例标的量小、可很快完成，足以展示 30 分钟策略；"
+            "全部沪深标的在后台执行，不阻塞向导完成；暂不下载时 30 分钟策略页会显示补齐入口。"
+        ),
+    )
+
+
 def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
     """Configure and check the historical source, now displayed as step four."""
     if dev_stubs_enabled():
@@ -523,6 +552,8 @@ def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
                 tooltip="仅 Tushare 数据源需要访问密钥。",
             )
         )
+
+    children.append(_minute30_form_row(values))
 
     children.extend(
         [

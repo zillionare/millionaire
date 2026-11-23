@@ -1,5 +1,7 @@
 """Wizard state."""
 
+from collections.abc import Mapping
+
 from fasthtml.common import *
 from fasthtml.common import (
     Request,
@@ -115,6 +117,7 @@ DATA_INIT_FORM_FIELDS = {
     "data_source": "data_source",
     "tushare_token": "tushare_token",
     "history_years": "history_years",
+    "minute30_mode": "minute30_mode",
 }
 
 
@@ -145,6 +148,7 @@ DATA_INIT_FIELD_ALIASES = {
     DATA_INIT_FORM_FIELDS["data_source"]: (DATA_INIT_FORM_FIELDS["data_source"],),
     DATA_INIT_FORM_FIELDS["tushare_token"]: (DATA_INIT_FORM_FIELDS["tushare_token"],),
     DATA_INIT_FORM_FIELDS["history_years"]: (DATA_INIT_FORM_FIELDS["history_years"],),
+    DATA_INIT_FORM_FIELDS["minute30_mode"]: (DATA_INIT_FORM_FIELDS["minute30_mode"],),
 }
 
 
@@ -172,6 +176,7 @@ DATA_INIT_DEFAULTS = {
     DATA_INIT_FORM_FIELDS["data_source"]: "tushare",
     DATA_INIT_FORM_FIELDS["tushare_token"]: "",
     DATA_INIT_FORM_FIELDS["history_years"]: 1,
+    DATA_INIT_FORM_FIELDS["minute30_mode"]: "example_pool",
 }
 
 
@@ -202,3 +207,12 @@ WIZARD_STEP_WRAPPER_STYLE = (
 
 
 WIZARD_BODY_INNER_STYLE = "width: 100%; margin: 0 auto;"
+
+
+MINUTE30_MODES = frozenset({"example_pool", "all_shsz", "none"})
+
+
+def _normalize_minute30_mode(values: Mapping[str, object]) -> str:
+    """Normalize the wizard's 30-minute choice to one of the three modes."""
+    value = str(values.get(DATA_INIT_FORM_FIELDS["minute30_mode"]) or "").strip()
+    return value if value in MINUTE30_MODES else "example_pool"

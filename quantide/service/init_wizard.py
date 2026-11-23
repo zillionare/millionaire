@@ -400,6 +400,7 @@ class InitWizardService:
         tushare_token: str,
         history_years: int,
         data_source: str = "tushare",
+        minute30_mode: str = "example_pool",
     ) -> None:
         """保存数据初始化配置.
 
@@ -408,7 +409,10 @@ class InitWizardService:
             data_source: 当前数据源。
             tushare_token: tushare token。
             history_years: 历史下载年数。
+            minute30_mode: 30 分钟线下载档位（example_pool/all_shsz/none）。
         """
+        if minute30_mode not in {"example_pool", "all_shsz", "none"}:
+            raise ValueError(f"不支持的 30 分钟线下档位: {minute30_mode}")
         years = max(1, int(history_years))
         normalized_source = (
             str(data_source or get_data_source() or "tushare").strip().lower() or "tushare"
@@ -425,6 +429,7 @@ class InitWizardService:
         state.data_source_selected = True
         state.tushare_token = normalized_token
         state.history_years = years
+        state.minute30_mode = minute30_mode
         state.history_start_date = self._compute_history_start_date(epoch, years)
         self.save_state(state)
         logger.info("数据初始化配置已保存")
