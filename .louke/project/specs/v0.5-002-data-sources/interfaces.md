@@ -324,7 +324,9 @@ class ProviderDifference:
   | `limit_price` | `limit_20pct` | 含 `SZ` 或 `SH` |
   | `limit_price` | `limit_30pct` | 含 `BJ` |
   | `adj_factor` | `ex_dividend` | 任意 |
-  | `security_history` | `rename`、`code_change`、`suspended_listing` | 任意 |
+  | `security_history` | `rename`、`code_change` | 任意 |
+
+  - `suspended_listing` 是合法 status 值，但当前数据源没有真实样本，样本集不伪造该行（DECISIONS D-17），因此不作为必测 case。
 
   - **按声明市场裁剪**：必测 case 只在该 Provider 声明的市场集合内有意义。只做沪深的 Provider（如 BaoStock）不因缺 `limit_30pct`（北交所）被判 `INCONCLUSIVE`；只做北交所的 Provider 才必测 `limit_30pct`。
   - 历史层样本对某市场覆盖不足时（例如北交所 2021-11 才开市），该市场的历史 case 视为**不存在**而非缺失：不判 `INCONCLUSIVE`，也不判 `PASS` 依据；在覆盖报告 `cases_missing` 中不列出，只在 `notes` 里说明。近 3 年近期层仍按上面的必测规则执行。

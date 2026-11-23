@@ -97,3 +97,9 @@
 - 选择：全文统一为单列 `date`（带时区 `Datetime`，值为 bar 收盘时刻）；interfaces 章节顺序修正为 1.4 市场映射、1.5 价格口径。
 - 理由：story §3.3 明文规定；与 DECISIONS D-10 一致。
 - 可逆性：中（同 D-10）。
+
+## D-17 `security_history` 的 `suspended_listing` 无真实样本
+- 背景：story §5.4.1 列出可选扩展 `security_history` 的 case 包含 `suspended_listing`。实测 Tushare `namechange` 在 2010–2025 区间没有任何 `暂停上市` 记录，`stock_basic` 的 `P`（暂停上市）状态当前为 0 条；BaoStock 无等价接口。
+- 选择：样本集不伪造 `suspended_listing` 行；该 status 仍是合法枚举值，但 `security_history` 的必测 case 只要求 `rename`、`code_change`（以及实际存在的 `st_on`/`st_off`/`delisting_period`）。interfaces §3.4 的必测 case 表相应收窄。
+- 理由：零精度损失与“缺失有语义”同样适用于样本集本身——编造一条不存在的历史状态会让所有 Provider 被迫复刻假数据。
+- 可逆性：高。将来若数据源提供真实记录，补一行并升级 `sample_version` 即可。

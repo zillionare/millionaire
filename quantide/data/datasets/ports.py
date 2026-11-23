@@ -65,6 +65,23 @@ class ReadFn(Protocol):
     def __call__(self, request: DatasetRequest) -> pl.DataFrame: ...
 
 
+@dataclass(frozen=True)
+class ProviderPlugin:
+    """The declaration a provider file exports as ``PROVIDER_PLUGIN``.
+
+    One ``read`` function serves every declared dataset; the framework adapts it
+    into per-dataset ports and rejects undeclared requests before it runs.
+    """
+
+    provider_id: str
+    capabilities: tuple[DatasetCapability, ...]
+    read: ReadFn
+    display_name: str = ""
+    version: str = "0.0.0"
+    env_requirements: tuple[str, ...] = ()
+    allowed_hosts: tuple[str, ...] = ()
+
+
 class CalendarProviderPort(Protocol):
     def read_calendar(self, request: DatasetRequest) -> pl.DataFrame: ...
 

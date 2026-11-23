@@ -10,7 +10,8 @@ import sys
 import threading
 import time
 import webbrowser
-from typing import Any
+from collections.abc import Callable
+from typing import Any, cast
 
 import uvicorn
 
@@ -127,12 +128,49 @@ def _add_risk_extension_parsers(
     risk.add_argument("--json", action="store_true")
 
 
+def _add_provider_parsers(
+    commands: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    sample = commands.add_parser("sample", help="install the provider acceptance sample set")
+    sample_commands = sample.add_subparsers(dest="sample_command")
+    sample_install = sample_commands.add_parser("install", help="verify and install the samples")
+    sample_install.add_argument("--force", action="store_true")
+    sample_install.add_argument("--json", action="store_true")
+
+    provider = commands.add_parser("provider", help="manage dataset providers")
+    provider_commands = provider.add_subparsers(dest="provider_command")
+    listing = provider_commands.add_parser("list", help="list providers and their verdicts")
+    listing.add_argument("--dir")
+    listing.add_argument("--json", action="store_true")
+    init = provider_commands.add_parser("init", help="create a provider template")
+    init.add_argument("provider_id")
+    init.add_argument("--dataset", action="append", default=[], metavar="DATASET")
+    init.add_argument("--market", default="SH,SZ")
+    init.add_argument("--dir")
+    init.add_argument("--json", action="store_true")
+    check = provider_commands.add_parser("check", help="run the data wind tunnel")
+    check.add_argument("provider", metavar="PROVIDER_ID_OR_PATH")
+    check.add_argument("--dir")
+    check.add_argument("--json", action="store_true")
+    register = provider_commands.add_parser("register", help="register a PASS provider")
+    register.add_argument("provider_id")
+    register.add_argument("--dir")
+    register.add_argument("--json", action="store_true")
+    enable = provider_commands.add_parser("enable", help="enable a provider for one key")
+    enable.add_argument("provider_id")
+    enable.add_argument("--dataset", required=True)
+    enable.add_argument("--market", required=True)
+    enable.add_argument("--interval", default=None)
+    enable.add_argument("--json", action="store_true")
+
+
 def _add_research_parsers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     _add_data_parsers(commands)
     _add_factor_parsers(commands)
     _add_preset_parsers(commands)
     _add_backtest_parsers(commands)
     _add_risk_extension_parsers(commands)
+    _add_provider_parsers(commands)
 
 
 def _params_json(value: str | None) -> dict[str, Any]:
@@ -205,6 +243,10 @@ def _command_name(args: argparse.Namespace) -> str:
         return f"backtest.{args.backtest_command}"
     if args.command == "risk-extension":
         return f"risk-extension.{args.action}"
+    if args.command == "sample":
+        return f"sample.{args.sample_command}"
+    if args.command == "provider":
+        return f"provider.{args.provider_command}"
     return f"factor.{args.factor_command}"
 
 
@@ -322,6 +364,25 @@ _COMMANDS = {
 }
 
 
+def _provider_handler(
+    name: str,
+) -> Callable[[argparse.Namespace], tuple[dict[str, Any], int]]:
+    from quantide.service import provider_cli
+
+    handler = getattr(provider_cli, name)
+    return cast(Callable[[argparse.Namespace], tuple[dict[str, Any], int]], handler)
+
+
+_PROVIDER_COMMANDS = {
+    ("sample", "install"): "sample_install_command",
+    ("provider", "list"): "list_command",
+    ("provider", "init"): "init_provider",
+    ("provider", "check"): "check_command",
+    ("provider", "register"): "register_command",
+    ("provider", "enable"): "enable_command",
+}
+
+
 def _error_payload(command: str, exc: Exception) -> tuple[dict[str, Any], int]:
     message = str(exc)
     declared_code = str(getattr(exc, "cli_diagnostic_code", "") or "")
@@ -359,8 +420,13 @@ def _run_research(args: argparse.Namespace) -> int:
         "preset": getattr(args, "preset_command", None),
         "backtest": getattr(args, "backtest_command", None),
         "risk-extension": getattr(args, "action", None),
+        "sample": getattr(args, "sample_command", None),
+        "provider": getattr(args, "provider_command", None),
     }.get(args.command)
-    handler = _COMMANDS.get((str(args.command), str(subcommand or "")))
+    key = (str(args.command), str(subcommand or ""))
+    handler: Callable[[argparse.Namespace], tuple[dict[str, Any], int]] | None = _COMMANDS.get(key)
+    if handler is None and key in _PROVIDER_COMMANDS:
+        handler = _provider_handler(_PROVIDER_COMMANDS[key])
     if handler is None:
         print("缺少子命令", file=sys.stderr)
         return 2
@@ -430,7 +496,15 @@ def main(argv: list[str] | None = None) -> int:
     _add_research_parsers(commands)
     args = parser.parse_args(argv)
 
-    if args.command in {"data", "factor", "preset", "backtest", "risk-extension"}:
+    if args.command in {
+        "data",
+        "factor",
+        "preset",
+        "backtest",
+        "risk-extension",
+        "sample",
+        "provider",
+    }:
         return _run_research(args)
     if args.command == "web-url":
         from quantide.config.server_address import controller_url

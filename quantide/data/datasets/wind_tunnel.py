@@ -22,6 +22,7 @@ from quantide.data.datasets.samples import SampleManifest
 from quantide.data.datasets.schema import (
     CORE_DATASETS,
     DatasetId,
+    normalize_market,
     schema_for,
 )
 from quantide.data.datasets.validation import Violation, validate_frame
@@ -263,6 +264,27 @@ def _market_filter(sample: pl.DataFrame, capability: DatasetCapability) -> pl.Da
         exchanges = [exchange_for_market(market) for market in sorted(markets)]
         return sample.filter(pl.col("exchange").is_in(exchanges))
     return sample
+
+
+def _request_scope(capability: DatasetCapability, request: DatasetRequest) -> DatasetCapability:
+    """Narrow the capability to the markets this request actually asked for."""
+    if not request.markets:
+        return capability
+    requested = tuple(normalize_market(market) for market in request.markets)
+    return DatasetCapability(
+        dataset=capability.dataset,
+        markets=requested,
+        sec_types=capability.sec_types,
+        interval=capability.interval,
+        start=request.start if request.start is not None else capability.start,
+        end=request.end if request.end is not None else capability.end,
+        fields=capability.fields,
+        units=capability.units,
+        timezone=capability.timezone,
+        pit=capability.pit,
+        rate_limit=capability.rate_limit,
+        permission=capability.permission,
+    )
 
 
 def _required_cases(dataset: DatasetId, capability: DatasetCapability) -> tuple[str, ...]:
@@ -519,8 +541,12 @@ def evaluate_provider(
     l1 = _l1_check(dataset, frame)
     if l1.status == STATUS_FAIL:
         return [l1], CoverageReport(), None
+    # The expected side must be scoped to the *requested* market slice, not to
+    # every market the capability declares; otherwise a per-market request looks
+    # like the provider dropped every other market's rows.
+    scope = _request_scope(capability, request)
     expected = _market_filter(
-        _intersect(sample_frames.get(dataset, pl.DataFrame()), capability), capability
+        _intersect(sample_frames.get(dataset, pl.DataFrame()), capability), scope
     )
     l2, first = _l2_check(dataset, capability, expected, frame)
     l3 = _l3_check(dataset, frame, seed=f"{provider_id}:{samples.sample_version}")

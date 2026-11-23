@@ -13,8 +13,8 @@
     },
     "security_list": {
       "file": "security_list.parquet",
-      "sha256": "70168730f72e585d24b261be25c118870d2c188bb42f4fd85d36c37a7a9b8afc",
-      "rows": 10,
+      "sha256": "f2d3a83b12de6dfd27ce41d83c32bfa85b247539331060658a20a9f12396ec3c",
+      "rows": 12,
       "start": null,
       "end": null
     },
@@ -34,9 +34,9 @@
     },
     "st_status": {
       "file": "st_status.parquet",
-      "sha256": "81053e32b708bbb89842247280ac9023274a4c32999e3911669e968d932b2e46",
-      "rows": 258,
-      "start": "2016-05-03",
+      "sha256": "0a0a61392be02d2c1e6a6f78f80a9345dff10104175703dea20fa5ed57e4556d",
+      "rows": 480,
+      "start": "2016-01-05",
       "end": "2024-05-15"
     },
     "limit_price": {
@@ -81,6 +81,7 @@
       "chinext_20pct_2020",
       "circuit_breaker_2016",
       "code_change",
+      "delisted",
       "delisting_period",
       "ex_dividend",
       "holiday_edge",

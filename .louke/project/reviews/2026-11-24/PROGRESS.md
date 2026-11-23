@@ -17,3 +17,19 @@
 - 已完成：002 四份文档（spec/interfaces/acceptance/test-plan）经两轮 neon 评审并按 story 修订；`quantide/data/datasets/{schema,errors,ports,validation,compare,samples,registry,wind_tunnel}.py` 骨架；手算 oracle 测试。
 - 下一步：第三轮评审结果回来后再定稿；接着做样本集生成（Tushare+BaoStock，联网仅此一步）与 CLI。
 - 阻塞/待维护者：无。第三轮 neon 评审仍在运行（>6 分钟未返回）。
+
+## 2026-11-24 01:32 样本集完成
+- 状态：完成
+- 提交：`c7f279e` 002 文档 + 数据契约底座；`f532e57` 验收样本集
+- 检查：`check_quality` 四项全 PASS；`mypy quantide` 433 文件无错；样本集 8 个文件共 148 KB（最大 73 KB），全部通过 L1 校验；`git diff --check` 干净；pre-commit 全过。
+- 已完成：第三轮 neon 评审意见已逐条处理（dt 列统一、指纹加 `sample_digest`、停牌行规则、退出码统一、BJ 历史层不惩罚、L3 抽样确定化、aux 合并四条规则、sync 门禁、补 AC-5225～5228 与三节接口契约）。样本集含 13 个近期 case 与 9 个历史 case。
+- 下一步：为 schema/ports/validation/compare/samples/registry/wind_tunnel 写 L2 单测；再做 CLI 与服务层。
+- 阻塞/待维护者：无。
+
+## 2026-11-24 02:05 Provider 发现、服务层与 CLI
+- 状态：完成
+- 提交：待提交
+- 检查：`check_quality` 四项 PASS；`mypy quantide` 436 文件无错；`--check-layout` 通过；`tests/unit/quantide/data/datasets` + `tests/ground_truth/datasets` 113 passed。
+- 已完成：`discovery.py`（容错发现 + 6 类跳过原因）、`provider_service.py`（check/register/enable/list 共享服务层）、`provider_cli.py`（init/check/register/enable/list + sample install）、CLI 接线；修掉一个真实缺陷（expected 侧未按请求市场收窄，导致按市场分次校验时误报“样本键未被返回”）。
+- 下一步：内置 Tushare/BaoStock Provider 适配器 + 离线夹具；存储写入（日线合并列 + aux 分区）；消费侧完整性门禁。
+- 阻塞/待维护者：无。

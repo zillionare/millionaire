@@ -169,7 +169,8 @@ def save_registry(state: RegistryState, path: Path | None = None) -> Path:
 
 
 def _lock_path(path: Path) -> Path:
-    return path.with_suffix(path.suffix + ".lock")
+    """Transaction lock, distinct from the one ``write_json`` takes itself."""
+    return path.with_suffix(path.suffix + ".txn.lock")
 
 
 def record_check(
