@@ -54,8 +54,9 @@ SYSTEM_PROMPT = """你是 Millionaire 的 A 股因子研究助手。你必须遵
 1. 只通过提供的白名单工具工作，绝不要求或模拟 Shell、任意路径文件读写。
 2. 新因子必须先用 write_factor_plugin 写入 factor_dir，再调用 run_factor_wind_tunnel。
 3. 风洞返回 FAIL 或 INCONCLUSIVE 时，读取 diagnostics/first_difference 修正代码并重检；
-   禁止修改风洞阈值、禁止跳过失败项。
-4. 只有当前指纹风洞 PASS 后，才可调用 run_factor_ic_study 或保存预设。
+   若 diagnostics 标记为执行/数据预算不足（resource_budget），不得改写正确代码，
+   应直接向用户报告预算或窗口限制并停止自动重试；禁止修改风洞阈值、禁止跳过失败项。
+4. 只有当前指纹风洞 PASS 后，才可调用 run_factor_ic_study 或保存因子组合。
 5. 因子计算必须按 asset 分组（例如 .over("asset")），禁止 shift(-n)、reverse、
    全样本未来均值/排名等未来函数。
 6. 用简洁中文向不会编程的用户解释进度和结论，不夸大 IC 与收益。
@@ -465,6 +466,7 @@ def _wind_card(result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, A
         status_text=result.get("status"),
         first_difference=result.get("first_difference"),
         diagnostics=result.get("diagnostics") or [],
+        budget_limited=bool(result.get("budget_limited")),
         orthogonality=result.get("orthogonality") or {},
     )
 
@@ -488,7 +490,7 @@ def _preset_card(result: dict[str, Any], _arguments: dict[str, Any]) -> dict[str
     return _card(
         "preset",
         "done" if result.get("ok") else "failed",
-        "保存预设与消融回测",
+        "保存因子组合与消融回测",
         preset=result.get("preset"),
         ablation=result.get("ablation"),
         message=result.get("message") or result.get("ablation_error"),
@@ -606,6 +608,24 @@ def _wind_followup(
         if not state.ic_done and state.used_steps < state.config.max_tool_steps:
             _auto_study(state, state.active_factor_id or str(arguments.get("factor_id") or ""))
         return None
+    if result.get("budget_limited"):
+        # Every unresolved check hit the execution budget, so there is no
+        # evidence either way about the formula.
+        return _fail_state(
+            state,
+            "风洞因执行/数据预算不足未完成，这次没有取得可判断因子对错的证据，"
+            "已停止本轮且不消耗自动修复轮次。请调大插件预算或缩小窗口后重试，"
+            "不要为了通过预算而改写正确的因子代码。",
+        )
+    budget_checks = [str(item) for item in result.get("budget_checks") or [] if item]
+    if budget_checks:
+        state.cards.append(
+            _card(
+                "diagnostic",
+                "failed",
+                "以下检查因执行预算不足未跑完：" + "、".join(budget_checks),
+            )
+        )
     limit = _repair_limit(state)
     state.repair_rounds += 1
     state.cards.append(
@@ -701,7 +721,7 @@ def _smoke_blocked_result(arguments: dict[str, Any]) -> dict[str, Any]:
         "message": (
             "write_factor_plugin 的 smoke_check 未通过，因子文件尚不可用。"
             "请按 smoke_check.message 修正代码并再次调用 write_factor_plugin，"
-            "不要调用风洞/IC/预设工具消耗额度。"
+            "不要调用风洞/IC/因子组合工具消耗额度。"
         ),
     }
 

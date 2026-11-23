@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import os
 import py_compile
+import tempfile
 import textwrap
 from pathlib import Path
 
@@ -106,9 +107,7 @@ def test_source_checkout_directory_is_rejected() -> None:
     assert result.skipped[0].reason is plugins.SkippedFactorReason.SOURCE_CHECKOUT_REJECTED
 
 
-def test_interval_filtering_rejects_cross_period_factor(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_interval_filtering_rejects_cross_period_factor(tmp_path: Path, monkeypatch) -> None:
     _write(
         tmp_path,
         "ai_intraday.py",
@@ -404,3 +403,246 @@ def test_compute_feature_panel_applies_adjust_once(tmp_path: Path, monkeypatch) 
 
     assert result["ai_hfq_close"].to_list() == pytest.approx([row["close"] * 2.0 for row in rows])
     assert result["ai_raw_close"].to_list() == pytest.approx([row["close"] for row in rows])
+
+
+def test_worker_input_frame_adjusts_hfq_once_and_keeps_raw_provenance() -> None:
+    panel = pl.DataFrame(
+        {
+            "date": [dt.date(2025, 1, 2)],
+            "asset": ["600001.SH"],
+            "open": [9.0],
+            "high": [11.0],
+            "low": [8.0],
+            "close": [10.0],
+            "volume": [1000.0],
+            "amount": [10000.0],
+            "adjust": [2.0],
+        }
+    )
+
+    projected = plugins.worker_input_frame(panel, ("close",))
+
+    assert projected.columns == ["asset", "date", "close"]
+    assert projected["close"][0] == pytest.approx(20.0)
+    raw = plugins.worker_input_frame(panel, ("close",), price_adjustment="raw")
+    assert raw.columns == ["asset", "date", "close", "adjust"]
+    assert raw["close"][0] == pytest.approx(10.0)
+    intraday = plugins.worker_input_frame(
+        panel.rename({"date": "dt"}), ("close",), bar_interval="30m"
+    )
+    assert intraday.columns == ["asset", "dt", "close"]
+    assert intraday["close"][0] == pytest.approx(20.0)
+
+
+def test_worker_input_frame_ships_only_declared_columns_never_derived_ones() -> None:
+    """Derived factor columns must not ride along: each input is opt-in."""
+    panel = pl.DataFrame(
+        {
+            "date": [dt.date(2025, 1, 2)],
+            "asset": ["600001.SH"],
+            "open": [9.0],
+            "high": [11.0],
+            "low": [8.0],
+            "close": [10.0],
+            "volume": [1000.0],
+            "amount": [10000.0],
+            "adjust": [2.0],
+            "custom_signal": [0.25],
+            "bias_5": [0.01],
+        }
+    )
+
+    projected = plugins.worker_input_frame(panel, ("close",), price_adjustment="raw")
+
+    assert projected.columns == ["asset", "date", "close", "adjust"]
+    assert "custom_signal" not in projected.columns
+    assert "bias_5" not in projected.columns
+    assert "amount" not in projected.columns
+    assert "open" not in projected.columns
+
+
+def test_worker_input_frame_keeps_explicitly_declared_extension_column() -> None:
+    panel = pl.DataFrame(
+        {
+            "date": [dt.date(2025, 1, 2)],
+            "asset": ["600001.SH"],
+            "close": [10.0],
+            "adjust": [2.0],
+            "custom_signal": [0.25],
+            "bias_5": [0.01],
+        }
+    )
+
+    projected = plugins.worker_input_frame(
+        panel, ("close", "custom_signal"), price_adjustment="raw"
+    )
+
+    assert projected.columns == ["asset", "date", "close", "custom_signal", "adjust"]
+    assert projected["custom_signal"][0] == pytest.approx(0.25)
+
+
+def test_narrowed_worker_panel_matches_full_output_and_dtypes() -> None:
+    panel = pl.DataFrame(
+        {
+            "date": [dt.date(2025, 1, 2), dt.date(2025, 1, 3)],
+            "asset": ["600001.SH", "600001.SH"],
+            "open": [9.0, 9.5],
+            "high": [11.0, 11.5],
+            "low": [8.0, 8.5],
+            "close": [10.0, 10.5],
+            "volume": [1000.0, 1100.0],
+            "amount": [10000.0, 11000.0],
+            "adjust": [2.0, 2.0],
+        }
+    )
+    plugin = plugins.FactorPlugin(
+        factor_id="ai_hfq_close",
+        display_name="AI hfq close",
+        compute=lambda frame: frame["close"],
+        required_columns=("close",),
+    )
+
+    full = plugins.compute_plugin(panel, plugin)
+    narrowed_panel = plugins.worker_input_frame(panel, plugin.required_columns)
+    narrowed = plugins.compute_plugin(narrowed_panel, plugin)
+
+    assert full.equals(narrowed)
+    assert full.schema == narrowed.schema
+    assert full["ai_hfq_close"].to_list() == pytest.approx([20.0, 21.0])
+
+
+def test_worker_input_frame_rejects_missing_declared_column() -> None:
+    panel = pl.DataFrame({"date": [dt.date(2025, 1, 2)], "asset": ["600001.SH"]})
+
+    with pytest.raises(plugins.PluginContractError, match="close"):
+        plugins.worker_input_frame(panel, ("close",))
+
+
+def test_remote_compute_sends_only_declared_columns(monkeypatch) -> None:
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    panel = pl.DataFrame(
+        {
+            "date": [dt.date(2025, 1, 2), dt.date(2025, 1, 3)],
+            "asset": ["600001.SH", "600001.SH"],
+            "open": [9.0, 9.5],
+            "high": [11.0, 11.5],
+            "low": [8.0, 8.5],
+            "close": [10.0, 10.5],
+            "volume": [1000.0, 1100.0],
+            "amount": [10000.0, 11000.0],
+        }
+    )
+    source = plugins.FactorPlugin(
+        factor_id="ai_close",
+        display_name="AI close",
+        compute=lambda frame: frame["close"],
+        required_columns=("close",),
+        price_adjustment="raw",
+    )
+    payload = asdict(source)
+    payload.pop("compute")
+    loaded = plugins._plugin_from_payload(Path("worker.py"), "source-hash", payload)
+    captured: dict[str, pl.DataFrame] = {}
+
+    def fake_run_isolated(target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        captured["frame"] = args[-1]
+        keys = captured["frame"].select(["asset", "date"])
+        return SimpleNamespace(
+            status="succeeded",
+            value=keys.with_columns(pl.lit(1.0).alias("ai_close")),
+        )
+
+    monkeypatch.setattr("quantide.service.process_runner.run_isolated", fake_run_isolated)
+
+    result = plugins.compute_plugin(panel, loaded)
+
+    assert captured["frame"].columns == ["asset", "date", "close"]
+    assert result.columns == ["asset", "date", "ai_close"]
+    assert result["ai_close"].to_list() == [1.0, 1.0]
+
+
+def test_worker_input_frame_rejects_adjust_when_hfq_applies_it() -> None:
+    panel = pl.DataFrame(
+        {
+            "date": [dt.date(2025, 1, 2)],
+            "asset": ["600001.SH"],
+            "close": [10.0],
+            "adjust": [2.0],
+        }
+    )
+
+    with pytest.raises(plugins.PluginContractError, match="adjust"):
+        plugins.worker_input_frame(panel, ("close", "adjust"))
+
+
+def test_undeclared_market_column_read_points_to_required_columns() -> None:
+    panel = pl.DataFrame(
+        {
+            "date": [dt.date(2025, 1, 2)],
+            "asset": ["600001.SH"],
+            "close": [10.0],
+            "amount": [10_000.0],
+        }
+    )
+    plugin = plugins.FactorPlugin(
+        factor_id="ai_old_plugin",
+        display_name="old plugin",
+        compute=lambda frame: frame["amount"],
+        required_columns=("close",),
+    )
+
+    payload = plugins.worker_input_frame(panel, plugin.required_columns)
+
+    with pytest.raises(plugins.PluginContractError, match="required_columns"):
+        plugins.compute_plugin(payload, plugin)
+
+
+def test_streamed_warm_matches_cold_and_applies_hfq_once(tmp_path: Path) -> None:
+    from quantide.factors import plugin_worker
+
+    _write(
+        tmp_path,
+        "ai_hfq_close.py",
+        """
+        from quantide.factors.plugins import FactorPlugin
+
+        FACTOR_PLUGIN = FactorPlugin(
+            factor_id="ai_hfq_close",
+            display_name="hfq close",
+            compute=lambda panel: panel["close"],
+            required_columns=("close",),
+            price_adjustment="hfq",
+            warmup_bars=0,
+        )
+        """,
+    )
+    plugin = plugins.discover_factor_plugins(tmp_path).plugins[0]
+    panel = pl.DataFrame(
+        {
+            "date": [dt.date(2025, 1, 2), dt.date(2025, 1, 3)],
+            "asset": ["600001.SH", "600001.SH"],
+            "open": [9.0, 9.5],
+            "high": [11.0, 11.5],
+            "low": [8.0, 8.5],
+            "close": [10.0, 10.5],
+            "amount": [10_000.0, 11_000.0],
+            "adjust": [2.0, 2.0],
+        }
+    )
+
+    cold = plugins.compute_plugin(panel, plugin)
+    payload = plugins.worker_input_frame(
+        panel,
+        plugin.required_columns,
+        price_adjustment=plugin.price_adjustment,
+    )
+    assert payload.columns == ["asset", "date", "close"]
+    with tempfile.TemporaryDirectory() as directory:
+        paths = plugin_worker.spool_payloads(directory, [payload, payload])
+        warm = plugin_worker.compute_streamed(plugin.source_path, plugin.source_hash, paths)
+
+    assert warm.schema == cold.schema
+    assert warm.equals(cold)
+    assert warm["ai_hfq_close"].to_list() == pytest.approx([20.0, 21.0])

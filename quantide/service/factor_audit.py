@@ -488,7 +488,26 @@ def _range_data_hash(start: str, end: str, interval: str) -> str:
         return ""
 
 
-def _selected_external_features(config: dict[str, Any], interval: str) -> list[str]:
+def _strategy_supports_features(strategy_name: str) -> bool:
+    if not strategy_name:
+        return False
+    try:
+        from quantide.service.discovery import strategy_loader
+
+        cls = strategy_loader.load_from_cache().get(strategy_name)
+    except Exception:
+        return False
+    return bool(cls is not None and getattr(cls, "SUPPORTS_FEATURE_SELECTION", False))
+
+
+def _selected_external_features(
+    config: dict[str, Any],
+    interval: str,
+    *,
+    strategy_name: str = "",
+) -> list[str]:
+    if "features" not in config and not _strategy_supports_features(strategy_name):
+        return []
     try:
         selected = resolve_feature_selection(config.get("features"), interval)
     except ValueError:
@@ -537,6 +556,7 @@ def feature_audit_binding(
     config: dict[str, Any],
     interval: str,
     *,
+    strategy_name: str = "",
     start_date: str = "",
     end_date: str = "",
     run_id: str = "",
@@ -544,7 +564,7 @@ def feature_audit_binding(
     diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Freeze the exact external factors, data range, config and model reference."""
-    external = _selected_external_features(config, interval)
+    external = _selected_external_features(config, interval, strategy_name=strategy_name)
     binding: dict[str, Any] = {
         "features": external,
         "factor_versions": {factor_id: factor_version(factor_id) for factor_id in external},
@@ -654,14 +674,24 @@ def bind_backtest_audit_records(portfolio_id: str) -> dict[str, Any] | None:
 
 
 def _backtest_features(portfolio_id: str) -> list[str] | None:
+    _, config = _backtest_run_context(portfolio_id)
+    features = config.get("features")
+    return [str(value) for value in features] if isinstance(features, list) else None
+
+
+def _backtest_run_context(portfolio_id: str) -> tuple[str, dict[str, Any]]:
     try:
         from quantide.service.strategy_runtime import strategy_runtime_manager
 
         run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
-        features = run.config.get("features") if run is not None else None
+        if run is not None:
+            return str(run.strategy_name or ""), dict(run.config or {})
+        spec = strategy_runtime_manager._runtime_specs.get(f"backtest:{portfolio_id}")
+        if isinstance(spec, dict):
+            return str(spec.get("strategy_name") or ""), dict(spec.get("config") or {})
+        return "", {}
     except Exception:
-        return None
-    return [str(value) for value in features] if isinstance(features, list) else None
+        return "", {}
 
 
 def backtest_factor_ids(portfolio_id: str) -> list[str]:
@@ -670,12 +700,19 @@ def backtest_factor_ids(portfolio_id: str) -> list[str]:
     Deleted plugins stay in the result so their persisted report can be
     invalidated instead of silently disappearing from the aggregate badge.
     """
+    strategy_name, run_config = _backtest_run_context(portfolio_id)
+    if (
+        strategy_name
+        and "features" not in run_config
+        and not _strategy_supports_features(strategy_name)
+    ):
+        return []
     binding = backtest_audit_binding(portfolio_id)
     if binding is not None:
         return [str(value) for value in binding.get("features") or []]
     features = _backtest_features(portfolio_id)
     if features is None:
-        return external_feature_ids(None)
+        return external_feature_ids(None) if _strategy_supports_features(strategy_name) else []
     return [factor_id for factor_id in features if factor_id not in FEATURE_COLS]
 
 

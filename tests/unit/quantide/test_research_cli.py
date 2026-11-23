@@ -251,6 +251,46 @@ def test_backtest_cli_serializes_isolated_run_payload(monkeypatch, capsys) -> No
     assert payload["data"]["diagnostics"] == ["shap_unavailable"]
 
 
+def test_backtest_cli_reports_missing_index_snapshot_as_insufficient_data(
+    monkeypatch, capsys
+) -> None:
+    """指数成分快照缺失必须以结构化信封返回，而不是 traceback 或空结果。"""
+    import datetime as dt
+
+    from quantide.service import research_backtest
+    from quantide.strategies.example._ml_support import IndexPitUnavailableError
+
+    def missing_snapshot(strategy_id: str, **kwargs) -> dict[str, object]:
+        raise IndexPitUnavailableError(dt.date(2024, 1, 31), ["000905.SH"])
+
+    monkeypatch.setattr(research_backtest, "run_single_backtest", missing_snapshot)
+    assert (
+        cli.main(
+            [
+                "backtest",
+                "run",
+                "--strategy",
+                "MLMomentumReversalStrategy",
+                "--params",
+                "{}",
+                "--start",
+                "2024-01-02",
+                "--end",
+                "2024-01-31",
+                "--json",
+            ]
+        )
+        == 4
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["status"] == "INCONCLUSIVE"
+    diagnostic = payload["diagnostics"][0]
+    assert diagnostic["code"] == "INSUFFICIENT_DATA"
+    assert "000905.SH" in diagnostic["message"]
+    assert "2024-01-31" in diagnostic["message"]
+
+
 def test_json_cli_survives_cp1252_pipe_with_non_bmp_roundtrip(monkeypatch) -> None:
     payload = research_cli.envelope(
         "factor.check",
@@ -276,3 +316,12 @@ def test_json_cli_survives_cp1252_pipe_with_non_bmp_roundtrip(monkeypatch) -> No
     assert encoded
     assert encoded.isascii()
     assert json.loads(encoded.decode("ascii")) == payload
+
+
+def test_check_exit_codes_distinguish_fail_from_inconclusive() -> None:
+    """A budget-blocked check is exit 4, never the FAIL exit 3."""
+    from quantide.service.research_cli import _check_exit_code
+
+    assert _check_exit_code("PASS") == 0
+    assert _check_exit_code("FAIL") == 3
+    assert _check_exit_code("INCONCLUSIVE") == 4

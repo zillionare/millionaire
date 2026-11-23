@@ -368,3 +368,65 @@ def test_30m_cutoff_roundtrip_keeps_current_pass_badge(tmp_path: Path, monkeypat
     assert badge.badge_status == "PASS"
     record = factor_audit._load_records()["ai_30m_badge"]
     assert record["cutoffs"] == [value.isoformat() for value in cutoffs]
+
+
+def test_non_factor_strategy_does_not_bind_installed_plugins(tmp_path: Path, monkeypatch) -> None:
+    from quantide.service.strategy_runtime import strategy_runtime_manager
+    from quantide.strategies.example.dual_ma import DualMAStrategy
+
+    _write(tmp_path, "ai_unrelated")
+    monkeypatch.setattr(
+        "quantide.service.discovery.strategy_loader.load_from_cache",
+        lambda: {"DualMAStrategy": DualMAStrategy},
+    )
+    binding = factor_audit.feature_audit_binding(
+        {"fast": 5, "slow": 20}, "1d", strategy_name="DualMAStrategy"
+    )
+    assert binding["features"] == []
+
+    monkeypatch.setitem(
+        strategy_runtime_manager._runtime_specs,
+        "backtest:p-dual-ma",
+        {
+            "strategy_name": "DualMAStrategy",
+            "config": {"fast": 5, "slow": 20},
+            "feature_audit": {"features": ["ai_unrelated"]},
+        },
+    )
+    assert factor_audit.backtest_factor_ids("p-dual-ma") == []
+
+
+def _badge_view(factor_id: str, status: str):
+    from quantide.service.factor_audit import WindTunnelBadgeView
+
+    return WindTunnelBadgeView(
+        target_kind="factor",
+        target_id=factor_id,
+        badge_status=status,
+        run_id=None,
+        checked_at=None,
+        source_hash="hash",
+        recorded_source_hash=None,
+        data_hash="data",
+        config_hash="cfg",
+    )
+
+
+def test_only_fail_badges_block_default_factor_selection(monkeypatch) -> None:
+    """A budget INCONCLUSIVE badge must not permanently gate a correct factor."""
+    from quantide.factors.registry import feature_groups, resolve_feature_selection
+
+    ordered = [name for names in feature_groups("1d").values() for name in names]
+    failed, inconclusive = ordered[0], ordered[1]
+    monkeypatch.setattr(
+        factor_audit,
+        "factor_wind_tunnel_badge",
+        lambda factor_id, **_kwargs: _badge_view(
+            factor_id, "FAIL" if factor_id == failed else "INCONCLUSIVE"
+        ),
+    )
+
+    selected = resolve_feature_selection(None, "1d")
+
+    assert failed not in selected
+    assert inconclusive in selected

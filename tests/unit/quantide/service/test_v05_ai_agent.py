@@ -801,3 +801,163 @@ def test_round_messages_inject_previous_source_and_wind_diagnosis(
     assert "ai_ctx.py 当前源码" in system
     assert "first_difference" in system
     assert "cross_section_isolation" in system
+
+
+def test_agent_stops_on_execution_budget_without_rewriting_code(db, monkeypatch) -> None:
+    """A memory/time budget failure must not burn repair rounds on correct code."""
+    ensure_ai_studio_tables()
+    session = create_session("预算不足")
+    recorder = _Recorder()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        messages = json.loads(request.content)["messages"]
+        recorder.requests.append(messages)
+        last = messages[-1] if messages else {}
+        if last.get("role") == "tool" and last.get("name") == "run_factor_wind_tunnel":
+            return _tool_response(
+                [("write_factor_plugin", {"factor_id": "ai_momentum", "code": "rewrite"})]
+            )
+        if last.get("role") == "tool" and last.get("name") == "write_factor_plugin":
+            return _tool_response([("run_factor_wind_tunnel", {"factor_id": "ai_momentum"})])
+        return _tool_response(
+            [("write_factor_plugin", {"factor_id": "ai_momentum", "code": "correct"})]
+        )
+
+    def budget_limited(name: str, arguments: dict[str, Any], *, cancel=None) -> dict[str, Any]:
+        if name == "run_factor_wind_tunnel":
+            recorder.wind_calls += 1
+            return {
+                "ok": False,
+                "status": "FAIL",
+                "factor_id": arguments.get("factor_id"),
+                "budget_limited": True,
+                "diagnostics": [
+                    {
+                        "code": "plugin.contract",
+                        "message": "执行预算不足（非因子代码缺陷）：插件计算超过内存预算",
+                        "details": {"category": "resource_budget", "resource": "memory"},
+                    }
+                ],
+            }
+        if name == "write_factor_plugin":
+            recorder.writes.append(str(arguments.get("code") or ""))
+            return {"ok": True, "factor_id": arguments.get("factor_id"), "source_hash": "x"}
+        return {"ok": True}
+
+    monkeypatch.setattr(ai_agent, "execute_tool", budget_limited)
+    register_transport(session["session_id"], httpx.MockTransport(handler))
+    try:
+        result = run_agent_round(session["session_id"], "写一个因子", _config(repair_rounds=3))
+    finally:
+        ai_agent._TRANSPORTS.pop(session["session_id"], None)
+
+    assert result["status"] == "failed"
+    assert recorder.wind_calls == 1
+    assert recorder.writes == ["correct"]
+    assert "预算" in result["content"]
+    stages = {card["stage"] for card in latest_assistant_cards(session["session_id"])}
+    assert "repair" not in stages
+
+
+def test_wind_summary_marks_resource_budget_diagnostics() -> None:
+    from quantide.service.ai_factor_tools import _wind_summary
+
+    summary = _wind_summary(
+        {
+            "status": "FAIL",
+            "report": {
+                "checks": [
+                    {
+                        "check_id": "plugin.contract",
+                        "status": "FAIL",
+                        "message": "执行预算不足（非因子代码缺陷）：插件计算超过内存预算",
+                        "details": {"category": "resource_budget", "resource": "memory"},
+                    },
+                    {
+                        "check_id": "plugin.deterministic",
+                        "status": "PASS",
+                        "message": "",
+                    },
+                ]
+            },
+        },
+        "accept_demo",
+    )
+
+    assert summary["budget_limited"] is True
+    assert summary["diagnostics"] == [
+        {
+            "code": "plugin.contract",
+            "message": "执行预算不足（非因子代码缺陷）：插件计算超过内存预算",
+            "first_difference": None,
+            "details": {"category": "resource_budget", "resource": "memory"},
+        }
+    ]
+
+
+def test_wind_summary_keeps_repairing_when_a_real_fail_accompanies_a_budget_check() -> None:
+    """A budget note must not hide a genuine future-invariance failure."""
+    from quantide.service.ai_factor_tools import _wind_summary
+
+    summary = _wind_summary(
+        {
+            "status": "FAIL",
+            "report": {
+                "checks": [
+                    {
+                        "check_id": "plugin.future_invariance",
+                        "status": "FAIL",
+                        "message": "look-ahead",
+                        "first_difference": {"date": "2024-01-03", "asset": "000001.SZ"},
+                        "details": {},
+                    },
+                    {
+                        "check_id": "plugin.contract",
+                        "status": "INCONCLUSIVE",
+                        "message": "执行预算不足：插件计算超过内存预算",
+                        "details": {"category": "resource_budget", "resource": "memory"},
+                    },
+                ]
+            },
+        },
+        "ai_momentum",
+    )
+
+    assert summary["budget_limited"] is False
+    assert summary["budget_checks"] == ["plugin.contract"]
+    assert summary["failing_checks"] == ["plugin.future_invariance"]
+
+
+def test_wind_followup_repairs_and_names_the_budget_blocked_check(db, monkeypatch) -> None:
+    ensure_ai_studio_tables()
+    from quantide.service import ai_agent as agent_module
+
+    session = create_session("预算与真实缺陷并存")
+    state = agent_module._RoundState(
+        session_id=str(session["session_id"]),
+        config=_config(repair_rounds=3),
+        cancel=threading.Event(),
+        messages=[],
+        cards=[],
+        used_steps=1,
+    )
+    state.active_factor_id = "ai_momentum"
+
+    followup = agent_module._wind_followup(
+        state,
+        {
+            "status": "FAIL",
+            "budget_limited": False,
+            "budget_checks": ["plugin.contract"],
+            "failing_checks": ["plugin.future_invariance"],
+            "first_difference": {"date": "2024-01-03", "asset": "000001.SZ"},
+        },
+        {"factor_id": "ai_momentum"},
+    )
+
+    assert followup is None
+    assert state.repair_rounds == 1
+    texts = [str(card.get("title") or "") for card in state.cards]
+    assert any("plugin.contract" in text and "预算" in text for text in texts)
+    stages = [card.get("stage") for card in state.cards]
+    assert "repair" in stages

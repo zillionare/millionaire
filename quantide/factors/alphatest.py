@@ -31,6 +31,7 @@ import argparse
 import datetime
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -433,6 +434,8 @@ def load_factor_panel(
     *,
     universe_filter: Any = None,
     fill_timing: str = "auction_close",
+    feature_cols: Sequence[str] | None = None,
+    strict_plugins: bool = False,
 ) -> pl.DataFrame:
     """加载日线并计算因子面板（含交易日序号）。
 
@@ -440,6 +443,8 @@ def load_factor_panel(
         start: 起始日期。
         end: 结束日期。
         assets: 限定资产；``None`` 表示全市场。
+        feature_cols: 只计算这些外部因子；``None`` 表示全部注册插件。
+        strict_plugins: 为 ``True`` 时外部因子失败直接抛出（默认只记警告并跳过）。
 
     Returns:
         pl.DataFrame: 因子面板。
@@ -457,7 +462,9 @@ def load_factor_panel(
         from quantide.factors.universe import filter_universe_panel
 
         raw, _ = filter_universe_panel(raw, universe_filter, fill_timing=fill_timing)
-    return ensure_trading_index(compute_feature_panel(raw))
+    return ensure_trading_index(
+        compute_feature_panel(raw, feature_cols, strict_plugins=strict_plugins)
+    )
 
 
 def format_report(results: list[SingleFactorResult]) -> str:

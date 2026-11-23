@@ -22,6 +22,7 @@ from quantide.factors.registry import all_factor_ids, factor_metadata
 from quantide.service.process_runner import (
     CANCELLED,
     FAILED,
+    MEMORY,
     SUCCEEDED,
     TIMEOUT,
     run_isolated,
@@ -88,15 +89,28 @@ def _wind_tunnel_worker(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _study_worker(payload: dict[str, Any]) -> dict[str, Any]:
     _prepare_isolated_worker(payload)
+    from quantide.factors.plugins import PluginBudgetError
     from quantide.service.factor_study import run_custom_study
 
-    study = run_custom_study(
-        str(payload["factor_id"]),
-        dt.date.fromisoformat(payload["start"]),
-        dt.date.fromisoformat(payload["end"]),
-        [int(value) for value in payload["holdings"]],
-        "open",
-    )
+    try:
+        study = run_custom_study(
+            str(payload["factor_id"]),
+            dt.date.fromisoformat(payload["start"]),
+            dt.date.fromisoformat(payload["end"]),
+            [int(value) for value in payload["holdings"]],
+            "open",
+        )
+    except PluginBudgetError as exc:
+        # The target factor itself hit a resource budget.  Report it as such
+        # instead of letting the panel fall through to "missing factor".
+        return {
+            "__tool_error__": {
+                "code": "resource_budget",
+                "message": (f"研究窗口超出执行/数据预算，未产生统计结论（非因子代码缺陷）：{exc}"),
+                "resource": exc.resource,
+                "factor_id": str(payload["factor_id"]),
+            }
+        }
     return study.as_dict()
 
 
@@ -116,11 +130,38 @@ def _run_process(worker: Any, payload: dict[str, Any], *, timeout: float, cancel
         raise AIToolError("cancelled", "任务已取消。")
     if outcome.status == TIMEOUT:
         raise AIToolError("timeout", "计算超时，已终止受控子进程。")
+    if outcome.status == MEMORY:
+        # Keep the resource diagnosis: this is a budget limit, not a defect in
+        # the factor code, and the studio must say so plainly.
+        detail = str(outcome.error or "子进程超出资源预算")
+        raise AIToolError(
+            "resource_budget",
+            f"研究窗口超出执行/数据预算，未产生统计结论（非因子代码缺陷）：{detail}",
+            {"resource": "memory", "budget_detail": detail},
+        )
     if outcome.status == FAILED:
-        raise AIToolError("worker_failed", str(outcome.error or "子进程计算失败"))
+        message = str(outcome.error or "子进程计算失败")
+        if "PluginBudgetError" in message:
+            raise AIToolError(
+                "resource_budget",
+                f"研究窗口超出执行/数据预算，未产生统计结论（非因子代码缺陷）：{message}",
+                {"resource": "memory", "budget_detail": message},
+            )
+        raise AIToolError("worker_failed", message)
     if outcome.status != SUCCEEDED:
         raise AIToolError("worker_failed", f"未知子进程状态: {outcome.status}")
-    return outcome.value
+    value = outcome.value
+    if isinstance(value, dict) and "__tool_error__" in value:
+        # A worker can hand back a structured refusal (for example a resource
+        # budget limit) that must not be flattened into a generic failure.
+        error = dict(value["__tool_error__"])
+        data = {k: item for k, item in error.items() if k not in {"code", "message"}}
+        raise AIToolError(
+            str(error.get("code") or "worker_failed"),
+            str(error.get("message") or "子进程计算失败"),
+            data,
+        )
+    return value
 
 
 def _coverage_window() -> tuple[dt.date, dt.date]:
@@ -406,21 +447,42 @@ def _wind_payload(factor_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
 def _wind_summary(result: dict[str, Any], factor_id: str) -> dict[str, Any]:
     report = result.get("report") or {}
     diagnostics = []
+    budget_checks: list[str] = []
+    failing_checks: list[str] = []
     for check in report.get("checks") or []:
-        if isinstance(check, dict) and check.get("status") in {"FAIL", "INCONCLUSIVE"}:
-            diagnostics.append(
-                {
-                    "code": check.get("check_id"),
-                    "message": check.get("message"),
-                    "first_difference": check.get("first_difference"),
-                }
-            )
+        if not isinstance(check, dict):
+            continue
+        status = check.get("status")
+        if status not in {"FAIL", "INCONCLUSIVE"}:
+            continue
+        details = check.get("details") or {}
+        limited = details.get("category") == "resource_budget"
+        check_id = str(check.get("check_id") or "")
+        if limited:
+            budget_checks.append(check_id)
+        else:
+            failing_checks.append(check_id)
+        diagnostics.append(
+            {
+                "code": check_id,
+                "message": check.get("message"),
+                "first_difference": check.get("first_difference"),
+                "details": details,
+            }
+        )
+    # Only a report whose *every* unresolved check is a budget shortfall is a
+    # pure budget problem.  A real FAIL next to one budget check must still be
+    # repaired, otherwise the budget note hides a genuine defect.
+    budget_limited = bool(budget_checks) and not failing_checks
     return {
         "ok": result.get("status") == "PASS",
         "factor_id": factor_id,
         "status": result.get("status"),
         "first_difference": report.get("first_difference"),
         "diagnostics": diagnostics,
+        "budget_limited": budget_limited,
+        "budget_checks": budget_checks,
+        "failing_checks": failing_checks,
         "orthogonality": result.get("orthogonality") or {},
         "report": report,
     }

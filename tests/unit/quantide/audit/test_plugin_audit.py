@@ -21,6 +21,17 @@ def _clear_plugin_cache():
     plugins.clear_plugin_cache()
 
 
+@pytest.fixture(autouse=True)
+def _payload_dir(tmp_path: Path, monkeypatch) -> Path:
+    """Keep streamed warm payloads inside pytest's tmp_path."""
+    from quantide.factors import plugin_worker
+
+    directory = tmp_path / "plugin-payloads"
+    directory.mkdir()
+    monkeypatch.setattr(plugin_worker, "payload_directory", lambda: directory)
+    return directory
+
+
 def _write_plugin(directory: Path, compute: str, factor_id: str = "ai_plugin") -> None:
     (directory / f"{factor_id}.py").write_text(
         textwrap.dedent(
@@ -203,3 +214,119 @@ def test_warmup_window_must_be_null(tmp_path: Path) -> None:
     assert contract.status is AuditStatus.FAIL
     assert contract.first_difference is not None
     assert contract.first_difference.kind == "warmup_violation"
+
+
+def test_budget_exhaustion_is_reported_as_execution_budget_not_factor_defect(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from quantide.service.process_runner import MEMORY, ProcessOutcome
+
+    plugin = _plugin(tmp_path, 'lambda panel: panel["close"]')
+    frame = _frame()
+
+    def exhausted(*args, **kwargs):  # type: ignore[no-untyped-def]
+        return ProcessOutcome(MEMORY, error="computation exceeded its memory budget (620 > 512)")
+
+    monkeypatch.setattr("quantide.service.process_runner.run_isolated", exhausted)
+
+    report = audit_factor_plugin(plugin, frame, cutoffs=_cutoffs(frame))
+
+    # A budget shortfall is missing evidence, not a wrong formula: it must not
+    # permanently gate a correct factor as FAIL.
+    assert report.status is AuditStatus.INCONCLUSIVE
+    budget_checks = [
+        check for check in report.checks if check.details.get("category") == "resource_budget"
+    ]
+    assert budget_checks
+    assert all("执行预算不足" in check.message for check in budget_checks)
+    assert {check.details["resource"] for check in budget_checks} == {"memory"}
+    golden = next(check for check in report.checks if check.check_id == "plugin.golden_cases")
+    assert golden.status is AuditStatus.NOT_APPLICABLE
+
+
+def test_warm_branch_streams_payloads_from_runtime_temp(tmp_path: Path, _payload_dir: Path) -> None:
+    plugin = _plugin(
+        tmp_path, 'lambda panel: panel.select(pl.col("close").shift(1).over("asset")).to_series()'
+    )
+    frame = _frame()
+
+    report = audit_factor_plugin(plugin, frame, cutoffs=_cutoffs(frame))
+
+    assert report.status is AuditStatus.PASS
+    warm = next(check for check in report.checks if check.check_id == "plugin.future_invariance")
+    assert warm.details["executed_branches"] == ["cold", "warm"]
+    assert list(_payload_dir.iterdir()) == []
+
+
+def test_budget_shortfall_keeps_the_factor_usable_end_to_end(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A correct factor blocked only by budget must stay selectable and saveable."""
+    from quantide.service.process_runner import MEMORY, ProcessOutcome
+
+    plugin = _plugin(tmp_path, 'lambda panel: panel["close"]')
+    frame = _frame()
+
+    def exhausted(*args, **kwargs):  # type: ignore[no-untyped-def]
+        return ProcessOutcome(MEMORY, error="computation exceeded its memory budget (620 > 512)")
+
+    monkeypatch.setattr("quantide.service.process_runner.run_isolated", exhausted)
+
+    report = audit_factor_plugin(plugin, frame, cutoffs=_cutoffs(frame))
+
+    assert report.status is AuditStatus.INCONCLUSIVE
+    assert report.status is not AuditStatus.FAIL
+    # A budget report must never claim a first difference: there is no evidence
+    # about the formula at all.
+    assert report.first_difference is None
+    budget_checks = [
+        check for check in report.checks if check.details.get("category") == "resource_budget"
+    ]
+    assert budget_checks
+    assert all(check.status is AuditStatus.INCONCLUSIVE for check in budget_checks)
+
+
+def test_small_input_timeout_is_a_contract_failure_not_a_budget_shortfall(
+    monkeypatch,
+) -> None:
+    """A few rows cannot legitimately need the whole time budget."""
+    from quantide.factors.plugins import PluginContractError, _plugin_outcome_value
+    from quantide.service.process_runner import TIMEOUT, ProcessOutcome
+
+    outcome = ProcessOutcome(TIMEOUT, error="killed after timeout")
+
+    with pytest.raises(PluginContractError) as caught:
+        _plugin_outcome_value(outcome, 30.0, rows=12)
+
+    assert "死循环" in str(caught.value)
+
+
+def test_large_input_timeout_remains_a_budget_shortfall() -> None:
+    from quantide.factors.plugins import PluginBudgetError, _plugin_outcome_value
+    from quantide.service.process_runner import TIMEOUT, ProcessOutcome
+
+    outcome = ProcessOutcome(TIMEOUT, error="killed after timeout")
+
+    with pytest.raises(PluginBudgetError) as caught:
+        _plugin_outcome_value(outcome, 30.0, rows=500_000)
+
+    assert caught.value.resource == "time"
+
+
+@pytest.mark.parametrize(
+    ("error", "memory_bytes"),
+    [
+        ("MemoryError: Unable to allocate 8.00 GiB", None),
+        ("worker exited without a result", 512 * 1024 * 1024),
+    ],
+)
+def test_memory_pressure_is_classified_as_a_budget_shortfall(error, memory_bytes) -> None:
+    from quantide.factors.plugins import PluginBudgetError, _plugin_outcome_value
+    from quantide.service.process_runner import FAILED, ProcessOutcome
+
+    outcome = ProcessOutcome(FAILED, error=error)
+
+    with pytest.raises(PluginBudgetError) as caught:
+        _plugin_outcome_value(outcome, 30.0, memory_bytes=memory_bytes, rows=100)
+
+    assert caught.value.resource.startswith("memory")

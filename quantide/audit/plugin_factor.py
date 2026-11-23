@@ -23,12 +23,14 @@ from quantide.audit.runner import AuditRunner
 from quantide.factors.plugins import (
     FactorPlugin,
     GoldenCase,
+    PluginBudgetError,
     PluginContractError,
     compute_plugin,
     discover_factor_plugins,
+    worker_input_frame,
 )
 
-PLUGIN_AUDIT_VERSION = "2.0.0"
+PLUGIN_AUDIT_VERSION = "2.1.0"
 _POSITIVE_COLUMNS = ("open", "high", "low", "close", "volume", "amount")
 
 
@@ -84,6 +86,17 @@ def _warmup_violation(
     return None
 
 
+def _budget_check(check_id: str, exc: PluginBudgetError) -> AuditCheck:
+    """Report a budget shortfall as missing evidence, not a wrong formula."""
+    return AuditCheck(
+        check_id,
+        True,
+        AuditStatus.INCONCLUSIVE,
+        message=f"执行预算不足，本次未能完成该项检查：{exc}",
+        details={"category": "resource_budget", "resource": exc.resource},
+    )
+
+
 def _contract_check(
     frame: pl.DataFrame,
     plugin: FactorPlugin,
@@ -123,6 +136,8 @@ def _contract_check(
         )
     try:
         output = compute_plugin(frame, plugin)
+    except PluginBudgetError as exc:
+        return _budget_check("plugin.contract", exc)
     except PluginContractError as exc:
         return AuditCheck("plugin.contract", True, AuditStatus.FAIL, message=str(exc))
     violation = _warmup_violation(output, plugin, date_col)
@@ -175,6 +190,8 @@ def _cross_section_check(
     try:
         full = compute_plugin(frame, plugin).filter(pl.col("asset") == asset)
         subset = compute_plugin(_target_subset(frame, asset, date_col), plugin)
+    except PluginBudgetError as exc:
+        return _budget_check("plugin.cross_section_isolation", exc)
     except PluginContractError as exc:
         return AuditCheck(
             "plugin.cross_section_isolation", True, AuditStatus.FAIL, message=str(exc)
@@ -213,7 +230,13 @@ def _interior_cutoffs(frame: pl.DataFrame, date_col: str, count: int = 3) -> tup
 
 def _warm_pipeline(checked: pl.DataFrame, plugin: FactorPlugin) -> Any:
     """Return a pipeline that warms the plugin module with the full baseline first."""
-    from quantide.factors.plugin_worker import compute_sequence
+    import tempfile
+
+    from quantide.factors.plugin_worker import (
+        compute_streamed,
+        payload_directory,
+        spool_payloads,
+    )
     from quantide.factors.plugins import _plugin_budget, _plugin_outcome_value
     from quantide.service.process_runner import run_isolated
 
@@ -221,15 +244,33 @@ def _warm_pipeline(checked: pl.DataFrame, plugin: FactorPlugin) -> Any:
         if not plugin.source_path:
             return compute_plugin(data, plugin)
         timeout, memory_bytes = _plugin_budget()
-        outcome = run_isolated(
-            compute_sequence,
-            plugin.source_path,
-            plugin.source_hash,
-            [checked, data],
-            timeout=timeout,
-            memory_bytes=memory_bytes,
+        payloads = [
+            worker_input_frame(
+                item,
+                plugin.required_columns,
+                bar_interval=plugin.bar_interval,
+                price_adjustment=plugin.price_adjustment,
+            )
+            for item in (checked, data)
+        ]
+        with tempfile.TemporaryDirectory(
+            prefix="plugin-warm-", dir=payload_directory()
+        ) as directory:
+            paths = spool_payloads(directory, payloads)
+            outcome = run_isolated(
+                compute_streamed,
+                plugin.source_path,
+                plugin.source_hash,
+                paths,
+                timeout=timeout,
+                memory_bytes=memory_bytes,
+            )
+        return cast(
+            pl.DataFrame,
+            _plugin_outcome_value(
+                outcome, timeout, memory_bytes=memory_bytes, rows=data.height
+            ),
         )
-        return cast(pl.DataFrame, _plugin_outcome_value(outcome, timeout)[-1])
 
     return pipeline
 
@@ -311,15 +352,26 @@ def _future_check(
         from quantide.service.process_runner import run_isolated
 
         timeout, memory_bytes = _plugin_budget()
+        payload = worker_input_frame(
+            data,
+            plugin.required_columns,
+            bar_interval=plugin.bar_interval,
+            price_adjustment=plugin.price_adjustment,
+        )
         outcome = run_isolated(
             compute_once,
             plugin.source_path,
             plugin.source_hash,
-            data,
+            payload,
             timeout=timeout,
             memory_bytes=memory_bytes,
         )
-        return cast(pl.DataFrame, _plugin_outcome_value(outcome, timeout))
+        return cast(
+            pl.DataFrame,
+            _plugin_outcome_value(
+                outcome, timeout, memory_bytes=memory_bytes, rows=data.height
+            ),
+        )
 
     cold_checks: list[AuditCheck] = []
     warm_checks: list[AuditCheck] = []
@@ -428,6 +480,8 @@ def _golden_case_check(case: GoldenCase, plugin: FactorPlugin) -> AuditCheck | N
     try:
         frame = pl.DataFrame(case.bars)
         output = compute_plugin(frame, plugin)
+    except PluginBudgetError as exc:
+        return _budget_check("plugin.golden_cases", exc)
     except Exception as exc:
         return AuditCheck("plugin.golden_cases", True, AuditStatus.FAIL, message=str(exc))
     actual = output[plugin.factor_id].to_list()
@@ -470,6 +524,8 @@ def _determinism_check(
     try:
         first = compute_plugin(frame, plugin).sort(date_col)
         second = compute_plugin(frame, plugin).sort(date_col)
+    except PluginBudgetError as exc:
+        return _budget_check("plugin.deterministic", exc)
     except PluginContractError as exc:
         return AuditCheck("plugin.deterministic", True, AuditStatus.FAIL, message=str(exc))
     if frame_digest(first) != frame_digest(second):

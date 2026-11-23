@@ -19,6 +19,7 @@ import polars as pl
 from loguru import logger
 
 from quantide.config.output_paths import external_runtime_path
+from quantide.core.bar_schema import STANDARD_BAR_COLUMNS
 from quantide.factors.alpha import FEATURE_COLS
 
 _FACTOR_ID = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
@@ -31,6 +32,7 @@ _OhlcColumn = Literal["open", "high", "low", "close"]
 _OHLC_COLUMNS: tuple[_OhlcColumn, ...] = ("open", "high", "low", "close")
 _DEFAULT_PLUGIN_TIMEOUT = 15.0
 _DEFAULT_PLUGIN_MEMORY_MB = 512
+_MARKET_COLUMNS = (frozenset(STANDARD_BAR_COLUMNS) - {"asset", "date"}) | {"available_at"}
 
 
 class SkippedFactorReason(StrEnum):
@@ -115,6 +117,18 @@ class PluginContractError(ValueError):
     """A plugin does not satisfy the factor panel contract."""
 
 
+class PluginBudgetError(PluginContractError):
+    """A bounded worker could not finish inside its execution budget.
+
+    This is an environment/data-size limit, not a finding about the factor
+    implementation; callers must not ask an author to rewrite correct code.
+    """
+
+    def __init__(self, message: str, *, resource: str = "compute") -> None:
+        super().__init__(message)
+        self.resource = resource
+
+
 class _PluginLoadError(Exception):
     def __init__(self, reason: SkippedFactorReason, detail: str) -> None:
         super().__init__(detail)
@@ -144,33 +158,169 @@ def _plugin_budget() -> tuple[float, int | None]:
     return timeout, (memory_mb * 1024 * 1024 if memory_mb > 0 else None)
 
 
-def _plugin_outcome_value(outcome: Any, timeout: float) -> Any:
-    from quantide.service.process_runner import MEMORY, TIMEOUT
+def _plugin_outcome_value(
+    outcome: Any,
+    timeout: float,
+    *,
+    memory_bytes: int | None = None,
+    rows: int | None = None,
+) -> Any:
+    from quantide.service.process_runner import FAILED, MEMORY, TIMEOUT
 
     if outcome.status == TIMEOUT:
-        raise PluginContractError(f"插件计算超过 {timeout:g}s 时间预算")
+        if rows is not None and rows <= _SMALL_INPUT_ROWS:
+            # A handful of rows cannot legitimately need a multi-second budget:
+            # this is an infinite loop or an accidental O(n²), i.e. a defect.
+            raise PluginContractError(
+                f"插件在 {rows} 行输入上超过 {timeout:g}s 未完成，"
+                "疑似死循环或复杂度过高（不是执行预算不足）"
+            )
+        detail = f"插件计算超过 {timeout:g}s 时间预算"
+        raise PluginBudgetError(detail, resource="time")
     if outcome.status == MEMORY:
-        raise PluginContractError("插件计算超过内存预算")
+        detail = "插件计算超过内存预算"
+        if outcome.error:
+            detail = f"{detail}（{outcome.error}）"
+        raise PluginBudgetError(detail, resource="memory")
+    error = str(getattr(outcome, "error", "") or "")
+    if error.startswith("MemoryError"):
+        # macOS enforces the child budget with RLIMIT_DATA, where an allocation
+        # failure surfaces as a Python MemoryError instead of the parent's RSS
+        # sampler.  That is still a budget shortfall, not a formula defect.
+        raise PluginBudgetError(f"插件计算触发内存分配失败（{error}）", resource="memory")
+    if (
+        memory_bytes
+        and outcome.status == FAILED
+        and "worker exited without a result" in error
+    ):
+        raise PluginBudgetError(
+            "插件进程在内存预算下异常退出（可能为内存不足或崩溃）",
+            resource="memory_or_crash",
+        )
     if outcome.status != "succeeded":
         raise PluginContractError(f"插件计算失败: {outcome.error}")
     return outcome.value
 
 
-def _remote_compute(path: Path, source_hash: str, frame: pl.DataFrame) -> pl.DataFrame:
+#: Payloads at or above this size are shipped by IPC file instead of pickle.
+#: Pickling a full-market study frame into the spawn arguments makes the child
+#: hold the pickled bytes and the decoded frame at once; a single IPC read keeps
+#: one copy resident, which is what pushes these frames back under the budget.
+_IPC_PAYLOAD_THRESHOLD = 32 * 1024 * 1024
+
+#: Inputs at or below this many rows must finish inside the time budget; a
+#: timeout there indicates a plugin defect rather than a resource shortfall.
+_SMALL_INPUT_ROWS = 50
+
+
+def _frame_input_enabled(payload: pl.DataFrame) -> bool:
+    """Whether a payload is large enough that IPC beats inline pickling."""
+    return payload.estimated_size() >= _IPC_PAYLOAD_THRESHOLD
+
+
+def _streamed_outcome(
+    path: Path,
+    source_hash: str,
+    payload: pl.DataFrame,
+    timeout: float,
+    memory_bytes: int | None,
+) -> Any:
+    """Run one plugin through the file-based worker input path."""
+    import tempfile
+
+    from quantide.factors.plugin_worker import (
+        compute_streamed,
+        payload_directory,
+        spool_payloads,
+    )
+    from quantide.service.process_runner import run_isolated
+
+    with tempfile.TemporaryDirectory(prefix="plugin-ipc-", dir=payload_directory()) as directory:
+        paths = spool_payloads(directory, [payload])
+        return run_isolated(
+            compute_streamed,
+            str(path),
+            source_hash,
+            paths,
+            timeout=timeout,
+            memory_bytes=memory_bytes,
+        )
+
+
+def worker_input_frame(
+    panel: pl.DataFrame,
+    required_columns: Iterable[str],
+    *,
+    bar_interval: str = "1d",
+    price_adjustment: str = "hfq",
+) -> pl.DataFrame:
+    """Build the exact frame a bounded plugin worker may read.
+
+    The frame is adjusted exactly once (hfq), then narrowed to the key columns,
+    the plugin's declared columns and — for raw mode — the provenance column
+    ``adjust``.  Undeclared columns are never shipped, so a study panel carrying
+    dozens of derived factor columns cannot inflate the worker payload; a plugin
+    that needs an extra input must declare it in ``required_columns``.
+    """
+    declared = tuple(required_columns)
+    date_col = "dt" if bar_interval != "1d" else "date"
+    if price_adjustment == "hfq" and "adjust" in declared:
+        raise PluginContractError(
+            "hfq 输入已由框架应用 adjust；required_columns 不能再声明保留列 adjust。"
+            '如需原始复权因子，请改用 price_adjustment="raw" 或自定义扩展列名。'
+        )
+    absent = sorted({*declared, "asset", date_col} - set(panel.columns))
+    if absent:
+        derived = [name for name in absent if name not in _MARKET_COLUMNS]
+        hint = "；派生因子列不会传给插件，请只声明行情列或在插件内自行计算" if derived else ""
+        raise PluginContractError(f"输入面板缺少列: {', '.join(absent)}{hint}")
+    frame = panel
+    if price_adjustment == "hfq" and "adjust" in frame.columns:
+        frame = _apply_hfq(frame)
+    columns = ["asset", date_col, *declared]
+    if "adjust" in frame.columns:
+        columns.append("adjust")
+    ordered = list(dict.fromkeys(columns))
+    missing = [name for name in ordered if name not in frame.columns]
+    if missing:
+        raise PluginContractError(f"输入面板缺少列: {', '.join(missing)}")
+    return frame.select(ordered)
+
+
+def _remote_compute(
+    path: Path,
+    source_hash: str,
+    required_columns: tuple[str, ...],
+    bar_interval: str,
+    price_adjustment: str,
+    frame: pl.DataFrame,
+) -> pl.DataFrame:
     """Compute a discovered plugin through the shared bounded worker."""
     from quantide.factors.plugin_worker import compute_once
     from quantide.service.process_runner import run_isolated
 
-    timeout, memory_bytes = _plugin_budget()
-    outcome = run_isolated(
-        compute_once,
-        str(path),
-        source_hash,
+    payload = worker_input_frame(
         frame,
-        timeout=timeout,
-        memory_bytes=memory_bytes,
+        required_columns,
+        bar_interval=bar_interval,
+        price_adjustment=price_adjustment,
     )
-    return cast(pl.DataFrame, _plugin_outcome_value(outcome, timeout))
+    timeout, memory_bytes = _plugin_budget()
+    if _frame_input_enabled(payload):
+        outcome = _streamed_outcome(path, source_hash, payload, timeout, memory_bytes)
+    else:
+        outcome = run_isolated(
+            compute_once,
+            str(path),
+            source_hash,
+            payload,
+            timeout=timeout,
+            memory_bytes=memory_bytes,
+        )
+    return cast(
+        pl.DataFrame,
+        _plugin_outcome_value(outcome, timeout, memory_bytes=memory_bytes, rows=frame.height),
+    )
 
 
 def _golden_cases(payload: Any) -> tuple[GoldenCase, ...]:
@@ -189,7 +339,17 @@ def _plugin_from_payload(path: Path, source_hash: str, payload: dict[str, Any]) 
     data["golden_cases"] = _golden_cases(data.get("golden_cases"))
     data["source_path"] = str(path)
     data["source_hash"] = source_hash
-    return FactorPlugin(compute=partial(_remote_compute, path, source_hash), **data)
+    return FactorPlugin(
+        compute=partial(
+            _remote_compute,
+            path,
+            source_hash,
+            tuple(data.get("required_columns") or ()),
+            str(data.get("bar_interval") or "1d"),
+            str(data.get("price_adjustment") or "hfq"),
+        ),
+        **data,
+    )
 
 
 def _isolated_candidate(
@@ -468,13 +628,17 @@ def load_factor_plugin(path: str | Path) -> FactorPlugin:
     return plugin
 
 
-def _apply_price_adjustment(panel: pl.DataFrame, plugin: FactorPlugin) -> pl.DataFrame:
-    if plugin.price_adjustment != "hfq" or "adjust" not in panel.columns:
-        return panel
+def _apply_hfq(panel: pl.DataFrame) -> pl.DataFrame:
     columns = [column for column in _OHLC_COLUMNS if column in panel.columns]
     return panel.with_columns(
         (pl.col(column) * pl.col("adjust")).alias(column) for column in columns
     ).drop("adjust")
+
+
+def _apply_price_adjustment(panel: pl.DataFrame, plugin: FactorPlugin) -> pl.DataFrame:
+    if plugin.price_adjustment != "hfq" or "adjust" not in panel.columns:
+        return panel
+    return _apply_hfq(panel)
 
 
 def _input_frame(panel: pl.DataFrame, plugin: FactorPlugin) -> tuple[pl.DataFrame, str]:
@@ -544,7 +708,14 @@ def compute_plugin(
     """Compute one plugin and return aligned keys plus the factor column."""
     frame, date_col = _input_frame(panel, plugin)
     keys = frame.select(["asset", date_col])
-    result = plugin.compute(frame)
+    try:
+        result = plugin.compute(frame)
+    except pl.exceptions.ColumnNotFoundError as exc:
+        raise PluginContractError(
+            f"插件读取了未声明的输入列：{exc}。"
+            "远程执行只发送 required_columns 和键列，"
+            "请把该列补进 required_columns。"
+        ) from exc
     return _series_frame(result, keys, date_col, plugin.factor_id)
 
 
@@ -580,6 +751,7 @@ def augment_panel_with_plugins(
 __all__ = [
     "FactorPlugin",
     "GoldenCase",
+    "PluginBudgetError",
     "PluginContractError",
     "PluginDiscovery",
     "SkippedFactorEntry",
@@ -590,4 +762,5 @@ __all__ = [
     "discover_factor_plugins",
     "factor_source_hash",
     "load_factor_plugin",
+    "worker_input_frame",
 ]
