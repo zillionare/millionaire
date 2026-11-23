@@ -243,7 +243,7 @@ def _trade_kline_modal_footer() -> Any:
         Button(
             "关闭",
             type="button",
-            cls="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50",
+            cls="q-btn q-btn--ghost q-btn--sm",
             onclick=STRATEGY_MODAL_CLOSE_JS,
         ),
         cls="flex justify-end gap-2",
@@ -299,12 +299,10 @@ def _trade_kline_modal_title(
             label,
             type="button",
             title=hint,
+            aria_label=hint,
             hx_get=_trade_pair_nav_url(portfolio_id, pairs[index], panel),
             hx_target="#modal-container",
-            cls=(
-                "w-7 h-7 inline-flex items-center justify-center rounded border "
-                "border-gray-300 text-gray-600 hover:bg-gray-100"
-            ),
+            cls="q-btn q-btn--ghost q-btn--icon q-modal__nav",
         )
 
     prev_arrow = _arrow(current - 1 if current is not None else None, "‹", "上一笔成交对")
@@ -312,7 +310,7 @@ def _trade_kline_modal_title(
     return Div(
         H3(
             f"{payload.get('name', '')} {payload.get('asset', '')} K 线",
-            cls="text-lg font-medium leading-6 text-gray-900",
+            cls="text-base font-medium leading-5 text-gray-900",
         ),
         Div(prev_arrow, next_arrow, cls="flex items-center gap-1"),
         cls="flex items-center justify-between gap-3",

@@ -269,27 +269,63 @@
     .q-badge--warning { background: #fffbeb; color: var(--warning); border-color: #fde68a; }
     .q-badge--danger { background: var(--brand-light); color: var(--brand); border-color: var(--brand-light); }
     .q-badge--neutral { background: var(--bg-subtle); color: var(--fg-muted); }
+    .factor-picker__tab[aria-pressed="true"] { background: var(--bg-subtle); color: var(--fg); }
+    button.q-tab {
+      display: inline-flex; align-items: center; gap: 4px;
+      margin-bottom: -1px; padding: 8px 12px;
+      border: 0 !important; border-bottom: 2px solid transparent !important;
+      background: transparent !important; color: var(--fg-muted) !important;
+      font-size: 12px; font-weight: 500; line-height: 1; cursor: pointer;
+      box-shadow: none !important; border-radius: 0;
+    }
+    button.q-tab:hover { color: var(--fg) !important; background: transparent !important; }
+    button.q-tab[aria-selected="true"] {
+      border-bottom-color: var(--brand) !important; color: var(--brand) !important;
+      font-weight: 600; background: transparent !important;
+    }
 
     /* ---------------- 对话框 ---------------- */
     .q-modal-backdrop {
       position: fixed; inset: 0; background: rgba(0,0,0,0.4);
       z-index: 50; display: flex; align-items: center; justify-content: center; padding: 16px;
     }
+    .q-modal-overlay {
+      position: fixed; inset: 0; z-index: 1200;
+      background: rgba(15, 23, 42, 0.5);
+      display: flex; align-items: center; justify-content: center; padding: 24px;
+    }
     .q-modal {
       background: var(--bg); border-radius: var(--radius-lg);
-      box-shadow: var(--shadow-lg); width: 100%;
-      max-height: calc(100vh - 32px); display: flex; flex-direction: column;
-      overflow: hidden;
+      box-shadow: var(--shadow-lg); display: flex; flex-direction: column;
+      overflow: hidden; width: 100%; max-height: calc(100dvh - 48px);
     }
     .q-modal__header {
-      background: var(--brand); color: #fff;
-      padding: var(--space-4) var(--space-6);
+      background: var(--bg); color: var(--fg); width: 100%; box-sizing: border-box;
+      padding: 10px var(--space-5); border-bottom: 1px solid var(--border);
       font-size: 16px; font-weight: 600; flex-shrink: 0;
     }
-    .q-modal__body { padding: var(--space-6); overflow-y: auto; flex: 1; }
+    .q-modal__body {
+      padding: var(--space-4) var(--space-5); width: 100%; box-sizing: border-box;
+      min-height: 0; overflow: auto; flex: 1;
+    }
     .q-modal__footer {
-      padding: var(--space-4) var(--space-6); border-top: 1px solid var(--border);
+      padding: 8px var(--space-5); border-top: 1px solid var(--border); width: 100%;
+      box-sizing: border-box;
       display: flex; justify-content: flex-end; gap: var(--space-2); flex-shrink: 0;
+    }
+    .q-modal--chart {
+      width: min(1060px, calc(100vw - 48px));
+      height: min(656px, calc(100dvh - 48px));
+    }
+    .q-modal--chart .q-modal__body {
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .q-modal .q-btn--ghost { background: transparent; box-shadow: none; }
+    .q-modal .q-btn--ghost:hover { color: var(--fg); }
+    .q-modal__nav { height: 28px; width: 28px; }
+    @media (max-width: 640px) {
+      .q-modal-overlay { padding: 12px; }
+      .q-modal--chart { width: 100%; height: auto; }
     }
 
     .backtest-dialog-overlay {
@@ -331,12 +367,8 @@
 
     /* ---------------- Tabs ---------------- */
     .q-tabs { display: flex; gap: var(--space-1); border-bottom: 1px solid var(--border); }
-    .q-tab {
-      padding: var(--space-2) var(--space-3); font-size: 14px; font-weight: 500;
-      color: var(--fg-muted); cursor: pointer; border-bottom: 2px solid transparent;
-      margin-bottom: -1px; user-select: none;
-    }
-    .q-tab:hover { color: var(--fg); }
+    /* Single authoritative ``.q-tab`` rule lives in the factor-picker section:
+       PicoCSS must never paint an active tab with its default blue fill. */
     .q-tab--active { color: var(--brand); border-bottom-color: var(--brand); }
 
     /* ---------------- 页面容器 ---------------- */

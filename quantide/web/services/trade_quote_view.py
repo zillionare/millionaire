@@ -110,6 +110,10 @@ def _build_asset_stats(asset: str) -> dict[str, str | bool]:
         "ma60": "",
         "current": "",
     }
+    if not asset:
+        # No selected stock: there is nothing to look up, and an empty code must
+        # never trigger a reference/network fetch.
+        return payload
     bars = _load_trade_reference_bars(asset, datetime.date.today(), 60)
     if bars.is_empty():
         return payload

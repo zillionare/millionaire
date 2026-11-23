@@ -1883,13 +1883,11 @@ def test_strategy_detail_renders_history_when_found():
 
 
 @pytest.mark.asyncio
-async def test_run_backtest_strategy_not_found_returns_error_div():
-    """[AC-NFR1101-01] Unknown strategy raises, caught, returns error Div.
+async def test_run_backtest_strategy_not_found_returns_error_modal():
+    """[AC-NFR1101-01] Unknown strategy raises, caught, returns top-layer modal.
 
-    Covers the exception handler at lines 1592-1599: when the named
-    strategy is missing from the cache, ``run_backtest`` raises
-    "Strategy not found", the outer ``except`` renders a Div whose body
-    mentions "回测失败".
+    预检/启动异常必须渲染统一弹窗（``.q-modal-overlay``），否则错误框会落到
+    文档流底部的 #modal-container，用户既看不到也无法关闭。
     """
     form = {
         "start_date": "2024-01-01",
@@ -1902,9 +1900,17 @@ async def test_run_backtest_strategy_not_found_returns_error_div():
     with _patch_strat.object(_strat_mod, "strategy_loader") as mock_loader:
         mock_loader.load_from_cache = MagicMock(return_value={})
         out = await run_backtest(req, name="missing")
-    out_html = str(out)
+    from fasthtml.common import to_xml
+
+    out_html = to_xml(out)
     assert "回测失败" in out_html
     assert "Strategy not found" in out_html
+    assert "回测启动失败" in out_html
+    assert 'id="backtest-error-modal"' in out_html
+    assert "q-modal-overlay" in out_html
+    assert "closeStrategyModal()" in out_html
+    assert "this.closest('.modal')" not in out_html
+    assert "p-4 bg-white rounded shadow" not in out_html
 
 
 @pytest.mark.asyncio
@@ -1935,7 +1941,7 @@ async def test_run_backtest_happy_path_redirects_to_report():
     with _patch_strat.object(_strat_mod, "strategy_loader") as mock_loader, \
          _patch_strat.object(_strat_mod, "strategy_runtime_manager") as mock_mgr, \
          _patch_strat.object(_strat_mod, "BacktestRunner") as mock_runner_cls, \
-         _patch_strat("quantide.service.background.start_background") as mock_background, \
+         _patch_strat("quantide.web.pages.strategy_deployment.start_background") as mock_background, \
          _patch_strat("quantide.service.data_coverage.validate_backtest_coverage") as mock_coverage, \
          _patch_strat.object(_strat_mod.asyncio, "run") as mock_run:
         mock_loader.load_from_cache = MagicMock(
@@ -1954,12 +1960,11 @@ async def test_run_backtest_happy_path_redirects_to_report():
 
 
 @pytest.mark.asyncio
-async def test_run_backtest_bad_date_returns_error_div():
-    """[AC-NFR1101-01] Invalid start_date raises, caught, returns error Div.
+async def test_run_backtest_bad_date_returns_error_modal():
+    """[AC-NFR1101-01] Invalid start_date raises, caught, returns unified modal.
 
-    Covers the exception handler at lines 1592-1599 for a malformed date
-    input: ``arrow.get`` raises and the outer ``except`` renders the
-    failure Div.
+    Covers the exception handler for a malformed date input: ``arrow.get``
+    raises and the outer ``except`` renders the top-layer failure modal.
     """
     form = {
         "start_date": "not-a-date",
@@ -1970,5 +1975,9 @@ async def test_run_backtest_bad_date_returns_error_div():
     req = MagicMock()
     req.form = AsyncMock(return_value=form)
     out = await run_backtest(req, name="any_strat")
-    out_html = str(out)
+    from fasthtml.common import to_xml
+
+    out_html = to_xml(out)
     assert "回测失败" in out_html
+    assert "回测启动失败" in out_html
+    assert "q-modal-overlay" in out_html

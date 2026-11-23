@@ -320,6 +320,14 @@ class TestPositionsOrdersTabs:
             )
             assert 'data-active-tab="positions"' in response.text
 
+    def test_signals_tab_renders_the_signal_entry(self, test_client):
+        response = test_client.get("/trade?tab=signals")
+
+        assert response.status_code == 200
+        assert 'data-active-tab="signals"' in response.text
+        assert "选股信号" in response.text
+        assert "尚无记录" in response.text or "该账户尚未产生选股记录" in response.text
+
     def test_tab_aria_current_only_on_active(self):
         """单个激活 tab 应带 aria-current，切换 tab 时跟着换."""
         from quantide.web.pages.trade_main import (

@@ -502,3 +502,23 @@ def test_design_system_uses_monochrome_combobox_and_form_controls() -> None:
     assert 'input[type="checkbox"]:checked:focus' in css
     assert 'input[type="checkbox"]:active,' not in css
     assert "#0172ad" not in css
+
+
+def test_design_system_tab_button_overrides_pico_defaults() -> None:
+    """PicoCSS 会给 button 蓝底/边框，因子 Tab 必须用 !important 覆盖。"""
+    from pathlib import Path
+
+    css = (
+        Path(__file__).resolve().parents[4]
+        / "quantide/web/templates/design-system.css.tmpl"
+    ).read_text(encoding="utf-8")
+
+    assert "button.q-tab {" in css
+    assert "button.q-tab:hover {" in css
+    assert 'button.q-tab[aria-selected="true"] {' in css
+    tab_block = css.split("button.q-tab {", 1)[1].split("}", 1)[0]
+    assert "background: transparent !important" in tab_block
+    assert "border: 0 !important" in tab_block
+    assert "border-bottom: 2px solid transparent !important" in tab_block
+    assert "box-shadow: none !important" in tab_block
+    assert "color: var(--fg-muted) !important" in tab_block

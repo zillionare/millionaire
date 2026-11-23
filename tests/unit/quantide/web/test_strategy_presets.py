@@ -39,6 +39,13 @@ def test_preset_page_lists_persisted_preset(preset_home: Path) -> None:
     assert "一键消融对比" in html
 
 
+def test_preset_route_precedes_strategy_detail() -> None:
+    from quantide.web.pages.strategy import strategy_app
+
+    paths = [getattr(route, "path", "") for route in strategy_app.routes]
+    assert paths.index("/presets") < paths.index("/{name}")
+
+
 def test_ablation_route_runs_calculation_in_worker_thread(
     preset_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -95,13 +102,46 @@ def test_ablation_route_runs_calculation_in_worker_thread(
     assert "2.00%" in html
 
 
-def test_preset_selector_script_is_rendered_as_javascript(preset_home: Path) -> None:
+def test_preset_selector_lists_examples_and_user_combinations(preset_home: Path) -> None:
     from quantide.web.pages.strategy_backtest_views import _preset_selector
 
     save_preset("web_preset", "Web Preset", ["ma20_slope"], label_kind="cs_rank")
     html = to_xml(_preset_selector())
 
-    assert "option.dataset.features" in html
+    assert 'name="preset_id"' in html
+    assert 'data-factor-preset' in html
+    assert "不使用组合" in html
+    assert 'value="example:momentum_trend_reversal"' in html
+    assert 'value="web_preset"' in html
     assert 'data-features=\'["ma20_slope"]\'' in html
-    assert "&&" in html
-    assert "&amp;&amp;" not in html
+    assert "管理组合" in html
+
+
+def test_preset_page_offers_both_examples_without_persisting_them(preset_home: Path) -> None:
+    html = to_xml(strategy_presets.preset_index(None, {"auth": "admin"}))
+
+    assert "机器学习选股" in html
+    assert "动量与趋势反转" in html
+    assert 'action="/strategy/presets/examples/momentum_trend_reversal/save"' in html
+    assert not list((preset_home / "presets").glob("*.json")), "rendering must not save presets"
+
+
+def test_copying_an_example_from_the_page_creates_a_new_combination(preset_home: Path) -> None:
+    response = strategy_presets.preset_example_save("ml_stock_selection_daily")
+
+    assert response.status_code == 303
+    copied = list((preset_home / "presets").glob("ml_stock_selection_daily_copy.json"))
+    assert copied
+    saved = strategy_presets.load_preset("ml_stock_selection_daily_copy")
+    assert saved.name == "机器学习选股 副本"
+    assert saved.label_kind is None
+    # The read-only example itself is never written.
+    assert not (preset_home / "presets" / "ml_stock_selection_daily.json").exists()
+
+
+def test_copying_an_example_twice_never_overwrites(preset_home: Path) -> None:
+    strategy_presets.preset_example_save("momentum_trend_reversal")
+    strategy_presets.preset_example_save("momentum_trend_reversal")
+
+    copies = sorted(path.stem for path in (preset_home / "presets").glob("*.json"))
+    assert copies == ["momentum_trend_reversal_copy", "momentum_trend_reversal_copy2"]

@@ -13,7 +13,7 @@ def test_system_page_copies_enables_and_disables_risk_extension() -> None:
     with system_settings_e2e_session() as session:
         assert risk_program_registry.list() == []
         response = session.client.post(
-            "/system/datasource/risk-extension/copy-example", follow_redirects=True
+            "/system/risk-extensions/copy-example", follow_redirects=True
         )
         assert response.status_code == 200
         assert "教学风控模板已复制并启用" in response.text
@@ -26,7 +26,7 @@ def test_system_page_copies_enables_and_disables_risk_extension() -> None:
         assert state == {"enabled": True}
 
         response = session.client.post(
-            "/system/datasource/risk-extension/disable", follow_redirects=True
+            "/system/risk-extensions/disable", follow_redirects=True
         )
         assert response.status_code == 200
         assert "用户风控扩展已停用" in response.text

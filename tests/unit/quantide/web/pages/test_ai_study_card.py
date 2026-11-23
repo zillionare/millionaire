@@ -54,3 +54,34 @@ def test_study_diagnostics_reach_visible_user_card() -> None:
         assert text in html
     assert "PRIVATE_ASSET" not in html
     assert len(str(summary)) < 3000
+
+
+def test_failed_study_card_states_ic_is_missing() -> None:
+    """A timeout must not leave the user with only a red badge."""
+    card = _study_card(
+        {"ok": False, "code": "timeout", "message": "计算超时，已终止受控子进程。"},
+        {},
+    )
+    html = str(_card(card, "session", "bias_5"))
+    assert "failed" in html
+    assert "IC 与十分位研究尚未完成" in html
+    assert "计算超时，已终止受控子进程。" in html
+
+
+def test_completed_study_card_does_not_claim_ic_is_missing() -> None:
+    summary = _study_summary(
+        {
+            "factor_id": "bias_5",
+            "results": [
+                {
+                    "holding_days": 1,
+                    "rank_ic": {"mean": 0.01, "icir": 0.2},
+                    "deciles": {"d1_minus_d10": 0.02},
+                    "diagnostics": {"as_of_date": "2026-11-18"},
+                }
+            ],
+        }
+    )
+    html = str(_card(_study_card({"ok": True, **summary}, {}), "session", "bias_5"))
+    assert "IC 与十分位研究尚未完成" not in html
+    assert "0.0100" in html

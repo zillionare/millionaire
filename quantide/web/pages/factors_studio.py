@@ -248,6 +248,17 @@ def _code_block(item: dict[str, Any], index: int = 0) -> Any:
     )
 
 
+def _ic_missing(item: dict[str, Any]) -> Any:
+    """Say plainly that no IC numbers exist yet instead of only a red badge."""
+    if item.get("results"):
+        return None
+    reason = str(item.get("message") or "").strip()
+    text = "IC 与十分位研究尚未完成，暂无可展示的 IC 数值。"
+    if reason:
+        text = f"{text}原因：{reason}"
+    return P(text, cls="mt-1 text-xs text-amber-800")
+
+
 def _ic_table(item: dict[str, Any]) -> Any:
     rows = item.get("results") or []
     if not rows:
@@ -307,7 +318,7 @@ def _card_actions(item: dict[str, Any], session_id: str, factor_id: str) -> Any:
         ),
         Form(
             Input(type="hidden", name="baseline_preset_id", value=baseline_id),
-            ActionButton("加入策略预设做消融回测", type="submit", cls="q-btn ml-2"),
+            ActionButton("加入因子组合做消融回测", type="submit", cls="q-btn ml-2"),
             action=f"/factors/studio/sessions/{session_id}/actions/preset",
             method="post",
             cls="inline",
@@ -369,7 +380,7 @@ def _preset_section(item: dict[str, Any]) -> Div:
     if preset:
         children.append(
             P(
-                f"预设：{preset.get('preset_id')} · {len(preset.get('features') or [])} 个因子",
+                f"因子组合：{preset.get('preset_id')} · {len(preset.get('features') or [])} 个因子",
                 cls="mt-1 text-xs text-gray-600",
             )
         )
@@ -477,6 +488,7 @@ def _card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0)
             )
     if stage == "study":
         children.append(_study_universe(item, index))
+        children.append(_ic_missing(item))
         children.append(_ic_table(item))
         children.append(_orthogonality(item))
     if stage == "preset":
@@ -896,12 +908,12 @@ async def action_preset(session_id: str, req: Request) -> RedirectResponse:
         append_message(
             session_id,
             "assistant",
-            "已保存因子预设。",
+            "已保存因子组合。",
             step_cards=[
                 {
                     "stage": "preset",
                     "status": "done" if result.get("ok") else "failed",
-                    "title": "保存预设与消融回测",
+                    "title": "保存因子组合与消融回测",
                     **result,
                 }
             ],

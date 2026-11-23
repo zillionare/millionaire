@@ -14,6 +14,7 @@ from fasthtml.common import (
     Button,
     Div,
     Form,
+    P,
     Script,
     Span,
     Table,
@@ -158,6 +159,35 @@ def _drawdown(values: list[float]) -> float:
     return worst
 
 
+def _shadow_signal_section(portfolio_id: str, run: dict[str, Any] | None) -> Any:
+    """Show the actual and shadow selections for the same closed slot.
+
+    The slot comes from the durable records, not from a "last success" cursor:
+    a slot that is still waiting for data or failed is the current one, so a
+    repeated or failed instance is never hidden behind an older success key.
+    """
+    from quantide.service.strategy_signals import preferred_slot, store_for
+    from quantide.web.components.signal_panels import ShadowSignalPanel, TradeSignalPanel
+
+    interval = str((run or {}).get("bar_interval") or "1d")
+    store = store_for(tracking_store.path)
+    slot = preferred_slot(store, portfolio_id, run=run, bar_interval=interval)
+    return Div(
+        H2("影子信号", cls="text-base font-semibold text-gray-900 mb-3"),
+        P(
+            f"同一闭合槽：{slot}" if slot else "尚无闭合槽记录。",
+            cls="text-xs text-gray-500 mb-3",
+        ),
+        Div(
+            TradeSignalPanel(portfolio_id, slot, bar_interval=interval, store=store),
+            ShadowSignalPanel(portfolio_id, slot, bar_interval=interval, store=store),
+            cls="grid gap-4 md:grid-cols-2",
+        ),
+        cls="mt-6 scroll-mt-24",
+        id="shadow-signals",
+    )
+
+
 def tracking_page(req: Request) -> Any:
     portfolio_id = str(req.path_params.get("portfolio_id") or "")
     runs = [run for run in tracking_store.list_runs() if run.get("portfolio_id") == portfolio_id]
@@ -240,6 +270,7 @@ def tracking_page(req: Request) -> Any:
         ),
         Div(
             summary,
+            _shadow_signal_section(portfolio_id, run),
             Div(id=f"tracking_chart_{portfolio_id}", cls="mt-4 h-[320px] w-full"),
             Script(src=ECHARTS_SRC),
             chart_script,

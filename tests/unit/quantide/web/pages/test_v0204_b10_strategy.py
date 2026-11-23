@@ -74,13 +74,17 @@ def test_build_series_payload_first_total_fallback_to_one(monkeypatch):
     })
     monkeypatch.setattr(strategy_mod.db, "query_assets", lambda pid: assets_df)
     monkeypatch.setattr(strategy_mod.db, "trades_all", lambda pid: pl.DataFrame())
-    # Non-empty benchmark df; first_total will be None because date is beyond last_date
+    # Non-empty benchmark df; the only portfolio date is beyond the benchmark
+    # data, so the aligned series stays empty and first_total falls back to 1.0.
     benchmark_df = pl.DataFrame({
         "date": [dt.date(2024, 1, 10)],
         "close": [10.0],
     })
     monkeypatch.setattr(
         strategy_metrics.daily_bars, "get_bars_in_range", lambda *a, **k: benchmark_df
+    )
+    monkeypatch.setattr(
+        strategy_metrics, "portfolio_benchmark", lambda pid: "000300.SH"
     )
     # date_axis 2024-01-10 is beyond last_date 2024-01-01 -> total_series=[None]
     out = _build_series_payload("p1", ["2024-01-10"])

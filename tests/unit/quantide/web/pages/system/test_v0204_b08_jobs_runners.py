@@ -22,88 +22,71 @@ def _patch_db(db):
 
 
 def test_run_daily_bars_sync_success(db):
-    """Successful daily bars sync updates store and records history."""
-    with patch(
-        "quantide.web.pages.system.jobs.daily_bars",
-        create=True,
-    ) as mock_db:
-        mock_db.store.update = MagicMock()
+    """Successful daily bars sync records a success and calls the maintenance entry."""
+    with patch("quantide.service.maintenance.maintain_data", return_value="ok") as maintain:
         _run_daily_bars_sync()
+    maintain.assert_called_once()
 
 
 def test_run_daily_bars_sync_handles_failure(db):
-    """When store.update raises, error is caught."""
+    """When the maintenance entry raises, the error is caught and recorded."""
     with patch(
-        "quantide.web.pages.system.jobs.daily_bars",
-        create=True,
-    ) as mock_db:
-        mock_db.store.update.side_effect = RuntimeError("sync boom")
+        "quantide.service.maintenance.maintain_data",
+        side_effect=RuntimeError("sync boom"),
+    ) as maintain:
         _run_daily_bars_sync()  # should not raise
+    maintain.assert_called_once()
 
 
 def test_run_stock_list_sync_success(db):
-    """Successful stock list sync."""
-    with patch(
-        "quantide.web.pages.system.jobs.stock_list",
-        create=True,
-    ) as mock_sl:
-        # stock_list.update is async; we need to wrap in run.
-        async def _async_update():
-            pass
-        mock_sl.update = _async_update
+    """Successful stock list sync calls the real model entry point."""
+    with patch("quantide.data.models.stocks.stock_list.update") as update:
+        update.return_value = MagicMock()
         _run_stock_list_sync()
+    update.assert_called_once()
 
 
 def test_run_stock_list_sync_handles_failure(db):
-    """When stock_list update raises, caught."""
+    """When the model entry raises, the error is caught."""
     with patch(
-        "quantide.web.pages.system.jobs.stock_list",
-        create=True,
-    ) as mock_sl:
-        async def _failing_update():
-            raise RuntimeError("boom")
-        mock_sl.update = _failing_update
+        "quantide.data.models.stocks.stock_list.update",
+        side_effect=RuntimeError("boom"),
+    ) as update:
         _run_stock_list_sync()  # should not raise
+    update.assert_called_once()
 
 
 def test_run_calendar_sync_no_data(db):
-    """calendar sync when _data is None."""
-    with patch(
-        "quantide.web.pages.system.jobs.calendar",
-        create=True,
-    ) as mock_cal:
-        mock_cal._data = None
-        mock_cal.update = MagicMock()
+    """Calendar sync calls the model entry even before any data is loaded."""
+    with patch("quantide.data.models.calendar.calendar.update") as update:
+        update.return_value = None
         _run_calendar_sync()
+    update.assert_called_once()
 
 
 def test_run_calendar_sync_with_data(db):
-    """calendar sync when _data is present."""
-    with patch(
-        "quantide.web.pages.system.jobs.calendar",
-        create=True,
-    ) as mock_cal:
-        mock_cal._data = MagicMock()
-        mock_cal._data.__len__ = lambda self: 10
-        mock_cal.update = MagicMock()
+    """Calendar sync calls the model entry when data is present."""
+    with patch("quantide.data.models.calendar.calendar.update") as update:
+        update.return_value = None
         _run_calendar_sync()
+    update.assert_called_once()
 
 
 def test_run_daily_snapshot_handles_exception(db):
-    """Daily snapshot job catches exceptions."""
+    """Daily snapshot job catches exceptions from the maintenance entry."""
     with patch(
-        "quantide.web.pages.system.jobs.daily_bars",
-        create=True,
-    ) as mock_db:
-        mock_db.store.snapshot = MagicMock(side_effect=RuntimeError("boom"))
+        "quantide.service.maintenance.snapshot_accounts",
+        side_effect=RuntimeError("boom"),
+    ) as snapshot:
         _run_daily_snapshot()  # should not raise
+    snapshot.assert_called_once()
 
 
 def test_run_market_snapshot_handles_exception(db):
-    """Market snapshot job catches exceptions."""
+    """Market snapshot job catches exceptions from the maintenance entry."""
     with patch(
-        "quantide.web.pages.system.jobs.daily_bars",
-        create=True,
-    ) as mock_db:
-        mock_db.store.snapshot = MagicMock(side_effect=RuntimeError("boom"))
+        "quantide.service.maintenance.snapshot_market",
+        side_effect=RuntimeError("boom"),
+    ) as snapshot:
         _run_market_snapshot()  # should not raise
+    snapshot.assert_called_once()

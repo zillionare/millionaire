@@ -5,7 +5,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Self
 
-import fasthtml.common as fh
 import polars as pl
 from fasthtml.common import *
 from fasthtml.common import (
@@ -119,6 +118,20 @@ def _resolve_selection_date_notice(
     return ""
 
 
+def _engine_display_label(engine: str) -> str:
+    """Map stored engine ids to user-facing wording.
+
+    The raw engine id stays in model records/reports; the main selection panel
+    only says what kind of model produced the ranking.
+    """
+    lowered = str(engine or "").strip().lower()
+    if lowered in {"lightgbm", "gbdt"}:
+        return "机器学习模型"
+    if lowered in {"ridge-icir", "prior-ridge", "ridge"}:
+        return "线性模型"
+    return engine or "-"
+
+
 def _normalize_selection_output(
     raw_result: object,
     default_date: str,
@@ -126,8 +139,7 @@ def _normalize_selection_output(
 ) -> tuple[list[dict[str, Any]], str, str]:
     """标准化策略 select_stocks 返回结果为 (picks, as_of_date, model_engine)。"""
     resolved_date = default_date
-    use_lgb = bool(merged_config.get("use_lightgbm", True))
-    model_engine = "LightGBM" if use_lgb else "Ridge-ICIR"
+    model_engine = "LightGBM"
     picks_raw: object = raw_result
 
     if isinstance(raw_result, dict):
@@ -245,7 +257,7 @@ def _render_stock_selection_modal(
                     ),
                 ),
                 Div(
-                    Span("股票池规模", cls="block text-xs text-gray-500 mb-1"),
+                    Span("股票池大小", cls="block text-xs text-gray-500 mb-1"),
                     Input(
                         type="number",
                         name="param_universe_size",
@@ -275,23 +287,6 @@ def _render_stock_selection_modal(
                         min="1",
                         max="30",
                         cls="input input-sm w-24",
-                    ),
-                ),
-                Div(
-                    Span("模型引擎", cls="block text-xs text-gray-500 mb-1"),
-                    fh.Select(
-                        fh.Option(
-                            "LightGBM (GBDT 截面排序)",
-                            value="true",
-                            selected="selected" if sizing.use_lightgbm else None,
-                        ),
-                        fh.Option(
-                            "Ridge-ICIR 线性集成",
-                            value="false",
-                            selected=None if sizing.use_lightgbm else "selected",
-                        ),
-                        name="param_use_lightgbm",
-                        cls="uk-select uk-form-small text-gray-700 w-52",
                     ),
                 ),
                 Div(
@@ -333,7 +328,7 @@ def _render_stock_selection_modal(
                 cls="px-2.5 py-1 rounded-full bg-[#fff3f2] text-[#e41815] text-xs font-medium",
             ),
             Span(
-                f"模型引擎: {outcome.engine}",
+                f"模型引擎: {_engine_display_label(outcome.engine)}",
                 cls="px-2.5 py-1 rounded-full bg-gray-100 text-gray-700 text-xs font-medium",
             ),
             Span(
@@ -488,7 +483,6 @@ class _SelectionSizing:
     universe_size: int
     train_window: int
     horizon: int
-    use_lightgbm: bool
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> Self:
@@ -497,12 +491,11 @@ class _SelectionSizing:
             int(config.get("universe_size", 300)),
             int(config.get("train_window", 60)),
             int(config.get("future_return_horizon", config.get("horizon", 5))),
-            bool(config.get("use_lightgbm", True)),
         )
 
     @property
     def engine(self) -> str:
-        return "LightGBM" if self.use_lightgbm else "Ridge-ICIR"
+        return "LightGBM"
 
 
 @dataclass

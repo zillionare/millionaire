@@ -326,6 +326,31 @@ def _trade_account_snapshot(
     return portfolio_id, kind, capital, positions, orders
 
 
+def _account_signal_context(portfolio_id: str) -> tuple[str, str | None]:
+    """Return (bar_interval, preferred_slot) for the account's signal tabs.
+
+    An account can run 30m; the signal store keys records by ``bar_interval``,
+    so the trade page must ask for the interval the runtime actually wrote.
+    """
+    try:
+        from quantide.service.strategy_signals import preferred_slot, store_for
+        from quantide.service.strategy_tracking import tracking_store
+
+        runs = [
+            run
+            for run in tracking_store.list_runs()
+            if run.get("portfolio_id") == portfolio_id
+        ]
+        run = runs[0] if runs else None
+        interval = str((run or {}).get("bar_interval") or "1d")
+        store = store_for(tracking_store.path)
+        slot = preferred_slot(store, portfolio_id, run=run, bar_interval=interval)
+        return interval, slot
+    except Exception as exc:
+        logger.warning(f"加载信号上下文失败: {exc}")
+        return "1d", None
+
+
 def _trade_account_content(
     active_account: dict[str, Any],
     portfolio_id: str,
@@ -336,6 +361,7 @@ def _trade_account_content(
     active_tab: str,
 ) -> Any:
     """Build the account-scoped content shown inside the trade layout."""
+    signal_interval, signal_slot = _account_signal_context(portfolio_id)
     return Div(
         Div(
             id="trade-toast-slot",
@@ -352,6 +378,11 @@ def _trade_account_content(
                     href=f"/tracking/{portfolio_id}",
                     cls="ml-3 text-xs font-medium text-[#e41815] hover:text-[#c91412]",
                 ),
+                A(
+                    "影子信号 →",
+                    href=f"/tracking/{portfolio_id}#shadow-signals",
+                    cls="ml-3 text-xs font-medium text-[#e41815] hover:text-[#c91412]",
+                ),
                 cls="flex items-center mb-4 px-6",
             ),
         ),
@@ -363,7 +394,14 @@ def _trade_account_content(
             capital["total"],
             is_live=bool(active_account.get("is_live")),
         ),
-        PositionsOrdersTabs(positions, orders, active_tab),
+        PositionsOrdersTabs(
+            positions,
+            orders,
+            active_tab,
+            portfolio_id=portfolio_id,
+            bar_interval=signal_interval,
+            preferred_slot=signal_slot,
+        ),
         cls="relative p-6",
     )
 
@@ -377,7 +415,9 @@ def trade_main_page(request: Request) -> Any:
 
     reg = _get_registry(request)
 
-    active_tab = _normalize_positions_tab(getattr(request, "query_params", {}).get("tab"))
+    # Leave the raw tab to the account-aware tab container: 「信号」 only exists
+    # once a specific account (portfolio) is resolved.
+    active_tab = str(getattr(request, "query_params", {}).get("tab") or "").strip().lower()
 
     # 获取所有账号
     accounts = _get_all_accounts(reg) if reg else []

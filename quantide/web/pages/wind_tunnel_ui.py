@@ -10,11 +10,11 @@ from fasthtml.common import Button as ActionButton
 from quantide.service.factor_audit import WindTunnelBadgeView
 
 _TONES = {
-    "PASS": ("bg-emerald-50 text-emerald-700 border-emerald-200", "风洞 PASS"),
-    "FAIL": ("bg-red-50 text-red-700 border-red-200", "风洞 FAIL"),
-    "INCONCLUSIVE": ("bg-amber-50 text-amber-700 border-amber-200", "风洞 INCONCLUSIVE"),
-    "STALE": ("bg-slate-100 text-slate-700 border-slate-300", "风洞 STALE"),
-    "UNVERIFIED": ("bg-gray-50 text-gray-500 border-gray-200", "风洞 UNVERIFIED"),
+    "PASS": ("bg-emerald-50 text-emerald-700 border-emerald-200", "风洞 通过"),
+    "FAIL": ("bg-red-50 text-red-700 border-red-200", "风洞 未通过"),
+    "INCONCLUSIVE": ("bg-amber-50 text-amber-700 border-amber-200", "风洞 证据不足"),
+    "STALE": ("bg-slate-100 text-slate-700 border-slate-300", "风洞 已过期"),
+    "UNVERIFIED": ("bg-gray-50 text-gray-500 border-gray-200", "风洞 未检验"),
 }
 _STATUS_TONES = {
     "PASS": "text-emerald-700",
@@ -57,7 +57,7 @@ def _check_rows(view: WindTunnelBadgeView) -> list[Any]:
         Tr(
             Td(str(item.get("id") or ""), cls="px-2 py-1 font-mono text-xs text-gray-600"),
             Td(
-                str(item.get("status") or ""),
+                _check_status_text(str(item.get("status") or "")),
                 cls=(
                     "px-2 py-1 text-xs font-semibold "
                     + _STATUS_TONES.get(str(item.get("status")), "text-gray-500")
@@ -67,6 +67,12 @@ def _check_rows(view: WindTunnelBadgeView) -> list[Any]:
         )
         for item in view.check_items
     ]
+
+
+def _check_status_text(status: str) -> str:
+    if status == "NOT_APPLICABLE":
+        return "不适用"
+    return _TONES[status][1].removeprefix("风洞 ") if status in _TONES else "—"
 
 
 def _fingerprints(view: WindTunnelBadgeView) -> Any:
@@ -97,6 +103,7 @@ def wind_tunnel_card(
     run_url: str | None = None,
     export_url: str | None = None,
     backtest_url: str | None = None,
+    title: str = "风洞体检详情",
 ) -> Any:
     """Render the foldable evidence card with checks and export entries."""
     actions: list[Any] = []
@@ -142,7 +149,7 @@ def wind_tunnel_card(
     return Details(
         Summary(
             Div(
-                Span("风洞体检详情", cls="font-medium text-gray-800"),
+                Span(title, cls="font-medium text-gray-800"),
                 wind_tunnel_badge(view),
                 cls="inline-flex items-center gap-2",
             ),

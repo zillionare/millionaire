@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import uuid
 from collections.abc import Callable
@@ -18,6 +19,7 @@ from fasthtml.common import (
     H2,
     A,
     Div,
+    Form,
     P,
     RedirectResponse,
     Span,
@@ -39,9 +41,13 @@ from monsterui.all import (
 from starlette.requests import Request
 
 from quantide.core.scheduler import scheduler
+from quantide.data.models.calendar import calendar as trade_calendar
+from quantide.data.models.stocks import stock_list
 from quantide.data.sqlite import db
+from quantide.service import maintenance
 from quantide.web.application import fast_app
 from quantide.web.layouts.main import MainLayout
+from quantide.web.pages.system._auth import require_admin
 from quantide.web.theme import PRIMARY_COLOR, AppTheme
 
 # 定义子路由应用
@@ -238,16 +244,8 @@ def _get_all_job_history(limit: int = 20) -> list[JobHistoryRecord]:
 
 def _run_daily_bars_sync() -> None:
     """日线数据同步任务"""
-    from quantide.config.settings import get_data_source_mode
-    from quantide.service.maintenance import maintain_data
-
-    if get_data_source_mode() == "demo_bundle":
-        _save_job_history(
-            "daily_bars_sync", "每日数据维护", "skipped", "体验数据模式不执行外部同步"
-        )
-        return
     try:
-        message = maintain_data()
+        message = maintenance.maintain_data()
         _save_job_history("daily_bars_sync", "每日数据维护", "success", message)
     except Exception as exc:
         logger.exception("每日数据维护失败")
@@ -256,14 +254,6 @@ def _run_daily_bars_sync() -> None:
 
 def _run_stock_list_sync() -> None:
     """股票列表同步任务"""
-    from quantide.config.settings import get_data_source_mode
-    from quantide.data.models.stocks import stock_list
-
-    if get_data_source_mode() == "demo_bundle":
-        _save_job_history(
-            "stock_list_sync", "股票列表同步", "skipped", "体验数据模式不执行外部同步"
-        )
-        return
     logger.info("Running stock list sync job")
     try:
         stock_list.update()
@@ -275,12 +265,6 @@ def _run_stock_list_sync() -> None:
 
 def _run_calendar_sync() -> None:
     """交易日历同步任务"""
-    from quantide.config.settings import get_data_source_mode
-    from quantide.data.models.calendar import calendar as trade_calendar
-
-    if get_data_source_mode() == "demo_bundle":
-        _save_job_history("calendar_sync", "交易日历同步", "skipped", "体验数据模式不执行外部同步")
-        return
     logger.info("Running calendar sync job")
     try:
         trade_calendar.update()
@@ -618,12 +602,38 @@ def _build_detail_panel(job_id: str) -> Div:
 # ========== 路由 ==========
 
 
+def _build_flash(message: str, tone: str) -> Div:
+    color_map = {
+        "success": ("bg-green-50", "border-green-200", "text-green-700"),
+        "error": ("bg-red-50", "border-red-200", "text-red-700"),
+    }
+    bg, border, text = color_map.get(tone, color_map["success"])
+    return Div(message, cls=f"mb-4 rounded-lg border px-4 py-3 text-sm {bg} {border} {text}")
+
+
+def _build_sync_all_form() -> Any:
+    """Build the single entry point for a full manual data sync."""
+    return Form(
+        Button(
+            "手动同步全部数据",
+            type="submit",
+            cls="q-btn q-btn--primary whitespace-nowrap",
+        ),
+        action="/system/jobs/sync-all",
+        method="post",
+        cls="inline-block",
+    )
+
+
 @rt("/")
 async def index(req: Request) -> Any:
     """任务列表页面"""
     _init_scheduler_jobs()
 
     jobs_status = [_get_job_status(job_id) for job_id in PREDEFINED_JOBS]
+    query = getattr(req, "query_params", {}) or {}
+    message = str(query.get("message") or "")
+    tone = str(query.get("tone") or "success")
 
     layout = MainLayout(title="定时任务")
     layout.set_sidebar_active("/system/jobs")
@@ -635,11 +645,14 @@ async def index(req: Request) -> Any:
                 H2("定时任务", cls="text-2xl font-bold"),
                 cls="flex items-center",
             ),
-            cls="mb-6",
+            _build_sync_all_form(),
+            cls="mb-6 flex items-start justify-between gap-4",
         ),
+        _build_flash(message, tone) if message else None,
         Div(
             P(
-                "系统预置定时任务，用于自动同步行情数据和执行日终处理。",
+                "系统预置定时任务，用于自动同步行情数据和执行日终处理；"
+                "同步操作与执行记录统一在本页查看。",
                 cls="text-sm text-gray-500 mb-4",
             ),
         ),
@@ -653,6 +666,36 @@ async def index(req: Request) -> Any:
 
     layout.set_main_block(page_content)
     return layout.render(req)
+
+
+@rt("/sync-all", methods=["POST"])
+async def sync_all(req: Request) -> Any:
+    """Run the full data maintenance job and report its result on the job page."""
+    import time
+    from urllib.parse import quote
+
+    denied = require_admin(req)
+    if denied is not None:
+        return denied
+    start = time.time()
+    try:
+        message = await asyncio.to_thread(maintenance.maintain_data)
+    except Exception as exc:
+        duration_ms = int((time.time() - start) * 1000)
+        _save_job_history(
+            "daily_bars_sync", "每日数据维护", "error", str(exc), duration_ms
+        )
+        logger.error(f"Manual full sync failed: {exc}")
+        return RedirectResponse(
+            f"/system/jobs/?message={quote(f'同步失败：{exc}')}&tone=error",
+            status_code=303,
+        )
+    duration_ms = int((time.time() - start) * 1000)
+    _save_job_history("daily_bars_sync", "每日数据维护", "success", message, duration_ms)
+    return RedirectResponse(
+        f"/system/jobs/?message={quote('已执行全部数据同步，结果见下方执行记录')}",
+        status_code=303,
+    )
 
 
 @rt("/toggle/{job_id}")

@@ -66,7 +66,7 @@ from quantide.web.pages.strategy_trade_report import (
     _paginate_trade_pairs,
     _sort_trade_pair_rows,
 )
-from quantide.web.pages.wind_tunnel_ui import wind_tunnel_badge, wind_tunnel_card
+from quantide.web.pages.wind_tunnel_ui import wind_tunnel_card
 from quantide.web.session_data import SessionData
 from quantide.web.template_assets import render_asset
 from quantide.web.theme import ECHARTS_SRC
@@ -147,36 +147,61 @@ def _render_backtest_report(
             portfolio_id=portfolio_id, status=status, rows=_build_log_rows(portfolio_id, limit=200)
         ),
     }[active_tab]
-    wind_view = backtest_wind_tunnel_badge(portfolio_id)
+    evidence = _report_factor_evidence(portfolio_id) if active_tab == "overview" else None
+    back_link = _report_back_link(portfolio_id)
     layout.set_main_block(
         lambda: Div(
             Script(src=ECHARTS_SRC),
             Div(
                 Div(
-                    A(
-                        "← 返回策略详情",
-                        href="javascript:history.back()",
-                        cls="text-gray-500 hover:text-gray-800 mb-4 inline-block",
-                    ),
+                    back_link,
                     _report_error_panel(backtest_error),
-                    Div(
-                        Span("风洞体检", cls="text-sm font-medium text-gray-600"),
-                        wind_tunnel_badge(wind_view),
-                        cls="mb-2 flex items-center gap-2",
-                    ),
-                    wind_tunnel_card(
-                        wind_view,
-                        run_url=f"/strategy/backtest/{portfolio_id}/audit/run",
-                        export_url=f"/strategy/backtest/{portfolio_id}/audit/export",
-                    ),
                     _build_cheat_on_close_badge(portfolio_id),
                     active_panel,
+                    evidence,
                     cls="max-w-6xl mx-auto py-8",
                 )
             ),
             _strategy_modal_script(),
             Div(id="modal-container"),
         )
+    )
+
+
+def _report_back_link(portfolio_id: str) -> Any:
+    """返回报告页的“返回策略详情”链接，标签使用用户可见策略名。"""
+    strategy_name, strategy_display_name = _report_strategy_identity(portfolio_id)
+    return A(
+        f"← 返回策略详情（{strategy_display_name}）"
+        if strategy_display_name
+        else "← 返回策略详情",
+        href=f"/strategy/{strategy_name}" if strategy_name else "/strategy",
+        cls="text-gray-500 hover:text-gray-800 mb-4 inline-block",
+    )
+
+
+def _report_strategy_identity(portfolio_id: str) -> tuple[str, str]:
+    """返回回测记录的策略机器名与用户可见名称。
+
+    报告页只用于展示；链接和存储仍使用机器名，未知策略回退到机器名。
+    """
+    from quantide.data.sqlite import db
+    from quantide.web.pages.strategy_format import _resolve_strategy_display_name
+
+    portfolio = db.get_portfolio(portfolio_id)
+    name = str(getattr(portfolio, "name", "") or "")
+    return name, _resolve_strategy_display_name(name) if name else ""
+
+
+def _report_factor_evidence(portfolio_id: str) -> Any:
+    """Show bound external-factor evidence, not a strategy verdict."""
+    if not backtest_factor_ids(portfolio_id):
+        return None
+    return wind_tunnel_card(
+        backtest_wind_tunnel_badge(portfolio_id),
+        run_url=f"/strategy/backtest/{portfolio_id}/audit/run",
+        export_url=f"/strategy/backtest/{portfolio_id}/audit/export",
+        title="外部因子风洞证据",
     )
 
 
@@ -334,7 +359,9 @@ def export_backtest_wind_tunnel(req: Request, portfolio_id: str) -> Response:
 
 @rt("/backtest/{portfolio_id}")
 def backtest_result(req: Request, session: SessionData, portfolio_id: str) -> Any:
-    layout = MainLayout(title="回测报告", user=session.get("auth"))
+    _, strategy_display_name = _report_strategy_identity(portfolio_id)
+    title = f"回测报告 - {strategy_display_name}" if strategy_display_name else "回测报告"
+    layout = MainLayout(title=title, user=session.get("auth"))
     layout.header_active = "策略"
     query_params = getattr(req, "query_params", {}) or {}
     active_tab = _normalize_backtest_tab(query_params.get("tab"))
@@ -355,7 +382,7 @@ REPORT_METRICS = [
     ("sharpe", "夏普比率", "number"),
     ("sortino", "索提诺比率", "number"),
     ("calmar", "卡玛比率", "number"),
-    ("alpha", "Alpha", "number"),
+    ("alpha", "Alpha", "percent"),
     ("beta", "Beta", "number"),
     ("win_rate", "胜率", "percent"),
     ("profit_factor", "盈亏比", "number"),
@@ -399,6 +426,10 @@ def _report_overview(portfolio_id: str) -> Any:
     filter_start_value = date_axis[0] if date_axis else ""
     filter_end_value = date_axis[-1] if date_axis else ""
     chart_id = f"chart_{portfolio_id}"
+    benchmark_code = str(series_payload.get("benchmark_code") or "")
+    benchmark_label = str(series_payload.get("benchmark_label") or "")
+    benchmark_notice = str(series_payload.get("benchmark_notice") or "")
+    benchmark_series_name = f"基准（{benchmark_label}）" if benchmark_label else ""
     chart_script = Script(
         render_asset(
             "backtest-chart.js.tmpl",
@@ -406,15 +437,25 @@ def _report_overview(portfolio_id: str) -> Any:
             date_axis_json=json.dumps(series_payload["date_axis"]),
             total_series_json=json.dumps(series_payload["total"]),
             benchmark_series_json=json.dumps(series_payload["benchmark"]),
+            benchmark_name_json=json.dumps(benchmark_series_name),
             daily_pnl_json=json.dumps(series_payload["daily_pnl"]),
             trade_count_json=json.dumps(series_payload["trade_count"]),
             portfolio_id=portfolio_id,
             metric_format_json=json.dumps({key: fmt for key, _, fmt in REPORT_METRICS}),
         )
     )
+    benchmark_banner = P(
+        f"比较基准：{benchmark_label}" if benchmark_code else "比较基准：不设基准",
+        cls="text-xs text-gray-500 mb-2",
+    )
+    notice_node = (
+        P(benchmark_notice, cls="text-xs text-amber-700 mb-2") if benchmark_notice else None
+    )
     overview_panel = Div(
         Div(
-            H3("收益概述", cls="text-xl font-bold mb-3"),
+            H3("收益概述", cls="text-xl font-bold mb-2"),
+            benchmark_banner,
+            notice_node,
             metrics_text,
             cls="mb-4",
             id="overview",

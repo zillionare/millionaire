@@ -34,7 +34,9 @@ def synthetic_panel(monkeypatch):
                 }
             )
     panel = pl.DataFrame(rows)
-    monkeypatch.setattr(factor_study, "load_factor_panel", lambda start, end: panel)
+    monkeypatch.setattr(
+        factor_study, "load_factor_panel", lambda start, end, **_kwargs: panel
+    )
     monkeypatch.setattr(
         factor_study,
         "trading_days",

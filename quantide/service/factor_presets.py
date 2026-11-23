@@ -5,13 +5,15 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from filelock import FileLock
+
 from quantide.audit.models import canonical_hash
 from quantide.config.paths import ensure_app_config_dir
-from quantide.core.atomic_files import write_json
+from quantide.core.atomic_files import atomic_path, write_json
 from quantide.core.market_time import market_now
 from quantide.factors.plugins import discover_factor_plugins
 from quantide.factors.registry import all_factor_ids
@@ -75,23 +77,23 @@ def _feature_interval(factor_id: str) -> str:
 
 def _validate_features(features: list[str], bar_interval: str) -> tuple[str, ...]:
     if not features:
-        raise ValueError("因子预设必须至少包含一个因子")
+        raise ValueError("因子组合必须至少包含一个因子")
     known = set(all_factor_ids())
     for factor_id in features:
         if factor_id not in known:
-            raise ValueError(f"预设引用缺失因子: {factor_id}")
+            raise ValueError(f"组合引用缺失因子: {factor_id}")
         interval = _feature_interval(factor_id)
         if interval != bar_interval:
-            raise ValueError(f"因子 {factor_id} 周期 {interval} 与预设周期 {bar_interval} 不匹配")
+            raise ValueError(f"因子 {factor_id} 周期 {interval} 与组合周期 {bar_interval} 不匹配")
         badge = factor_wind_tunnel_badge(factor_id)
         if badge.badge_status == "FAIL":
-            raise ValueError(f"预设引用风洞 FAIL 因子: {factor_id}")
+            raise ValueError(f"组合引用风洞 FAIL 因子: {factor_id}")
     return tuple(features)
 
 
 @dataclass(frozen=True)
 class FactorPreset:
-    """One named factor combination bound to a strategy and interval."""
+    """One factor combination; only legacy presets may bind strategy parameters."""
 
     preset_id: str
     name: str
@@ -99,23 +101,27 @@ class FactorPreset:
     strategy_id: str
     bar_interval: str
     features: tuple[str, ...]
-    label_kind: str = "raw_return"
+    label_kind: str | None = "raw_return"
     strategy_params: dict[str, Any] = field(default_factory=dict)
     updated_at: str = ""
     preset_hash: str = ""
 
     def payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "preset_id": self.preset_id,
             "name": self.name,
             "description": self.description,
             "strategy_id": self.strategy_id,
             "bar_interval": self.bar_interval,
             "features": list(self.features),
-            "label_kind": self.label_kind,
             "strategy_params": self.strategy_params,
             "updated_at": self.updated_at,
         }
+        if self.label_kind is not None:
+            payload["label_kind"] = self.label_kind
+        else:
+            payload["factor_only"] = True
+        return payload
 
     def compute_hash(self) -> str:
         payload = self.payload()
@@ -128,14 +134,12 @@ class FactorPreset:
         return payload
 
     def to_config(self) -> dict[str, Any]:
-        config = dict(self.strategy_params)
-        config.update(
-            {
-                "features": list(self.features),
-                "label_kind": self.label_kind,
-                "bar_interval": self.bar_interval,
-            }
-        )
+        config: dict[str, Any] = {
+            "features": list(self.features),
+            "bar_interval": self.bar_interval,
+        }
+        if self.label_kind is not None:
+            config = {**self.strategy_params, **config, "label_kind": self.label_kind}
         return config
 
     @classmethod
@@ -147,38 +151,32 @@ class FactorPreset:
             strategy_id=str(payload.get("strategy_id") or DEFAULT_STRATEGY_ID),
             bar_interval=str(payload.get("bar_interval") or "1d"),
             features=tuple(str(item) for item in payload.get("features") or []),
-            label_kind=str(payload.get("label_kind") or "raw_return"),
+            label_kind=None if payload.get("factor_only") else str(
+                payload.get("label_kind") or "raw_return"
+            ),
             strategy_params=dict(payload.get("strategy_params") or {}),
             updated_at=str(payload.get("updated_at") or ""),
             preset_hash=str(payload.get("preset_hash") or ""),
         )
         expected = preset.compute_hash()
         if preset.preset_hash and preset.preset_hash != expected:
-            raise ValueError(f"预设指纹不匹配: {preset.preset_id}")
+            raise ValueError(f"组合指纹不匹配: {preset.preset_id}")
         return preset
 
 
 def validate_preset(preset: FactorPreset) -> FactorPreset:
     if not _PRESET_ID.fullmatch(preset.preset_id):
         raise ValueError("preset_id 必须匹配 ^[a-z0-9][a-z0-9_-]{1,63}$")
-    if preset.label_kind not in LABEL_KINDS:
-        raise ValueError(f"不支持的 label_kind: {preset.label_kind}")
-    expected_interval = _strategy_interval(preset.strategy_id)
-    if preset.bar_interval != expected_interval:
-        raise ValueError(f"预设周期 {preset.bar_interval} 与策略周期 {expected_interval} 不匹配")
+    if preset.label_kind is not None:
+        if preset.label_kind not in LABEL_KINDS:
+            raise ValueError(f"不支持的 label_kind: {preset.label_kind}")
+        expected_interval = _strategy_interval(preset.strategy_id)
+        if preset.bar_interval != expected_interval:
+            raise ValueError(
+                f"组合周期 {preset.bar_interval} 与策略周期 {expected_interval} 不匹配"
+            )
     features = _validate_features(list(preset.features), preset.bar_interval)
-    return FactorPreset(
-        preset_id=preset.preset_id,
-        name=preset.name,
-        description=preset.description,
-        strategy_id=preset.strategy_id,
-        bar_interval=preset.bar_interval,
-        features=features,
-        label_kind=preset.label_kind,
-        strategy_params=dict(preset.strategy_params),
-        updated_at=preset.updated_at,
-        preset_hash=preset.compute_hash(),
-    )
+    return replace(preset, features=features, preset_hash=preset.compute_hash())
 
 
 def save_preset(
@@ -213,11 +211,11 @@ def save_preset(
 def load_preset(preset_id: str, *, validate: bool = True) -> FactorPreset:
     path = _path(preset_id)
     if not path.is_file():
-        raise KeyError(f"预设不存在: {preset_id}")
+        raise KeyError(f"组合不存在: {preset_id}")
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise ValueError(f"预设文件损坏: {preset_id}") from exc
+        raise ValueError(f"组合文件损坏: {preset_id}") from exc
     preset = FactorPreset.from_dict(payload)
     return validate_preset(preset) if validate else preset
 
@@ -243,6 +241,8 @@ def delete_preset(preset_id: str) -> bool:
 
 def clone_preset(source_id: str, target_id: str, name: str | None = None) -> FactorPreset:
     source = load_preset(source_id)
+    if source.label_kind is None:
+        return create_factor_combination(target_id, name or f"{source.name} copy", source.features)
     return save_preset(
         target_id,
         name or f"{source.name} copy",
@@ -261,15 +261,188 @@ def preset_updated_at(preset: FactorPreset) -> dt.datetime | None:
         return None
 
 
+@dataclass(frozen=True)
+class ExamplePreset:
+    """A read-only starting point users can save as their own preset.
+
+    Both examples reuse the same machine-learning engine; only the factor
+    combination and the wording differ.  Nothing is written until the user
+    explicitly saves one.
+    """
+
+    preset_id: str
+    name: str
+    description: str
+    features: tuple[str, ...]
+    label_kind: str = "raw_return"
+    strategy_params: dict[str, Any] = field(default_factory=dict)
+
+    def to_config(self) -> dict[str, Any]:
+        return {
+            "preset_id": self.preset_id,
+            "name": self.name,
+            "description": self.description,
+            "strategy_id": DEFAULT_STRATEGY_ID,
+            "bar_interval": "1d",
+            "features": list(self.features),
+            "label_kind": self.label_kind,
+            "strategy_params": dict(self.strategy_params),
+        }
+
+
+EXAMPLE_PRESETS: tuple[ExamplePreset, ...] = (
+    ExamplePreset(
+        preset_id="ml_stock_selection_daily",
+        name="机器学习选股",
+        description=(
+            "通用日线选股示例：用一组覆盖趋势、量价与反转的默认因子训练模型，"
+            "按预测分数排序。周期为日线；可替换成自己的因子后重新回测。"
+        ),
+        features=(
+            "ma20_slope",
+            "ma10_slope",
+            "bias_20",
+            "rs_board_20d",
+            "rev_5d_shrink_vol",
+            "clv_money_flow",
+        ),
+    ),
+    ExamplePreset(
+        preset_id="momentum_trend_reversal",
+        name="动量与趋势反转",
+        description=(
+            "示例组合：结合中期动量、均线斜率与短期超跌反转，观察动量和反转"
+            "两类信号如何共同影响排序。周期为日线；仅作方法示例，不保证有效。"
+        ),
+        features=("sharpe_mom_20d", "ma20_slope", "bias_5", "rev_5d_shrink_vol"),
+    ),
+)
+
+
+def example_presets() -> tuple[ExamplePreset, ...]:
+    """Return the built-in example presets without touching disk."""
+    return EXAMPLE_PRESETS
+
+
+def load_example_preset(preset_id: str) -> ExamplePreset:
+    """Read an immutable built-in combination by ID."""
+    example = next((item for item in EXAMPLE_PRESETS if item.preset_id == preset_id), None)
+    if example is None:
+        raise KeyError(f"示例组合不存在: {preset_id}")
+    return example
+
+
+def create_factor_combination(
+    preset_id: str, name: str, features: list[str] | tuple[str, ...]
+) -> FactorPreset:
+    """Create a factor-only record without replacing existing data, even on concurrent saves."""
+    path = _path(preset_id)
+    if any(example.preset_id == preset_id for example in EXAMPLE_PRESETS):
+        raise ValueError(f"组合 ID 与内置示例冲突: {preset_id}")
+    if not name.strip():
+        raise ValueError("请输入组合显示名")
+    if not features:
+        raise ValueError("请至少选择一个因子")
+    preset = validate_preset(
+        FactorPreset(
+            preset_id,
+            name.strip(),
+            "",
+            DEFAULT_STRATEGY_ID,
+            _strategy_interval(DEFAULT_STRATEGY_ID),
+            tuple(dict.fromkeys(features)),
+            label_kind=None,
+            updated_at=market_now().isoformat(),
+        )
+    )
+    with FileLock(str(path) + ".lock", timeout=30):
+        if path.exists():
+            raise ValueError(f"组合 ID 已存在: {preset_id}")
+        with atomic_path(path) as temporary:
+            temporary.write_text(json.dumps(preset.as_dict(), ensure_ascii=False), encoding="utf-8")
+    return preset
+
+
+def apply_backtest_combination(
+    config: dict[str, Any], selection: object, interval: str, *, supports_features: bool
+) -> None:
+    """Resolve a submitted selector ID, replacing any manual factor selection.
+
+    The backtest wizard keeps the two inputs mutually exclusive in the UI; on
+    the server a submitted combination always wins and the manual checkbox
+    values are discarded.
+    """
+    if not selection:
+        return
+    if not supports_features:
+        raise ValueError("此策略不支持因子组合")
+    config.pop("features", None)
+    source, _, preset_id = str(selection).partition(":")
+    try:
+        if source == "example":
+            preset = FactorPreset.from_dict(load_example_preset(preset_id).to_config())
+        else:
+            preset = load_preset(str(selection), validate=False)
+    except KeyError as exc:
+        raise ValueError(f"因子组合不存在: {selection}") from exc
+    if preset.bar_interval != interval:
+        raise ValueError(f"因子组合周期 {preset.bar_interval} 与策略周期 {interval} 不匹配")
+    config["features"] = list(_validate_features(list(preset.features), interval))
+
+
+def save_example_preset(preset_id: str, *, name: str | None = None) -> FactorPreset:
+    """Persist one legacy example preset for CLI and research clients.
+
+    Existing user files are never overwritten: copying an example twice is a
+    no-op error the UI turns into an inline message.
+    """
+    example = load_example_preset(preset_id)
+    target = _path(example.preset_id)
+    if target.exists():
+        raise ValueError(f"组合 ID 已存在: {example.preset_id}")
+    return save_preset(
+        example.preset_id,
+        name or example.name,
+        list(example.features),
+        description=example.description,
+        strategy_id=DEFAULT_STRATEGY_ID,
+        label_kind=example.label_kind,
+        strategy_params=dict(example.strategy_params),
+    )
+
+
+def copy_example_preset(example_id: str) -> FactorPreset:
+    """Copy a read-only example into a fresh user combination ID.
+
+    The example itself is never modified, and an existing combination is never
+    overwritten: the copied ID is suffixed until it is free.
+    """
+    example = load_example_preset(example_id)
+    base = f"{example.preset_id}_copy"
+    candidate = base
+    suffix = 2
+    while _path(candidate).exists():
+        candidate = f"{base}{suffix}"
+        suffix += 1
+    return create_factor_combination(
+        candidate, f"{example.name} 副本", example.features
+    )
+
+
 __all__ = [
     "DEFAULT_STRATEGY_ID",
+    "EXAMPLE_PRESETS",
+    "ExamplePreset",
     "FactorPreset",
     "LABEL_KINDS",
     "clone_preset",
+    "copy_example_preset",
     "delete_preset",
+    "example_presets",
     "list_presets",
     "load_preset",
     "resolve_strategy",
+    "save_example_preset",
     "save_preset",
     "strategy_interval",
     "validate_preset",

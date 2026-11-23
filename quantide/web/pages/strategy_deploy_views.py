@@ -40,6 +40,7 @@ from quantide.service.risk_programs import (
 from quantide.service.strategy_runtime import strategy_runtime_manager
 from quantide.web.components.risk_inputs import RiskParameterInput, RiskProgramCheckbox
 from quantide.web.pages.strategy_format import (
+    _resolve_strategy_display_name,
     _strategy_dialog_modal,
     strategy_close_button,
     strategy_close_footer,
@@ -52,6 +53,10 @@ from quantide.web.pages.strategy_routes import (
     TRADE_PARAM_LABELS,
     rt,
 )
+
+#: Only numeric fees are editable when deploying; fill mode and slippage come
+#: from the backtest configuration.
+_EDITABLE_FEE_KEYS = ("commission", "stamp_duty", "transfer_fee", "min_commission")
 
 
 def _render_strategy_config_readonly(
@@ -115,7 +120,8 @@ def _render_config_table(
 def _render_fee_inputs(config: dict[str, Any]) -> Any:
     """交易费用输入（转入时唯一允许覆盖的配置项）。"""
     inputs = []
-    for key, default in BROKER_FEE_PARAM_DEFAULTS.items():
+    for key in _EDITABLE_FEE_KEYS:
+        default = BROKER_FEE_PARAM_DEFAULTS[key]
         inputs.append(
             Div(
                 fh.Label(
@@ -341,6 +347,7 @@ def _delete_backtest_modal(portfolio_id: str) -> Any:
     """渲染删除回测确认弹窗。"""
     portfolio = db.get_portfolio(portfolio_id)
     name = portfolio.name if portfolio else "--"
+    display_name = _resolve_strategy_display_name(name) if name and name != "--" else name
     id_short = portfolio_id[:8]
     status, _ = _resolve_backtest_status(portfolio_id)
     is_running = status == "running"
@@ -367,7 +374,7 @@ def _delete_backtest_modal(portfolio_id: str) -> Any:
                 cls="text-sm text-gray-700",
             ),
             P(
-                f"策略：{name}",
+                f"策略：{display_name}",
                 cls="text-sm text-gray-500 mt-2",
             ),
             P(

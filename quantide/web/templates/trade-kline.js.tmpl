@@ -49,7 +49,7 @@
                 symbol: 'arrow',
                 symbolRotate: 0,
                 symbolSize: 13,
-                itemStyle: { color: '#ef4444' }
+                itemStyle: { color: '#2563eb' }
             },
             {
                 name: '卖出',
@@ -58,7 +58,7 @@
                 symbol: 'arrow',
                 symbolRotate: 180,
                 symbolSize: 13,
-                itemStyle: { color: '#22c55e' }
+                itemStyle: { color: '#9333ea' }
             }
         ];
         var maColors = ['#f59e0b', '#3b82f6', '#8b5cf6', '#ec4899', '#14b8a6', '#64748b'];
@@ -77,9 +77,18 @@
         chart.setOption({
             animation: false,
             backgroundColor: 'transparent',
-            legend: { data: @@legend_js@@, top: 0, textStyle: { fontSize: 11 } },
+            legend: { data: @@legend_js@@.map(function (name) {
+                // Square 10x10 viewBoxes keep the buy/sell arrows from being
+                // stretched into rectangles by the legend item box.
+                var icons = {
+                    '买入': 'path://M5 0 L10 5 L6.5 5 L6.5 10 L3.5 10 L3.5 5 L0 5 Z',
+                    '卖出': 'path://M5 10 L0 5 L3.5 5 L3.5 0 L6.5 0 L6.5 5 L10 5 Z'
+                };
+                return { name: name, icon: icons[name] || 'roundRect' };
+            }), itemWidth: 10, itemHeight: 10,
+                top: 2, left: 8, itemGap: 10, textStyle: { fontSize: 11 } },
             grid: [
-                { left: 56, right: 20, top: 30, height: '58%' },
+                { left: 56, right: 20, top: 36, height: '58%' },
                 { left: 56, right: 20, top: '74%', height: '14%' }
             ],
             tooltip: {
@@ -129,6 +138,11 @@
         };
         window.__tradeKlineResize = resize;
         window.addEventListener('resize', resize);
+        if (typeof ResizeObserver !== 'undefined') {
+            if (window.__tradeKlineObserver) { window.__tradeKlineObserver.disconnect(); }
+            window.__tradeKlineObserver = new ResizeObserver(resize);
+            window.__tradeKlineObserver.observe(el);
+        }
         setTimeout(resize, 0);
         setTimeout(resize, 150);
         setTimeout(resize, 450);
