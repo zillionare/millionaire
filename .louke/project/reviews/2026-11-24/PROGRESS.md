@@ -231,5 +231,6 @@
   - **全局 preflight 被永久关闭**：风洞与一致性回放把 `data_coverage.validate_minute_backtest_coverage` 直接替换成 lambda 且不恢复，导致同进程后续调用（含 `tests/unit/quantide/web/test_strategy.py` 的 30m 预检用例）拿不到应有报错。改为有作用域的 `coverage_bypassed()` 上下文，退出即恢复。
   - **单向行情状态残留**：`offline_market` 只恢复 calendar/股票列表/bar store，没恢复 `DailyBars` 自己的日期索引、包级分钟 store（preflight 读它）与面板缓存身份；后续读者会把样本日历当成仍在使用。三者都改为快照+恢复。
   - **面板缓存键退化**：日线库未连接时 `_bars_fingerprint` 退化成常量，同进程里两个不同行情库可能共用同一条缓存面板；该状态下把 store 身份纳入指纹。
+  - **策略级缓存在换市场后仍然存活**（`691df2f`）：1D 策略把因子面板/标签/归因输入缓存在模块级字典里，键是市场身份；长驻进程（测试套件、研究会话）里上一份市场的条目可能被隧道这一份复用，导致 paper 回放拿到不可用的面板、整段不决策、零成交。进入离线市场时现在会显式清空这些缓存。
   - 顺带：`ShadowBroker._order_size_price` 在没有任何限价记录时回退到执行参考价（此前会拒绝折算，把“缺限价”变成静默跳过下单，不符合该 Broker 契约）；`test_review_regressions.py` 的四个尺寸契约用例因此恢复通过。
 - 影响面确认：`tests/unit/quantide/service` + `strategies` + `ground_truth/datasets` 全过；e2e 分组 `test_v05_30m_ledger.py` + `paper` **34 passed**，`strategy_discovery` + `strategy_v2` + `test_v05_research_cli_skill.py` **58 passed**。
