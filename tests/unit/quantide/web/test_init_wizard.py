@@ -641,7 +641,7 @@ async def test_run_data_sync_clamps_future_start_to_calendar_end(monkeypatch):
     fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
     fake_wizard.state.history_start_date = datetime.date(2030, 1, 1)
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
-    params = pipeline.create_task.call_args.args[0]
+    params = pipeline.create_task.call_args_list[0].args[0]
     assert params.start_date == params.end_date == datetime.date(2024, 12, 31)
     assert fake_wizard.complete_calls == 1
     assert wizard_state._sync_status["completed"] is True
@@ -733,15 +733,66 @@ async def test_handle_complete_redirects_to_root(monkeypatch):
 async def test_run_data_sync_uses_complete_durable_pipeline(monkeypatch):
     fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
-    params = pipeline.create_task.call_args.args[0]
+    params = pipeline.create_task.call_args_list[0].args[0]
     assert params.start_date == fake_wizard.state.history_start_date
     assert params.end_date == datetime.date(2024, 12, 31)
+    # Core initialization never carries the optional minute download; that is a
+    # separate task (FR-5208/AC-5218).
     assert params.include_minute is False
     assert params.index_codes == wizard_sync.MAJOR_INDICES
-    pipeline.run.assert_called_once_with("wizard-test")
+    # Core pipeline plus the optional minute job, both on the same stub task.
+    assert [call.args[0] for call in pipeline.run.call_args_list] == [
+        "wizard-test",
+        "wizard-test",
+    ]
     assert wizard_state._sync_status["current_task"] == "wizard-test"
     assert fake_wizard.complete_calls == 1
     assert wizard_state._sync_status["completed"] is True
+
+
+@pytest.mark.asyncio
+async def test_run_data_sync_skips_minutes_when_the_wizard_chose_none(monkeypatch):
+    fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.minute30_mode = "none"
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
+    # Core initialization never carries minutes; only the minute job does.
+    assert pipeline.create_task.call_count == 1
+    params = pipeline.create_task.call_args.args[0]
+    assert params.include_minute is False
+    assert params.minute_assets == []
+
+
+@pytest.mark.asyncio
+async def test_run_data_sync_downloads_the_example_pool_after_core_init(monkeypatch):
+    from quantide.data.datasets.example_pool import EXAMPLE_POOL_30M
+
+    fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.minute30_mode = "example_pool"
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
+    core, minute = [call.args[0] for call in pipeline.create_task.call_args_list]
+    assert core.include_minute is False
+    assert minute.include_minute is True
+    assert minute.minute_assets == list(EXAMPLE_POOL_30M)
+    # Core initialization is reported complete regardless of the optional job.
+    assert fake_wizard.complete_calls == 1
+    assert wizard_state._sync_status["completed"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_failing_minute_download_does_not_undo_core_initialization(monkeypatch):
+    fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.minute30_mode = "example_pool"
+
+    def _create(params):
+        if params.include_minute:
+            raise RuntimeError("minute source unavailable")
+        return SimpleNamespace(task_id="wizard-test")
+
+    pipeline.create_task.side_effect = _create
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
+    assert fake_wizard.complete_calls == 1
+    assert wizard_state._sync_status["completed"] is True
+    assert wizard_state._sync_status["minute30_error"]
 
 
 @pytest.mark.asyncio

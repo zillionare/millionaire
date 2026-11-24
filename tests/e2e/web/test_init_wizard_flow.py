@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+from types import SimpleNamespace
 import json
 from unittest.mock import patch
 
@@ -202,6 +203,12 @@ def test_init_wizard_download_success_reports_completed_progress():
     stages = []
     with (
         init_wizard_e2e_session() as session,
+        # This test pins the *core* stage list; the optional 30-minute download
+        # has its own tests and would add minute stages here.
+        patch(
+            "quantide.web.pages.wizard_sync._minute30_request",
+            lambda state: SimpleNamespace(downloads=False, assets=()),
+        ),
         patch("quantide.data.init_data", lambda home, init_db=True: None),
         patch("quantide.web.pages.wizard_sync.calendar.update", lambda: None),
         patch(
