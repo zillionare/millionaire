@@ -21,15 +21,18 @@ import hashlib
 import importlib
 import json
 import tempfile
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 
 from quantide.core.enums import FrameType
+from quantide.core.errors import InsufficientPosition
+from quantide.core.strategy import BaseStrategy
+from quantide.data.models import Order, Position, Trade
+from quantide.service.backtest_broker import BacktestBroker
 from quantide.service.process_runner import SUCCEEDED, ProcessOutcome, run_isolated
 from quantide.service.strategy_market import (
     DEFAULT_WINDOWS,
@@ -179,10 +182,14 @@ def _frame_type(interval: str) -> FrameType:
         raise TunnelEnvironmentError(f"不支持的策略周期：{interval}") from exc
 
 
-def _import_strategy(path: str) -> type:
+def _import_strategy(path: str) -> type[BaseStrategy]:
+    """Import ``module.ClassName`` and prove it is a strategy class."""
     module_name, _, attribute = path.rpartition(".")
     module = importlib.import_module(module_name)
-    return getattr(module, attribute)  # type: ignore[no-any-return]
+    candidate = getattr(module, attribute, None)
+    if not isinstance(candidate, type) or not issubclass(candidate, BaseStrategy):
+        raise TunnelEnvironmentError(f"{path} 不是 BaseStrategy 子类")
+    return candidate
 
 
 # ------------------------------------------------------------------- reduction
@@ -340,71 +347,112 @@ class _T1LotBook:
 # ------------------------------------------------------------------- execution
 
 
-@contextmanager
-def record_sell_attempts(attempts: list[dict[str, Any]]) -> Iterator[None]:
-    """Record every sell the broker refuses at fill time (S4 evidence).
+class RecordingBacktestBroker(BacktestBroker):
+    """A backtest broker that keeps a copy of every fill and refused sell.
 
-    The real broker validates the *requested* quantity against the *available*
-    quantity at the fill instant.  A strategy that relies on that rejection
-    instead of gating on ``avail`` therefore shows up here — which is exactly
-    the "oversell at fill time" the tunnel must fail, without the tunnel having
-    to re-derive share counts across corporate actions.
+    The tunnel only *observes*: the inherited validation and matching run
+    unchanged, so a strategy that relies on the broker rejecting an oversell
+    still fails, now with the rejection recorded as evidence instead of being
+    re-derived (share counts move with corporate actions).
     """
-    from quantide.core.errors import InsufficientPosition, NonMultipleOfLotSize
-    from quantide.service import abstract_broker
 
-    original = abstract_broker.AbstractBroker._validate_sell_shares
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.fill_log: list[dict[str, Any]] = []
+        self.sell_attempts: list[dict[str, Any]] = []
 
-    def guarded(self: Any, pos: Any, shares: float) -> None:
+    def _validate_sell_shares(self, pos: Position, shares: float) -> None:
         try:
-            original(self, pos, shares)
-        except (InsufficientPosition, NonMultipleOfLotSize) as exc:
-            if isinstance(exc, InsufficientPosition):
-                attempts.append(
-                    {
-                        "asset": str(getattr(pos, "asset", "")),
-                        "requested": float(shares),
-                        "available_at_fill": float(getattr(pos, "avail", 0.0) or 0.0),
-                        "held_at_fill": float(getattr(pos, "shares", 0.0) or 0.0),
-                        "kind": "oversell_at_fill",
-                        "reason": str(exc),
-                    }
-                )
+            super()._validate_sell_shares(pos, shares)
+        except InsufficientPosition as exc:
+            self.sell_attempts.append(
+                {
+                    "asset": str(getattr(pos, "asset", "")),
+                    "requested": float(shares),
+                    "available_at_fill": float(getattr(pos, "avail", 0.0) or 0.0),
+                    "held_at_fill": float(getattr(pos, "shares", 0.0) or 0.0),
+                    "kind": "oversell_at_fill",
+                    "reason": str(exc),
+                }
+            )
             raise
 
-    abstract_broker.AbstractBroker._validate_sell_shares = guarded  # type: ignore[method-assign]
-    try:
-        yield
-    finally:
-        abstract_broker.AbstractBroker._validate_sell_shares = original  # type: ignore[method-assign]
+    def _execute_trade(
+        self,
+        order: Order,
+        price: float,
+        close: float,
+        tm: dt.datetime | None = None,
+        shares: float | None = None,
+    ) -> Trade:
+        trade = super()._execute_trade(order, price, close, tm=tm, shares=shares)
+        self.fill_log.append(
+            {
+                "tm": str(trade.tm),
+                "asset": str(trade.asset),
+                "side": _side(trade.side),
+                "shares": _number(trade.shares, 6),
+                "price": _number(trade.price, 6),
+                "fee": _number(trade.fee, 6),
+            }
+        )
+        return trade
 
 
-def _callable_class(strategy_class: type, interval: str, captured: dict[str, Any]) -> type:
-    """Wrap the class so the run can observe the instance *and* its interval.
+@dataclass
+class RunOutcome:
+    """What one engine run observed, filled in by the recording broker/factory."""
+
+    strategy: BaseStrategy | None = None
+    broker: RecordingBacktestBroker | None = None
+    decisions: list[dict[str, Any]] = field(default_factory=list)
+
+    def remember_broker(self, broker: RecordingBacktestBroker) -> RecordingBacktestBroker:
+        self.broker = broker
+        return broker
+
+    @property
+    def sell_attempts(self) -> tuple[dict[str, Any], ...]:
+        return () if self.broker is None else tuple(self.broker.sell_attempts)
+
+
+def _observed_class(
+    strategy_class: type[BaseStrategy], interval: str, outcome: RunOutcome
+) -> type[BaseStrategy]:
+    """Return a subclass that publishes the instance, its interval and decisions.
 
     The runner reads ``BAR_INTERVAL`` off the class it receives, so the wrapper
-    carries the tunnel's interval rather than the bare attribute.
+    carries the tunnel's interval rather than the bare attribute.  Building the
+    class through ``type`` keeps the result a real ``type[BaseStrategy]`` for
+    both the type checker and the runtime.
     """
-    original = strategy_class
 
-    class TunnelStrategy(original):  # type: ignore[misc, valid-type]
-        BAR_INTERVAL = interval
+    def __init__(self: BaseStrategy, broker: Any, cfg: dict[str, Any] | None = None) -> None:
+        strategy_class.__init__(self, broker, cfg if cfg is not None else {})
+        outcome.strategy = self
 
-        def __init__(self, broker: Any, cfg: dict[str, Any] | None = None) -> None:
-            super().__init__(broker, cfg)
-            captured["strategy"] = self
-            captured["decisions"] = []
+    async def on_bar(self: BaseStrategy, tm: dt.datetime) -> None:
+        await strategy_class.on_bar(self, tm)
+        decision = getattr(self, "_decision", None)
+        if isinstance(decision, dict):
+            outcome.decisions.append(dict(decision))
 
-        async def on_bar(self, tm: Any) -> None:
-            await super().on_bar(tm)
-            decision = getattr(self, "_decision", None)
-            if isinstance(decision, dict):
-                captured["decisions"].append(dict(decision))
+    namespace = {"__init__": __init__, "on_bar": on_bar, "BAR_INTERVAL": interval}
+    wrapped: type[BaseStrategy] = type(strategy_class.__name__, (strategy_class,), namespace)
+    wrapped.__qualname__ = strategy_class.__qualname__
+    wrapped.__module__ = strategy_class.__module__
+    return wrapped
 
-    TunnelStrategy.__name__ = original.__name__
-    TunnelStrategy.__qualname__ = original.__qualname__
-    TunnelStrategy.__module__ = original.__module__
-    return TunnelStrategy
+
+def _recording_broker(outcome: RunOutcome) -> type[RecordingBacktestBroker]:
+    """Return a broker class that registers the instance it creates."""
+
+    def __init__(self: RecordingBacktestBroker, *args: Any, **kwargs: Any) -> None:
+        RecordingBacktestBroker.__init__(self, *args, **kwargs)
+        outcome.remember_broker(self)
+
+    namespace = {"__init__": __init__}
+    return type("ObservedBacktestBroker", (RecordingBacktestBroker,), namespace)
 
 
 def run_backtest(request: EngineRequest) -> BacktestEvidence:
@@ -426,19 +474,18 @@ def run_backtest(request: EngineRequest) -> BacktestEvidence:
             request.cutoff,
         )
         db.init(":memory:")
-        captured: dict[str, Any] = {}
-        attempts: list[dict[str, Any]] = []
-        wrapped = _callable_class(strategy_class, request.interval, captured)
+        outcome = RunOutcome()
+        observed = _observed_class(strategy_class, request.interval, outcome)
         with offline_market(*market, scratch):
             data_coverage.validate_minute_backtest_coverage = lambda *args, **kwargs: None
-            error = _replay_run(wrapped, config, request, attempts)
+            error = _replay_run(observed, config, request, outcome)
             if error:
-                return BacktestEvidence(error=error, oversold=tuple(attempts))
+                return BacktestEvidence(error=error, oversold=outcome.sell_attempts)
         return BacktestEvidence(
             orders=reduce_orders(db.orders_all(PORTFOLIO_ID)),
             trades=reduce_trades(db.trades_all(PORTFOLIO_ID)),
-            signals=reduce_signals(captured.get("decisions") or ()),
-            oversold=tuple(attempts),
+            signals=reduce_signals(outcome.decisions),
+            oversold=outcome.sell_attempts,
         )
     finally:
         import shutil
@@ -447,27 +494,26 @@ def run_backtest(request: EngineRequest) -> BacktestEvidence:
 
 
 def _replay_run(
-    strategy_class: type,
+    strategy_class: type[BaseStrategy],
     config: dict[str, Any],
     request: EngineRequest,
-    attempts: list[dict[str, Any]],
+    outcome: RunOutcome,
 ) -> str:
     """Run the clock replay; return a message when the run could not finish."""
     from quantide.service.runner import BacktestRunner
 
     try:
-        with record_sell_attempts(attempts):
-            asyncio.run(
-                BacktestRunner().run(
-                    strategy_class,
-                    config,
-                    request.start_date,
-                    request.end_date,
-                    frame_type=_frame_type(request.interval),
-                    initial_cash=float(config.get("initial_cash", 1_000_000)),
-                    portfolio_id=PORTFOLIO_ID,
-                )
+        asyncio.run(
+            BacktestRunner(broker_class=_recording_broker(outcome)).run(
+                strategy_class,
+                config,
+                request.start_date,
+                request.end_date,
+                frame_type=_frame_type(request.interval),
+                initial_cash=float(config.get("initial_cash", 1_000_000)),
+                portfolio_id=PORTFOLIO_ID,
             )
+        )
     except Exception as exc:  # the tunnel reports this as FAIL, not a crash
         return f"{type(exc).__name__}: {exc}"
     return ""

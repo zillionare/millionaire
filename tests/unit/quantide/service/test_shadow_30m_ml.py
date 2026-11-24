@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from quantide.service.runtime_models import StrategyRuntime
 from quantide.service.shadow_intraday import IntradayShadowRunner
 from quantide.service.strategy_market import (
     offline_market,
@@ -54,23 +55,20 @@ class _Loader:
         return {"LightGBM30mStrategy": LightGBM30mStrategy}
 
 
-def _runtime() -> object:
-    return type(
-        "Runtime",
-        (),
-        {
-            "runtime_id": "paper:p1",
-            "portfolio_id": "p1",
-            "strategy_name": "LightGBM30mStrategy",
-            "strategy_id": "s1",
-            "mode": "paper",
-            "status": "running",
-            "interval": "30m",
-            "symbols": POOL,
-            "principal": 1_000_000.0,
-            "config": dict(CONFIG),
-        },
-    )()
+def _runtime() -> StrategyRuntime:
+    return StrategyRuntime(
+        runtime_id="paper:p1",
+        mode="paper",
+        strategy_name="LightGBM30mStrategy",
+        strategy_id="s1",
+        portfolio_id="p1",
+        account_kind="paper",
+        status="running",
+        config=dict(CONFIG),
+        interval="30m",
+        symbols=list(POOL),
+        principal=1_000_000.0,
+    )
 
 
 def _bars(store: TrackingStore) -> dict[str, tuple[float, int]]:
@@ -118,7 +116,7 @@ def _run(store: TrackingStore, latest: dt.datetime, monkeypatch) -> int:
     monkeypatch.setattr(
         StrategyRuntimeManager, "_latest_completed_30m_bar", staticmethod(lambda _now: latest)
     )
-    return IntradayShadowRunner(store).run(_runtime(), latest)  # type: ignore[arg-type]
+    return IntradayShadowRunner(store).run(_runtime(), latest)
 
 
 def test_the_ml_strategy_trades_in_the_shadow_run(shadow_market, monkeypatch):

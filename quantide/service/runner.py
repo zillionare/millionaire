@@ -79,14 +79,23 @@ class _BacktestNextOpenBrokerProxy:
 class BacktestRunner:
     """回测运行器，负责管理回测的生命周期和时间循环。"""
 
-    def __init__(self, clock: ClockPort | None = None) -> None:
+    def __init__(
+        self,
+        clock: ClockPort | None = None,
+        *,
+        broker_class: type[BacktestBroker] = BacktestBroker,
+    ) -> None:
         """初始化回测运行器.
 
         Args:
             clock: 时钟端口实现。
+            broker_class: 要实例化的回测 Broker 类；默认 ``BacktestBroker``。
+                审计/风洞可以传入一个只观察、不改撮合语义的子类，而不必在
+                运行时改写共享类的属性。
         """
         self._clock = clock or BacktestClockAdapter()
         self._stop_event = threading.Event()
+        self._broker_class = broker_class
 
     def stop(self) -> None:
         """Request interruption at the next replay boundary."""
@@ -277,7 +286,7 @@ class BacktestRunner:
         risk_overlay = None
         if RISK_PROGRAMS_KEY in config:
             risk_overlay = build_backtest_risk_overlay(strategy_cls, config, frame_type)
-        broker = BacktestBroker(
+        broker = self._broker_class(
             bt_start=start_date,
             bt_end=end_date,
             portfolio_id=portfolio_id,
