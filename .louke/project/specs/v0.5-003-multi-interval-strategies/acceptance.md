@@ -27,7 +27,7 @@
 | AC-5318 | FR-5311 | **仿真门禁**：非当前 `PASS` 的策略（`FAIL`/`INCONCLUSIVE`/`STALE`/`UNVERIFIED`）无法转入仿真；回测仍可运行但报告页显著标注徽章。 |
 | AC-5319 | FR-5312 | 工作台以 `artifact_kind=strategy` 复用会话内核：写策略、跑风洞、跑回测三工具可用，修复上限 3 轮；工具集不含任意 Shell；会话不可中途切换 `artifact_kind`。 |
 | AC-5320 | FR-5313 | `strategy init/check/list` 与 `backtest run` 在 `--json` 下输出合法标准 JSON（无 `NaN`/`Infinity`），退出码符合 `0/2/3/4`；`skills/millionaire-strategy-authoring/SKILL.md` 存在且含 A 股陷阱清单；`millionaire-factor-mining` Skill 已更新策略名；`mkdocs build --strict` 零警告。 |
-| AC-5322 | FR-5302 | 默认标的池等于 `v0.5-002` 的 `EXAMPLE_POOL_30M`（30 只），默认区间为最近 1 年；池规模 20–50 之外的参数被拒绝；默认池单槽位 p95 耗时 ≤ 5 秒、整日 ≤ 40 秒，超预算记录 `timing_budget_exceeded`。 |
+| AC-5322 | FR-5302 | 默认标的池等于 `v0.5-002` 的 `EXAMPLE_POOL_30M`（30 只），默认区间为最近 1 年；池规模 20–50 之外的参数被拒绝；默认池单槽位 p95 耗时 ≤ 5 秒、整日 ≤ 40 秒，超预算记录 `timing_budget_exceeded`。实测（2026-11-24，离线样本）：p95 51.6 ms、整日约 381 ms，见 `test_strategy_timing_budget.py`。 |
 | AC-5323 | FR-5306 | 五个 30 分钟内置因子（`m30_open_return`/`m30_vwap_dev`/`m30_volume_ratio`/`m30_realized_vol`/`m30_limit_distance`）各带 ID、公式与预热期，全部通过因子风洞 `30m` 路径；按 `asset` 分组、无未来 bar；`up_limit` 缺失时 `m30_limit_distance` 为 `null`。 |
 | AC-5324 | FR-5307 | 三策略声明各自 `REQUIRED_DATASETS`（30m 额外含 `bars:30m`）；默认重训频率与窗口生效（30m 每 5 交易日 / 480 根 bar，日线每 20 交易日 / 750 日，月线每 12 月 / 60 月）；LightGBM 以确定性参数运行。 |
 | AC-5325 | FR-5309 / FR-5310 | 30 分钟策略使用前一交易日日线因子、月线策略使用月末采样日线因子，二者都在预设中记录来源周期，并可对同一策略做跨周期因子子集的消融对比；SHAP 解释在含跨周期因子的模型上可复现。 |
