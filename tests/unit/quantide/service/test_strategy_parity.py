@@ -101,3 +101,8 @@ def test_each_ml_strategy_has_shadow_run_evidence(strategy_class):
     assert report.ran, report.as_dict()
     assert report.decisions > 0, "the shadow must publish a decision per slot"
     assert report.fills, "the shadow account must record the fills it made"
+    # A comparison run against the same window proves the shadow is the paper
+    # account the report describes, not a separate replay of the backtest.
+    parity = parity_report(strategy_class, bundle.request)
+    assert parity.identical, parity.as_dict()
+    assert len(parity.paper) == len(report.fills)
