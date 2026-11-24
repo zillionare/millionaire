@@ -234,3 +234,5 @@
   - **策略级缓存在换市场后仍然存活**（`691df2f`）：1D 策略把因子面板/标签/归因输入缓存在模块级字典里，键是市场身份；长驻进程（测试套件、研究会话）里上一份市场的条目可能被隧道这一份复用，导致 paper 回放拿到不可用的面板、整段不决策、零成交。进入离线市场时现在会显式清空这些缓存。
   - 顺带：`ShadowBroker._order_size_price` 在没有任何限价记录时回退到执行参考价（此前会拒绝折算，把“缺限价”变成静默跳过下单，不符合该 Broker 契约）；`test_review_regressions.py` 的四个尺寸契约用例因此恢复通过。
 - 影响面确认：`tests/unit/quantide/service` + `strategies` + `ground_truth/datasets` 全过；e2e 分组 `test_v05_30m_ledger.py` + `paper` **34 passed**，`strategy_discovery` + `strategy_v2` + `test_v05_research_cli_skill.py` **58 passed**。
+
+- 本轮新增/更新测试：`test_strategy_parity.py` 13 项（一致性比较单元 + 三策略逐笔一致 + 三策略 Shadow 证据，后者同时断言同一窗口的一致性回放逐笔相同）、`test_strategy_timing_budget.py` 1 项（实测 p95）、`test_intraday_labels.py` 新增 purge 时区回归 1 项、`test_calendar.py` 新增布尔/整数 `is_open` 与样本日历可加载 3 项。
