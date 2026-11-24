@@ -196,7 +196,7 @@
 
 ## 2026-11-24 10:35 全量回归、e2e 与收尾文档
 - 状态：完成
-- 提交：待提交
+- 提交：`54d438a` fix(strategies): restore shared singletons and free queued sell slots（代码/测试/文档）；本文件的进度更新随后单独提交
 - 检查：`tests/unit` + `tests/ground_truth` + `tests/quality` **6068 passed, 3 skipped**（612 秒，标准离线参数）；`check_quality` 四项 PASS；`mypy quantide` 459 文件无错；`mkdocs build --strict` 通过；`--check-layout` 通过；`git diff --check` 干净。
 - 本轮回归中发现并修掉的自身缺陷（不是放宽门禁）：
   - `test_shadow_30m_ml.py` 直接给进程级 `StrategyRuntimeManager._latest_completed_30m_bar` 赋值，污染了后续 `test_strategy_tracking.py`；改为 `monkeypatch.setattr`，并给 `offline_market` 加回归测试固定“退出时恢复 calendar/stock_list/daily_basic/minute_bars/月度账本”。
