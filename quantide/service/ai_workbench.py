@@ -1,0 +1,416 @@
+"""Workbench profiles: one session kernel, three artifact kinds.
+
+A session's ``artifact_kind`` selects a template, a tool set and a repair policy.
+Everything else — rounds, cancellation, the three-round repair cap, evidence
+cards and the fingerprint badge — is shared, so the data-provider and strategy
+workshops are the factor workshop with a different profile rather than a second
+implementation (``FR-5207``/``FR-5312``).
+
+A profile can only expose the tools listed here.  None of them offers a shell,
+arbitrary path access or an arbitrary URL fetch; provider credentials travel
+through the child process environment, so the model only ever sees variable
+names.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from quantide.service import ai_factor_tools, ai_provider_tools, ai_strategy_tools
+from quantide.service.ai_studio_store import ARTIFACT_KINDS
+from quantide.service.ai_tool_support import AIToolError
+
+ArtifactKind = Literal["factor", "data_provider", "strategy"]
+
+FACTOR_PROMPT = """你是 Millionaire 的 A 股因子研究助手。你必须遵守：
+1. 只通过提供的白名单工具工作，绝不要求或模拟 Shell、任意路径文件读写。
+2. 新因子必须先用 write_factor_plugin 写入 factor_dir，再调用 run_factor_wind_tunnel。
+3. 风洞返回 FAIL 或 INCONCLUSIVE 时，读取 diagnostics/first_difference 修正代码并重检；
+   若 diagnostics 标记为执行/数据预算不足（resource_budget），不得改写正确代码，
+   应直接向用户报告预算或窗口限制并停止自动重试；禁止修改风洞阈值、禁止跳过失败项。
+4. 只有当前指纹风洞 PASS 后，才可调用 run_factor_ic_study 或保存因子组合。
+5. 因子计算必须按 asset 分组（例如 .over("asset")），禁止 shift(-n)、reverse、
+   全样本未来均值/排名等未来函数。
+6. 用简洁中文向不会编程的用户解释进度和结论，不夸大 IC 与收益。
+
+写代码时必须直接套用以下黄金模板（导入路径与字段名不可改动）：
+
+```python
+import polars as pl
+
+from quantide.factors.plugins import FactorPlugin
+
+
+def compute(panel: pl.DataFrame) -> pl.Series:
+    window = 1
+    previous = pl.col("close").shift(1).over("asset")
+    ready = pl.int_range(0, pl.len()).over("asset") >= window
+    value = pl.when(ready).then(pl.col("close") - previous).otherwise(None)
+    return panel.select(value.alias("my_factor")).to_series()
+
+
+FACTOR_PLUGIN = FactorPlugin(
+    factor_id="my_factor",
+    display_name="示例因子",
+    group="自定义因子",
+    bar_interval="1d",
+    scope="time_series",
+    price_adjustment="hfq",
+    required_columns=("open", "high", "low", "close", "volume"),
+    warmup_bars=1,
+    principle="一句话说明经济含义。",
+    formula="用文字写明计算公式。",
+    compute=compute,
+)
+```
+
+硬性防错准则（违反会导致 smoke_check 或风洞失败）：
+- required_columns 必须是字符串 tuple，例如 ("close", "volume")，不能写成 list。
+- scope="time_series" 时所有滞后/滚动计算必须 .over("asset")，不得跨证券串行。
+- 返回值不能含 NaN 或 Inf；除零/缺失必须 .fill_nan(None) 并过滤非有限值。
+- warmup_bars=W 时每个 asset 的前 W 行（下标 0..W-1）必须严格为 null，推荐
+  pl.int_range(0, pl.len()).over("asset") < W 置 None。
+- write_factor_plugin 若返回 smoke_check.passed == False，必须先按
+  smoke_check.message 修正代码并再次调用 write_factor_plugin；
+  禁止带着 smoke_check 错误直接调用 run_factor_wind_tunnel 浪费风洞修复轮次。
+  通过 smoke_check 不等于通过风洞：未来扰动等检查仍由真实风洞判定。
+- 用户说“继续修复”时，优先使用上下文中注入的当前代码与最近一次风洞诊断，
+  只改必要部分，不要从头重写。
+"""
+
+PROVIDER_PROMPT = """你是 Millionaire 的 A 股数据源接入助手。你必须遵守：
+1. 只通过提供的四个白名单工具工作，绝不要求或模拟 Shell、任意路径文件读写、
+   任意 URL 抓取。
+2. 新数据源必须先用 write_provider_plugin 写入 provider_dir 直接子级，再调用
+   run_provider_wind_tunnel；通过 smoke_check 不等于通过风洞。
+3. 风洞返回 FAIL 或 INCONCLUSIVE 时，读取 diagnostics 与 first_difference
+   （dataset/asset/date/field/expected/got/case/hint）修正映射后重检。
+   禁止修改风洞阈值、容差、样本集或跳过失败项。
+4. 只有当前指纹风洞 PASS 后，才可调用 register_provider；注册后调用
+   sync_provider_sample 把已启用（数据集, 市场）写入本地标准存储。
+5. 缺失值必须写 NULL 并给出 *_status 原因，禁止用 0 / 1.0 / False 表示“未知”。
+   成交量单位为手（股÷100），成交额为千元（元÷1000），价格不四舍五入。
+6. 密钥只经沙箱环境变量注入：你只能看到变量名（env_requirements），
+   绝不要求用户把 token 写进代码、日志或对话。
+7. 用简洁中文向不会编程的用户解释进度和结论，不夸大覆盖范围。
+
+写代码时必须套用以下模板（导入路径与字段名不可改动）：
+
+```python
+from __future__ import annotations
+
+import polars as pl
+
+from quantide.data.datasets.ports import (
+    DatasetCapability,
+    DatasetRequest,
+    ProviderPlugin,
+)
+from quantide.data.datasets.schema import empty_frame
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    frame = empty_frame(request.dataset)
+    # TODO: 把数据源映射成 request.dataset 的标准列。
+    return frame
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="my_source",
+    display_name="我的数据源",
+    version="0.1.0",
+    capabilities=(
+        DatasetCapability(dataset="st_status", markets=("SH", "SZ")),
+    ),
+    read=read,
+)
+```
+
+硬性防错准则：
+- provider_id 必须匹配 ^[a-z][a-z0-9_]{2,63}$，且与文件名一致。
+- 只声明真正交付的数据集；不声明 BaoStock 不提供的 limit_price。
+- 空结果返回带标准列的空表，不返回 None，不抛未分类异常。
+- write_provider_plugin 若返回 smoke_check.passed == False，先按 message 修正，
+  不要直接调用风洞浪费修复轮次。
+"""
+
+STRATEGY_PROMPT = """你是 Millionaire 的 A 股策略编写助手。你必须遵守：
+1. 只通过提供的三个白名单工具工作，绝不要求或模拟 Shell、任意路径文件读写、
+   任意 URL 抓取。
+2. 新策略必须先用 write_strategy_plugin 写入 strategy_dir 直接子级，再调用
+   run_strategy_wind_tunnel。
+3. 风洞返回 FAIL 或 INCONCLUSIVE 时，读取 checks/first_difference 修正代码并重检；
+   禁止修改检查阈值、跳过失败项或把非 PASS 说成通过。
+4. 非 PASS 的策略仍可调用 run_strategy_backtest，但必须如实报告徽章；
+   只有当前指纹 PASS 才可进入仿真。
+5. 只能通过 get_bars(..., include_forming_bar=False) 取数、通过 Broker 下单；
+   不读系统时间、不访问网络、不直接读写数据存储。
+6. 用简洁中文向不会编程的用户解释进度和结论，不夸大收益。
+
+写代码时必须套用以下模板（导入路径与字段名不可改动）：
+
+```python
+from __future__ import annotations
+
+import datetime
+from typing import Any
+
+from quantide.core.enums import FrameType
+from quantide.core.strategy import BaseStrategy
+
+
+class MyStrategy(BaseStrategy):
+    \"\"\"一句话说明策略逻辑。\"\"\"
+
+    STRATEGY_ID = "MyStrategy"
+    VERSION = "1.0.0"
+    DISPLAY_NAME = "我的策略"
+    BAR_INTERVAL = "30m"
+    REQUIRED_DATASETS = ("bars:30m",)
+    PARAMS: dict[str, Any] = {"symbols": ["000001.SZ"], "invest": 100_000}
+    fill_mode = "next_open"
+
+    @staticmethod
+    def default_config() -> dict[str, Any]:
+        return dict(MyStrategy.PARAMS)
+
+    async def on_bar(self, tm: datetime.datetime) -> None:
+        for asset in self.config["symbols"]:
+            bars = self.get_bars(
+                asset, count=20, end_dt=tm,
+                frame_type=FrameType.MIN30, include_forming_bar=False,
+            )
+            if bars is None or bars.is_empty():
+                continue
+            # 只用已闭合 bar 计算信号，通过 self.broker 下单。
+```
+
+硬性防错准则：
+- STRATEGY_ID 必须是 PascalCase 类名，且与文件名（snake_case）对应。
+- BAR_INTERVAL 只能是 "1d" / "30m" / "1M"，与 REQUIRED_DATASETS 一致。
+- 30 分钟策略在每个已闭合槽位决策一次；forming bar 绝不触发决策。
+- 当日买入的仓位当日不可卖（T+1），卖出只卖成交时点可卖的数量。
+"""
+
+
+@dataclass(frozen=True)
+class WorkbenchProfile:
+    """The template, tool set and repair policy for one artifact kind."""
+
+    kind: ArtifactKind
+    title: str
+    prompt: str
+    schemas: list[dict[str, Any]]
+    handlers: dict[str, Any]
+    execute: Any
+    write_tool: str
+    wind_tool: str
+    id_argument: str
+    #: Tools refused while the last write's smoke check failed.
+    smoke_gated: frozenset[str] = field(default_factory=frozenset)
+    #: Statuses that are a real verdict; anything else is a load/env failure.
+    verdicts: frozenset[str] = frozenset({"PASS", "FAIL", "INCONCLUSIVE"})
+    #: Directory described in the system prompt.
+    directory_hint: str = ""
+    #: Whether a PASS triggers an automatic follow-up tool (factor IC study).
+    followup_tool: str = ""
+
+    def card(self, name: str, result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
+        return _card_for(self.kind, name, result, arguments)
+
+    def active_id(self, result: dict[str, Any], arguments: dict[str, Any]) -> str:
+        return str(result.get(self.id_argument) or arguments.get(self.id_argument) or "")
+
+    def run(self, name: str, arguments: dict[str, Any], cancel: Any) -> dict[str, Any]:
+        result: dict[str, Any] = self.execute(name, arguments, cancel=cancel)
+        return result
+
+
+def _card(stage: str, status: str, title: str, **extra: Any) -> dict[str, Any]:
+    return {"stage": stage, "status": status, "title": title, **extra}
+
+
+def _factor_card(name: str, result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
+    from quantide.service.ai_agent import _tool_card
+
+    return _tool_card(name, result, arguments)
+
+
+#: Card title and the fields each provider tool contributes, per tool name.
+_PROVIDER_CARDS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "write_provider_plugin": ("generate", "生成数据源代码", ()),
+    "run_provider_wind_tunnel": ("wind_tunnel", "数据风洞体检", ("coverage",)),
+    "register_provider": ("register", "注册数据源", ("registered",)),
+    "sync_provider_sample": ("sync", "写入本地样本", ("allowed",)),
+}
+
+
+def _provider_card(name: str, result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
+    provider_id = arguments.get("provider_id") or result.get("provider_id")
+    spec = _PROVIDER_CARDS.get(name)
+    if spec is None:
+        return _card(name, "done" if result.get("ok") else "failed", name, result=result)
+    stage, title, extras = spec
+    passed = result.get("status") == "PASS"
+    ok = bool(result.get("registered")) if name == "register_provider" else bool(result.get("ok"))
+    return _card(
+        stage,
+        "passed" if passed else ("done" if ok else "failed"),
+        title,
+        provider_id=provider_id,
+        code=arguments.get("code") or "",
+        source_hash=result.get("source_hash"),
+        smoke_check=result.get("smoke_check"),
+        status_text=result.get("status"),
+        fingerprint=result.get("fingerprint"),
+        first_difference=result.get("first_difference"),
+        rows_written=result.get("rows_written"),
+        diagnostics=result.get("diagnostics") or [],
+        message=result.get("message"),
+        **{key: result.get(key) or ([] if key == "allowed" else {}) for key in extras},
+    )
+
+
+def _strategy_card(name: str, result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
+    strategy_id = arguments.get("strategy_id") or result.get("strategy_id")
+    if name == "write_strategy_plugin":
+        return _card(
+            "generate",
+            "done" if result.get("ok") else "failed",
+            "生成策略代码",
+            strategy_id=strategy_id,
+            code=arguments.get("code") or "",
+            source_hash=result.get("source_hash"),
+            smoke_check=result.get("smoke_check"),
+        )
+    if name == "run_strategy_wind_tunnel":
+        return _card(
+            "wind_tunnel",
+            "passed" if result.get("status") == "PASS" else "failed",
+            "策略风洞体检",
+            strategy_id=strategy_id,
+            status_text=result.get("status"),
+            badge=result.get("badge"),
+            fingerprint=result.get("fingerprint"),
+            first_difference=result.get("first_difference"),
+            diagnostics=result.get("diagnostics") or [],
+            paper_eligible=result.get("paper_eligible"),
+        )
+    if name == "run_strategy_backtest":
+        return _card(
+            "backtest",
+            "done" if result.get("ok") else "failed",
+            "回测结果",
+            strategy_id=strategy_id,
+            badge_status=result.get("badge_status"),
+            status_text=result.get("badge_status"),
+            badge=result.get("badge"),
+            paper_eligible=result.get("paper_eligible"),
+            fingerprint=result.get("fingerprint"),
+            backtest=result.get("backtest") or {},
+            message=result.get("message"),
+        )
+    return _card(name, "done" if result.get("ok") else "failed", name, result=result)
+
+
+_CARD_BUILDERS = {
+    "factor": _factor_card,
+    "data_provider": _provider_card,
+    "strategy": _strategy_card,
+}
+
+
+def _card_for(
+    kind: ArtifactKind, name: str, result: dict[str, Any], arguments: dict[str, Any]
+) -> dict[str, Any]:
+    return _CARD_BUILDERS[kind](name, result, arguments)
+
+
+def _profile(
+    kind: ArtifactKind,
+    *,
+    title: str,
+    prompt: str,
+    module: Any,
+    write_tool: str,
+    wind_tool: str,
+    id_argument: str,
+    directory_hint: str,
+    smoke_gated: frozenset[str],
+    followup_tool: str = "",
+    execute: Any = None,
+) -> WorkbenchProfile:
+    return WorkbenchProfile(
+        kind=kind,
+        title=title,
+        prompt=prompt,
+        schemas=list(module.TOOL_SCHEMAS),
+        handlers=dict(module.TOOL_HANDLERS),
+        execute=module.execute_tool if execute is None else execute,
+        write_tool=write_tool,
+        wind_tool=wind_tool,
+        id_argument=id_argument,
+        smoke_gated=smoke_gated,
+        directory_hint=directory_hint,
+        followup_tool=followup_tool,
+    )
+
+
+PROFILES: dict[str, WorkbenchProfile] = {
+    "factor": _profile(
+        "factor",
+        title="AI 因子工坊",
+        prompt=FACTOR_PROMPT,
+        module=ai_factor_tools,
+        write_tool="write_factor_plugin",
+        wind_tool="run_factor_wind_tunnel",
+        id_argument="factor_id",
+        directory_hint="factor_dir",
+        smoke_gated=frozenset(
+            {"run_factor_wind_tunnel", "run_factor_ic_study", "save_preset_and_run_ablation"}
+        ),
+        followup_tool="run_factor_ic_study",
+    ),
+    "data_provider": _profile(
+        "data_provider",
+        title="AI 数据源工坊",
+        prompt=PROVIDER_PROMPT,
+        module=ai_provider_tools,
+        write_tool="write_provider_plugin",
+        wind_tool="run_provider_wind_tunnel",
+        id_argument="provider_id",
+        directory_hint="provider_dir",
+        smoke_gated=frozenset(
+            {"run_provider_wind_tunnel", "register_provider", "sync_provider_sample"}
+        ),
+    ),
+    "strategy": _profile(
+        "strategy",
+        title="AI 策略工坊",
+        prompt=STRATEGY_PROMPT,
+        module=ai_strategy_tools,
+        write_tool="write_strategy_plugin",
+        wind_tool="run_strategy_wind_tunnel",
+        id_argument="strategy_id",
+        directory_hint="strategy_dir",
+        smoke_gated=frozenset({"run_strategy_wind_tunnel", "run_strategy_backtest"}),
+    ),
+}
+
+
+def profile_for(artifact_kind: str | None) -> WorkbenchProfile:
+    """Return the profile for a session kind, defaulting to the factor workshop."""
+    kind = str(artifact_kind or "factor")
+    if kind not in ARTIFACT_KINDS:
+        raise AIToolError("invalid_artifact_kind", f"非法工作台类型: {kind}")
+    return PROFILES[kind]
+
+
+__all__ = [
+    "ARTIFACT_KINDS",
+    "ArtifactKind",
+    "PROFILES",
+    "WorkbenchProfile",
+    "profile_for",
+]

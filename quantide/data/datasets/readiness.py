@@ -192,6 +192,31 @@ def require_ready(report: ReadinessReport) -> None:
     raise DatasetNotReady(f"所需数据集未就绪：{detail}")
 
 
+def require_strategy_ready(
+    strategy_class: type | None,
+    *,
+    assets: list[str] | tuple[str, ...] = (),
+    markets: tuple[str, ...] | None = None,
+    home: str | Path | None = None,
+    state: RegistryState | None = None,
+) -> ReadinessReport:
+    """Fail a backtest/research run when a declared dataset is not usable.
+
+    A strategy that declares nothing (every pre-v0.5 strategy) is not gated:
+    the declaration is the opt-in, so this never retroactively blocks an
+    existing strategy.  The failure carries the per-market and per-dataset
+    remedies so the caller can point at ``provider enable``/``provider sync``.
+    """
+    required = declared_datasets(strategy_class)
+    if not required:
+        return ReadinessReport(required=())
+    report = check_readiness(
+        required=required, assets=assets, markets=markets, home=home, state=state
+    )
+    require_ready(report)
+    return report
+
+
 def empty_required_frame(dataset: DatasetId) -> pl.DataFrame:
     return pl.DataFrame(schema=dict(schema_for(dataset).columns))
 

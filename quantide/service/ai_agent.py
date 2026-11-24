@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import queue
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 import httpx
@@ -20,12 +21,7 @@ from quantide.service.ai_assistant import (
     load_ai_assistant_config,
     redact_secrets,
 )
-from quantide.service.ai_factor_tools import (
-    TOOL_HANDLERS,
-    TOOL_SCHEMAS,
-    AIToolError,
-    execute_tool,
-)
+from quantide.service.ai_factor_tools import TOOL_SCHEMAS, AIToolError, execute_tool
 from quantide.service.ai_protocol import (
     DetectedProtocol,
     chat_payload,
@@ -45,72 +41,25 @@ from quantide.service.ai_studio_store import (
     list_messages,
     update_session,
 )
+from quantide.service.ai_workbench import FACTOR_PROMPT, WorkbenchProfile, profile_for
 
 # Checked before each model request; in-flight calls retain their own hard budgets.
 _ROUND_BUDGET_SECONDS = 300.0
 _PROTOCOL_CACHE: dict[tuple[str, str], str] = {}
 
-SYSTEM_PROMPT = """你是 Millionaire 的 A 股因子研究助手。你必须遵守：
-1. 只通过提供的白名单工具工作，绝不要求或模拟 Shell、任意路径文件读写。
-2. 新因子必须先用 write_factor_plugin 写入 factor_dir，再调用 run_factor_wind_tunnel。
-3. 风洞返回 FAIL 或 INCONCLUSIVE 时，读取 diagnostics/first_difference 修正代码并重检；
-   若 diagnostics 标记为执行/数据预算不足（resource_budget），不得改写正确代码，
-   应直接向用户报告预算或窗口限制并停止自动重试；禁止修改风洞阈值、禁止跳过失败项。
-4. 只有当前指纹风洞 PASS 后，才可调用 run_factor_ic_study 或保存因子组合。
-5. 因子计算必须按 asset 分组（例如 .over("asset")），禁止 shift(-n)、reverse、
-   全样本未来均值/排名等未来函数。
-6. 用简洁中文向不会编程的用户解释进度和结论，不夸大 IC 与收益。
-
-写代码时必须直接套用以下黄金模板（导入路径与字段名不可改动）：
-
-```python
-import polars as pl
-
-from quantide.factors.plugins import FactorPlugin
-
-
-def compute(panel: pl.DataFrame) -> pl.Series:
-    window = 1
-    previous = pl.col("close").shift(1).over("asset")
-    ready = pl.int_range(0, pl.len()).over("asset") >= window
-    value = pl.when(ready).then(pl.col("close") - previous).otherwise(None)
-    return panel.select(value.alias("my_factor")).to_series()
-
-
-FACTOR_PLUGIN = FactorPlugin(
-    factor_id="my_factor",
-    display_name="示例因子",
-    group="自定义因子",
-    bar_interval="1d",
-    scope="time_series",
-    price_adjustment="hfq",
-    required_columns=("open", "high", "low", "close", "volume"),
-    warmup_bars=1,
-    principle="一句话说明经济含义。",
-    formula="用文字写明计算公式。",
-    compute=compute,
-)
-```
-
-硬性防错准则（违反会导致 smoke_check 或风洞失败）：
-- required_columns 必须是字符串 tuple，例如 ("close", "volume")，不能写成 list。
-- scope="time_series" 时所有滞后/滚动计算必须 .over("asset")，不得跨证券串行。
-- 返回值不能含 NaN 或 Inf；除零/缺失必须 .fill_nan(None) 并过滤非有限值。
-- warmup_bars=W 时每个 asset 的前 W 行（下标 0..W-1）必须严格为 null，推荐
-  pl.int_range(0, pl.len()).over("asset") < W 置 None。
-- write_factor_plugin 若返回 smoke_check.passed == False，必须先按
-  smoke_check.message 修正代码并再次调用 write_factor_plugin；
-  禁止带着 smoke_check 错误直接调用 run_factor_wind_tunnel 浪费风洞修复轮次。
-  通过 smoke_check 不等于通过风洞：未来扰动等检查仍由真实风洞判定。
-- 用户说“继续修复”时，优先使用上下文中注入的当前代码与最近一次风洞诊断，
-  只改必要部分，不要从头重写。
-"""
+#: The factor prompt is the default for every factor-kind session; the
+#: workbench module owns it so all three profiles live in one place.
+SYSTEM_PROMPT = FACTOR_PROMPT
 
 _ACTIVE: dict[str, threading.Event] = {}
 _GENERATION: dict[str, object] = {}
 _RUNNING: dict[str, object] = {}
 _CANCELLED: dict[str, object] = {}
 _ACTIVE_LOCK = threading.RLock()
+#: The profile of the round running on this thread; set once per round.
+_CURRENT_PROFILE: contextvars.ContextVar[WorkbenchProfile | None] = contextvars.ContextVar(
+    "workbench_profile", default=None
+)
 
 
 class AIClientError(RuntimeError):
@@ -130,9 +79,11 @@ class AIChatClient:
         config: AIAssistantConfig,
         *,
         transport: httpx.BaseTransport | None = None,
+        schemas: list[dict[str, Any]] | None = None,
     ) -> None:
         self.config = config
         self.transport = transport
+        self.schemas = TOOL_SCHEMAS if schemas is None else schemas
 
     def _cache_key(self) -> tuple[str, str]:
         return (self.config.base_url, self.config.model)
@@ -171,10 +122,10 @@ class AIChatClient:
         headers = request_headers(self.config.api_key)
         if protocol == "chat_completions":
             url = chat_url(self.config.base_url)
-            payload = chat_payload(self.config.model, messages, TOOL_SCHEMAS, temperature=0.2)
+            payload = chat_payload(self.config.model, messages, self.schemas, temperature=0.2)
         else:
             url = responses_url(self.config.base_url)
-            payload = responses_payload(self.config.model, messages, TOOL_SCHEMAS, temperature=0.2)
+            payload = responses_payload(self.config.model, messages, self.schemas, temperature=0.2)
         try:
             response = self._post(url, headers, payload, cancel)
         except httpx.TimeoutException as exc:
@@ -336,7 +287,17 @@ def _tool_call_parts(call: dict[str, Any]) -> tuple[str, str, dict[str, Any], st
 
 
 def _execute(name: str, arguments: dict[str, Any], cancel: threading.Event) -> dict[str, Any]:
-    return execute_tool(name, arguments, cancel=cancel)
+    """Run one tool through the profile of the round on this thread.
+
+    Factor sessions resolve through this module's ``execute_tool`` binding so the
+    long-standing test/web seam keeps working; other kinds carry their own
+    executor.  The profile lives in a context variable, so the three-argument
+    signature stays stable for callers that replace it.
+    """
+    profile = _CURRENT_PROFILE.get()
+    if profile is None or profile.kind == "factor":
+        return execute_tool(name, arguments, cancel=cancel)
+    return profile.run(name, arguments, cancel)
 
 
 def _round_is_current(session_id: str, token: object | None) -> bool:
@@ -548,6 +509,8 @@ class _RoundState:
     smoke_failed: bool = False
     # A one-click repair round gets a fresh budget instead of the global limit.
     repair_budget: int = 0
+    #: The artifact kind's template, tool set and repair policy.
+    profile: WorkbenchProfile = field(default_factory=lambda: profile_for("factor"))
 
 
 def _finish_state(state: _RoundState, status: str, content: str) -> dict[str, Any]:
@@ -572,21 +535,14 @@ def _fail_state(state: _RoundState, message: str) -> dict[str, Any]:
 
 
 def _auto_study(state: _RoundState, factor_id: str) -> None:
-    result = _execute(
-        "run_factor_ic_study", {"factor_id": factor_id, "lookback": "1y"}, state.cancel
-    )
+    tool = state.profile.followup_tool
+    result = _execute(tool, {"factor_id": factor_id, "lookback": "1y"}, state.cancel)
     if not _round_is_current(state.session_id, state.round_token):
         return
     state.used_steps += 1
     state.ic_done = True
-    state.cards.append(_tool_card("run_factor_ic_study", result, {"factor_id": factor_id}))
-    _record_tool(
-        state.session_id,
-        state.cards,
-        "run_factor_ic_study",
-        result,
-        state.round_token,
-    )
+    state.cards.append(state.profile.card(tool, result, {"factor_id": factor_id}))
+    _record_tool(state.session_id, state.cards, tool, result, state.round_token)
 
 
 def _repair_limit(state: _RoundState) -> int:
@@ -596,17 +552,24 @@ def _repair_limit(state: _RoundState) -> int:
 def _wind_followup(
     state: _RoundState, result: dict[str, Any], arguments: dict[str, Any]
 ) -> dict[str, Any] | None:
-    if result.get("status") not in {"PASS", "FAIL", "INCONCLUSIVE"}:
+    if result.get("status") not in state.profile.verdicts:
         # Load/syntax/env failure: not a strategy finding, so no repair budget is spent.
         return _fail_state(
             state,
             "风洞未能给出有效结论，已停止本轮而不消耗自动修复轮次。"
             f"原因：{result.get('message') or result.get('code')}。"
-            "请先修正因子文件或运行环境，再让我继续。",
+            "请先修正插件文件或运行环境，再让我继续。",
         )
     if result.get("status") == "PASS":
-        if not state.ic_done and state.used_steps < state.config.max_tool_steps:
-            _auto_study(state, state.active_factor_id or str(arguments.get("factor_id") or ""))
+        if (
+            state.profile.followup_tool
+            and not state.ic_done
+            and state.used_steps < state.config.max_tool_steps
+        ):
+            _auto_study(
+                state,
+                state.active_factor_id or str(arguments.get(state.profile.id_argument) or ""),
+            )
         return None
     if result.get("budget_limited"):
         # Every unresolved check hit the execution budget, so there is no
@@ -657,7 +620,7 @@ def _tool_result(
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     if argument_error:
         return {"ok": False, "code": "invalid_arguments", "message": argument_error}, None
-    if name not in TOOL_HANDLERS:
+    if name not in state.profile.handlers:
         return {"ok": False, "code": "unknown_tool", "message": f"未知工具: {name}"}, None
     result = _execute(name, arguments, state.cancel)
     if not _round_is_current(state.session_id, state.round_token):
@@ -667,6 +630,8 @@ def _tool_result(
     return result, None
 
 
+#: Factor-only tools refused after a failed smoke check; other kinds carry their
+#: own set on the profile.
 _SMOKE_GATED_TOOLS = {
     "run_factor_wind_tunnel",
     "run_factor_ic_study",
@@ -699,7 +664,7 @@ def _persist_tool_result(
     arguments: dict[str, Any],
     result: dict[str, Any],
 ) -> bool:
-    state.cards.append(_tool_card(name, result, arguments))
+    state.cards.append(state.profile.card(name, result, arguments))
     _record_tool(state.session_id, state.cards, name, result, state.round_token)
     committed = _commit_if_current(
         state.session_id,
@@ -712,18 +677,26 @@ def _persist_tool_result(
     return True
 
 
-def _smoke_blocked_result(arguments: dict[str, Any]) -> dict[str, Any]:
+def _smoke_blocked_result(state: _RoundState, arguments: dict[str, Any]) -> dict[str, Any]:
+    write_tool = state.profile.write_tool
     return {
         "ok": False,
-        "factor_id": arguments.get("factor_id"),
+        state.profile.id_argument: arguments.get(state.profile.id_argument),
         "code": "smoke_check_failed",
         "status": "FILE_NOT_READY",
         "message": (
-            "write_factor_plugin 的 smoke_check 未通过，因子文件尚不可用。"
-            "请按 smoke_check.message 修正代码并再次调用 write_factor_plugin，"
-            "不要调用风洞/IC/因子组合工具消耗额度。"
+            f"{write_tool} 的 smoke_check 未通过，插件文件尚不可用。"
+            "请按 smoke_check.message 修正代码并再次调用 "
+            f"{write_tool}，不要调用风洞等后续工具消耗额度。"
         ),
     }
+
+
+def _gated_tools(state: _RoundState) -> frozenset[str]:
+    """Factor sessions keep their historical gate set; profiles carry their own."""
+    if state.profile.kind == "factor":
+        return frozenset(_SMOKE_GATED_TOOLS)
+    return state.profile.smoke_gated
 
 
 def _run_tool_call(state: _RoundState, call: dict[str, Any]) -> dict[str, Any] | None:
@@ -737,8 +710,8 @@ def _run_tool_call(state: _RoundState, call: dict[str, Any]) -> dict[str, Any] |
     if state.cancel.is_set():
         return _finish_state(state, "cancelled", "已停止本轮 AI 工作。")
     name, call_id, arguments, argument_error = _tool_call_parts(call)
-    if state.smoke_failed and name in _SMOKE_GATED_TOOLS:
-        blocked = _smoke_blocked_result(arguments)
+    if state.smoke_failed and name in _gated_tools(state):
+        blocked = _smoke_blocked_result(state, arguments)
         if not _persist_tool_result(state, name, call_id, arguments, blocked):
             return _blocked_result(state)
         return None
@@ -747,9 +720,9 @@ def _run_tool_call(state: _RoundState, call: dict[str, Any]) -> dict[str, Any] |
     if terminal is not None:
         return terminal
     assert result is not None
-    if name == "write_factor_plugin" and result.get("ok"):
+    if name == state.profile.write_tool and result.get("ok"):
         state.smoke_failed = _smoke_rejected(result)
-        state.active_factor_id = str(result.get("factor_id") or "")
+        state.active_factor_id = state.profile.active_id(result, arguments)
         committed = _commit_if_current(
             state.session_id,
             state.round_token,
@@ -759,14 +732,15 @@ def _run_tool_call(state: _RoundState, call: dict[str, Any]) -> dict[str, Any] |
             return _blocked_result(state)
     if not _persist_tool_result(state, name, call_id, arguments, result):
         return _blocked_result(state)
-    if name == "run_factor_wind_tunnel":
+    if name == state.profile.wind_tool:
         return _wind_followup(state, result, arguments)
     return None
 
 
 def _handle_calls(state: _RoundState, tool_calls: list[dict[str, Any]]) -> dict[str, Any] | None:
-    writes = [call for call in tool_calls if _tool_call_parts(call)[0] == "write_factor_plugin"]
-    others = [call for call in tool_calls if _tool_call_parts(call)[0] != "write_factor_plugin"]
+    write_tool = state.profile.write_tool
+    writes = [call for call in tool_calls if _tool_call_parts(call)[0] == write_tool]
+    others = [call for call in tool_calls if _tool_call_parts(call)[0] != write_tool]
     for call in [*writes, *others]:
         # Repair writes first so a later wind tunnel in this batch sees fresh code.
         result = _run_tool_call(state, call)
@@ -797,12 +771,30 @@ def _model_turn(
     return message, None
 
 
-def _round_messages(session_id: str, user_text: str) -> list[dict[str, Any]]:
+def _profile_directory(profile: WorkbenchProfile) -> str:
+    """Return the one directory the active profile may write into."""
+    if profile.kind == "data_provider":
+        from quantide.data.datasets.registry import provider_dir
+
+        return str(provider_dir())
+    if profile.kind == "strategy":
+        from quantide.config.settings import get_strategy_dir
+
+        return str(get_strategy_dir())
+    return str(get_factor_dir())
+
+
+def _round_messages(
+    session_id: str, user_text: str, profile: WorkbenchProfile | None = None
+) -> list[dict[str, Any]]:
+    profile = profile or profile_for((get_session(session_id) or {}).get("artifact_kind"))
     history = _history(session_id)
     if history and history[-1].get("role") == "user" and history[-1].get("content") == user_text:
         history = history[:-1]
-    context = round_context(get_session(session_id))
-    system = SYSTEM_PROMPT + f"\n当前 factor_dir：{get_factor_dir()}" + context
+    context = round_context(get_session(session_id), profile=profile)
+    system = (
+        profile.prompt + f"\n当前 {profile.directory_hint}：{_profile_directory(profile)}" + context
+    )
     return [
         {"role": "system", "content": system},
         *history,
@@ -819,16 +811,19 @@ def _run_loop(
     autorounds: int | None = None,
 ) -> dict[str, Any]:
     transport = _TRANSPORTS.get(session_id)
-    client = AIChatClient(config, transport=transport)
+    profile = profile_for((get_session(session_id) or {}).get("artifact_kind"))
+    _CURRENT_PROFILE.set(profile)
+    client = AIChatClient(config, transport=transport, schemas=profile.schemas)
     state = _RoundState(
         session_id=session_id,
         config=config,
         cancel=cancel,
-        messages=_round_messages(session_id, user_text),
+        messages=_round_messages(session_id, user_text, profile),
         cards=[_card("understand", "done", "理解需求", request=user_text)],
         deadline=time.monotonic() + _ROUND_BUDGET_SECONDS,
         round_token=generation or cancel,
         repair_budget=autorounds or 0,
+        profile=profile,
     )
     while state.used_steps < config.max_tool_steps:
         message, terminal = _model_turn(state, client, cancel)
@@ -836,15 +831,20 @@ def _run_loop(
             return terminal
         if message is None:
             return _fail_state(state, "模型返回空响应，已受控停止。")
-        content = str(message.get("content") or "").strip()
-        tool_calls = message.get("tool_calls") or []
-        state.messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
-        if not isinstance(tool_calls, list) or not tool_calls:
-            return _finish_state(state, "completed", content or "本轮没有新的工具动作，已结束。")
-        terminal = _handle_calls(state, tool_calls)
+        terminal = _consume_message(state, message)
         if terminal is not None:
             return terminal
     return _fail_state(state, f"已达到单轮最多 {config.max_tool_steps} 个工具步数，受控停止。")
+
+
+def _consume_message(state: _RoundState, message: dict[str, Any]) -> dict[str, Any] | None:
+    """Apply one assistant turn: finish on text, otherwise run its tool calls."""
+    content = str(message.get("content") or "").strip()
+    tool_calls = message.get("tool_calls") or []
+    state.messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return _finish_state(state, "completed", content or "本轮没有新的工具动作，已结束。")
+    return _handle_calls(state, tool_calls)
 
 
 def run_agent_round(

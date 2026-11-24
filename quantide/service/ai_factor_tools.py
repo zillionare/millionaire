@@ -3,60 +3,37 @@
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
-import os
-import re
 import threading
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from quantide.config.paths import (
     get_app_config_dir,
-    get_app_db_path,
     normalize_factor_dir,
 )
 from quantide.config.settings import get_factor_dir
-from quantide.core.atomic_files import atomic_path
 from quantide.factors.alpha import FEATURE_COLS
 from quantide.factors.registry import all_factor_ids, factor_metadata
-from quantide.service.process_runner import (
-    CANCELLED,
-    FAILED,
-    MEMORY,
-    SUCCEEDED,
-    TIMEOUT,
-    run_isolated,
+from quantide.service.ai_tool_support import (
+    ARTIFACT_ID,
+    AIToolError,
+    execute_whitelisted,
+    prepare_isolated_worker,
+    run_process,
+    run_smoke,
+    smoke_failure,
+    target_path,
+    write_result,
 )
+from quantide.service.process_runner import run_isolated
 
-_FACTOR_ID = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
+_FACTOR_ID = ARTIFACT_ID
 _WINDOWS_BUDGET = 120.0
 _STUDY_BUDGET = 150.0
 
 
-class AIToolError(RuntimeError):
-    """Structured tool refusal with a stable code for the agent loop."""
-
-    def __init__(self, code: str, message: str, data: dict[str, Any] | None = None) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.data = data or {}
-
-    def as_dict(self) -> dict[str, Any]:
-        return {"ok": False, "code": self.code, "message": self.message, **self.data}
-
-
 def _prepare_isolated_worker(payload: dict[str, Any]) -> None:
-    from quantide.config.paths import set_app_config_dir_override
-    from quantide.data import init_data
-    from quantide.data.sqlite import db
-
-    if payload.get("config_home"):
-        set_app_config_dir_override(payload["config_home"])
-    if payload.get("data_home"):
-        init_data(str(payload["data_home"]), init_db=False)
-    if not db._initialized:
-        db.init(get_app_db_path())
+    prepare_isolated_worker(payload)
 
 
 def _wind_tunnel_worker(payload: dict[str, Any]) -> dict[str, Any]:
@@ -125,43 +102,16 @@ def _payload_base() -> dict[str, Any]:
 
 
 def _run_process(worker: Any, payload: dict[str, Any], *, timeout: float, cancel: Any) -> Any:
-    outcome = run_isolated(worker, payload, timeout=timeout, cancel=cancel)
-    if outcome.status == CANCELLED:
-        raise AIToolError("cancelled", "任务已取消。")
-    if outcome.status == TIMEOUT:
-        raise AIToolError("timeout", "计算超时，已终止受控子进程。")
-    if outcome.status == MEMORY:
-        # Keep the resource diagnosis: this is a budget limit, not a defect in
-        # the factor code, and the studio must say so plainly.
-        detail = str(outcome.error or "子进程超出资源预算")
-        raise AIToolError(
-            "resource_budget",
-            f"研究窗口超出执行/数据预算，未产生统计结论（非因子代码缺陷）：{detail}",
-            {"resource": "memory", "budget_detail": detail},
-        )
-    if outcome.status == FAILED:
-        message = str(outcome.error or "子进程计算失败")
-        if "PluginBudgetError" in message:
-            raise AIToolError(
-                "resource_budget",
-                f"研究窗口超出执行/数据预算，未产生统计结论（非因子代码缺陷）：{message}",
-                {"resource": "memory", "budget_detail": message},
-            )
-        raise AIToolError("worker_failed", message)
-    if outcome.status != SUCCEEDED:
-        raise AIToolError("worker_failed", f"未知子进程状态: {outcome.status}")
-    value = outcome.value
-    if isinstance(value, dict) and "__tool_error__" in value:
-        # A worker can hand back a structured refusal (for example a resource
-        # budget limit) that must not be flattened into a generic failure.
-        error = dict(value["__tool_error__"])
-        data = {k: item for k, item in error.items() if k not in {"code", "message"}}
-        raise AIToolError(
-            str(error.get("code") or "worker_failed"),
-            str(error.get("message") or "子进程计算失败"),
-            data,
-        )
-    return value
+    # ``run_isolated`` stays a module attribute so existing callers (and tests
+    # that replace it) keep working through the shared implementation.
+    return run_process(
+        worker,
+        payload,
+        timeout=timeout,
+        cancel=cancel,
+        budget_marker="PluginBudgetError",
+        runner=run_isolated,
+    )
 
 
 def _coverage_window() -> tuple[dt.date, dt.date]:
@@ -229,29 +179,14 @@ def _factor_root() -> Path:
     return root
 
 
-def _validate_target(root: Path, target: Path, resolved: Path) -> None:
-    if target.is_symlink() or resolved.parent != root or resolved.name != target.name:
-        raise AIToolError("path_escape", "目标路径越出 factor_dir 直接子级，已拒绝写入。")
-
-
 def _target_path(factor_id: str) -> Path:
-    if not _FACTOR_ID.fullmatch(factor_id):
-        raise AIToolError("invalid_factor_id", "factor_id 必须匹配 ^[a-z][a-z0-9_]{2,63}$")
-    if factor_id in set(FEATURE_COLS):
-        raise AIToolError("builtin_conflict", f"{factor_id} 与内置因子重名，禁止覆盖。")
-    root = _factor_root()
-    target = root / f"{factor_id}.py"
-    resolved = target.resolve(strict=False)
-    _validate_target(root, target, resolved)
-    return target
+    return target_path(_factor_root(), factor_id, reserved=frozenset(FEATURE_COLS), label="factor")
 
 
 _SMOKE_ASSETS = ("000001.SZ", "600000.SH")
 _SMOKE_DAYS = 30
 
-
-def _smoke_failure(stage: str, message: str) -> dict[str, Any]:
-    return {"passed": False, "stage": stage, "message": message}
+_smoke_failure = smoke_failure
 
 
 def _smoke_panel(columns: tuple[str, ...]) -> Any:
@@ -374,29 +309,7 @@ def _smoke_execute(target: Path, factor_id: str) -> dict[str, Any]:
 
 def _smoke_check(target: Path, factor_id: str) -> dict[str, Any]:
     """Pre-check a freshly written plugin in an isolated, budgeted subprocess."""
-    try:
-        from quantide.factors.plugins import _plugin_budget
-        from quantide.service.process_runner import MEMORY, TIMEOUT, run_isolated
-    except Exception as exc:  # pragma: no cover - import failure is environmental
-        return _smoke_failure("unavailable", str(exc))
-    try:
-        timeout, memory_bytes = _plugin_budget()
-        outcome = run_isolated(
-            _smoke_worker,
-            str(target),
-            factor_id,
-            timeout=min(float(timeout), _SMOKE_BUDGET_SECONDS),
-            memory_bytes=memory_bytes,
-        )
-    except Exception as exc:
-        return _smoke_failure("worker_failed", str(exc))
-    if outcome.status == TIMEOUT:
-        return _smoke_failure("timeout", f"烟雾预检超过 {_SMOKE_BUDGET_SECONDS:g}s，疑似死循环")
-    if outcome.status == MEMORY:
-        return _smoke_failure("memory", "烟雾预检超过内存预算")
-    if outcome.status == "succeeded" and isinstance(outcome.value, dict):
-        return outcome.value
-    return _smoke_failure("worker_failed", str(outcome.error or "烟雾预检子进程未返回结果"))
+    return run_smoke(_smoke_worker, (str(target), factor_id), budget_seconds=_SMOKE_BUDGET_SECONDS)
 
 
 def write_factor_plugin(arguments: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
@@ -407,25 +320,14 @@ def write_factor_plugin(arguments: dict[str, Any] | None = None, **_kwargs: Any)
     if not code.strip():
         raise AIToolError("empty_code", "因子代码不能为空。")
     target = _target_path(factor_id)
-    try:
-        with atomic_path(target) as temporary:
-            temporary.write_text(code, encoding="utf-8")
-            if os.name != "nt":
-                os.chmod(temporary, 0o600)
-    except OSError as exc:
-        raise AIToolError("write_failed", f"写入因子文件失败: {exc}") from exc
-    source_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()[:16]
-    smoke = _smoke_check(target, factor_id)
-    payload: dict[str, Any] = {
-        "ok": True,
-        "factor_id": factor_id,
-        "path": str(target),
-        "source_hash": source_hash,
-        "smoke_check": smoke,
-    }
-    if not smoke.get("passed"):
-        payload["message"] = str(smoke.get("message") or "smoke_check 未通过")
-    return payload
+    return write_result(
+        id_argument="factor_id",
+        artifact_id=factor_id,
+        target=target,
+        code=code,
+        smoke_check=lambda: _smoke_check(target, factor_id),
+        label="因子",
+    )
 
 
 def _wind_payload(factor_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -791,6 +693,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
 ]
 
+#: Tools that accept a cancellation event.
+_CANCELLABLE_TOOLS = frozenset({"run_factor_wind_tunnel", "run_factor_ic_study"})
+
 TOOL_HANDLERS: dict[str, Any] = {
     "inspect_market_schema": inspect_market_schema,
     "search_registered_factors": search_registered_factors,
@@ -808,17 +713,7 @@ def execute_tool(
     cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Execute one whitelisted tool or return a structured refusal."""
-    handler = TOOL_HANDLERS.get(name)
-    if handler is None:
-        return {"ok": False, "code": "unknown_tool", "message": f"工具不在白名单: {name}"}
-    try:
-        if name in {"run_factor_wind_tunnel", "run_factor_ic_study"}:
-            return cast(dict[str, Any], handler(arguments, cancel=cancel))
-        return cast(dict[str, Any], handler(arguments))
-    except AIToolError as exc:
-        return exc.as_dict()
-    except Exception as exc:
-        return {"ok": False, "code": "tool_failed", "message": str(exc)}
+    return execute_whitelisted(TOOL_HANDLERS, _CANCELLABLE_TOOLS, name, arguments, cancel=cancel)
 
 
 __all__ = [

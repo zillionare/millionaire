@@ -1,0 +1,274 @@
+"""The data-provider workbench tool set: four tools, one sandbox, real gates."""
+
+from __future__ import annotations
+
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from quantide.config.paths import set_app_config_dir_override
+from quantide.service import ai_provider_tools
+from quantide.service.ai_provider_tools import (
+    TOOL_HANDLERS,
+    TOOL_SCHEMAS,
+    execute_tool,
+    write_provider_plugin,
+)
+from quantide.service.ai_tool_support import AIToolError
+
+_GOOD = """
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+from quantide.data.datasets.samples import read_sample
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    frame = read_sample("st_status")
+    if request.markets:
+        frame = frame.filter(
+            pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
+        )
+    return frame
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="ai_st",
+    display_name="AI st_status",
+    version="1.0.0",
+    capabilities=(DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
+    read=read,
+)
+"""
+
+_BAD_UNITS = """
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+from quantide.data.datasets.samples import read_sample
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    frame = read_sample("bars:1d")
+    return frame.with_columns((pl.col("volume") * 100).alias("volume"))
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="ai_units",
+    capabilities=(
+        DatasetCapability(dataset="bars:1d", markets=("SH", "SZ"), interval="1d"),
+    ),
+    read=read,
+)
+"""
+
+_WRONG_ID = """
+from quantide.data.datasets.ports import DatasetCapability, ProviderPlugin
+from quantide.data.datasets.schema import empty_frame
+
+
+def read(request):
+    return empty_frame(request.dataset)
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="someone_else",
+    capabilities=(DatasetCapability(dataset="st_status", markets=("SH",)),),
+    read=read,
+)
+"""
+
+
+@pytest.fixture
+def workbench(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    market = tmp_path / "market"
+    previous = set_app_config_dir_override(config)
+    monkeypatch.setenv("QUANTIDE_DATA_HOME", str(market))
+    directory = config / "providers"
+    directory.mkdir(parents=True)
+    yield directory, market
+    set_app_config_dir_override(previous)
+
+
+def test_tool_set_is_exactly_the_four_provider_tools():
+    names = {item["function"]["name"] for item in TOOL_SCHEMAS}
+    assert names == {
+        "write_provider_plugin",
+        "run_provider_wind_tunnel",
+        "register_provider",
+        "sync_provider_sample",
+    }
+    assert set(TOOL_HANDLERS) == names
+
+
+def test_no_shell_path_or_url_tool_is_exposed():
+    """The tool set must not contain a general-purpose escape hatch."""
+    names = {item["function"]["name"] for item in TOOL_SCHEMAS}
+    for forbidden in ("shell", "run_command", "read_file", "write_file", "fetch_url", "http_get"):
+        assert forbidden not in names
+    for item in TOOL_SCHEMAS:
+        parameters = item["function"]["parameters"]["properties"]
+        assert "url" not in parameters
+        assert "path" not in parameters
+
+
+def test_write_provider_plugin_writes_one_direct_child(workbench):
+    directory, _ = workbench
+    result = write_provider_plugin({"provider_id": "ai_st", "code": textwrap.dedent(_GOOD)})
+
+    assert result["ok"] is True
+    assert (directory / "ai_st.py").read_text(encoding="utf-8") == textwrap.dedent(_GOOD)
+    assert result["smoke_check"]["passed"] is True
+    assert result["smoke_check"]["provider_id"] == "ai_st"
+    assert len(result["source_hash"]) == 16
+
+
+@pytest.mark.parametrize("provider_id", ["../escape", "/absolute/path", "tushare", "A_Bad"])
+def test_write_provider_plugin_rejects_traversal_absolute_and_builtin(workbench, provider_id):
+    with pytest.raises(AIToolError) as exc:
+        write_provider_plugin({"provider_id": provider_id, "code": _GOOD})
+    assert exc.value.code in {"invalid_provider_id", "builtin_conflict", "path_escape"}
+
+
+def test_write_provider_plugin_rejects_symlink_escape(workbench, tmp_path):
+    directory, _ = workbench
+    outside = tmp_path / "outside.py"
+    outside.write_text(_GOOD, encoding="utf-8")
+    (directory / "ai_st.py").symlink_to(outside)
+
+    with pytest.raises(AIToolError) as exc:
+        write_provider_plugin({"provider_id": "ai_st", "code": _GOOD})
+    assert exc.value.code == "path_escape"
+    assert outside.read_text(encoding="utf-8") == _GOOD
+
+
+def test_write_provider_plugin_rejects_empty_code(workbench):
+    with pytest.raises(AIToolError, match="不能为空"):
+        write_provider_plugin({"provider_id": "ai_st", "code": " "})
+
+
+def test_write_provider_plugin_reports_a_mismatched_provider_id(workbench):
+    result = write_provider_plugin(
+        {"provider_id": "ai_st", "code": textwrap.dedent(_WRONG_ID)}
+    )
+    assert result["smoke_check"]["passed"] is False
+    assert "provider_id" in result["smoke_check"]["message"]
+
+
+def test_execute_tool_returns_a_structured_refusal_for_an_unknown_tool(workbench):
+    result = execute_tool("run_shell", {})
+    assert result["ok"] is False
+    assert result["code"] == "unknown_tool"
+
+
+def test_execute_tool_surfaces_a_typed_path_refusal(workbench):
+    result = execute_tool("write_provider_plugin", {"provider_id": "../x", "code": _GOOD})
+    assert result["ok"] is False
+    assert result["code"] == "invalid_provider_id"
+
+
+def test_wind_tunnel_passes_a_correct_provider(workbench, monkeypatch):
+    """The wind tunnel runs the real service in a child process."""
+    directory, _ = workbench
+    write_provider_plugin({"provider_id": "ai_st", "code": textwrap.dedent(_GOOD)})
+
+    result = ai_provider_tools.run_provider_wind_tunnel({"provider_id": "ai_st"})
+
+    assert result["status"] == "PASS", result["diagnostics"]
+    assert result["ok"] is True
+    assert result["fingerprint"]
+    assert result["sample_version"] == "v1"
+    assert (directory / "ai_st.py").is_file()
+
+
+def test_wind_tunnel_fails_a_unit_error_with_a_first_difference(workbench):
+    write_provider_plugin({"provider_id": "ai_units", "code": textwrap.dedent(_BAD_UNITS)})
+
+    result = ai_provider_tools.run_provider_wind_tunnel({"provider_id": "ai_units"})
+
+    assert result["status"] == "FAIL"
+    assert result["ok"] is False
+    assert result["first_difference"]["field"] == "volume"
+    assert "手" in (result["first_difference"]["hint"] or "")
+
+
+def test_wind_tunnel_refuses_a_missing_file(workbench):
+    with pytest.raises(AIToolError) as exc:
+        ai_provider_tools.run_provider_wind_tunnel({"provider_id": "ghost"})
+    assert exc.value.code == "provider_missing"
+
+
+def test_register_refuses_a_provider_that_did_not_pass(workbench):
+    write_provider_plugin({"provider_id": "ai_units", "code": textwrap.dedent(_BAD_UNITS)})
+
+    result = ai_provider_tools.register_provider({"provider_id": "ai_units"})
+
+    assert result["registered"] is False
+    assert result["status"] == "FAIL"
+    assert "PASS" in result["message"]
+
+
+def test_register_then_sync_writes_the_enabled_key(workbench):
+    from quantide.data.datasets.registry import enable_provider, load_registry
+    from quantide.data.datasets.store import read_aux
+
+    _, market = workbench
+    write_provider_plugin({"provider_id": "ai_st", "code": textwrap.dedent(_GOOD)})
+    registered = ai_provider_tools.register_provider({"provider_id": "ai_st"})
+    assert registered["registered"] is True
+    assert load_registry().providers["ai_st"].status == "PASS"
+
+    enable_provider("ai_st", dataset="st_status", market="SH")
+    enable_provider("ai_st", dataset="st_status", market="SZ")
+    result = ai_provider_tools.sync_provider_sample(
+        {"provider_id": "ai_st", "start": "2024-01-01", "end": "2024-12-31"}
+    )
+
+    assert result["ok"] is True, result
+    assert result["rows_written"] > 0
+    assert result["diagnostics"] == []
+    frame = read_aux("st_status", market)
+    assert frame.height > 0
+    assert set(frame["asset"].str.split(".").list.last().unique()) == {"SH", "SZ"}
+
+
+def test_sync_reports_not_enabled_without_overwriting(workbench):
+    from quantide.data.datasets.registry import enable_provider
+    from quantide.data.datasets.store import read_aux
+
+    _, market = workbench
+    write_provider_plugin({"provider_id": "ai_st", "code": textwrap.dedent(_GOOD)})
+    ai_provider_tools.register_provider({"provider_id": "ai_st"})
+    enable_provider("ai_st", dataset="st_status", market="SH")
+
+    result = ai_provider_tools.sync_provider_sample(
+        {"provider_id": "ai_st", "start": "2024-01-01", "end": "2024-12-31"}
+    )
+
+    # The SZ key was never enabled, so that slice is refused, not silently written.
+    assert result["ok"] is False
+    assert any(item["code"] == "not_enabled" for item in result["diagnostics"])
+    stored = read_aux("st_status", market)
+    assert not stored.is_empty()
+    assert set(stored["asset"].str.split(".").list.last().unique()) == {"SH"}
+
+
+def test_sync_validates_the_window(workbench):
+    write_provider_plugin({"provider_id": "ai_st", "code": textwrap.dedent(_GOOD)})
+    with pytest.raises(AIToolError) as exc:
+        ai_provider_tools.sync_provider_sample(
+            {"provider_id": "ai_st", "start": "2024-12-31", "end": "2024-01-01"}
+        )
+    assert exc.value.code == "invalid_window"
+
+
+def test_tools_never_place_a_token_in_the_result(workbench, monkeypatch):
+    """A declared env requirement is reported by name, never by value."""
+    monkeypatch.setenv("MY_PROVIDER_TOKEN", "sk-super-secret-9999")
+    code = textwrap.dedent(_GOOD).replace(
+        'display_name="AI st_status",',
+        'display_name="AI st_status",\n    env_requirements=("MY_PROVIDER_TOKEN",),',
+    )
+    result = write_provider_plugin({"provider_id": "ai_st", "code": code})
+    assert result["smoke_check"]["env_requirements"] == ["MY_PROVIDER_TOKEN"]
+    assert "sk-super-secret-9999" not in repr(result)

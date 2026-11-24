@@ -1,4 +1,4 @@
-"""Workbench artifact_kind: two families, fixed at creation, never switched."""
+"""Workbench artifact_kind: three families, fixed at creation, never switched."""
 
 from __future__ import annotations
 
@@ -25,22 +25,24 @@ def test_default_kind_is_factor(studio):
     assert session["artifact_kind"] == "factor"
 
 
-def test_data_provider_kind_is_recorded(studio):
-    session = ai_studio_store.create_session("数据源会话", artifact_kind="data_provider")
-    assert ai_studio_store.get_session(session["session_id"])["artifact_kind"] == "data_provider"
+@pytest.mark.parametrize("kind", ["data_provider", "strategy"])
+def test_non_factor_kinds_are_recorded(studio, kind):
+    session = ai_studio_store.create_session("工件会话", artifact_kind=kind)
+    assert ai_studio_store.get_session(session["session_id"])["artifact_kind"] == kind
 
 
 def test_unknown_kind_is_rejected(studio):
     with pytest.raises(ValueError, match="非法工作台类型"):
-        ai_studio_store.create_session("x", artifact_kind="strategy")
+        ai_studio_store.create_session("x", artifact_kind="portfolio")
 
 
-def test_kind_cannot_be_changed_after_creation(studio):
-    session = ai_studio_store.create_session("x", artifact_kind="data_provider")
+@pytest.mark.parametrize("kind", ["data_provider", "strategy"])
+def test_kind_cannot_be_changed_after_creation(studio, kind):
+    session = ai_studio_store.create_session("x", artifact_kind=kind)
     updated = ai_studio_store.update_session(session["session_id"], artifact_kind="factor")
     assert updated is not None
-    assert updated["artifact_kind"] == "data_provider"
+    assert updated["artifact_kind"] == kind
 
 
-def test_only_two_kinds_are_supported():
-    assert ai_studio_store.ARTIFACT_KINDS == {"factor", "data_provider"}
+def test_three_kinds_are_supported():
+    assert ai_studio_store.ARTIFACT_KINDS == {"factor", "data_provider", "strategy"}

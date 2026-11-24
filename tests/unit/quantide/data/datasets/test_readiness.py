@@ -104,3 +104,46 @@ def test_example_pool_has_thirty_shsz_names():
 
 def test_minute30_modes_are_the_three_documented_choices():
     assert MINUTE30_MODES == ("example_pool", "all_shsz", "none")
+
+
+class _Undeclared:
+    pass
+
+
+def test_require_strategy_ready_passes_a_strategy_without_a_declaration(tmp_path):
+    """Pre-v0.5 strategies declare nothing, so the gate must not block them."""
+    from quantide.data.datasets.readiness import require_strategy_ready
+
+    report = require_strategy_ready(_Undeclared, home=tmp_path, state=_state())
+    assert report.required == ()
+    assert report.ready is True
+
+
+def test_require_strategy_ready_fails_a_missing_dataset_with_a_remedy(tmp_path):
+    from quantide.data.datasets.readiness import require_strategy_ready
+
+    with pytest.raises(DatasetNotReady) as exc:
+        require_strategy_ready(
+            _Needs30m, markets=("SH",), home=tmp_path, state=_state()
+        )
+    assert "bars:30m" in str(exc.value)
+
+
+def test_require_strategy_ready_reports_the_market_that_has_no_provider(tmp_path):
+    from quantide.data.datasets.readiness import require_strategy_ready
+
+    state = _state(**{"bars:1d|SH|1d": "p", "bars:30m|SH|30m": "p"})
+    with pytest.raises(DatasetNotReady):
+        require_strategy_ready(_Needs30m, markets=("SH", "SZ"), home=tmp_path, state=state)
+
+
+def test_require_strategy_ready_passes_a_fully_covered_strategy(tmp_path):
+    from quantide.data.datasets.readiness import require_strategy_ready
+
+    (tmp_path / "data" / "bars" / "daily").mkdir(parents=True)
+    (tmp_path / "data" / "bars" / "daily" / "part-0.parquet").write_bytes(b"x")
+    (tmp_path / "data" / "bars" / "minute30").mkdir(parents=True)
+    (tmp_path / "data" / "bars" / "minute30" / "part-0.parquet").write_bytes(b"x")
+    state = _state(**{"bars:1d|SH|1d": "p", "bars:30m|SH|30m": "p"})
+    report = require_strategy_ready(_Needs30m, markets=("SH",), home=tmp_path, state=state)
+    assert report.ready is True

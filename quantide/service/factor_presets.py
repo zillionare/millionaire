@@ -51,6 +51,16 @@ def _strategy_class(strategy_id: str) -> Any:
             return cls
     except Exception:
         pass
+    # A workshop/CLI-authored strategy lives in ``strategy_dir`` as
+    # ``<strategy_id>.py`` and is not in the discovery cache until a rescan.
+    try:
+        from quantide.service.strategy_sources import load_user_strategy
+
+        user = load_user_strategy(strategy_id)
+        if user is not None:
+            return user
+    except Exception:
+        pass
     raise ValueError(f"未知策略: {strategy_id}")
 
 

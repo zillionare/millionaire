@@ -481,33 +481,43 @@ def backtest_run_payload(
     ablation_vs: str | None = None,
     initial_cash: float = 1_000_000.0,
     benchmark: str | None = None,
+    require_datasets: bool = True,
 ) -> dict[str, Any]:
-    """Run one backtest or a baseline-vs-variant ablation."""
-    from quantide.service.factor_presets import load_preset
+    """Run one backtest or a baseline-vs-variant ablation.
+
+    A strategy that declares ``REQUIRED_DATASETS`` is gated on them: missing
+    coverage fails the run with the per-market remedy instead of silently
+    reading a partial market (``AC-5221``).  ``require_datasets=False`` is for
+    callers that supply their own offline market (the workbench sample run).
+    """
+    from quantide.data.datasets.readiness import require_strategy_ready
+    from quantide.service.factor_presets import load_preset, resolve_strategy
     from quantide.service.research_backtest import (
         AblationStudySpec,
         run_ablation,
         run_single_backtest,
     )
 
+    if require_datasets:
+        require_strategy_ready(resolve_strategy(strategy_id))
     if ablation_vs is not None:
         if preset_id is None:
             raise ValueError("--ablation-vs 需要同时提供 --preset 作为 Variant")
-        spec = AblationStudySpec(
-            baseline_preset_id=ablation_vs,
-            variant_preset_ids=(preset_id,),
-            start=start,
-            end=end,
-            principal=initial_cash,
-            strategy_id=strategy_id,
+        return run_ablation(
+            AblationStudySpec(
+                baseline_preset_id=ablation_vs,
+                variant_preset_ids=(preset_id,),
+                start=start,
+                end=end,
+                principal=initial_cash,
+                strategy_id=strategy_id,
+            )
         )
-        return run_ablation(spec)
-    preset = load_preset(preset_id) if preset_id else None
     return run_single_backtest(
         strategy_id,
         start=start,
         end=end,
-        preset=preset,
+        preset=load_preset(preset_id) if preset_id else None,
         params=params,
         initial_cash=initial_cash,
         benchmark=benchmark,
