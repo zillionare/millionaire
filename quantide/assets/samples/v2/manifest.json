@@ -1,0 +1,104 @@
+{
+  "sample_version": "v2",
+  "generated_at": "2026-11-24",
+  "source": "Tushare Pro (calendar/security_list/st_status/limit_price/adj_factor/security_history and bars:1d trading days) and BaoStock (bars:30m and the bars:1d suspension rows Tushare omits)",
+  "purpose": "Provider correctness fixture only; discrete rows, not continuous market data.",
+  "datasets": {
+    "calendar": {
+      "file": "calendar.parquet",
+      "sha256": "83f26b198d137cd16d0a549d533eec2b716c795ed13434b75513a09665325866",
+      "rows": 384,
+      "start": "2016-01-04",
+      "end": "2025-04-11"
+    },
+    "security_list": {
+      "file": "security_list.parquet",
+      "sha256": "4778e5f1365a46beb3d7e597e480372f92f11c81cd4c489fd8328712642e8e7f",
+      "rows": 20,
+      "start": "000001.SZ",
+      "end": "920806.BJ"
+    },
+    "bars:1d": {
+      "file": "bars_1d.parquet",
+      "sha256": "c954c1e7b3ece46fce3d948667ed5bf169ba2a4367eb3a8f972ad92c5401371a",
+      "rows": 2977,
+      "start": "2016-01-04",
+      "end": "2025-11-14"
+    },
+    "bars:30m": {
+      "file": "bars_30m.parquet",
+      "sha256": "5629f8145ce4da489b66ca52a730ae6931cbcb21ee305612cd12cfb24022d268",
+      "rows": 352,
+      "start": "2024-01-02 10:00:00+08:00",
+      "end": "2024-07-10 15:00:00+08:00"
+    },
+    "st_status": {
+      "file": "st_status.parquet",
+      "sha256": "6c0267f0ab08318622e9e618da70280d1ea8daf040791927c6d0abf171657648",
+      "rows": 664,
+      "start": "2016-01-05",
+      "end": "2025-10-15"
+    },
+    "limit_price": {
+      "file": "limit_price.parquet",
+      "sha256": "6a0369f7c9f6193d23aebfe001d91fa6f991d998f19dd1906217cab03a3bab23",
+      "rows": 4659,
+      "start": "2023-12-01",
+      "end": "2025-11-14"
+    },
+    "adj_factor": {
+      "file": "adj_factor.parquet",
+      "sha256": "e3235df9622ebbdb49eb314659c0bd0b82adffc796c6fd8d1aed4c6440ef6d7a",
+      "rows": 4679,
+      "start": "2016-01-04",
+      "end": "2025-11-14"
+    },
+    "security_history": {
+      "file": "security_history.parquet",
+      "sha256": "6d73a919fb4d19dfe9295b8d6ae6f4e65e8bf39ab5ea9ead31b9206317ff2707",
+      "rows": 61,
+      "start": "1991-01-29",
+      "end": "2025-12-11"
+    }
+  },
+  "cases": {
+    "history": [
+      "chinext_20pct_2020",
+      "circuit_breaker_2016",
+      "code_change",
+      "delisted",
+      "delisting_period",
+      "ex_dividend",
+      "holiday_edge",
+      "normal",
+      "rename",
+      "st_off",
+      "st_on"
+    ],
+    "recent": [
+      "code_change",
+      "delisted",
+      "delisting_period",
+      "ex_dividend",
+      "holiday_edge",
+      "ipo_first_day",
+      "limit_20pct",
+      "limit_30pct",
+      "listed",
+      "lunch_edge",
+      "normal",
+      "rename",
+      "resumed",
+      "st_off",
+      "st_on",
+      "suspended"
+    ],
+    "security_history": [
+      "code_change",
+      "delisting_period",
+      "rename",
+      "st_off",
+      "st_on"
+    ]
+  }
+}

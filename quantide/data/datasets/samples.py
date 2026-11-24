@@ -19,7 +19,7 @@ from quantide.config.paths import get_app_config_dir
 from quantide.core.atomic_files import write_json
 from quantide.data.datasets.schema import ALL_DATASETS, DatasetId
 
-SAMPLE_VERSION = "v1"
+SAMPLE_VERSION = "v2"
 MANIFEST_NAME = "manifest.json"
 MAX_FILE_BYTES = 500 * 1024
 

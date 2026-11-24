@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 #: Substrings that betray a path into the sample bundle.
-SAMPLE_PATH_MARKERS: tuple[str, ...] = ("samples/v1", "samples\\v1", "assets/samples")
+SAMPLE_PATH_MARKERS: tuple[str, ...] = ("samples/v", "assets/samples")
 #: A literal with more elements than this is a hard-coded answer table, not a
 #: field mapping; the contract asks for tables split per dataset instead.
 MAX_LITERAL_ELEMENTS = 50
