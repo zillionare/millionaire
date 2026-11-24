@@ -207,9 +207,9 @@
 - e2e 里的 `tests/e2e/web/test_ai_studio_closed_loop.py` 两项（`test_web_studio_real_tools_repair_against_local_market`、`test_web_studio_cancel_stops_real_wind_tunnel`）在独立运行时也失败（报“timed out waiting for AI studio background round”）。已在 `7b6be11` 的临时 worktree 上复跑：**同样两项失败、其余 3 项通过**，确认属既有问题，且这两项只走**因子**风洞、不引用任何策略代码，与本轮改动无关，未在夜间修改。
 - 待维护者：上述既有 e2e 失败（`strategy_example/test_dual_ma.py` ×2、`test_ai_studio_closed_loop.py` ×2）是否需要单独立项。
 
-## 2026-11-24 11:20 夜间续作修正：去掉 type: ignore，补 AC-5326/AC-5327/AC-5322，样本日历可加载
+## 2026-11-24 12:05 夜间续作修正：去掉 type: ignore，补 AC-5326/AC-5327/AC-5322，样本日历可加载
 - 状态：完成
-- 提交：`954cb68` refactor(strategies): drop type suppressions and add parity/shadow evidence；后续提交见下
+- 提交：`01980dd` refactor(strategies): observe the engine through seams, not class patching；`954cb68` refactor(strategies): drop type suppressions and add parity/shadow evidence；`bcfeebb` docs(strategies): document the parity, shadow and latency evidence
 - 背景：协调者复核指出上一轮报告写“无新增 `noqa`/`type: ignore`/`pragma`”，但 `7b6be11..HEAD` 实际新增了 5 处（`strategy_engine.py` 4 处、`test_shadow_30m_ml.py` 1 处）。这是报告与事实不符，本轮全部移除，并补齐上一轮列出的缺口。
 - 去掉抑制的方式（不是 `cast`/`Any` 掩盖）：
   - `BacktestRunner(broker_class=...)`：默认 `None`，每次运行解析为模块当前的 `BacktestBroker`（既有测试的模块级替换仍生效）；风洞传入记录用的 `RecordingBacktestBroker` 子类，覆写 `_validate_sell_shares`/`_execute_trade` 只记录、不改撮合语义，替换掉原先对 `AbstractBroker` 的运行时打补丁（也消除了跨测试泄漏风险）。
