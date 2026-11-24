@@ -343,6 +343,9 @@ def _connect_market(
     # exactly as it found it, or a later run (or a test) inherits this market.
     import quantide.data as data_package
 
+    # Strategy-level panels are cached by market identity, not by object; a
+    # switch of the underlying market must not reuse them.
+    _clear_strategy_caches()
     state = _MarketState(
         calendar=_calendar_snapshot(calendar),
         stock=stock_list.data,
@@ -395,6 +398,20 @@ def _restore_market(state: _MarketState) -> None:
     _calendar_restore(calendar, state.calendar)
     stock_list._data = state.stock
     daily_basic._data, daily_basic._loaded = state.basic
+
+
+def _clear_strategy_caches() -> None:
+    """Drop the module-level strategy caches keyed on market identity."""
+    from quantide.strategies.example import _ml_support, _ml_universe
+
+    for cache in (
+        _ml_support._PANEL_CACHE,
+        _ml_support._LABEL_CACHE,
+        _ml_support._EXPLAIN_MODEL_CACHE,
+        _ml_support._EXPLAIN_CROSS_SECTION_CACHE,
+        _ml_universe._INDEX_POOL_CACHE,
+    ):
+        cache.clear()
 
 
 def _daily_dates_snapshot(daily_bars: Any) -> tuple[Any, Any]:
