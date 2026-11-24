@@ -64,10 +64,10 @@ millionaire backtest run --strategy my_breakout --start 2024-01-01 --end 2024-12
 | 三策略命名、`BAR_INTERVAL`、`REQUIRED_DATASETS` | 已实现（v0.5-003） |
 | 月线策略与下月截面秩标签（含 purge） | 已实现 |
 | 30 分钟 T+1 标签与成交时点可卖判定 | 已实现（模块 + 手算对拍） |
-| 策略风洞 S1–S5 与仿真硬门禁 | 已实现（检查框架；S2–S5 执行器由调用方注入） |
+| 策略风洞 S1–S5 与仿真硬门禁 | 已实现；S2–S5 由真实回测引擎执行（`quantide/service/strategy_engine.py`，离线样本、隔离子进程） |
 | 策略 CLI 与规则模板 | 已实现 |
-| 30 分钟策略的 ML 训练面板接入 | 规划中（当前为可运行的骨架） |
-| Shadow-Run 逐 bar 与重启幂等 | 沿用 v0.5-001，30m ML 路径待接 |
+| 30 分钟策略的 ML 训练面板 | 已实现：五个 30m 内置因子 + 前一日日线因子、T+1 标签、purge、单线程确定性 LightGBM 截面排序 |
+| Shadow-Run 逐 bar 与重启幂等 | 沿用 v0.5-001 的恢复语义；30m 策略现在会发布逐槽位决策，Shadow 记录为可用信号 |
 
 ## 相关
 

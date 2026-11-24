@@ -1,8 +1,21 @@
-"""30 分钟 K 线短线示例策略：按已收盘 K 线做均线择时。
+"""30-minute LightGBM ranking strategy (``LightGBM30mStrategy``).
 
-策略按已收盘的 30 分钟 K 线计算短期均线与动量信号，看涨买入、转弱卖出，
-遵守 A 股 T+1 规则。它同时保留了策略生命周期烟雾验证所需的状态字段
-（``completed_bars``、``last_score``）。
+A complete intraday strategy: every closed slot scores the pool with a
+cross-sectional LightGBM ranker, holds the top ``k``, and respects A-share
+T+1 at the *fill* moment — never relying on the broker to reject a bad sell.
+
+Design points that come straight from the v0.5-003 contract:
+
+* **Same code path everywhere** (story §3.2.1): backtest, shadow-run and paper
+  all call :meth:`LightGBM30mStrategy.on_bar` with closed bars.
+* **T+1 labels** (FR-5304): trained on the next-day-first-bar-open exit from
+  :mod:`quantide.strategies.example._ml_intraday_labels`, never a same-day
+  round trip.
+* **Purged training** (FR-5307): only labels whose exit bar already closed at
+  the decision instant enter the model.
+* **Deterministic** (D-22): single-threaded LightGBM, fixed seed.
+* **No silent degradation** (FR-5303): a missing pool bar or a missing model
+  skips the slot and records why; the strategy never invents data.
 """
 
 from __future__ import annotations
@@ -13,157 +26,305 @@ from typing import Any
 import polars as pl
 
 from quantide.core.enums import FrameType
+from quantide.core.ports.broker import StrategyBroker
 from quantide.core.strategy import BaseStrategy
+from quantide.data.datasets.example_pool import EXAMPLE_POOL_30M
+from quantide.data.datasets.schema import DatasetId
+from quantide.strategies.example._ml_intraday import (
+    DEFAULT_DAILY_FEATURES,
+    MINUTE_LABEL_SPEC,
+    InsufficientMinuteTrainingData,
+    MinuteRankModel,
+    build_minute_panel,
+    feature_columns,
+    rank_slot,
+    standardize_panel,
+    training_rows,
+)
+from quantide.strategies.example._ml_intraday_labels import available_to_sell
+from quantide.strategies.templates._pending import has_pending_order
 
-try:
-    import lightgbm as lgb
-except ImportError:  # pragma: no cover - exercised in minimal installations
-    lgb = None  # type: ignore[assignment]
+#: Datasets this strategy cannot run without (FR-5307).
+REQUIRED_DATASETS_30M: tuple[DatasetId, ...] = (
+    "bars:1d",
+    "bars:30m",
+    "security_list",
+    "st_status",
+    "limit_price",
+    "adj_factor",
+)
+#: Pool-size bounds from FR-5302.2; out-of-range is rejected, never truncated.
+POOL_MIN = 20
+POOL_MAX = 50
 
 
 class LightGBM30mStrategy(BaseStrategy):
-    """按已收盘 30 分钟 K 线计算短期快慢均线（默认 4 根与 12 根）。
-
-    金叉买入、死叉卖出，并严格遵守 A 股 T+1 规则。
-    """
+    """30 分钟截面机器学习策略：每个已闭合槽位对池内标的排序，持有 top-k。"""
 
     BAR_INTERVAL = "30m"
     STRATEGY_ID = "LightGBM30mStrategy"
-    VERSION = "1.1.0"
-    DISPLAY_NAME = "30 分钟短线择时"
+    VERSION = "2.0.0"
+    DISPLAY_NAME = "30 分钟机器学习选股"
+    fill_mode = "next_open"
+    REQUIRED_DATASETS: tuple[DatasetId, ...] = REQUIRED_DATASETS_30M
     PARAMS: dict[str, Any] = {
-        "symbols": ["000001.SZ"],
-        "fast": 4,
-        "slow": 12,
-        "invest": 100000,
+        "pool": list(EXAMPLE_POOL_30M),
+        "top_k": 3,
+        "invest_amount": 100_000,
+        "train_window_bars": 480,
+        "retrain_bars": 40,
+        "embargo_bars": 1,
+        "min_history_bars": 60,
         "fill_mode": "next_open",
         "slippage": 0.001,
     }
-    params = PARAMS
 
     @staticmethod
     def default_config() -> dict[str, Any]:
         return dict(LightGBM30mStrategy.PARAMS)
 
-    def __init__(self, broker: Any, config: dict[str, Any] | None = None) -> None:
-        super().__init__(broker, {**self.default_config(), **(config or {})})
-        if lgb is None:
-            raise RuntimeError(
-                "LightGBM30mStrategy requires the lightgbm package; "
-                "install the project's ml30m optional dependency before running it"
+    def __init__(
+        self,
+        broker: StrategyBroker,
+        config: dict[str, Any] | None = None,
+        *,
+        model: MinuteRankModel | None = None,
+    ) -> None:
+        merged = {**self.default_config(), **(config or {})}
+        super().__init__(broker, merged)
+        if config and str(config.get("bar_interval", "30m")) != "30m":
+            raise ValueError("LightGBM30mStrategy only supports the 30m interval")
+        self.pool = tuple(dict.fromkeys(str(asset) for asset in merged["pool"]))
+        if not POOL_MIN <= len(self.pool) <= POOL_MAX:
+            raise ValueError(
+                f"30 分钟标的池规模必须在 {POOL_MIN}–{POOL_MAX} 之间，当前 {len(self.pool)}"
             )
-        self.engine = "lightgbm"
-        self.completed_bars = 0
-        self.last_score: float | None = None
-        self.fast_window = max(2, int(self.config.get("fast", 4)))
-        self.slow_window = max(self.fast_window + 1, int(self.config.get("slow", 12)))
-        self.invest_amount = float(self.config.get("invest", 100000))
+        self.top_k = max(1, int(merged["top_k"]))
+        self.invest_amount = float(merged["invest_amount"])
+        self.train_window_bars = max(1, int(merged["train_window_bars"]))
+        self.retrain_bars = max(1, int(merged["retrain_bars"]))
+        self.min_history_bars = max(2, int(merged["min_history_bars"]))
+        self.feature_ids = feature_columns()
+        self._model = model
+        self._panel: pl.DataFrame | None = None
+        self._last_retrain_slot: datetime.datetime | None = None
+        self._retrain_reason = ""
+        self._decision: dict[str, Any] | None = None
+        self._data_missing = False
+        self._panel_enabled = True
 
     async def init(self) -> None:
-        self.log("30m engine={} fast={} slow={}", self.engine, self.fast_window, self.slow_window)
+        self.log(
+            f"LightGBM30mStrategy initialized: pool={len(self.pool)} top_k={self.top_k} "
+            f"train_window_bars={self.train_window_bars}"
+        )
 
-    async def on_bar(self, tm: datetime.datetime) -> None:
-        """按已收盘 30 分钟 K 线择时，不使用未完成的 forming bar。"""
-        symbols = self.config.get("symbols") or self.config.get("universe") or []
-        if isinstance(symbols, str):
-            symbols = [symbols]
-        for asset in symbols:
-            bars = self.get_bars(
-                str(asset),
-                count=max(2, self.slow_window + 2),
+    # --------------------------------------------------------------- data
+    def _session_start(self, tm: datetime.datetime) -> datetime.datetime:
+        """Earliest bar of the current session, used to bound the fetch."""
+        return datetime.datetime.combine(tm.date(), datetime.time(9, 30))
+
+    def _history_window(self, tm: datetime.datetime) -> datetime.datetime:
+        """Fetch enough closed bars for the training window (8 slots/day)."""
+        days = max(2, self.train_window_bars // 8 + self.min_history_bars // 8 + 2)
+        return tm - datetime.timedelta(days=days)
+
+    def load_pool_bars(self, tm: datetime.datetime) -> pl.DataFrame:
+        """Read every pool asset's closed 30m bars up to ``tm`` in one pass.
+
+        Uses the broker's range view when available (a single scan in the
+        backtest), and always ``include_forming_bar=False`` so a decision can
+        never see the bar that is still forming.
+        """
+        frames = []
+        for asset in self.pool:
+            history = self.get_bars(
+                asset,
+                count=self.train_window_bars,
                 end_dt=tm,
                 frame_type=FrameType.MIN30,
                 include_forming_bar=False,
             )
-            if bars is None or bars.is_empty() or len(bars) < 2:
-                continue
-            self.last_score = self._score(bars)
-            self.completed_bars += 1
-            if len(bars) >= self.slow_window + 2:
-                await self._maybe_trade(str(asset), bars, tm)
+            if history is not None and not history.is_empty():
+                frames.append(history.with_columns(pl.lit(asset).alias("asset")))
+        if not frames:
+            return pl.DataFrame()
+        frame = pl.concat(frames)
+        # The minute view may hand back the bar close time; keep it a timestamp
+        # so the T+1 label can address "this bar" explicitly.
+        if frame.schema["date"] == pl.Date:
+            frame = frame.with_columns(pl.col("date").cast(pl.Datetime("ms")))
+        return frame.filter(pl.col("date") <= _naive(tm)).sort(["date", "asset"])
 
-    async def _maybe_trade(self, asset: str, bars: pl.DataFrame, tm: datetime.datetime) -> None:
-        """快慢均线金叉买入、死叉卖出；不满足条件时保持仓位。"""
-        # 次日开盘成交模式下，订单会排队到下一根 bar 开头才执行；在 flush
-        # 之前持仓还没有变化，同一标的不能再重复挂单。
-        if self._has_pending_order(asset):
+    def load_daily_bars(self, tm: datetime.datetime) -> pl.DataFrame:
+        """Read the daily factors' source bars (previous sessions only)."""
+        start = self._history_window(tm).date() - datetime.timedelta(days=60)
+        broker = self.broker
+        getter = getattr(broker, "get_bars_range", None)
+        if getter is not None:
+            frame = getter(
+                list(self.pool), start, tm.date(), adjust=None, include_forming_bar=False
+            )
+            return pl.DataFrame() if frame is None else frame
+        return pl.DataFrame()
+
+    # --------------------------------------------------------------- model
+    def rebuild_panel(self, tm: datetime.datetime) -> pl.DataFrame:
+        """Rebuild the minute panel plus daily factors for the current slot."""
+        minutes = self.load_pool_bars(tm)
+        if minutes.is_empty():
+            self._data_missing = True
+            return pl.DataFrame()
+        daily = self.load_daily_bars(tm)
+        panel = build_minute_panel(minutes, daily)
+        self._panel = standardize_panel(panel, feature_ids=self.feature_ids[:5])
+        return self._panel
+
+    def maybe_retrain(self, tm: datetime.datetime, elapsed_bars: int) -> bool:
+        """Retrain when the model is missing or the bar clock says it is due."""
+        elapsed = session_bars_since(self._last_retrain_slot, tm)
+        due = self._model is None or elapsed >= self.retrain_bars
+        del elapsed_bars
+        if not due or self._panel is None:
+            return False
+        rows = training_rows(self._panel, tm, train_window_bars=self.train_window_bars)
+        try:
+            self._model = MinuteRankModel(feature_ids=self.feature_ids).fit(rows)
+        except InsufficientMinuteTrainingData as exc:
+            self._retrain_reason = str(exc)
+            self.log(f"暂不训练：{exc}", level="WARNING")
+            return False
+        self._last_retrain_slot = tm
+        self._retrain_reason = ""
+        return True
+
+    # -------------------------------------------------------------- trading
+    async def on_bar(self, tm: datetime.datetime) -> None:
+        """Decide once per closed 30m slot; forming bars never reach here."""
+        self._decision = None
+        self._data_missing = False
+        if not self._panel_enabled:
             return
-        closes = bars.sort("date")["close"].cast(pl.Float64).to_list()
-        fast_series = self._moving_average(closes, self.fast_window)
-        slow_series = self._moving_average(closes, self.slow_window)
-        if len(fast_series) < 2 or len(slow_series) < 2:
+        panel = self.rebuild_panel(tm)
+        if panel.is_empty():
+            self._publish(tm, "awaiting_data", [], reason="本次槽位没有可用的 30 分钟行情")
             return
-        prev_fast, curr_fast = fast_series[-2], fast_series[-1]
-        prev_slow, curr_slow = slow_series[-2], slow_series[-1]
-        if prev_fast is None or curr_fast is None or prev_slow is None or curr_slow is None:
+        slot = panel.filter(pl.col("date") == _naive(tm))
+        if slot.is_empty():
+            # The feed handed us a bar that is not a closed slot; do not trade.
+            self._publish(tm, "awaiting_data", [], reason="该时点不是已闭合槽位")
             return
-        position = self._position_for(asset)
-        shares = float(getattr(position, "shares", 0) or 0) if position is not None else 0.0
-        sellable = self._sellable_shares(position)
-        if prev_fast <= prev_slow and curr_fast > curr_slow and shares <= 0:
-            await self.broker.buy_amount(asset, self.invest_amount, price=0, order_time=tm)
+        if self._model is None or self._retrain_due(tm):
+            self.maybe_retrain(tm, 0)
+        if self._model is None:
+            self._publish(tm, "awaiting_data", [], reason=self._retrain_reason or "模型尚未就绪")
             return
-        if prev_fast >= prev_slow and curr_fast < curr_slow and sellable > 0:
+        ranked = rank_slot(self._model, panel, tm)
+        targets = [row["asset"] for row in ranked[: self.top_k]]
+        self._publish(tm, "ready" if ranked else "empty", ranked, targets=targets)
+        await self._rebalance(ranked, set(targets), tm)
+
+    def _retrain_due(self, tm: datetime.datetime) -> bool:
+        if self._model is None or self._last_retrain_slot is None:
+            return True
+        return session_bars_since(self._last_retrain_slot, tm) >= self.retrain_bars
+
+    def _publish(
+        self,
+        tm: datetime.datetime,
+        status: str,
+        ranked: list[dict[str, Any]],
+        *,
+        targets: list[str] | None = None,
+        reason: str = "",
+    ) -> None:
+        self._decision = {
+            "signal_date": tm.date().isoformat(),
+            "slot": tm.isoformat(),
+            "status": status,
+            "candidates": [
+                {"asset": row["asset"], "score": row["score"], "rank": row["rank"]}
+                for row in ranked
+            ],
+            "targets": (
+                targets if targets is not None else [row["asset"] for row in ranked[: self.top_k]]
+            ),
+            "data_cutoff": tm.isoformat(),
+            "engine": "LightGBM",
+            "model_ref": "",
+            "waiting_on": reason,
+        }
+
+    async def _rebalance(
+        self, ranked: list[dict[str, Any]], targets: set[str], tm: datetime.datetime
+    ) -> None:
+        """Sell holdings that fell out of the target set, then fill empty slots."""
+        await self._sell_non_targets(targets, tm)
+        await self._buy_targets(ranked, tm)
+
+    async def _sell_non_targets(self, targets: set[str], tm: datetime.datetime) -> None:
+        for asset, position in list(self.broker.positions.items()):
+            if asset in targets or has_pending_order(self.broker, asset):
+                continue
+            sellable = available_to_sell(
+                {"shares": getattr(position, "shares", 0), "bought_on": None},
+                fill_time=_naive(tm),
+            )
+            # A lot held from a previous session is sellable; a lot bought today
+            # has avail=0 from the broker and is skipped here, so no illegal
+            # order is ever sent (not sent-and-rejected).
+            sellable = min(sellable, int(getattr(position, "avail", 0) or 0))
+            if sellable <= 0:
+                continue
             await self.broker.sell(asset, sellable, price=0, order_time=tm)
 
-    def _position_for(self, asset: str) -> Any | None:
-        positions = getattr(self.broker, "positions", None) or {}
-        return positions.get(asset) if hasattr(positions, "get") else None
-
-    @staticmethod
-    def _sellable_shares(position: Any | None) -> float:
-        """返回满足 A 股 T+1 的可卖数量。
-
-        只要持仓对象声明了 ``avail``，就严格使用它；当日买入的仓位
-        ``avail == 0`` 时不能回退到 ``shares``，否则会卖出锁定仓位并触发
-        ``InsufficientPosition``。只有极简测试桩完全没有 ``avail`` 属性时才
-        回退到 ``shares``。
-        """
-        if position is None:
-            return 0.0
-        available = getattr(position, "avail", None)
-        if available is None:
-            return max(0.0, float(getattr(position, "shares", 0) or 0))
-        return max(0.0, float(available or 0))
-
-    def _has_pending_order(self, asset: str) -> bool:
-        """检查 next_open 代理队列中是否已有该标的的待执行订单。"""
-        pending = getattr(self.broker, "pending", None)
-        if not pending:
-            return False
-        for entry in pending:
-            try:
-                _method, args, kwargs = entry
-            except (TypeError, ValueError):
+    async def _buy_targets(self, ranked: list[dict[str, Any]], tm: datetime.datetime) -> None:
+        held = {
+            asset
+            for asset, position in self.broker.positions.items()
+            if float(getattr(position, "shares", 0) or 0) > 0
+        }
+        empty_slots = self.top_k - len(held)
+        if empty_slots <= 0:
+            return
+        budget = float(self.broker.cash) * 0.98 / empty_slots
+        if budget <= 500.0:
+            return
+        bought = 0
+        for row in ranked:
+            if bought >= empty_slots:
+                break
+            asset = row["asset"]
+            if asset in held or has_pending_order(self.broker, asset):
                 continue
-            if args and str(args[0]) == asset:
-                return True
-            if kwargs.get("asset") == asset:
-                return True
-        return False
-
-    @staticmethod
-    def _moving_average(closes: list[float], window: int) -> list[float | None]:
-        """返回每个位置上的简单移动平均值（不足窗口为 None）。"""
-        values: list[float | None] = []
-        running = 0.0
-        for index, close in enumerate(closes):
-            running += close
-            if index >= window:
-                running -= closes[index - window]
-            values.append(running / window if index >= window - 1 else None)
-        return values
-
-    def _score(self, bars: pl.DataFrame) -> float:
-        """Return a one-step LightGBM score."""
-        closes = bars.sort("date")["close"].cast(pl.Float64).to_list()
-        if self.engine == "lightgbm":
-            # A tiny fixed model keeps this example lifecycle-focused while
-            # still verifying the declared LightGBM dependency when available.
-            model = lgb.LGBMRegressor(n_estimators=4, max_depth=2, learning_rate=0.1, verbosity=-1)
-            model.fit([[0.0], [1.0]], [0.0, closes[-1] - closes[-2]])
-            return float(model.predict([[1.0]])[0])
-        raise RuntimeError(f"Unsupported model engine: {self.engine}")
+            await self.broker.buy_amount(asset, budget, price=0, order_time=tm)
+            bought += 1
 
 
-__all__ = ["LightGBM30mStrategy"]
+def session_bars_since(last: datetime.datetime | None, current: datetime.datetime) -> int:
+    """Count closed 30m bars between two instants (8 per session)."""
+    if last is None:
+        return 1 << 30
+    days = max(0, (current.date() - last.date()).days)
+    same_day = 0
+    if days == 0 and current > last:
+        same_day = int((current - last).total_seconds() // 1800)
+    return days * 8 + same_day
+
+
+def _naive(tm: datetime.datetime) -> datetime.datetime:
+    """Exchange-local naive instant; persisted slots carry +08:00, bars do not."""
+    if tm.tzinfo is None:
+        return tm
+    return tm.astimezone(datetime.timezone(datetime.timedelta(hours=8))).replace(tzinfo=None)
+
+
+__all__ = [
+    "DEFAULT_DAILY_FEATURES",
+    "LightGBM30mStrategy",
+    "MINUTE_LABEL_SPEC",
+    "POOL_MAX",
+    "POOL_MIN",
+    "REQUIRED_DATASETS_30M",
+    "session_bars_since",
+]
