@@ -599,6 +599,8 @@ def _sandbox_path_probe() -> tuple[bool, bool]:
         outside.write_text("outside", encoding="utf-8")
         linked = root / "linked.py"
         linked.symlink_to(outside)
+        # The path check now lives in the shared tool support module; the tool
+        # module binds it by name, so the mutation patches that binding.
         with patch.object(ai_factor_tools, "normalize_factor_dir", lambda _value=None: str(root)):
             try:
                 ai_factor_tools._target_path("linked")
@@ -608,8 +610,8 @@ def _sandbox_path_probe() -> tuple[bool, bool]:
                 baseline_rejects = False
             with patch.object(
                 ai_factor_tools,
-                "_validate_target",
-                lambda _root, _target, _resolved: None,
+                "target_path",
+                lambda _root, artifact_id, **_kwargs: _root / f"{artifact_id}.py",
             ):
                 accepted = ai_factor_tools._target_path("linked")
                 mutant_escaped = accepted.is_symlink() and accepted.resolve() == outside
