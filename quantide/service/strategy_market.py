@@ -401,8 +401,13 @@ def _restore_market(state: _MarketState) -> None:
 
 
 def _clear_strategy_caches() -> None:
-    """Drop the module-level strategy caches keyed on market identity."""
+    """Drop the module-level caches keyed on the market that filled them."""
+    from quantide.service.execution_clock import execution_clock
     from quantide.strategies.example import _ml_support, _ml_universe
+
+    # The execution clock memoises the trading-day set from whichever calendar
+    # was loaded first; a live strategy asks it whether today may be decided.
+    execution_clock._trading_days = None
 
     for cache in (
         _ml_support._PANEL_CACHE,
