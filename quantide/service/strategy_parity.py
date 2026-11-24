@@ -200,15 +200,6 @@ class _RecordingShadowBroker(ShadowBroker):
         self._bar_interval = "30m"
         self._bar_time = slot
 
-    def advance_slot(self, slot: dt.datetime) -> None:
-        """Make the bar that just closed visible to the next decision.
-
-        The history view reads the minute store directly, so the replay has to
-        publish the slot it just processed; otherwise the next decision would
-        see one bar fewer than the backtest saw at the same instant.
-        """
-        self._bar_time = slot
-
     def _record_trade(
         self,
         asset: str,
@@ -493,7 +484,6 @@ def _replay_intraday(
         broker.settle_t1()
         proxy._signal_bar = slot
         _decide(strategy, slot, on_decision)
-        broker.advance_slot(slot)
     broker.use_bucket(_bucket_rows(slots[-1]), slots[-1])
     broker._price_cache.clear()
     _liquidate(broker, slots[-1].date(), bar_time=slots[-1])
