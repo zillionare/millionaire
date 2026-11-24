@@ -206,3 +206,19 @@
 - 文档：`docs/design/lightgbm_30m.md` 由“均线冒烟示例合同”改写为真实 30 分钟 ML 合同（决策/特征/T+1 标签/purge/执行/Shadow）；`docs/multi-interval-strategies.md` 的实现状态表改为已实现；`mkdocs.yml` 导航标题同步；`rule_30m.py` 的历史说明不再出现旧类名（`quantide/` 与 `skills/` 旧名零命中，AC-5302）。
 - e2e 里的 `tests/e2e/web/test_ai_studio_closed_loop.py` 两项（`test_web_studio_real_tools_repair_against_local_market`、`test_web_studio_cancel_stops_real_wind_tunnel`）在独立运行时也失败（报“timed out waiting for AI studio background round”）。已在 `7b6be11` 的临时 worktree 上复跑：**同样两项失败、其余 3 项通过**，确认属既有问题，且这两项只走**因子**风洞、不引用任何策略代码，与本轮改动无关，未在夜间修改。
 - 待维护者：上述既有 e2e 失败（`strategy_example/test_dual_ma.py` ×2、`test_ai_studio_closed_loop.py` ×2）是否需要单独立项。
+
+## 2026-11-24 11:20 夜间续作修正：去掉 type: ignore，补 AC-5326/AC-5327/AC-5322，样本日历可加载
+- 状态：完成
+- 提交：`954cb68` refactor(strategies): drop type suppressions and add parity/shadow evidence；后续提交见下
+- 背景：协调者复核指出上一轮报告写“无新增 `noqa`/`type: ignore`/`pragma`”，但 `7b6be11..HEAD` 实际新增了 5 处（`strategy_engine.py` 4 处、`test_shadow_30m_ml.py` 1 处）。这是报告与事实不符，本轮全部移除，并补齐上一轮列出的缺口。
+- 去掉抑制的方式（不是 `cast`/`Any` 掩盖）：
+  - `BacktestRunner(broker_class=...)`：默认 `None`，每次运行解析为模块当前的 `BacktestBroker`（既有测试的模块级替换仍生效）；风洞传入记录用的 `RecordingBacktestBroker` 子类，覆写 `_validate_sell_shares`/`_execute_trade` 只记录、不改撮合语义，替换掉原先对 `AbstractBroker` 的运行时打补丁（也消除了跨测试泄漏风险）。
+  - `_import_strategy` 用 `isinstance/issubclass(..., BaseStrategy)` 校验后返回 `type[BaseStrategy]`。
+  - 观测类用 `type(name, (strategy_class,), namespace)` 构造，签名是 `type[BaseStrategy]`。
+  - Shadow 测试构造真实的 `StrategyRuntime` 数据类。
+- 缺口 1（AC-5326）：新增 `shadow_report`，在离线样本上跑真实 paper 路径（`ShadowBroker` + 持久 next-open 意图账本 + 策略本体），统计会话数、发布的决策数与成交数。三个内置 ML 策略均 `ran=True`（1d 120 会话/120 决策/10 成交；30m 7 会话/56 决策/6 成交；1m 21 个月末决策/4 成交）。为让 1m 也有可审计的决策，`LightGBM1MStrategy` 现在像日线策略一样发布 `_decision`。
+- 缺口 2（AC-5327）：新增 `quantide/service/strategy_parity.py`，同一区间、同一费用下把真实回测与真实 paper 回放逐笔对比（标的/方向/数量/价格/费用）；三个策略全部 `identical=True`。为此修正了两处真实口径分歧：`ShadowBroker.buy_amount` 现在与回测同口径（最坏成交价 + 费用折算、买入整手），清仓允许零股卖出。
+- 缺口 3（AC-5322）：`test_strategy_timing_budget.py` 固定实测——默认池、48 个已预热槽位 p50 48.3 ms、**p95 51.6 ms**、max 54.0 ms，整日 8 槽位约 381 ms；预算 5 s / 40 s，未超预算，已写入 spec FR-5302 与本文档。
+- 缺口 4：`Calendar._build_frames_arrow` 同时接受布尔与 0/1 的 `is_open`（provider 端口契约是布尔，Tushare/BaoStock 历史文件是整数），样本 `calendar.parquet` 现在可直接 `Calendar.load`；确认 002 契约本就规定布尔，因此改的是加载器而不是样本 schema。
+- 顺带修掉的真缺陷：`purge_mask` 把带时区的决策时刻折算成 UTC 再与交易所本地无时区的 bar 比较，带时区的 10:00 被当成 02:00，会放行尚未闭合的标签（D-30）；新增回归测试。
+- 说明：`ruff format` 在两次提交的 pre-commit 阶段改写了文件并中止提交，格式化后复跑测试再提交；全程未用 `--no-verify`。

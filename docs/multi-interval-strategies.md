@@ -68,6 +68,9 @@ millionaire backtest run --strategy my_breakout --start 2024-01-01 --end 2024-12
 | 策略 CLI 与规则模板 | 已实现 |
 | 30 分钟策略的 ML 训练面板 | 已实现：五个 30m 内置因子 + 前一日日线因子、T+1 标签、purge、单线程确定性 LightGBM 截面排序 |
 | Shadow-Run 逐 bar 与重启幂等 | 30m 策略每个已闭合槽位发布决策（`engine=LightGBM`、目标与排名），Shadow 逐槽位落盘；进程重启后从最近已闭合槽位继续，不重发委托、不漏算窗口（`test_shadow_30m_ml.py`） |
+| 三策略 Shadow-Run 对照证据 | 已实现：三个内置 ML 策略在离线样本上跑真实 paper 路径并发布逐槽位决策（`shadow_report`，`test_strategy_parity.py`） |
+| 回测与仿真逐笔一致 | 已实现：同一区间、同一费用下，回测与 paper 回放的每笔成交（标的/方向/数量/价格/费用）逐笔相同（`parity_report`，`test_strategy_parity.py`） |
+| 30 分钟单槽位耗时 | 实测 p95 约 52 ms（预算 5 s），整日 8 槽位约 381 ms（`test_strategy_timing_budget.py`） |
 
 ## 相关
 

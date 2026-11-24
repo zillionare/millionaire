@@ -12,6 +12,8 @@
 | **S4 账户守恒与交易规则** | 现金与持仓守恒；**成交时点超出可卖数量的卖单即 `FAIL`**；涨跌停、停牌不可成交意图如实记录 | v0.4-001 `audit/account.py` |
 | **S5 确定性** | 相同数据、参数、种子两次运行结果一致 | — |
 
+S2–S5 由真实回测引擎执行（`quantide/service/strategy_engine.py`）：在隔离子进程里用随仓库提交的样本集装配离线市场，驱动 `BacktestRunner`/`BacktestBroker`。S4 通过注入的 `RecordingBacktestBroker` 子类记录 Broker 在**成交时点**拒绝的卖单——被拒本身就是失败证据，不允许“靠 Broker 拒单兜底”。指纹纳入样本集内容哈希，改样本即 `STALE`。
+
 ## 判定
 
 | 状态 | 含义 |
