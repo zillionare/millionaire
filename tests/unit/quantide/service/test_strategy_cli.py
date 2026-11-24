@@ -116,7 +116,31 @@ def test_init_rejects_unknown_template(config_home, capsys):
     assert payload["ok"] is False
 
 
-def test_check_without_runner_is_inconclusive(config_home, capsys):
+def test_check_runs_the_real_engine_and_reports_every_check(config_home, capsys):
+    payload, code = _run(capsys, ["strategy", "check", "LightGBM30mStrategy", "--json"])
+    checks = {item["check_id"]: item["status"] for item in payload["data"]["checks"]}
+    assert set(checks) == {"S1.contract", "S2.smoke", "S3.future", "S4.account", "S5.determinism"}
+    assert checks["S2.smoke"] == "PASS"
+    assert code == 0
+    assert payload["status"] == "PASS"
+    assert payload["data"]["paper_eligible"] is True
+
+
+def test_check_reports_engine_evidence_for_the_checked_range(config_home, capsys):
+    payload, _ = _run(capsys, ["strategy", "check", "LightGBM30mStrategy", "--json"])
+    data = payload["data"]
+    assert data["start"] and data["end"]
+    smoke = next(item for item in data["checks"] if item["check_id"] == "S2.smoke")
+    assert smoke["details"]["trades"] > 0
+
+
+def test_check_without_a_usable_market_is_not_pass(config_home, capsys, monkeypatch):
+    from quantide.service import strategy_cli
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("offline market unavailable")
+
+    monkeypatch.setattr(strategy_cli, "real_engine_inputs", unavailable)
     payload, code = _run(capsys, ["strategy", "check", "LightGBM30mStrategy", "--json"])
     assert code == 4
     assert payload["status"] == "INCONCLUSIVE"

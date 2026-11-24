@@ -17,6 +17,7 @@ import json
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from quantide.data.datasets.schema import ALL_DATASETS, DatasetId
@@ -401,6 +402,61 @@ def declaration_from_class(strategy_class: type) -> StrategyDeclaration:
         required_datasets=tuple(getattr(strategy_class, "REQUIRED_DATASETS", ()) or ()),
         source=source,
     )
+
+
+def real_engine_inputs(
+    strategy_class: type,
+    *,
+    config: dict[str, Any] | None = None,
+    start: dt.date | None = None,
+    end: dt.date | None = None,
+    fixtures: str | Path | None = None,
+) -> tuple[TunnelInputs, TunnelScope]:
+    """Build S2–S5 runners backed by the real backtest engine, offline.
+
+    The window defaults to the tail of the committed sample set for the
+    strategy's own interval.  Data that cannot serve a run is reported as the
+    engine's own error, which the tunnel turns into ``FAIL``/``INCONCLUSIVE``
+    rather than a silent PASS.
+    """
+    from quantide.service.strategy_engine import build_bundle
+
+    bundle = build_bundle(
+        strategy_class,
+        config=config,
+        start=start.isoformat() if start else None,
+        end=end.isoformat() if end else None,
+        fixtures=fixtures,
+    )
+    inputs = TunnelInputs(
+        smoke=lambda _start, _end: bundle.smoke(),
+        future=lambda cutoff: bundle.future(cutoff),
+        account=bundle.account,
+        rerun=bundle.rerun,
+        cutoffs=bundle.cutoffs,
+    )
+    scope = TunnelScope(
+        start=bundle.start,
+        end=bundle.end,
+        data_hash=sample_data_hash(fixtures),
+        alignment_rules={"cutoffs": ",".join(value.isoformat() for value in bundle.cutoffs)},
+    )
+    return inputs, scope
+
+
+def sample_data_hash(fixtures: str | Path | None = None) -> str:
+    """Return the sample set's content fingerprint, or a stable marker when absent.
+
+    The verdict depends on the sample *content*, so editing a sample file must
+    make an old PASS ``STALE`` (``AC-5317``/``NFR-5303``).
+    """
+    try:
+        from quantide.data.datasets.samples import load_manifest
+
+        root = Path(fixtures) if fixtures is not None else None
+        return load_manifest(root).fingerprint
+    except Exception as exc:
+        return f"unavailable:{type(exc).__name__}: {exc}"
 
 
 def badge_label(status: Status) -> str:

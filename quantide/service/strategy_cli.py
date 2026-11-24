@@ -27,6 +27,7 @@ from quantide.service.strategy_wind_tunnel import (
     declaration_from_class,
     evaluate_strategy,
     may_enter_paper,
+    real_engine_inputs,
     unverified_report,
 )
 from quantide.strategies.templates import TEMPLATE_NAMES, template_source
@@ -97,14 +98,22 @@ def _declaration_for(name: str, classes: dict[str, type]) -> StrategyDeclaration
 def check_strategy(args: Namespace) -> tuple[dict[str, Any], int]:
     """Run S1–S5 for one strategy over a preset and date range."""
     classes = _load_classes()
-    declaration = _declaration_for(str(args.strategy), classes)
-    start = _date(getattr(args, "start", None)) or dt.date(2024, 1, 2)
-    end = _date(getattr(args, "end", None)) or dt.date(2024, 3, 29)
-    report = evaluate_strategy(
-        declaration=declaration,
-        inputs=TunnelInputs(),
-        scope=TunnelScope(start=start, end=end, preset_id=getattr(args, "preset", None)),
+    name = str(args.strategy)
+    strategy_class = classes.get(name)
+    if strategy_class is None:
+        raise ValueError(f"找不到策略：{name}")
+    declaration = declaration_from_class(strategy_class)
+    start = _date(getattr(args, "start", None))
+    end = _date(getattr(args, "end", None))
+    inputs, scope = _engine_inputs(strategy_class, start=start, end=end)
+    scope = TunnelScope(
+        start=scope.start,
+        end=scope.end,
+        preset_id=getattr(args, "preset", None),
+        data_hash=scope.data_hash,
+        alignment_rules=scope.alignment_rules,
     )
+    report = evaluate_strategy(declaration=declaration, inputs=inputs, scope=scope)
     payload = envelope(
         "strategy.check",
         ok=report.status is Status.PASS,
@@ -115,12 +124,30 @@ def check_strategy(args: Namespace) -> tuple[dict[str, Any], int]:
             "strategy_id": report.strategy_id,
             "run_id": report.run_id,
             "badge": badge_label(report.status),
+            "start": report.start,
+            "end": report.end,
             "checks": [check.as_dict() for check in report.checks],
+            "first_difference": report.first_difference,
             "paper_eligible": may_enter_paper(report.status),
         },
         diagnostics=_diagnostics(report),
     )
     return payload, STATUS_EXIT[report.status]
+
+
+def _engine_inputs(
+    strategy_class: type, *, start: dt.date | None, end: dt.date | None
+) -> tuple[TunnelInputs, TunnelScope]:
+    """Real-engine inputs; an unusable environment is reported, never faked."""
+    try:
+        return real_engine_inputs(strategy_class, start=start, end=end)
+    except Exception as exc:
+        fallback = TunnelScope(
+            start=start or dt.date(2024, 1, 2),
+            end=end or dt.date(2024, 3, 29),
+            data_hash=f"unavailable:{type(exc).__name__}: {exc}",
+        )
+        return TunnelInputs(), fallback
 
 
 def list_strategies(args: Namespace) -> tuple[dict[str, Any], int]:
