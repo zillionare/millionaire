@@ -204,4 +204,5 @@
   - 30m 策略卖出后立即释放槽位，同一槽位可补齐买入（之前会空等一根 bar）。
 - e2e（与本次改动相关的分组）：`strategy_discovery` + `strategy_v2` + `strategy_example` + `test_v05_30m_ledger.py` **62 passed / 2 failed**，失败是既有 `strategy_example/test_dual_ma.py` 两项（滑点 0.001 使成交价 8.008/6.993）；已在 `7b6be11` 的临时 worktree 上复现同样两项失败，确认既有。
 - 文档：`docs/design/lightgbm_30m.md` 由“均线冒烟示例合同”改写为真实 30 分钟 ML 合同（决策/特征/T+1 标签/purge/执行/Shadow）；`docs/multi-interval-strategies.md` 的实现状态表改为已实现；`mkdocs.yml` 导航标题同步；`rule_30m.py` 的历史说明不再出现旧类名（`quantide/` 与 `skills/` 旧名零命中，AC-5302）。
-- 待维护者：`tests/e2e/web/test_ai_studio_closed_loop.py` 两项（`test_web_studio_real_tools_repair_against_local_market`、`test_web_studio_cancel_stops_real_wind_tunnel`）在独立运行时也失败；这两项只走**因子**风洞，不引用任何策略代码，判定与本轮改动无关，未在夜间修改。
+- e2e 里的 `tests/e2e/web/test_ai_studio_closed_loop.py` 两项（`test_web_studio_real_tools_repair_against_local_market`、`test_web_studio_cancel_stops_real_wind_tunnel`）在独立运行时也失败（报“timed out waiting for AI studio background round”）。已在 `7b6be11` 的临时 worktree 上复跑：**同样两项失败、其余 3 项通过**，确认属既有问题，且这两项只走**因子**风洞、不引用任何策略代码，与本轮改动无关，未在夜间修改。
+- 待维护者：上述既有 e2e 失败（`strategy_example/test_dual_ma.py` ×2、`test_ai_studio_closed_loop.py` ×2）是否需要单独立项。
