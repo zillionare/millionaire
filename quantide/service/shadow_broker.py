@@ -269,11 +269,26 @@ class ShadowBroker:
         direction = 1.0 if side == OrderSide.BUY else -1.0
         return round(reference * (1.0 + self._slippage * direction), 4)
 
-    def _lot_shares(self, shares: float) -> int:
-        value = int(float(shares) // 100) * 100
-        if value <= 0:
+    def _sell_shares(self, shares: float) -> int:
+        """Return the requested sell quantity; only buys are lot-rounded."""
+        requested = int(float(shares))
+        if requested <= 0:
             raise NonMultipleOfLotSize("shadow", float(shares))
-        return value
+        return requested
+
+    def _lot_shares(self, shares: float) -> int:
+        """Round a buy down to whole lots; sell a clearance in full.
+
+        A clear-out is exempt from the lot rule in the backtest as well, and a
+        paper fill that floored the remainder would leave an odd lot the other
+        path no longer holds.
+        """
+        requested = int(float(shares))
+        if requested <= 0:
+            raise NonMultipleOfLotSize("shadow", float(shares))
+        if requested % 100 != 0:
+            return requested
+        return (requested // 100) * 100
 
     def _record_trade(
         self,
@@ -361,7 +376,7 @@ class ShadowBroker:
         timeout: float = 0.5,
         **kwargs: Any,
     ) -> ExecutionResult:
-        shares = self._lot_shares(shares)
+        shares = self._sell_shares(shares)
         position = self._positions.get(asset)
         if position is None or position.avail < shares:
             raise InsufficientPosition(security=asset, amount=shares)
@@ -388,13 +403,33 @@ class ShadowBroker:
         timeout: float = 0.5,
         **kwargs: Any,
     ) -> ExecutionResult:
-        fill = self._execution_reference_price(asset)
-        if fill <= 0:
+        """Size a cash budget the way the backtest will fill it.
+
+        A ``next_open`` order is priced against the worst case — the day's
+        upper limit — before the open is known, so the budget must be divided
+        by that price and the fee load. Dividing by the eventual open instead
+        would buy more shares in paper than the same order buys in backtest,
+        and the two accounts would drift apart for a reason that is not the
+        strategy's.
+        """
+        est_price = self._order_size_price(asset, price)
+        if est_price <= 0:
             return ExecutionResult.empty()
-        shares = int(float(amount) / fill / 100) * 100
+        shares = int(float(amount) / (est_price * (1 + self._commission + self._transfer_fee)))
+        shares = int(shares // 100) * 100
         if shares <= 0:
             return ExecutionResult.empty()
         return await self.buy(asset, shares, price=price, order_time=order_time)
+
+    def _order_size_price(self, asset: str, price: int | float) -> float:
+        """Worst-case unit price used to convert a cash budget into shares."""
+        if float(price) > 0:
+            return float(price)
+        self._close_price(asset)
+        if resolve_execution(self._config).queued:
+            _, up_limit = self._limits(asset)
+            return up_limit if up_limit > 0 else 0.0
+        return self._price_cache.get(asset, 0.0)
 
     async def sell_amount(
         self,

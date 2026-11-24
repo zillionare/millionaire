@@ -44,6 +44,7 @@
 1. 默认标的池直接引用 `v0.5-002` 固定的 `quantide.data.datasets.example_pool.EXAMPLE_POOL_30M`（30 只沪深标的），默认回测区间为最近 1 年；用户可在参数中改池与区间。
 2. 池规模上限 50、下限 20；超出范围时参数校验拒绝，不静默截断。
 3. **时效预算**：在默认池（30 只）与默认窗口下，单次槽位的特征计算 + 推理必须在下一根 bar 开盘前完成。验收口径为：单槽位 p95 耗时 ≤ 5 秒（本地参考机，单线程），整日 8 槽位合计 ≤ 40 秒；超预算时记录 `timing_budget_exceeded` 诊断，不静默继续。
+   - 实测（2026-11-24，离线样本、默认池、单线程）：48 个已预热槽位 p50 48.3 ms、**p95 51.6 ms**、max 54.0 ms，整日 8 槽位约 381 ms，均在预算内；测量由 `tests/unit/quantide/service/test_strategy_timing_budget.py` 固定。
 4. 该标的池即 `v0.5-002` 向导 `example_pool` 档位的下载范围。
 
 ### FR-5303：`LightGBM30mStrategy` 决策形式

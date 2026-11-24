@@ -83,7 +83,7 @@ class BacktestRunner:
         self,
         clock: ClockPort | None = None,
         *,
-        broker_class: type[BacktestBroker] = BacktestBroker,
+        broker_class: type[BacktestBroker] | None = None,
     ) -> None:
         """初始化回测运行器.
 
@@ -95,6 +95,8 @@ class BacktestRunner:
         """
         self._clock = clock or BacktestClockAdapter()
         self._stop_event = threading.Event()
+        #: Resolved per run so a caller (or a test) that replaces the module
+        #: ``BacktestBroker`` still gets its replacement.
         self._broker_class = broker_class
 
     def stop(self) -> None:
@@ -286,7 +288,8 @@ class BacktestRunner:
         risk_overlay = None
         if RISK_PROGRAMS_KEY in config:
             risk_overlay = build_backtest_risk_overlay(strategy_cls, config, frame_type)
-        broker = self._broker_class(
+        broker_type = self._broker_class or BacktestBroker
+        broker = broker_type(
             bt_start=start_date,
             bt_end=end_date,
             portfolio_id=portfolio_id,

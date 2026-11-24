@@ -167,3 +167,26 @@ def test_empty_bars_return_typed_empty_label():
     labels = compute_minute_labels(empty)
     assert labels.height == 0
     assert "label" in labels.columns
+
+
+def test_purge_compares_an_aware_decision_time_on_the_exchange_clock():
+    """An aware decision time must not be shifted by the exchange offset.
+
+    Bars are naive exchange-local; a 10:00 decision means that bar just
+    closed. Converting the aware instant to UTC instead would move it to 02:00
+    and keep a label whose exit is the same 10:00 bar — exactly the leak the
+    purge exists to stop.
+    """
+    labels = compute_minute_labels(
+        _bars([(DAY1, DAY1_OPENS), (DAY2, DAY2_OPENS), (DAY3, DAY3_OPENS)])
+    )
+    decision = dt.datetime.combine(DAY2, dt.time(10, 0), tzinfo=TZ)
+    naive = purge_mask(labels, decision.replace(tzinfo=None))
+    aware = purge_mask(labels, decision)
+    assert aware.to_list() == naive.to_list()
+    kept = labels.filter(aware)
+    exits = [value for value in kept["exit_date"].to_list() if value is not None]
+    assert exits
+    # Both sides are reduced to the exchange clock before comparing.
+    cutoff = decision.astimezone(TZ).replace(tzinfo=None)
+    assert all(value.replace(tzinfo=None) <= cutoff for value in exits)

@@ -135,10 +135,22 @@ def purge_mask(labels: pl.DataFrame, decision_time: dt.datetime) -> pl.Series:
 
 
 def _comparable(moment: dt.datetime) -> dt.datetime:
-    """Normalise to naive UTC so aware and naive instants compare consistently."""
+    """Normalise to naive exchange-local time so aware and naive instants compare.
+
+    Bar timestamps are naive exchange-local (10:00 means the 09:30–10:00 bar),
+    so an aware instant must be converted to that same clock. Converting to UTC
+    instead would shift every aware decision time by the exchange offset and
+    let a label whose exit had not closed yet leak into training.
+    """
     if moment.tzinfo is None:
         return moment
-    return moment.astimezone(dt.UTC).replace(tzinfo=None)
+    return moment.astimezone(_exchange_tz()).replace(tzinfo=None)
+
+
+def _exchange_tz() -> dt.tzinfo:
+    from quantide.config.settings import get_timezone
+
+    return get_timezone()
 
 
 def available_to_sell(

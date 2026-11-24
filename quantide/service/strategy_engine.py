@@ -174,6 +174,18 @@ class BacktestEvidence:
         )
 
 
+def market_for(request: EngineRequest, scratch: Path) -> tuple[Any, Any, Path, Path]:
+    """Build one request's offline market frames and their calendar/stock files."""
+    return prepare_request_market(
+        Path(request.fixtures_root),
+        scratch,
+        request.start_date,
+        request.end_date,
+        request.interval,
+        request.cutoff,
+    )
+
+
 def _frame_type(interval: str) -> FrameType:
     mapping = {"30m": FrameType.MIN30, "1d": FrameType.DAY, "1M": FrameType.MONTH}
     try:
@@ -460,19 +472,11 @@ def run_backtest(request: EngineRequest) -> BacktestEvidence:
     from quantide.data.sqlite import db
     from quantide.service import data_coverage
 
-    root = Path(request.fixtures_root)
     strategy_class = _import_strategy(request.strategy_class)
     config = request.config()
     scratch = Path(tempfile.mkdtemp(prefix="quantide-tunnel-"))
     try:
-        market = prepare_request_market(
-            root,
-            scratch,
-            request.start_date,
-            request.end_date,
-            request.interval,
-            request.cutoff,
-        )
+        market = market_for(request, scratch)
         db.init(":memory:")
         outcome = RunOutcome()
         observed = _observed_class(strategy_class, request.interval, outcome)

@@ -103,6 +103,7 @@ class LightGBM1MStrategy(BaseStrategy):
         self._model = model or MonthlyRankModel()
         self._last_retrain: datetime.date | None = None
         self._history_warned = False
+        self._decision: dict[str, Any] | None = None
 
     async def init(self) -> None:
         self.log(
@@ -112,6 +113,7 @@ class LightGBM1MStrategy(BaseStrategy):
 
     async def on_bar(self, tm: datetime.datetime) -> None:
         """Execute due intents, then decide once per closed month."""
+        self._decision = None
         day = tm.date() if isinstance(tm, datetime.datetime) else tm
         await self._execute_due(day)
         if isinstance(tm, datetime.datetime) and tm.time() < datetime.time(15):
@@ -125,14 +127,30 @@ class LightGBM1MStrategy(BaseStrategy):
             if not self._history_warned:
                 self.log("No daily bars for the pool; check pool", level="WARNING")
                 self._history_warned = True
+            self._publish(day, "awaiting_data", [])
             return
         series = aggregate_monthly(daily, self._calendar_days(day), as_of=day)
         labels = monthly_rank_labels(series, self._calendar_days(day))
         self._maybe_retrain(day, labels, series)
         ranking = self._model.rank(month_end_features(series))
+        self._publish(day, "ready" if ranking else "empty", ranking)
         if not ranking:
             return
         await self._rebalance(day, ranking[: self.top_k])
+
+    def _publish(self, day: datetime.date, status: str, ranking: list[str]) -> None:
+        """Publish the month's selection so the shadow and signal stores see it."""
+        self._decision = {
+            "signal_date": day.isoformat(),
+            "status": status,
+            "candidates": [
+                {"asset": asset, "rank": index + 1} for index, asset in enumerate(ranking)
+            ],
+            "targets": ranking[: self.top_k],
+            "data_cutoff": day.isoformat(),
+            "engine": "LightGBM" if self._model.ready else "RankMean",
+            "model_ref": "",
+        }
 
     def _is_month_end(self, day: datetime.date) -> bool:
         from quantide.data.models.calendar import calendar

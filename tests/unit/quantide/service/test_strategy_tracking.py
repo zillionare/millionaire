@@ -86,14 +86,17 @@ def test_shadow_broker_buy_and_sell_uses_backtest_close(monkeypatch):
     result = asyncio.run(broker.buy_amount("000001.SZ", 10000))
     assert result.trades
     assert "000001.SZ" in broker.positions
-    assert broker.positions["000001.SZ"].shares == 1000
+    # The cash budget is converted at the worst-case price (the upper limit,
+    # because this order is priced before the open) net of fees, exactly as the
+    # backtest does: 10000 / (11.0 * (1 + 1e-4 + 1e-5)) = 908 lots.
+    assert broker.positions["000001.SZ"].shares == 900
     assert broker.trades[0]["price"] == pytest.approx(10.0)
 
     position = broker.positions["000001.SZ"]
     position.avail = position.shares
     sold = asyncio.run(broker.sell("000001.SZ", 500))
     assert sold.trades
-    assert broker.positions["000001.SZ"].shares == 500
+    assert broker.positions["000001.SZ"].shares == 400
 
 
 def test_intraday_bar_store_roundtrip_and_atomic_slot(tmp_path, monkeypatch):

@@ -226,8 +226,13 @@ class Calendar(CalendarFrameOperations):
         self, table: pa.Table
     ) -> tuple[pa.Array[Any], pa.Array[Any], pa.Array[Any]]:
         """构建交易日、周、月帧"""
-        # 1) 只保留交易日
-        is_open = pc.equal(table.column("is_open"), 1)  # type: ignore
+        # 1) 只保留交易日。Provider 端口按接口契约输出布尔 `is_open`，
+        # Tushare/BaoStock 的历史文件则是 0/1 整数，两种都要能读。
+        column = table.column("is_open")
+        if pa.types.is_boolean(column.type):
+            is_open = pc.equal(column, pa.scalar(True))
+        else:
+            is_open = pc.equal(column, pa.scalar(1))
         ft = table.filter(is_open)
         day_frames = ft.column("date").combine_chunks()  # pa.ChunkedArray(date32)
 
