@@ -144,3 +144,32 @@ def test_data_hash_binds_the_sample_content(tmp_path):
     first["sha256"] = "0" * 64
     (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     assert sample_data_hash(root) != baseline
+
+
+@pytest.mark.parametrize(
+    ("module", "attribute"),
+    [
+        ("quantide.strategies.example.lightgbm_1d", "LightGBM1DStrategy"),
+        ("quantide.strategies.example.lightgbm_30m", "LightGBM30mStrategy"),
+        ("quantide.strategies.example.lightgbm_1m", "LightGBM1MStrategy"),
+    ],
+)
+def test_every_builtin_ml_strategy_passes_the_real_tunnel(module, attribute):
+    import importlib
+
+    strategy_class = getattr(importlib.import_module(module), attribute)
+    bundle = build_bundle(strategy_class)
+    declaration = declaration_from_class(strategy_class)
+    inputs = TunnelInputs(
+        smoke=lambda start, end: bundle.smoke(),
+        future=bundle.future,
+        account=bundle.account,
+        rerun=bundle.rerun,
+        cutoffs=bundle.cutoffs,
+    )
+    scope = TunnelScope(start=bundle.start, end=bundle.end, data_hash="fixture")
+    report = evaluate_strategy(declaration=declaration, inputs=inputs, scope=scope)
+    statuses = {check.check_id: check.status for check in report.checks}
+    assert statuses["S2.smoke"] is Status.PASS, report.first_difference
+    assert statuses["S4.account"] is Status.PASS
+    assert report.status is Status.PASS, [check.as_dict() for check in report.checks]

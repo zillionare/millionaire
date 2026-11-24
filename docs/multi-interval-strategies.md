@@ -62,7 +62,7 @@ millionaire backtest run --strategy my_breakout --start 2024-01-01 --end 2024-12
 | 能力 | 状态 |
 | --- | --- |
 | 三策略命名、`BAR_INTERVAL`、`REQUIRED_DATASETS` | 已实现（v0.5-003） |
-| 月线策略与下月截面秩标签（含 purge） | 已实现 |
+| 月线策略与下月截面秩标签（含 purge） | 已实现；月末特征面板按信号月因果重建，LightGBM 单线程确定性训练 |
 | 30 分钟 T+1 标签与成交时点可卖判定 | 已实现（模块 + 手算对拍） |
 | 策略风洞 S1–S5 与仿真硬门禁 | 已实现；S2–S5 由真实回测引擎执行（`quantide/service/strategy_engine.py`，离线样本、隔离子进程） |
 | 策略 CLI 与规则模板 | 已实现 |

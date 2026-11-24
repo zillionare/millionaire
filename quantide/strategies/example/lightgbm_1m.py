@@ -18,6 +18,7 @@ import polars as pl
 from quantide.core.enums import FrameType
 from quantide.core.ports.broker import StrategyBroker
 from quantide.core.strategy import BaseStrategy
+from quantide.data.datasets.example_pool import EXAMPLE_POOL_30M
 from quantide.data.datasets.schema import DatasetId
 from quantide.service.monthly_bars import MonthlySeries, aggregate_monthly
 from quantide.service.monthly_intents import (
@@ -32,6 +33,7 @@ from quantide.strategies.example._ml_monthly import (
     REQUIRED_DATASETS_1M,
     MonthlyRankModel,
     month_end_features,
+    monthly_feature_panel,
     monthly_identity,
     monthly_intent_payload,
     monthly_rank_labels,
@@ -50,7 +52,7 @@ class LightGBM1MStrategy(BaseStrategy):
     REQUIRED_DATASETS: tuple[DatasetId, ...] = REQUIRED_DATASETS_1M
     HISTORY_TRADING_DAYS = 800
     PARAMS: dict[str, Any] = {
-        "pool": (),
+        "pool": list(EXAMPLE_POOL_30M),
         "top_k": 3,
         "train_months": DEFAULT_MONTH_WINDOW,
         "retrain_months": 12,
@@ -75,7 +77,8 @@ class LightGBM1MStrategy(BaseStrategy):
         supplied = config.get("bar_interval")
         if supplied is not None and str(supplied) != "1M":
             raise ValueError("LightGBM1MStrategy only supports the 1M interval")
-        self.pool = tuple(str(asset) for asset in config.get("pool") or ())
+        pool = config.get("pool")
+        self.pool = tuple(str(asset) for asset in (pool or EXAMPLE_POOL_30M))
         self.top_k = max(1, int(config.get("top_k", 3)))
         self.train_months = max(1, int(config.get("train_months", DEFAULT_MONTH_WINDOW)))
         self.retrain_months = max(1, int(config.get("retrain_months", 12)))
@@ -125,7 +128,7 @@ class LightGBM1MStrategy(BaseStrategy):
             return
         series = aggregate_monthly(daily, self._calendar_days(day), as_of=day)
         labels = monthly_rank_labels(series, self._calendar_days(day))
-        self._maybe_retrain(day, labels)
+        self._maybe_retrain(day, labels, series)
         ranking = self._model.rank(month_end_features(series))
         if not ranking:
             return
@@ -144,15 +147,25 @@ class LightGBM1MStrategy(BaseStrategy):
         return tuple(calendar.get_trade_dates(start, calendar.day_shift(day, 40)))
 
     def _maybe_retrain(
-        self, day: datetime.date, labels: dict[datetime.date, dict[str, float]]
+        self,
+        day: datetime.date,
+        labels: dict[datetime.date, dict[str, float]],
+        series: dict[str, Any],
     ) -> None:
+        """Retrain on matured months, with features rebuilt per signal month.
+
+        The feature panel is causal by construction: each signal month's
+        features only read the months that had closed by then, so the booster
+        can never learn from a month it would not have seen live.
+        """
         if self._last_retrain is not None:
             elapsed = (day.year - self._last_retrain.year) * 12
             if elapsed + day.month - self._last_retrain.month < self.retrain_months:
                 return
         if len(labels) < 2:
             return
-        self._model.fit(labels, window=self.train_months)
+        features = monthly_feature_panel(series, list(labels))
+        self._model.fit(labels, window=self.train_months, features=features)
         self._last_retrain = day
 
     async def _rebalance(self, day: datetime.date, targets: list[str]) -> None:

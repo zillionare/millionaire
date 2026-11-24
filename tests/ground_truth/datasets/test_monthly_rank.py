@@ -157,3 +157,78 @@ def test_model_is_deterministic_after_fit():
     features = {"A": {"momentum": 0.3}, "B": {"momentum": 0.1}, "C": {"momentum": 0.2}}
     assert first.rank(features) == second.rank(features)
     assert first.fitted_months == 1
+
+
+def _long_series(drift: float, months: int = 30) -> object:
+    bars = []
+    for index in range(months):
+        year = 2022 + index // 12
+        month = index % 12 + 1
+        price = 10.0 * (1 + drift * index)
+        bars.append(_bar(f"{year}-{month:02d}", price, price * 1.01))
+    return SimpleNamespace(closed=tuple(bars), forming=(), incomplete=())
+
+
+def test_lightgbm_fits_when_a_feature_panel_is_supplied():
+    from quantide.strategies.example._ml_monthly import monthly_feature_panel
+
+    series = {
+        "A": _long_series(0.02),
+        "B": _long_series(0.01),
+        "C": _long_series(0.005),
+    }
+    labels = monthly_rank_labels(series, calendar=())
+    features = monthly_feature_panel(series, list(labels))
+    model = MonthlyRankModel()
+    model.fit(labels, window=60, features=features)
+    mapping = model.feature_mapping()
+    assert mapping["engine"] == "LightGBM"
+    assert mapping["feature_ids"] == ["momentum", "volatility", "last_return"]
+    assert mapping["train_start"] and mapping["train_end"]
+
+
+def test_feature_panel_is_causal_per_signal_month():
+    from quantide.strategies.example._ml_monthly import monthly_feature_panel
+
+    series = {"A": _long_series(0.02), "B": _long_series(0.005)}
+    labels = monthly_rank_labels(series, calendar=())
+    months = sorted(labels)
+    panel = monthly_feature_panel(series, months)
+    # A signal month only sees the bars that had closed by then, so momentum is
+    # computed over a shorter window early on and a longer one later.
+    assert set(panel) == set(months)
+    first, last = months[0], months[-1]
+    assert first in panel and last in panel
+    # The earliest signal month has only the first two bars closed, so momentum
+    # is not defined yet; the last signal month has a full trailing window.
+    assert panel[first] == {}
+    assert panel[last]["A"]["momentum"] > panel[last]["B"]["momentum"]
+
+
+def test_lightgbm_monthly_ranking_is_deterministic():
+    from quantide.strategies.example._ml_monthly import monthly_feature_panel
+
+    series = {
+        "A": _long_series(0.02),
+        "B": _long_series(0.01),
+        "C": _long_series(0.005),
+    }
+    labels = monthly_rank_labels(series, calendar=())
+    features = monthly_feature_panel(series, list(labels))
+    first, second = MonthlyRankModel(), MonthlyRankModel()
+    first.fit(labels, window=60, features=features)
+    second.fit(labels, window=60, features=features)
+    probe = {
+        "A": {"momentum": 0.3, "volatility": 0.1, "last_return": 0.02},
+        "B": {"momentum": 0.1, "volatility": 0.05, "last_return": 0.01},
+        "C": {"momentum": 0.2, "volatility": 0.08, "last_return": 0.0},
+    }
+    assert first.rank(probe) == second.rank(probe)
+
+
+def test_too_few_rows_fall_back_to_rank_mean_not_a_crash():
+    labels = {dt.date(2024, 1, 1): {"A": 1.0, "B": 0.0, "C": 0.5}}
+    features = {dt.date(2024, 1, 1): {"A": {"momentum": 0.1}, "B": {"momentum": 0.2}}}
+    model = MonthlyRankModel()
+    model.fit(labels, window=12, features=features)
+    assert model.feature_mapping()["engine"] == "RankMean"

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime as dt
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 import polars as pl
@@ -31,33 +32,69 @@ MIN_RANK_SAMPLE = 2
 
 @dataclass
 class MonthlyRankModel:
-    """A deterministic, dependency-free ranker used until LightGBM is wired in.
+    """A LightGBM ranker over month-end features, fitted to next-month ranks.
 
-    It scores each asset by a weighted blend of standardised month-end features
-    whose weights are fitted to next-month ranks.  Keeping it small makes the
-    strategy testable offline while preserving the label and purge contracts.
+    Labels are cross-sectional ranks in ``[0, 1]``, so the fitted target is a
+    ranking score, not a return forecast.  Training is single-threaded with a
+    fixed seed and a deterministic boosting order (``D-22``), and a model that
+    has not been fitted falls back to the momentum feature — the documented
+    "no model yet" behaviour — instead of inventing a score.
     """
 
     weights: dict[str, float] = field(default_factory=dict)
     fitted_months: int = 0
+    feature_ids: tuple[str, ...] = ()
+    train_start: str = ""
+    train_end: str = ""
+    _booster: Any = None
 
-    def fit(self, labels: dict[dt.date, dict[str, float]], *, window: int) -> None:
+    @property
+    def ready(self) -> bool:
+        return self._booster is not None
+
+    def fit(
+        self,
+        labels: dict[dt.date, dict[str, float]],
+        *,
+        window: int,
+        features: dict[dt.date, dict[str, dict[str, float]]] | None = None,
+    ) -> None:
+        """Fit on the matured months, optionally with their month-end features.
+
+        Without a feature panel the model keeps its deterministic
+        momentum-only behaviour, so callers that have labels but no features
+        still get a reproducible ranking.
+        """
         months = sorted(labels)[-window:]
         self.fitted_months = len(months)
-        totals: dict[str, float] = {}
-        counts: dict[str, int] = {}
+        self.weights = {}
+        self._booster = None
+        if not features:
+            self._fit_rank_mean(labels, months)
+            return
+        rows = _training_rows(labels, features, months)
+        if len(rows) < MIN_TRAINING_ROWS:
+            self._fit_rank_mean(labels, months)
+            return
+        self._booster = _fit_booster(rows)
+        self.feature_ids = MONTHLY_FEATURE_IDS
+        dates = sorted({row["month"] for row in rows})
+        self.train_start, self.train_end = str(dates[0]), str(dates[-1])
+
+    def _fit_rank_mean(
+        self, labels: dict[dt.date, dict[str, float]], months: list[dt.date]
+    ) -> None:
+        totals, counts = 0.0, 0
         for month in months:
-            for asset, rank in labels[month].items():
-                del asset
-                totals.setdefault("rank", 0.0)
-                counts["rank"] = counts.get("rank", 0) + 1
-                totals["rank"] += rank
-        # A single blended weight keeps the model deterministic and auditable;
-        # LightGBM replaces this once the training panel is wired in.
-        self.weights = {"rank": totals.get("rank", 0.0) / max(counts.get("rank", 1), 1)}
+            for rank in labels[month].values():
+                totals += rank
+                counts += 1
+        self.weights = {"rank": totals / max(counts, 1)}
 
     def rank(self, features: dict[str, dict[str, float]]) -> list[str]:
         """Order assets by their month-end feature score, descending."""
+        if self._booster is not None:
+            return self._booster_rank(features)
         scored: list[tuple[float, str]] = []
         for asset, values in features.items():
             score = sum(values.get(name, 0.0) * weight for name, weight in self.weights.items())
@@ -66,6 +103,104 @@ class MonthlyRankModel:
             scored.append((score, asset))
         scored.sort(key=lambda item: (-item[0], item[1]))
         return [asset for _, asset in scored]
+
+    def _booster_rank(self, features: dict[str, dict[str, float]]) -> list[str]:
+        assets = sorted(features)
+        if not assets:
+            return []
+        matrix = [
+            [float(features[asset].get(name, 0.0)) for name in self.feature_ids] for asset in assets
+        ]
+        scores = self._booster.predict(matrix)
+        order = sorted(
+            zip(assets, (float(value) for value in scores), strict=True),
+            key=lambda item: (-item[1], item[0]),
+        )
+        return [asset for asset, _ in order]
+
+    def feature_mapping(self) -> dict[str, Any]:
+        """Return the provenance a verdict and a model reference must carry."""
+        return {
+            "engine": "LightGBM" if self.ready else "RankMean",
+            "feature_ids": list(self.feature_ids),
+            "fitted_months": self.fitted_months,
+            "train_start": self.train_start,
+            "train_end": self.train_end,
+        }
+
+
+#: Fewest labelled feature rows before a booster is fitted (else rank-mean).
+MIN_TRAINING_ROWS = 20
+#: Month-end features the monthly panel exposes to the model.
+MONTHLY_FEATURE_IDS: tuple[str, ...] = ("momentum", "volatility", "last_return")
+#: Deterministic LightGBM settings (``D-22``).
+MONTHLY_LIGHTGBM_PARAMS: dict[str, Any] = {
+    "n_estimators": 40,
+    "max_depth": 3,
+    "num_leaves": 7,
+    "learning_rate": 0.05,
+    "min_child_samples": 5,
+    "subsample_for_bin": 200,
+    "verbosity": -1,
+    "n_jobs": 1,
+    "deterministic": True,
+    "force_row_wise": True,
+    "random_state": 42,
+}
+
+
+def _training_rows(
+    labels: dict[dt.date, dict[str, float]],
+    features: dict[dt.date, dict[str, dict[str, float]]],
+    months: list[dt.date],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for month in months:
+        month_features = features.get(month)
+        if not month_features:
+            continue
+        for asset, rank in labels[month].items():
+            values = month_features.get(asset)
+            if values is None:
+                continue
+            rows.append({"month": month, "asset": asset, "label": rank, **values})
+    return rows
+
+
+def _fit_booster(rows: list[dict[str, Any]]) -> Any:
+    import lightgbm as lgb
+
+    matrix = [[float(row.get(name, 0.0)) for name in MONTHLY_FEATURE_IDS] for row in rows]
+    target = [float(row["label"]) for row in rows]
+    model = lgb.LGBMRegressor(**MONTHLY_LIGHTGBM_PARAMS)
+    model.fit(matrix, target)
+    return model
+
+
+def monthly_feature_panel(
+    series: dict[str, Any],
+    months: list[dt.date],
+) -> dict[dt.date, dict[str, dict[str, float]]]:
+    """Month-end features for each signal month, using only months up to it.
+
+    The panel is rebuilt per signal month so a feature can never read a month
+    that had not closed yet.
+    """
+    panel: dict[dt.date, dict[str, dict[str, float]]] = {}
+    for month in sorted(months):
+        panel[month] = month_end_features(
+            {asset: _closed_until(asset_series, month) for asset, asset_series in series.items()}
+        )
+    return panel
+
+
+def _closed_until(asset_series: Any, month: dt.date) -> SimpleNamespace:
+    """Return a series view holding only the bars closed by ``month``."""
+    return SimpleNamespace(
+        closed=tuple(bar for bar in getattr(asset_series, "closed", ()) if bar.month <= month),
+        forming=(),
+        incomplete=(),
+    )
 
 
 def month_end_features(series: dict[str, Any]) -> dict[str, dict[str, float]]:
@@ -99,6 +234,7 @@ def month_end_features(series: dict[str, Any]) -> dict[str, dict[str, float]]:
         features[str(asset)] = {
             "momentum": momentum,
             "volatility": variance**0.5,
+            "last_return": window[-1] / window[-2] - 1.0 if window[-2] else 0.0,
         }
     return features
 

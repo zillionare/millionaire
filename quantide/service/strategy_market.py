@@ -185,10 +185,14 @@ def resolve_window(
         months = sorted({(day.year, day.month) for day in usable_grid})[:-1]
         if not months:
             raise TunnelEnvironmentError("样本中没有足够的连续月份窗口")
-        chosen = months[-min(wanted, len(months)) :]
-        first, last = chosen[0], chosen[-1]
+        last = months[-1]
         month_end = max(day for day in usable_grid if (day.year, day.month) == last)
-        return dt.date(first[0], first[1], 1), month_end
+        # Start from the block's beginning, not the requested month count: a
+        # monthly model needs the earlier months as training history, and a
+        # window that begins after them would have no model at its first
+        # decision.
+        del wanted
+        return usable_grid[0], month_end
     coverage = asset_sessions(root, "bars_1d", as_date=False)
     return covered_tail(grid, coverage, wanted, min(5, len(coverage)))
 
@@ -292,12 +296,26 @@ def offline_market(
     time, so replacing module attributes would only patch some readers.  The
     singletons themselves are connected instead, which every reader sees.
     """
+    restore = _connect_market(daily, minutes, calendar_path, stock_path, scratch)
+    try:
+        yield
+    finally:
+        restore()
+
+
+def _connect_market(
+    daily: pl.DataFrame,
+    minutes: pl.DataFrame | None,
+    calendar_path: Path,
+    stock_path: Path,
+    scratch: Path,
+) -> Any:
+    """Point the singletons at the offline market and return an undo callback."""
     from quantide.data.models.calendar import calendar
     from quantide.data.models.daily_bars import daily_bars
     from quantide.data.models.daily_basic import daily_basic
     from quantide.data.models.minute_bars import minute_bars
     from quantide.data.models.stocks import stock_list
-    from quantide.data.stores.minute_bars import MinuteBarsStore
 
     daily_path = scratch / "daily" / "part-0.parquet"
     daily_path.parent.mkdir(parents=True, exist_ok=True)
@@ -306,22 +324,65 @@ def offline_market(
     daily_bars.connect(daily_path, calendar_path, fetch_missing=False)
     stock_list.load(stock_path, fetch_missing=False)
     daily_basic.load(scratch / "absent-daily-basic.parquet")
-    previous_store = minute_bars._store
-    if minutes is not None:
-        import quantide.data as data_package
+    previous_minutes = minute_bars._store
+    previous_intents = _isolate_intents(scratch)
+    _connect_minutes(minutes, scratch)
 
-        store = MinuteBarsStore(scratch / "minute30", calendar)
-        if not minutes.is_empty():
-            store.append_data(minutes)
-        minute_bars.connect(store)
-        data_package._minute_bars_store = store
-    else:
-        minute_bars._store = None
-    try:
-        yield
-    finally:
+    def restore() -> None:
         daily_bars._initialized = False
-        minute_bars._store = previous_store
+        minute_bars._store = previous_minutes
+        for module, store in previous_intents:
+            module.monthly_intent_store = store
+
+    return restore
+
+
+def _connect_minutes(minutes: pl.DataFrame | None, scratch: Path) -> None:
+    """Point the minute model and coverage store at the sliced bars."""
+    from quantide.data.models.calendar import calendar
+    from quantide.data.models.minute_bars import minute_bars
+    from quantide.data.stores.minute_bars import MinuteBarsStore
+
+    if minutes is None:
+        minute_bars._store = None
+        return
+    import quantide.data as data_package
+
+    store = MinuteBarsStore(scratch / "minute30", calendar)
+    if not minutes.is_empty():
+        store.append_data(minutes)
+    minute_bars.connect(store)
+    data_package._minute_bars_store = store
+
+
+def _isolate_intents(scratch: Path) -> list[tuple[Any, Any]]:
+    """Give the run a private monthly intent ledger; return what to restore.
+
+    The ledger is process-global and durable, so a tunnel run must neither read
+    intents left by a live account nor leave its own behind: otherwise two
+    identical runs differ (S5) and a stale intent leaks into the next run.
+    """
+    from quantide.service.monthly_intents import MonthlyIntentStore
+
+    modules = _intent_modules()
+    previous = [(module, module.monthly_intent_store) for module in modules]
+    isolated = MonthlyIntentStore(scratch / "intents.json")
+    for module in modules:
+        module.monthly_intent_store = isolated
+    return previous
+
+
+def _intent_modules() -> list[Any]:
+    """Every module holding a by-name reference to the monthly intent ledger.
+
+    The monthly strategies import ``monthly_intent_store`` at module import, so
+    rebinding it in ``monthly_intents`` alone would leave them pointing at the
+    live app-config ledger.
+    """
+    from quantide.service import monthly_intents
+    from quantide.strategies.example import lightgbm_1m, monthly_ma
+
+    return [monthly_intents, lightgbm_1m, monthly_ma]
 
 
 def restrict_market(
