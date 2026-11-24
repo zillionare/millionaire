@@ -113,13 +113,14 @@ def compare_fills(
     backtest: Sequence[dict[str, Any]],
     paper: Sequence[dict[str, Any]],
 ) -> ParityReport:
-    """Compare two fill sequences as ordered economic facts.
+    """Compare two fill sequences as economic facts.
 
-    Fills that share an instant are compared as a set: two orders submitted in
-    the same slot may be written in either order (the paper ledger inserts them
-    per intent, the backtest per flush), and their order is not an economic
-    fact. Everything else is compared positionally, so a reordering across
-    different instants is still a difference.
+    Each ``(asset, side)`` stream is compared element by element, in the order
+    of its own facts. The two paths write a forced close-out at different
+    instants (the backtest at its end-of-run snapshot, the paper replay at the
+    last session close), so the clock is not an economic fact and the order two
+    independent orders were written in is not one either. Asset, side, quantity,
+    price and fee all are.
     """
     left = _normalised(backtest)
     right = _normalised(paper)
@@ -147,14 +148,7 @@ def compare_fills(
 
 
 def _normalised(fills: Sequence[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
-    """Order each ``(asset, side)`` stream by the facts, dropping the clock.
-
-    The two paths stamp a forced close-out differently (the backtest at its
-    end-of-run snapshot, the paper replay at the last session close), so the
-    clock is not an economic fact. A stream's fills are compared in order of
-    their own facts, which keeps a genuine "sold before buying" difference
-    visible while ignoring which runner wrote first.
-    """
+    """Group fills by ``(asset, side)`` and order each stream by its own facts."""
     streams: dict[tuple[Any, Any], list[dict[str, Any]]] = {}
     for fill in fills:
         key = (fill.get("asset"), fill.get("side"))
