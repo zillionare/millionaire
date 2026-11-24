@@ -112,28 +112,32 @@ def shadow_market(tmp_path, monkeypatch):
         yield tmp_path
 
 
-def _run(store: TrackingStore, latest: dt.datetime) -> int:
-    StrategyRuntimeManager._latest_completed_30m_bar = staticmethod(lambda _now: latest)
+def _run(store: TrackingStore, latest: dt.datetime, monkeypatch) -> int:
+    # Route through monkeypatch: this is a process-global clock the tracking
+    # tests also rely on, so it must be restored when the test ends.
+    monkeypatch.setattr(
+        StrategyRuntimeManager, "_latest_completed_30m_bar", staticmethod(lambda _now: latest)
+    )
     return IntradayShadowRunner(store).run(_runtime(), latest)  # type: ignore[arg-type]
 
 
-def test_the_ml_strategy_trades_in_the_shadow_run(shadow_market):
+def test_the_ml_strategy_trades_in_the_shadow_run(shadow_market, monkeypatch):
     store = _store(shadow_market, "shadow.db")
     end = dt.datetime.combine(DAYS[-1], SLOTS[-1])
-    processed = _run(store, end)
+    processed = _run(store, end, monkeypatch)
     assert processed == len(DAYS) * len(SLOTS)
     bars = _bars(store)
     assert len(bars) == len(DAYS) * len(SLOTS)
     assert any(trades for _, trades in bars.values()), "the ML path must place real orders"
 
 
-def test_restart_continues_without_re_filling_or_skipping(shadow_market):
+def test_restart_continues_without_re_filling_or_skipping(shadow_market, monkeypatch):
     store = _store(shadow_market, "restart.db")
     mid = dt.datetime.combine(DAYS[2], SLOTS[-1])
-    first = _run(store, mid)
+    first = _run(store, mid, monkeypatch)
     history = _bars(store)
     end = dt.datetime.combine(DAYS[-1], SLOTS[-1])
-    second = _run(store, end)
+    second = _run(store, end, monkeypatch)
     assert first == 3 * len(SLOTS)
     assert second == len(SLOTS)
     final = _bars(store)
@@ -142,16 +146,16 @@ def test_restart_continues_without_re_filling_or_skipping(shadow_market):
         assert final[slot] == value
     # The resumed run matches one uninterrupted run exactly.
     straight_store = _store(shadow_market, "straight.db")
-    _run(straight_store, end)
+    _run(straight_store, end, monkeypatch)
     assert final == _bars(straight_store)
 
 
-def test_each_shadow_slot_records_the_ml_decision(shadow_market):
+def test_each_shadow_slot_records_the_ml_decision(shadow_market, monkeypatch):
     from quantide.service.strategy_signals import SHADOW, store_for
 
     store = _store(shadow_market, "signals.db")
     end = dt.datetime.combine(DAYS[-1], SLOTS[-1])
-    _run(store, end)
+    _run(store, end, monkeypatch)
     recorded = store_for(store.path).recent(
         "paper:p1", source=SHADOW, limit=100, bar_interval="30m"
     )

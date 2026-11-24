@@ -59,6 +59,5 @@ def test_builtin_strategy_descriptions_match_product_copy() -> None:
         "按日线收盘价计算快慢双均线（默认 5 日与 20 日），金叉买入、死叉卖出。"
     )
     assert LightGBM30mStrategy.__doc__ == (
-        "按已收盘 30 分钟 K 线计算短期快慢均线（默认 4 根与 12 根）。\n\n"
-        "金叉买入、死叉卖出，并严格遵守 A 股 T+1 规则。\n"
+        "30 分钟截面机器学习策略：每个已闭合槽位对池内标的打分排序，持有排名靠前的少数标的。"
     )

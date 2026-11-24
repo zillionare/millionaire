@@ -237,3 +237,23 @@ def test_restrict_to_covered_assets_drops_names_with_holes():
     sessions = [dt.date(2024, 1, 2), dt.date(2024, 1, 3)]
     kept = restrict_to_covered_assets(frame, sessions, as_date=True)
     assert kept["asset"].unique().to_list() == ["A"]
+
+
+def test_offline_market_restores_the_shared_singletons(tmp_path):
+    from quantide.data.models.calendar import calendar
+    from quantide.data.models.daily_bars import daily_bars
+    from quantide.data.models.stocks import stock_list
+    from quantide.service.strategy_market import (
+        offline_market,
+        prepare_request_market,
+        sample_root,
+    )
+
+    before = (calendar._path, calendar.day_frames, stock_list.data, daily_bars._initialized)
+    start, end = dt.date(2024, 1, 2), dt.date(2024, 1, 10)
+    daily, minutes, calendar_path, stock_path = prepare_request_market(
+        sample_root(), tmp_path, start, end, "30m"
+    )
+    with offline_market(daily, minutes, calendar_path, stock_path, tmp_path):
+        assert calendar._path == calendar_path
+    assert (calendar._path, calendar.day_frames, stock_list.data, daily_bars._initialized) == before

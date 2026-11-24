@@ -59,7 +59,7 @@ POOL_MAX = 50
 
 
 class LightGBM30mStrategy(BaseStrategy):
-    """30 分钟截面机器学习策略：每个已闭合槽位对池内标的排序，持有 top-k。"""
+    """30 分钟截面机器学习策略：每个已闭合槽位对池内标的打分排序，持有排名靠前的少数标的。"""
 
     BAR_INTERVAL = "30m"
     STRATEGY_ID = "LightGBM30mStrategy"
@@ -259,31 +259,42 @@ class LightGBM30mStrategy(BaseStrategy):
         self, ranked: list[dict[str, Any]], targets: set[str], tm: datetime.datetime
     ) -> None:
         """Sell holdings that fell out of the target set, then fill empty slots."""
-        await self._sell_non_targets(targets, tm)
-        await self._buy_targets(ranked, tm)
+        exiting = await self._sell_non_targets(targets, tm)
+        await self._buy_targets(ranked, tm, exiting)
 
-    async def _sell_non_targets(self, targets: set[str], tm: datetime.datetime) -> None:
+    async def _sell_non_targets(self, targets: set[str], tm: datetime.datetime) -> set[str]:
+        """Sell unlockable holdings that left the target set; return their assets."""
+        exiting: set[str] = set()
         for asset, position in list(self.broker.positions.items()):
             if asset in targets or has_pending_order(self.broker, asset):
                 continue
-            sellable = available_to_sell(
+            allowed = available_to_sell(
                 {"shares": getattr(position, "shares", 0), "bought_on": None},
                 fill_time=_naive(tm),
             )
             # A lot held from a previous session is sellable; a lot bought today
             # has avail=0 from the broker and is skipped here, so no illegal
             # order is ever sent (not sent-and-rejected).
-            sellable = min(sellable, int(getattr(position, "avail", 0) or 0))
+            sellable = min(allowed, int(getattr(position, "avail", 0) or 0))
             if sellable <= 0:
                 continue
+            exiting.add(asset)
             await self.broker.sell(asset, sellable, price=0, order_time=tm)
+        return exiting
 
-    async def _buy_targets(self, ranked: list[dict[str, Any]], tm: datetime.datetime) -> None:
+    async def _buy_targets(
+        self,
+        ranked: list[dict[str, Any]],
+        tm: datetime.datetime,
+        exiting: set[str] | None = None,
+    ) -> None:
+        # A holding whose sell is already queued no longer occupies a slot; a
+        # buy in the same slot must not be blocked by it until the fill.
         held = {
             asset
             for asset, position in self.broker.positions.items()
             if float(getattr(position, "shares", 0) or 0) > 0
-        }
+        } - (exiting or set())
         empty_slots = self.top_k - len(held)
         if empty_slots <= 0:
             return

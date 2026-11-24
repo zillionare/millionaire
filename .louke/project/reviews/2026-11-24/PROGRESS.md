@@ -1,7 +1,7 @@
 # 夜间自主实现进度（2026-11-24）
 
 执行约定见 [OVERNIGHT-PLAN.md](OVERNIGHT-PLAN.md)，自行拍板的决定见 [DECISIONS.md](DECISIONS.md)。
-时间均为 Asia/Tokyo（JST）。
+时间均为 Asia/Tokyo（JST）。标题时间是该步骤提交的 `git log` 时间；此前若干条记录的时间晚于实际提交时间，已按 `git log` 校正。
 
 ## 2026-11-24 01:05 启动与 M1 准备
 - 状态：进行中
@@ -87,7 +87,7 @@
 - 下一步：开 `codex/v05-003-multi-interval`，写 003 四份文档并评审。
 - 阻塞/待维护者：无。
 
-## 2026-11-24 05:35 003 文档 + 策略重命名（M4 + M5 第一步）
+## 2026-11-24 03:02 003 文档 + 策略重命名（M4 + M5 第一步）
 - 状态：完成
 - 提交：待提交
 - 检查：`tests/unit` + `tests/ground_truth` + `tests/quality` **5942 passed, 3 skipped**；`check_quality` 四项 PASS；`mypy quantide` 444 文件无错。
@@ -98,7 +98,7 @@
 - 未做：`LightGBM1MStrategy` 新增、30m 真实 ML 决策/标签实现、策略风洞 S1–S5 服务、`millionaire strategy` CLI、策略 Skill 与文档。这些是 003 实现（M5）的剩余主体，按计划顺序留给后续。
 - 阻塞/待维护者：无。
 
-## 2026-11-24 06:10 LightGBM1MStrategy（M5 第二步）
+## 2026-11-24 03:26 LightGBM1MStrategy（M5 第二步）
 - 状态：完成（策略骨架与标签/特征/排序）
 - 提交：待提交
 - 检查：`tests/unit` + `tests/ground_truth` + `tests/quality` **5964 passed, 3 skipped**；`check_quality` 四项 PASS；`mypy quantide` 446 文件无错。
@@ -107,7 +107,7 @@
 - 未做：`LightGBM30mStrategy` 的真实 ML 决策/标签（现仍是均线择时骨架）、策略风洞 S1–S5 服务、`millionaire strategy` CLI、策略 Skill 与两份新文档。
 - 阻塞/待维护者：无。
 
-## 2026-11-24 06:35 30 分钟 T+1 标签与成交时点可卖判定
+## 2026-11-24 03:33 30 分钟 T+1 标签与成交时点可卖判定
 - 状态：完成（标签/可卖模块 + 手算 oracle）
 - 提交：待提交
 - 检查：`check_quality` 四项 PASS；`mypy quantide` 447 文件无错；`tests/ground_truth/datasets` + `tests/unit/quantide/strategies` 193 passed；`--check-layout` 通过。
@@ -116,7 +116,7 @@
 - 未做：把该标签接入 `LightGBM30mStrategy` 的真实 ML 决策（当前 30m 策略仍是均线择时骨架）、策略风洞 S1–S5 服务、`millionaire strategy` CLI、`rule_30m`/`rule_rotation` 模板、策略 Skill 与两份新文档。
 - 阻塞/待维护者：无。
 
-## 2026-11-24 07:05 策略风洞 S1–S5 与仿真门禁
+## 2026-11-24 03:46 策略风洞 S1–S5 与仿真门禁
 - 状态：完成（检查框架与门禁；S2–S5 的执行器由调用方注入）
 - 提交：待提交
 - 检查：`tests/unit` + `tests/ground_truth` + `tests/quality` **6004 passed, 3 skipped**；`check_quality` 四项 PASS；`mypy quantide` 448 文件无错；MUT-5301/5302/5306/5307 全部 killed。
@@ -125,7 +125,7 @@
 - 未做：把 S2–S5 接到真实回测引擎（当前注入式，离线可测）、`millionaire strategy` CLI、`rule_30m`/`rule_rotation` 模板、策略 Skill 与两份新文档、30m 策略的真实 ML 决策替换均线择时。
 - 阻塞/待维护者：无。
 
-## 2026-11-24 07:45 策略 CLI 与规则模板
+## 2026-11-24 03:58 策略 CLI 与规则模板
 - 状态：完成
 - 提交：待提交
 - 检查：`check_quality` 四项 PASS；`mypy quantide` 455 文件无错；service/strategies/ground_truth/quality 1673 passed。
@@ -134,7 +134,7 @@
 - 未做：`docs/multi-interval-strategies.md`、`docs/strategy-wind-tunnel.md`、`skills/millionaire-strategy-authoring/SKILL.md`、`millionaire-factor-mining` 的策略名同步、`docs/strategies.md` 等既有文档更新、把 S2–S5 接入真实回测引擎、30m 策略的真实 ML 决策。
 - 阻塞/待维护者：无。
 
-## 2026-11-24 08:00 策略 Skill 与文档
+## 2026-11-24 04:01 策略 Skill 与文档
 - 状态：完成
 - 提交：待提交
 - 检查：`check_quality` 四项 PASS；`mypy quantide` 455 文件无错；`mkdocs build --strict` 通过；`--check-layout` 通过；`git diff --check` 干净。
@@ -143,7 +143,7 @@
 - 剩余夜间时间用于：全量回归、把未接线的项在文档中如实标注、准备交接摘要。
 - 阻塞/待维护者：无。
 
-## 2026-11-24 08:40 全量回归与 e2e 核查
+## 2026-11-24 04:36 全量回归与 e2e 核查
 - 状态：完成
 - 检查：`tests/unit` + `tests/ground_truth` + `tests/quality` **6021 passed, 3 skipped**；`tests/e2e` 全量 277 passed / 6 failed / 22 skipped。
 - e2e 失败逐条核查（用 `15fea20` 建临时 worktree 对照）：
@@ -152,3 +152,56 @@
   - `web/test_ai_studio_closed_loop.py` 2 项：全量跑时失败，**单独运行均通过**（分别 210 秒 / 4.8 秒），判定为全量并发资源竞争，不是本次回归。
 - 结论：本次两个分支未引入 e2e 回归；4 个既有失败已记录，未在夜间擅自修改（不在 002/003 范围，且改动会牵动回测引擎）。
 - 待维护者：既有 e2e 失败是否需要单独立项。
+
+## 2026-11-24 09:24 夜间续作 1/4：策略风洞 S2–S5 接真实回测引擎
+- 状态：完成
+- 提交：`06556cc` feat(strategies): run the S2–S5 wind tunnel on the real backtest engine
+- 检查：`check_quality` 四项 PASS；`mypy quantide` 459 文件无错；新增 `test_strategy_engine.py` 17 项与 `test_strategy_engine_tunnel.py` 6 项全过；`tests/unit/quantide/service` + `tests/unit/quantide/strategies` + `tests/unit/quantide/audit` **1684 passed**（276.95 秒，无回归）；`--check-layout` 通过；`git diff --check` 干净。
+- 已完成：
+  - `service/strategy_market.py`：把随仓库提交的样本集装配成自洽的离线市场——补齐日历网格、按标的向前填充限价/复权因子、只保留窗口内每个交易日都有 bar 的标的（避免样本空洞被误判成策略错误），并按 30m/1d/1M 各自解析默认窗口（1M 从最新连续块起点起算，留出训练历史）。
+  - `service/strategy_engine.py`：在隔离子进程（时间/内存预算）里驱动真实 `BacktestRunner`/`BacktestBroker`；S2 冒烟、S3 截断扰动（截断点前的订单/成交/信号逐位一致，成交按**下单时点**归入前缀，因此截断日下午发单、次日开盘成交仍属前缀）、S4 账户（在 Broker 的成交时点可卖校验上埋点，靠 Broker 拒单兜底即 `oversell_at_fill` 判 FAIL）、S5 两次运行摘要一致。
+  - `strategy_wind_tunnel.real_engine_inputs` 与 `sample_data_hash`：指纹纳入样本集内容哈希，改样本即 `STALE`；`millionaire strategy check` 改为真实执行，环境不可用时如实报 `INCONCLUSIVE`，不再用注入空跑。
+- 下一步：30m 策略真实 ML 决策。
+- 阻塞/待维护者：无。
+
+## 2026-11-24 09:29 夜间续作 2/4：LightGBM30mStrategy 真实 ML 决策
+- 状态：完成
+- 提交：`114555c` feat(strategies): give LightGBM30mStrategy a real cross-sectional ML decision
+- 检查：`check_quality` 四项 PASS；`mypy quantide` 459 文件无错；`test_lightgbm_30m.py` 14 项、`test_minute_factors.py` 9 项全过；`tests/unit/quantide/strategies` + `tests/unit/quantide/factors` + 策略 CLI 共 **246 passed**。
+- 已完成：
+  - `factors/minute_factors.py`：接口契约 §10 的五个 30m 因子（日内开盘以来收益、VWAP 偏离、量比、日内已实现波动、距涨停距离），按 `asset` 分组、逐 bar 只用已闭合历史、输入缺失给 `null`。
+  - `_ml_intraday.py`：训练与推理共用一份面板——30m 因子 + **前一交易日**日线因子（d 日收盘值从 d+1 起才出现）、T+1 收益标签、先 purge 再切窗口、单线程固定种子 LightGBM（D-22）。
+  - `lightgbm_30m.py`：默认池 `EXAMPLE_POOL_30M`（20–50 只，越界拒绝不截断）、每槽位截面 top-k、卖出只卖成交时点可卖数量、每槽位发布决策供 Shadow 使用；原均线择时只保留为 `rule_30m` 模板。
+- 说明：`scripts.check_quality` 与 pre-commit 的 `ruff format` 在首轮提交时改写文件导致提交中止，重新格式化并复跑测试后提交；无 `--no-verify`。
+- 下一步：月线真实 LightGBM 训练。
+- 阻塞/待维护者：无。
+
+## 2026-11-24 09:49 夜间续作 3/4：LightGBM1MStrategy 真实 LightGBM 训练
+- 状态：完成
+- 提交：`efdcf45` feat(strategies): train LightGBM1MStrategy on the monthly rank panel
+- 检查：`check_quality` 四项 PASS；`mypy quantide` 459 文件无错；`test_monthly_rank.py` 16 项、`test_lightgbm_1m.py` 10 项全过；三个内置 ML 策略的“真实风洞全 PASS”测试各 1 项全过（90 秒）。
+- 已完成：`monthly_feature_panel` 按信号月因果重建月末特征；`MonthlyRankModel.fit(..., features=...)` 用 `cs_rank` 标签训练单线程确定性 LightGBM，样本不足或没有面板时退回确定性 rank-mean 并在 `feature_mapping()` 如实标注引擎；1M 策略接入面板重训，未配置池时默认 `EXAMPLE_POOL_30M`。
+- 修掉的真缺陷（S5 确定性）：月度意图账本是进程级持久文件，`offline_market` 只在 `monthly_intents` 模块里替换，而两个月度策略在 import 时按名绑定了 `monthly_intent_store`，隧道因此读到了上一次运行遗留的意图，两次相同运行结果不同；改为同时替换所有持有该引用的模块，并为每次运行分配 `scratch` 下的私有账本。
+- 说明：1M 默认窗口改为从最新连续块起点起算（而非只取最近 N 个月），否则第一个决策月没有足够标签训练，模型为空导致首月不决策、两次运行结果分叉。
+- 下一步：30m Shadow-Run ML 路径。
+- 阻塞/待维护者：无。
+
+## 2026-11-24 09:59 夜间续作 4/4：30m ML Shadow-Run 路径
+- 状态：完成
+- 提交：`4a7f23e` test(strategies): pin the 30m ML Shadow-Run evidence and restart idempotence
+- 检查：`check_quality` 四项 PASS；`mypy quantide` 459 文件无错；`test_shadow_30m_ml.py` 3 项 + 风洞集成 9 项共 12 passed（112 秒）；`--check-layout` 通过；`git diff --check` 干净。
+- 已完成：确认 `IntradayShadowRunner` 逐已闭合槽位回放的就是回测同一份策略代码（无 Shadow 专用分支），30m 策略每槽位发布 `engine=LightGBM` 的决策并被落盘为 `shadow` 信号；新增测试固定三件事——ML 路径在 Shadow 账户里真实成交、每交易日 8 个槽位各一条决策、进程重启后从最近已闭合槽位继续且历史不被改写（与一次不中断运行逐槽位一致）。
+- 下一步：全量回归与 e2e。
+- 阻塞/待维护者：无。
+
+## 2026-11-24 10:35 全量回归、e2e 与收尾文档
+- 状态：完成
+- 提交：待提交
+- 检查：`tests/unit` + `tests/ground_truth` + `tests/quality` **6068 passed, 3 skipped**（612 秒，标准离线参数）；`check_quality` 四项 PASS；`mypy quantide` 459 文件无错；`mkdocs build --strict` 通过；`--check-layout` 通过；`git diff --check` 干净。
+- 本轮回归中发现并修掉的自身缺陷（不是放宽门禁）：
+  - `test_shadow_30m_ml.py` 直接给进程级 `StrategyRuntimeManager._latest_completed_30m_bar` 赋值，污染了后续 `test_strategy_tracking.py`；改为 `monkeypatch.setattr`，并给 `offline_market` 加回归测试固定“退出时恢复 calendar/stock_list/daily_basic/minute_bars/月度账本”。
+  - 两个依赖旧类文案的测试（`test_builtin_strategy_descriptions.py`、`test_benchmarks.py::…chinese_display_name`）同步到新策略（`2.0.0` / “30 分钟机器学习选股”）；`test_runner_30m_minute_coverage.py` 不再借用已被替换的 `_sellable_shares`。
+  - 30m 策略卖出后立即释放槽位，同一槽位可补齐买入（之前会空等一根 bar）。
+- e2e（与本次改动相关的分组）：`strategy_discovery` + `strategy_v2` + `strategy_example` + `test_v05_30m_ledger.py` **62 passed / 2 failed**，失败是既有 `strategy_example/test_dual_ma.py` 两项（滑点 0.001 使成交价 8.008/6.993）；已在 `7b6be11` 的临时 worktree 上复现同样两项失败，确认既有。
+- 文档：`docs/design/lightgbm_30m.md` 由“均线冒烟示例合同”改写为真实 30 分钟 ML 合同（决策/特征/T+1 标签/purge/执行/Shadow）；`docs/multi-interval-strategies.md` 的实现状态表改为已实现；`mkdocs.yml` 导航标题同步；`rule_30m.py` 的历史说明不再出现旧类名（`quantide/` 与 `skills/` 旧名零命中，AC-5302）。
+- 待维护者：`tests/e2e/web/test_ai_studio_closed_loop.py` 两项（`test_web_studio_real_tools_repair_against_local_market`、`test_web_studio_cancel_stops_real_wind_tunnel`）在独立运行时也失败；这两项只走**因子**风洞，不引用任何策略代码，判定与本轮改动无关，未在夜间修改。

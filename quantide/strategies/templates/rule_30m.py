@@ -1,8 +1,9 @@
 """30-minute rule template: moving-average cross with a volume filter.
 
-This is the logic the old ``LightGBM30mSmokeStrategy`` used, rewritten as a
-plain rule strategy so it lives in the AI workbench template catalogue instead of
-pretending to be a model.  It trades only closed bars, sells only what T+1 makes
+This is the moving-average logic the built-in 30-minute strategy used before it
+became a machine-learning strategy, rewritten as a plain rule strategy so it
+lives in the AI workbench template catalogue instead of pretending to be a
+model.  It trades only closed bars, sells only what T+1 makes
 sellable at the signal bar, and never repeats a pending order.
 """
 

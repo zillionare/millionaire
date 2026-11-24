@@ -284,11 +284,9 @@ class _CrossT1Strategy(BaseStrategy):
         self.events: list[str] = []
 
     async def on_bar(self, tm: datetime.datetime) -> None:
-        from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
-
         asset = "000001.SZ"
         position = self.broker.positions.get(asset) if hasattr(self.broker, "positions") else None
-        sellable = LightGBM30mStrategy._sellable_shares(position)
+        sellable = float(getattr(position, "avail", 0) or 0) if position is not None else 0.0
         if tm.date() == datetime.date(2024, 1, 2) and tm.time() == datetime.time(10, 0):
             # Day 1 10:00 golden cross: open the position.
             await self.broker.buy(asset, 100, 0, tm)

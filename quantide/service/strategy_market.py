@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime as dt
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -320,21 +321,72 @@ def _connect_market(
     daily_path = scratch / "daily" / "part-0.parquet"
     daily_path.parent.mkdir(parents=True, exist_ok=True)
     daily.write_parquet(daily_path)
+    # Snapshot the shared singletons first: the tunnel must leave the process
+    # exactly as it found it, or a later run (or a test) inherits this market.
+    state = _MarketState(
+        calendar=_calendar_snapshot(calendar),
+        stock=stock_list.data,
+        basic=(daily_basic._data, daily_basic._loaded),
+        minutes=minute_bars._store,
+        intents=_isolate_intents(scratch),
+    )
     calendar.load(calendar_path, fetch_missing=False)
     daily_bars.connect(daily_path, calendar_path, fetch_missing=False)
     stock_list.load(stock_path, fetch_missing=False)
     daily_basic.load(scratch / "absent-daily-basic.parquet")
-    previous_minutes = minute_bars._store
-    previous_intents = _isolate_intents(scratch)
     _connect_minutes(minutes, scratch)
 
     def restore() -> None:
-        daily_bars._initialized = False
-        minute_bars._store = previous_minutes
-        for module, store in previous_intents:
-            module.monthly_intent_store = store
+        _restore_market(state)
 
     return restore
+
+
+@dataclass
+class _MarketState:
+    """What the shared singletons looked like before a tunnel run."""
+
+    calendar: dict[str, Any]
+    stock: Any
+    basic: tuple[Any, bool]
+    minutes: Any
+    intents: list[tuple[Any, Any]]
+
+
+def _restore_market(state: _MarketState) -> None:
+    from quantide.data.models.calendar import calendar
+    from quantide.data.models.daily_bars import daily_bars
+    from quantide.data.models.daily_basic import daily_basic
+    from quantide.data.models.minute_bars import minute_bars
+    from quantide.data.models.stocks import stock_list
+
+    daily_bars._initialized = False
+    minute_bars._store = state.minutes
+    for module, store in state.intents:
+        module.monthly_intent_store = store
+    _calendar_restore(calendar, state.calendar)
+    stock_list._data = state.stock
+    daily_basic._data, daily_basic._loaded = state.basic
+
+
+def _calendar_snapshot(calendar: Any) -> dict[str, Any]:
+    return {
+        "path": calendar._path,
+        "data": calendar._data,
+        "day_frames": calendar.day_frames,
+        "week_frames": calendar.week_frames,
+        "month_frames": calendar.month_frames,
+        "minute_frames": getattr(calendar, "minute_level_frames", None),
+        "ticks": getattr(calendar, "ticks", None),
+    }
+
+
+def _calendar_restore(calendar: Any, state: dict[str, Any]) -> None:
+    calendar._path = state["path"]
+    calendar._data = state["data"]
+    calendar.day_frames = state["day_frames"]
+    calendar.week_frames = state["week_frames"]
+    calendar.month_frames = state["month_frames"]
 
 
 def _connect_minutes(minutes: pl.DataFrame | None, scratch: Path) -> None:
