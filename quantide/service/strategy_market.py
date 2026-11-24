@@ -284,6 +284,24 @@ def write_stock_list(root: Path, target: Path) -> None:
 
 
 @contextmanager
+def coverage_bypassed() -> Iterator[None]:
+    """Disable the minute-coverage preflight for one scoped replay.
+
+    The tunnel supplies its own complete market, so the preflight has nothing
+    to add; patching it permanently would also disable it for every later
+    caller in the same process (including the real backtest entry points).
+    """
+    from quantide.service import data_coverage
+
+    original = data_coverage.validate_minute_backtest_coverage
+    data_coverage.validate_minute_backtest_coverage = lambda *args, **kwargs: None
+    try:
+        yield
+    finally:
+        data_coverage.validate_minute_backtest_coverage = original
+
+
+@contextmanager
 def offline_market(
     daily: pl.DataFrame,
     minutes: pl.DataFrame | None,
@@ -323,18 +341,22 @@ def _connect_market(
     daily.write_parquet(daily_path)
     # Snapshot the shared singletons first: the tunnel must leave the process
     # exactly as it found it, or a later run (or a test) inherits this market.
+    import quantide.data as data_package
+
     state = _MarketState(
         calendar=_calendar_snapshot(calendar),
         stock=stock_list.data,
         basic=(daily_basic._data, daily_basic._loaded),
         minutes=minute_bars._store,
         intents=_isolate_intents(scratch),
+        daily=_daily_dates_snapshot(daily_bars),
+        minute_store=data_package._minute_bars_store,
     )
     calendar.load(calendar_path, fetch_missing=False)
     daily_bars.connect(daily_path, calendar_path, fetch_missing=False)
     stock_list.load(stock_path, fetch_missing=False)
     daily_basic.load(scratch / "absent-daily-basic.parquet")
-    _connect_minutes(minutes, scratch)
+    state.minute_store = _connect_minutes(minutes, scratch)
 
     def restore() -> None:
         _restore_market(state)
@@ -351,22 +373,46 @@ class _MarketState:
     basic: tuple[Any, bool]
     minutes: Any
     intents: list[tuple[Any, Any]]
+    daily: tuple[Any, Any]
+    #: The package-level minute store the coverage preflight reads.
+    minute_store: Any = None
 
 
 def _restore_market(state: _MarketState) -> None:
+    import quantide.data as data_package
     from quantide.data.models.calendar import calendar
     from quantide.data.models.daily_bars import daily_bars
     from quantide.data.models.daily_basic import daily_basic
     from quantide.data.models.minute_bars import minute_bars
     from quantide.data.models.stocks import stock_list
 
+    _daily_dates_restore(daily_bars, state.daily)
     daily_bars._initialized = False
     minute_bars._store = state.minutes
+    data_package._minute_bars_store = state.minute_store
     for module, store in state.intents:
         module.monthly_intent_store = store
     _calendar_restore(calendar, state.calendar)
     stock_list._data = state.stock
     daily_basic._data, daily_basic._loaded = state.basic
+
+
+def _daily_dates_snapshot(daily_bars: Any) -> tuple[Any, Any]:
+    """Return the daily store's own date index and last-update stamp.
+
+    ``connect()`` rebuilds them for the tunnel's market; leaving them behind
+    would make the *next* reader believe the sample's dates are still loaded.
+    """
+    dates = getattr(daily_bars, "_dates", None)
+    updated = getattr(daily_bars, "_last_update_time", None)
+    return (dates, updated)
+
+
+def _daily_dates_restore(daily_bars: Any, state: tuple[Any, Any]) -> None:
+    dates, updated = state
+    if dates is not None:
+        daily_bars._dates = dates
+    daily_bars._last_update_time = updated
 
 
 def _calendar_snapshot(calendar: Any) -> dict[str, Any]:
@@ -389,15 +435,19 @@ def _calendar_restore(calendar: Any, state: dict[str, Any]) -> None:
     calendar.month_frames = state["month_frames"]
 
 
-def _connect_minutes(minutes: pl.DataFrame | None, scratch: Path) -> None:
-    """Point the minute model and coverage store at the sliced bars."""
+def _connect_minutes(minutes: pl.DataFrame | None, scratch: Path) -> Any:
+    """Point the minute model and coverage store at the sliced bars.
+
+    Returns the coverage store that was installed, so the caller can restore
+    the package-level reference the preflight reads.
+    """
     from quantide.data.models.calendar import calendar
     from quantide.data.models.minute_bars import minute_bars
     from quantide.data.stores.minute_bars import MinuteBarsStore
 
     if minutes is None:
         minute_bars._store = None
-        return
+        return None
     import quantide.data as data_package
 
     store = MinuteBarsStore(scratch / "minute30", calendar)
@@ -405,6 +455,7 @@ def _connect_minutes(minutes: pl.DataFrame | None, scratch: Path) -> None:
         store.append_data(minutes)
     minute_bars.connect(store)
     data_package._minute_bars_store = store
+    return store
 
 
 def _isolate_intents(scratch: Path) -> list[tuple[Any, Any]]:

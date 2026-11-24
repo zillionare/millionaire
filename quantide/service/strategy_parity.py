@@ -33,7 +33,7 @@ from quantide.service.strategy_engine import (
     execute,
     market_for,
 )
-from quantide.service.strategy_market import offline_market
+from quantide.service.strategy_market import coverage_bypassed, offline_market
 from quantide.service.strategy_runtime import NextOpenBrokerProxy
 from quantide.service.strategy_tracking import TrackingStore
 
@@ -174,11 +174,8 @@ def paper_trades(
     strategy class itself for decisions — so the fills are the ones paper
     trading would produce, not a separate model of them.
     """
-    from quantide.service import data_coverage
-
     config = {**request.config(), **PARITY_COSTS}
-    with offline_market(*market_for(request, scratch), scratch):
-        data_coverage.validate_minute_backtest_coverage = lambda *args, **kwargs: None
+    with coverage_bypassed(), offline_market(*market_for(request, scratch), scratch):
         return _replay_paper(strategy_class, request, config, scratch, on_decision, on_window)
 
 

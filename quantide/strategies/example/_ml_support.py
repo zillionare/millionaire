@@ -497,12 +497,20 @@ def _panel_identity(strategy: Any) -> tuple[Any, ...]:
 
 
 def _bars_fingerprint() -> tuple[object, ...]:
-    """行情数据的轻量指纹（数据更新后使面板缓存失效）。"""
+    """行情数据的轻量指纹（数据层切换或数据更新后使面板缓存失效）。
+
+    面板缓存键依赖这个指纹。数据层未连接时 ``end`` 为 ``None``、``total_dates``
+    为 0，指纹会退化成常量；此时把存储自身的标识也带上，避免一个进程里先后
+    连接的两个行情库共用同一条缓存（风洞、回放与测试都可能在同进程切换数据）。
+    """
     try:
+        if not getattr(daily_bars, "_initialized", False):
+            return ("disconnected", id(daily_bars))
         return (
             daily_bars.end,
             daily_bars.total_dates,
             daily_bars.last_update_time,
+            getattr(daily_bars, "store_name", ""),
         )
     except Exception:  # pragma: no cover - 数据层未就绪
         return ()

@@ -40,6 +40,7 @@ from quantide.service.strategy_market import (
     FUTURE_VOLUME_FACTOR,
     SAMPLE_FILES,
     TunnelEnvironmentError,
+    coverage_bypassed,
     daily_sessions,
     minute_sessions,
     offline_market,
@@ -470,7 +471,6 @@ def _recording_broker(outcome: RunOutcome) -> type[RecordingBacktestBroker]:
 def run_backtest(request: EngineRequest) -> BacktestEvidence:
     """Drive the real engine once and reduce it.  Called inside the child."""
     from quantide.data.sqlite import db
-    from quantide.service import data_coverage
 
     strategy_class = _import_strategy(request.strategy_class)
     config = request.config()
@@ -480,8 +480,7 @@ def run_backtest(request: EngineRequest) -> BacktestEvidence:
         db.init(":memory:")
         outcome = RunOutcome()
         observed = _observed_class(strategy_class, request.interval, outcome)
-        with offline_market(*market, scratch):
-            data_coverage.validate_minute_backtest_coverage = lambda *args, **kwargs: None
+        with coverage_bypassed(), offline_market(*market, scratch):
             error = _replay_run(observed, config, request, outcome)
             if error:
                 return BacktestEvidence(error=error, oversold=outcome.sell_attempts)

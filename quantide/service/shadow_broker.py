@@ -422,13 +422,21 @@ class ShadowBroker:
         return await self.buy(asset, shares, price=price, order_time=order_time)
 
     def _order_size_price(self, asset: str, price: int | float) -> float:
-        """Worst-case unit price used to convert a cash budget into shares."""
+        """Worst-case unit price used to convert a cash budget into shares.
+
+        A queued order is priced before the open, so the upper limit is the
+        worst price it may fill at. When no limit is on record the execution
+        reference stands in: refusing to size would turn a missing limit into
+        a silently skipped order, which is not this broker's contract.
+        """
         if float(price) > 0:
             return float(price)
         self._close_price(asset)
         if resolve_execution(self._config).queued:
             _, up_limit = self._limits(asset)
-            return up_limit if up_limit > 0 else 0.0
+            if up_limit > 0:
+                return up_limit
+            return self._open_cache.get(asset, 0.0)
         return self._price_cache.get(asset, 0.0)
 
     async def sell_amount(
