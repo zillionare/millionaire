@@ -12,6 +12,7 @@ import quantide.cli as cli
 from quantide.config.paths import set_app_config_dir_override
 from quantide.data.datasets import registry as registry_module
 from quantide.data.datasets.registry import load_registry
+from quantide.data.datasets.samples import SAMPLE_VERSION
 
 _GOOD = """
 import polars as pl
@@ -231,7 +232,7 @@ def test_source_checkout_provider_dir_is_rejected(capsys):
 def test_sample_install_envelope(provider_dir, capsys):
     payload, code = _run(capsys, ["sample", "install", "--json"])
     assert code == 0
-    assert payload["data"]["sample_version"] == "v1"
+    assert payload["data"]["sample_version"] == SAMPLE_VERSION
     assert Path(payload["data"]["target"]).exists()
 
 

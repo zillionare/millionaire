@@ -64,10 +64,11 @@ REQUIRED_CASES: dict[DatasetId, tuple[tuple[str, frozenset[str]], ...]] = {
         ("limit_30pct", frozenset({"BJ"})),
     ),
     "adj_factor": (("ex_dividend", frozenset()),),
+    # interfaces §3.4: `suspended_listing` is a legal status value but no real
+    # source publishes it (D-17), so it is deliberately not a required case.
     "security_history": (
         ("rename", frozenset()),
         ("code_change", frozenset()),
-        ("suspended_listing", frozenset()),
     ),
 }
 

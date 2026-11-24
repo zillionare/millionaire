@@ -177,7 +177,9 @@ def test_wind_tunnel_passes_a_correct_provider(workbench, monkeypatch):
     assert result["status"] == "PASS", result["diagnostics"]
     assert result["ok"] is True
     assert result["fingerprint"]
-    assert result["sample_version"] == "v1"
+    from quantide.data.datasets.samples import SAMPLE_VERSION
+
+    assert result["sample_version"] == SAMPLE_VERSION
     assert (directory / "ai_st.py").is_file()
 
 

@@ -10,6 +10,7 @@ import pytest
 
 from quantide.config.paths import set_app_config_dir_override
 from quantide.data.datasets import discovery as discovery_module
+from quantide.data.datasets.samples import SAMPLE_VERSION
 from quantide.data.datasets.registry import (
     ProviderRegistryError,
     enable_provider,
@@ -83,7 +84,7 @@ def _register(provider_id: str, status: str = "PASS", markets=("SH", "SZ")) -> N
         provider_id=provider_id,
         version="1.0.0",
         source_hash="hash",
-        sample_version="v1",
+        sample_version=SAMPLE_VERSION,
         checker_version="1.0.0",
         fingerprint="fp",
         status=status,
@@ -104,7 +105,7 @@ def _register_current(directory: Path, provider_id: str, status="PASS") -> None:
         provider_id=provider_id,
         version="1.0.0",
         source_hash=_current_hash(directory, provider_id),
-        sample_version="v1",
+        sample_version=SAMPLE_VERSION,
         checker_version="1.0.0",
         fingerprint="fp",
         status=status,

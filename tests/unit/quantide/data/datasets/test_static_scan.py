@@ -28,13 +28,13 @@ def test_clean_provider_has_no_findings():
 
 
 def test_sample_path_literal_is_rejected():
-    result = scan_source('PATH = "assets/samples/v1/bars_1d.parquet"\n')
+    result = scan_source('PATH = "assets/samples/v2/bars_1d.parquet"\n')
     assert not result.ok
     assert result.findings[0].code == "sample_path"
 
 
 def test_sample_path_with_windows_separator_is_rejected():
-    result = scan_source('PATH = "samples\\\\v1\\\\bars_1d.parquet"\n')
+    result = scan_source('PATH = "samples\\\\v2\\\\bars_1d.parquet"\n')
     assert not result.ok
     assert result.findings[0].code == "sample_path"
 
@@ -63,7 +63,7 @@ def test_a_syntax_error_is_a_finding_not_an_exception():
 
 def test_scan_file_reads_disk(tmp_path):
     path = tmp_path / "provider.py"
-    path.write_text('ROWS = "samples/v1"\n', encoding="utf-8")
+    path.write_text('ROWS = "samples/v2"\n', encoding="utf-8")
     assert scan_file(path).findings[0].code == "sample_path"
 
 
