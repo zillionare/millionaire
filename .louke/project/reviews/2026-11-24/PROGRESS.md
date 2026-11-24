@@ -244,3 +244,99 @@
 - 新增确认：`execution_clock` 会把第一次见到的交易日集合永久记忆，而实盘策略正是用它判断“今天能否决策”；同进程先加载过别的日历（测试夹具、上一份市场）就会静默禁止 paper 回放决策。进入离线市场时现在会清空该记忆，1D 一致性/Shadow 两个用例在全量顺序下稳定通过。
 - e2e 受影响分组：`test_v05_30m_ledger.py` + `paper` + `strategy_discovery` + `strategy_v2` **90 passed**。
 - 待维护者：既有 e2e 失败仍为 `strategy_example/test_dual_ma.py` ×2（滑点）与 `test_ai_studio_closed_loop.py` ×2（因子风洞超时，基线同样失败），均与本轮无关。
+
+## 2026-11-24 18:30 AC 逐条核对（AC-5201~5228 / AC-5301~5327）与缺口补齐
+
+- 状态：完成（核对）+ 进行中（剩余缺口）
+- 提交：`2412a14` feat(ai): give the data-provider and strategy workshops their own tool sets；`6a2aac3` feat(web): let the studio page open any of the three workbench kinds；`2e5c2c4` test(e2e): pin the Skill's provider loop and both workshop journeys；`6239d6e` feat(data): isolate the provider wind tunnel and reject hard-coded answers；`893bd94` feat(wizard): download the chosen 30-minute window after core initialization
+- 检查：全量 `tests/unit` + `tests/ground_truth` + `tests/quality` **6186 passed, 3 skipped**（661 秒，标准离线参数，零失败）；`check_quality` 四项 PASS；`mypy quantide` 470 文件无错；`mkdocs build --strict` 通过；`--check-layout` 通过；`git diff --check` 干净；提交经 pre-commit（无 `--no-verify`）。
+- 新增测试：`test_static_scan.py` 9 项、`test_error_codes.py` 7 项、`test_minute30_plan.py` 8 项、`test_ai_workbench.py` 10 项、`test_ai_provider_tools.py 17 项、`test_ai_strategy_tools.py` 12 项、`test_strategy_reports.py` 6 项、`test_readiness.py` +4 项、`test_provider_cli.py` +2 项、`test_init_wizard.py` +3 项、`test_ai_pages.py` +3 项、`tests/e2e/test_v05_provider_workshop.py` 3 项。
+- 新增抑制检查：`git diff 7b119df..HEAD | grep -E "noqa|type: ignore|pragma: no cover"` 只有 1 处**删除**（`ai_factor_tools.py` 原有的 `# pragma: no cover` 随旧 `_smoke_check` 一起移除），新增 0 处。
+
+### AC 核对表（002）
+
+| AC | 绑定测试（文件::用例） | 层次 | 判定 |
+| --- | --- | --- | --- |
+| AC-5201 | `test_ports.py::test_undeclared_dataset_is_not_supported`、`::test_undeclared_market_is_not_supported`、`::test_none_result_becomes_typed_empty_frame` | unit | 已覆盖（退出码 2 由 `test_provider_cli.py::test_init_rejects_unknown_dataset` 钉住） |
+| AC-5202 | `test_wind_tunnel.py::test_missing_core_datasets_reports_gaps`、`test_registry.py::test_different_markets_are_independent` | unit | 已覆盖（无 e2e；AC 未要求） |
+| AC-5203 | `tests/ground_truth/datasets/test_schema_oracles.py::test_missing_semantics_verdict`、`test_builtin.py::test_tushare_limit_missing_value_is_null_not_zero`、`::test_tushare_adjust_missing_value_is_null_not_one`、`test_store.py::test_merge_daily_*` | gt + unit | 已覆盖 |
+| AC-5204 | `test_wind_tunnel.py::test_volume_in_shares_is_fail`、`::test_price_rounding_is_fail_with_hint`、`test_compare.py::test_tolerance_boundaries`、`test_validation.py::test_extra_columns_are_allowed` | unit | 已覆盖（“万元当千元”只有 hint 常量，无独立 FAIL 用例——**部分覆盖**） |
+| AC-5205 | `test_schema_oracles.py::test_securities_on_matches_hand_calculated_interval` | gt | **部分覆盖**：oracle 是测试内参考实现，生产侧没有 `securities_on` 入口 |
+| AC-5206 | `test_schema_oracles.py::test_minute_slots_match_eight_closed_bars`、`::test_market_code_mapping_is_bijective`、`test_builtin.py::test_baostock_slots_skip_lunch_break` | gt + unit | 已覆盖（提前收盘 `close_time` 只有 Tushare 空值断言） |
+| AC-5207 | `test_provider_cli.py::test_discovery_skips_broken_files`、`::test_source_checkout_provider_dir_is_rejected` | unit | 已覆盖（缺 `InvalidMetadata`/`DuplicateProviderId` 的独立用例——**部分覆盖**） |
+| AC-5208 | `test_provider_cli.py::test_register_refuses_non_pass`、`::test_check_rejects_modified_source_as_stale_in_listing`、`test_registry.py::test_stale_detects_source_change` | unit | 已覆盖 |
+| AC-5209 | `test_registry.py::test_enable_key_is_single_market`、`::test_replacing_a_provider_writes_history`、`::test_different_markets_are_independent` | unit | 已覆盖 |
+| AC-5210 | `test_wind_tunnel.py::test_insufficient_coverage_is_inconclusive`、`::test_missing_required_case_is_inconclusive`、`::test_calendar_uses_its_own_lower_floor` | unit | 已覆盖 |
+| AC-5211 | `test_wind_tunnel.py::test_price_rounding_is_fail_with_hint`、`::test_volume_in_shares_is_fail`、`test_compare.py::test_rounding_hint_for_close_prices` | unit | **部分覆盖**：四类坏 Provider 中“当前快照回填 ST”现由 `test_provider_cli.py::test_check_rejects_a_provider_that_reads_the_sample_path` + 工作台 e2e 覆盖；仍无“缺失填 0”端到端 Provider |
+| AC-5212 | `test_compare.py::test_adjust_is_compared_by_sign_only` | unit | 已覆盖 |
+| AC-5213 | **新增** `test_static_scan.py`（9 项）、`test_provider_cli.py::test_check_rejects_a_provider_that_reads_the_sample_path`、`::test_check_runs_isolated_when_asked` | unit | 本轮补齐（原先缺失：无 static scan、Provider 在主进程执行） |
+| AC-5214 | `test_samples.py::test_install_is_idempotent`、`::test_failed_install_leaves_no_staging`、`::test_tampered_file_fails_verification` | unit | 已覆盖 |
+| AC-5215 | `test_samples.py::test_recent_cases_cover_the_required_set`、`::test_history_cases_cover_the_required_set`、`::test_every_file_is_within_the_size_budget` | unit | 已覆盖（`suspended_listing` 按 D-17 收窄） |
+| AC-5216 | `test_provider_cli.py::test_json_output_has_no_nan`、`::test_enable_rejects_interval_mismatch`、`::test_provider_enable_unknown_is_rejected` | unit | **部分覆盖**：`not_supported`→2 与 `schema_mismatch`→3 的 CLI 入口未各有一条用例；本轮补了 `_provider_error` 的九类映射（`test_error_codes.py`） |
+| AC-5217 | **新增** `test_ai_provider_tools.py`（17 项）、`test_ai_workbench.py`（10 项）、`tests/e2e/test_v05_provider_workshop.py::test_web_provider_studio_closed_loop_with_mock_model` | unit + e2e | 本轮补齐 |
+| AC-5218 | **新增** `test_minute30_plan.py`（8 项）、`test_init_wizard.py::test_run_data_sync_downloads_the_example_pool_after_core_init`、`::test_a_failing_minute_download_does_not_undo_core_initialization`、`test_minute30_wizard.py`（7 项） | unit | 本轮补齐后端；`all_shsz` 仍是向导侧解析、wire 到 SyncParams，**未做**“后台任务页展示剩余预算/进度”的独立 UI 断言 |
+| AC-5219 | **新增** `tests/e2e/test_v05_provider_workshop.py::test_skill_closed_loop_init_check_fix_register_sync` | e2e | 本轮补齐 |
+| AC-5220 | `test_store.py::test_write_aux_*` / `::test_merge_daily_*`（7 项）、`test_builtin.py::test_baostock_declares_only_30m_and_no_limit` | unit | 已覆盖 |
+| AC-5221 | **新增** `test_readiness.py::test_require_strategy_ready_*`（4 项）；`backtest_run_payload` 已接线 | unit | 本轮补齐（原先 `check_readiness` 无调用方） |
+| AC-5222 | `test_provider_panel.py`（11 项） | unit | **部分覆盖**：`tests/e2e/web/` 没有数据源页的启用/替换闭环（test-plan 的 L3b 要求） |
+| AC-5223 | 全量门禁 | gates | 已覆盖（本轮结束跑全量后确认） |
+| AC-5225 | `test_builtin.py` 19 项（映射/单位/时区）、`::test_tushare_capabilities_cover_six_core_datasets` | unit | **部分覆盖**：内置 Provider 跑完整 L1/L2/L3 得 PASS 的用例仍缺（现有 19 项是映射单测） |
+| AC-5226 | **新增** `test_error_codes.py`（7 项） | unit | 本轮补齐（并修正 `schema_mismatch` 误判 4） |
+| AC-5227 | `test_provider_sync.py`（9 项，含 `not_enabled`、未注册/STALE 拒绝、幂等） | unit | 已覆盖（`security_list`/`calendar` 的 `--start/--end` 只过滤返回行一条**缺失**） |
+| AC-5228 | `mkdocs build --strict`、`mkdocs.yml` 收录 | doc gate | 已覆盖（无自动化零警告断言，靠严格构建） |
+
+### AC 核对表（003）
+
+| AC | 绑定测试 | 层次 | 判定 |
+| --- | --- | --- | --- |
+| AC-5301 | `test_strategy_cli.py::test_template_names_cover_the_six_templates`、改名 grep | unit + gate | 已覆盖（`STRATEGY_ID` 按 D-23 用类名，与 AC 文字的 snake_case 不一致——**待维护者**，见下） |
+| AC-5302 | 同上 + `test_strategy_cli.py::test_list_reports_every_strategy_as_unverified` | unit | **部分覆盖**：`strategy list` 返回的是类名，不是 AC 写的 `lightgbm_1d/30m/1m` |
+| AC-5303 | `test_lightgbm_30m.py::test_decides_once_per_closed_slot_and_never_on_a_forming_bar` | unit | 已覆盖 |
+| AC-5304 | `test_lightgbm_30m.py::test_top_k_limits_the_target_set` | unit | 已覆盖 |
+| AC-5305 | `tests/ground_truth/datasets/test_intraday_labels.py`（12 项）、`test_lightgbm_30m.py::test_labels_come_from_the_t_plus_one_contract` | gt + unit | 已覆盖 |
+| AC-5306 | `test_intraday_labels.py::test_label_is_null_when_exit_bar_open_is_missing`、`MUT-5307` | gt + mutation | 已覆盖 |
+| AC-5307 | `test_schema_oracles.py`、`test_builtin.py` 30m 映射 | gt + unit | **部分覆盖**：L3“30 分钟聚合与日线一致”在 `wind_tunnel.py` 中未实现（规格写明初期为警告级） |
+| AC-5308 | `test_intraday_labels.py::test_availability_*`、`test_strategy_engine.py::test_replay_accepts_a_next_day_sell` | gt + unit | 已覆盖 |
+| AC-5309 | `test_strategy_engine_tunnel.py::test_overselling_at_fill_time_fails_the_account_check`、`MUT-5302` | unit + mutation | 已覆盖 |
+| AC-5310 | `test_strategy_engine.py::test_reduce_orders_keeps_unfilled_intents` | unit | **部分覆盖**：涨停买入/跌停卖出/限价缺失的独立用例缺失 |
+| AC-5311 | `test_strategy_engine.py::test_perturbation_only_touches_bars_after_the_cutoff`、`test_minute_factors.py::test_alignment_never_leaks_the_same_day_value` | unit + gt | 已覆盖 |
+| AC-5312 | `test_intraday_labels.py::test_purge_keeps_only_matured_exits`、`::test_purge_compares_an_aware_decision_time_on_the_exchange_clock` | gt | 已覆盖 |
+| AC-5313 | `test_readiness.py::test_require_strategy_ready_*` | unit | **部分覆盖**：`LightGBM1DStrategy` 本身仍未声明 `REQUIRED_DATASETS` |
+| AC-5314 | `test_lightgbm_1m.py`（8 项）、`tests/ground_truth/datasets/test_monthly_rank.py`（16 项） | unit + gt | 已覆盖 |
+| AC-5315 | `test_minute_factors.py::test_daily_factors_align_from_the_next_session_only` | gt | **部分覆盖**：`CROSS_INTERVAL_SAMPLING` 常量与“1d 策略引用 30m 因子即拒绝”的注册检查未实现 |
+| AC-5316 | `test_strategy_wind_tunnel.py::test_zero_trade_smoke_is_inconclusive`、`test_strategy_engine_tunnel.py::test_every_builtin_ml_strategy_passes_the_real_tunnel` | unit | 已覆盖 |
+| AC-5317 | `test_strategy_wind_tunnel.py::test_badge_is_stale_when_fingerprint_moves`、`test_strategy_engine.py::test_perturbation_*` | unit | 已覆盖 |
+| AC-5318 | `test_strategy_wind_tunnel.py::test_simulation_gate_blocks_every_non_pass`、`MUT-5306` | unit + mutation | 已覆盖（回测页徽章标注：`strategy_report_views.py` 有渲染，无独立测试） |
+| AC-5319 | **新增** `test_ai_strategy_tools.py`（12 项）、`test_ai_workbench.py::test_strategy_session_uses_the_strategy_tool_set`、`tests/e2e/test_v05_provider_workshop.py::test_web_strategy_studio_closed_loop_with_mock_model` | unit + e2e | 本轮补齐 |
+| AC-5320 | `test_strategy_cli.py::test_check_output_is_strict_json`、Skill 文件 | unit + doc | 已覆盖 |
+| AC-5321 | 全量门禁 | gates | 已覆盖 |
+| AC-5322 | `test_strategy_timing_budget.py::test_single_slot_p95_is_inside_the_budget` | unit | 已覆盖 |
+| AC-5323 | `test_minute_factors.py`（9 项） | gt | **部分覆盖**：五个 30m 因子是纯函数，未注册成 `FactorPlugin`，因此没有“通过因子风洞 30m 路径”的用例 |
+| AC-5324 | `test_lightgbm_30m.py::test_contract_declares_30m_and_the_full_dataset_set`、`test_lightgbm_1m.py::test_required_datasets_are_declared` | unit | 已覆盖（日线每 20 交易日/750 日的默认值无独立断言） |
+| AC-5325 | 跨周期消融/SHAP | — | **缺失**：无跨周期因子子集消融与“预设记录来源周期”的用例 |
+| AC-5326 | `test_strategy_parity.py::test_each_ml_strategy_has_shadow_run_evidence`、`test_shadow_30m_ml.py::test_restart_continues_without_re_filling_or_skipping` | unit | 已覆盖 |
+| AC-5327 | `test_strategy_parity.py::test_the_three_ml_strategies_fill_identically_in_backtest_and_paper` | unit | 已覆盖 |
+| AC-5322/5321 | 见上 | — | — |
+
+### 本轮发现并记录的真实缺陷
+
+- **样本集不满足 `bars:1d` 的必测 case**：`bars:1d` 的 `case` 取值为 `ipo_first_day/limit_20pct/limit_30pct/normal/resumed/suspended`，既没有 `ex_dividend` 行，`ipo_first_day` 也只有北交所一行。而 `REQUIRED_CASES["bars:1d"]` 对任意市场都要求 `ex_dividend` 与 `ipo_first_day`，于是**任何沪深 `bars:1d` Provider 都会永久 `INCONCLUSIVE`**（实测：正确返回样本的 Provider 得到 `L2.sample INCONCLUSIVE 缺少关键 case：ex_dividend, ipo_first_day`）。本轮未擅自改样本或改检查表（两者都在 002 已定稿契约内），记为待维护者；e2e 与工作台用例改用 `st_status` 数据集，它可正常 `PASS`。
+
+### 未做/待维护者
+
+1. 上述 `bars:1d` 样本 case 缺口：修法二选一——补样本行并升 `sample_version`，或按市场裁剪 `REQUIRED_CASES`。两者都改已定稿契约，等维护者定。
+2. AC-5301/5302 的 `STRATEGY_ID` 命名：AC 文写 snake_case，D-23 决定用类名。属既有已定稿冲突。
+3. AC-5222 数据源页 e2e、AC-5225 内置 Provider 完整风洞、AC-5310 涨跌停用例、AC-5315 跨周期注册表、AC-5325 跨周期消融、AC-5307 30m 聚合 L3 —— 仍缺。
+
+### 本轮回归中发现并修掉的自身缺陷
+
+- **MUT-5007 失效**：工作台重构把 `_validate_target` 折进共享的 `target_path`，而变异用例仍在打补丁那个已删除的名字，用例从 KILLED 变成 ERROR。改为禁用因子工具实际解析的 `target_path` 绑定后重新 KILLED（`c73993a`）。
+- **新增两处抑制**：共享冒烟函数带了 `pragma: no cover`、静态扫描用了 `type: ignore`。全部移除（`e938a23`）：预算导入失败改为直接抛出（环境问题本就由调用方报告），AST 节点改为显式类型收窄。
+- **30 分钟进度覆盖核心状态**：把 30 分钟下载接进向导后，它的进度回调会把核心管线刚写的“初始化完成”覆盖成“正在同步数据”。改为独立的 `minute30_progress` / `minute30_error` 键。
+
+### e2e 结果（与本次改动相关）
+
+- `tests/e2e/test_v05_provider_workshop.py`（新增 3 项）**3 passed**。
+- `tests/e2e/web/test_init_wizard_flow.py` **4 passed**、`test_init_wizard_data_sources.py` + `test_system_settings_flow.py` + `test_directories_settings.py` **14 passed**。
+- `tests/e2e/strategy_discovery` + `strategy_v2` + `strategy_example` + `test_v05_30m_ledger.py` **62 passed / 2 failed**，失败是既有 `strategy_example/test_dual_ma.py` 两项。
+- `tests/e2e/web/test_ai_studio_closed_loop.py` **3 passed / 2 failed**。这两项在 `7b119df` 的临时 worktree 上复跑**同样失败**，确认既有、与本次内核重构无关（工作台重构保留了因子路径的全部接缝）。
