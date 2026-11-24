@@ -340,3 +340,45 @@
 - `tests/e2e/web/test_init_wizard_flow.py` **4 passed**、`test_init_wizard_data_sources.py` + `test_system_settings_flow.py` + `test_directories_settings.py` **14 passed**。
 - `tests/e2e/strategy_discovery` + `strategy_v2` + `strategy_example` + `test_v05_30m_ledger.py` **62 passed / 2 failed**，失败是既有 `strategy_example/test_dual_ma.py` 两项。
 - `tests/e2e/web/test_ai_studio_closed_loop.py` **3 passed / 2 failed**。这两项在 `7b119df` 的临时 worktree 上复跑**同样失败**，确认既有、与本次内核重构无关（工作台重构保留了因子路径的全部接缝）。
+
+## 2026-11-24 20:55 样本集 v2：补齐 bars:1d 的沪深 case
+
+- 状态：完成（主体）；两项北交所-cell 待维护者
+- 提交：见本轮提交列表
+- 检查：全量 `tests/unit` + `tests/ground_truth` + `tests/quality` **6194 passed, 3 skipped**（644 秒，标准离线参数，零失败）；`check_quality` 四项 PASS；`mypy quantide` 470 文件无错；`mkdocs build --strict` 通过；`--check-layout` 通过；`git diff --check` 干净；`tests/e2e/test_v05_provider_workshop.py` 3 passed。
+- 新增测试：`test_sample_case_coverage.py` 7 项（沪深 `bars:1d` 现判 PASS、逐格核对 §3.4、北交所判定不变、北交所停牌是唯一已知缺口）。
+- 抑制自查：本轮新增 0 处 `noqa`/`type: ignore`/`pragma: no cover`；token 未出现在 diff、测试、日志或文档中（已用明文 grep 全仓库校验）。
+- 决定：`D-36` 样本集原地升级到 v2，v0.6 前不考虑升级（维护者指示）。
+
+### 补了哪些 case（全部取自真实来源）
+
+| 数据集 | 标的 | 日期/窗口 | 来源接口 | 补的 case |
+| --- | --- | --- | --- | --- |
+| `bars:1d` | 600519.SH / 600036.SH / 000001.SZ / 300750.SZ | 各自真实除权日（如 600519.SH 2024-06-19、000001.SZ 2024-06-14） | Tushare `dividend.ex_date`（`div_proc=实施`）与当日 `daily` | `ex_dividend`（沪深各至少一条；v1 只在 `adj_factor` 有） |
+| `bars:1d` | 688717.SH（艾罗能源，2024-01-03 上市） | 2024-01-03..01-31 | Tushare `stock_basic.list_date` + `daily` | `ipo_first_day`（SH） |
+| `bars:1d` | 001387.SZ（雪祺电气，2024-01-11 上市） | 2024-01-11..01-31 | 同上 | `ipo_first_day`（SZ） |
+| `bars:1d` | 000040.SZ / 600647.SH | 2024-05-06..07-10 / 2024-05-06..06-05 | **BaoStock** `query_history_k_data_plus(frequency=d)` 的 `tradestatus=0` 行 | `suspended` / `resumed`（SH 与 SZ 各一对；v1 只有 SZ） |
+| `bars:30m` | 600647.SH / 000040.SZ | 2024-05-06 / 2024-07-10 | BaoStock 30m（零价零量槽位） | `suspended`（v1 完全没有） |
+| `calendar` | SSE/SZSE/**BSE** | 与 v1 相同的窗口 | Tushare `trade_cal`（BSE 用 SSE 会话日历，交易所代码为数据集必填） | BJ 的 `holiday_edge`（v1 完全没有 BSE 行） |
+| `security_list` | 603603.SH（退博天，2024-04-25 退市）、920680.BJ（广道退）、920496.BJ 等 | — | Tushare `stock_basic` | SH 与 BJ 的 `delisting_period`、`delisted`；行数补到 20（L2 下限） |
+| `st_status` | 2025-10-15 快照 | — | Tushare `stock_st` | BJ 的 `st_on`（v1 的探针日期里北交所没有 ST） |
+| `security_history` | 600690.SH（青岛海尔→海尔智家 2019）、000562.SZ→000166.SZ、920163.BJ（方大股份→方大新材）、000617.SZ 等 | — | Tushare `namechange` | SH 的 `rename`、SZ 与 BJ 的 `code_change`、BJ 的 `rename`/`st_off` |
+
+同时修正了 v1 样本里**供应商根本不会给出的值**（它们会让诚实的 Provider 在 L2 上永远失败）：`calendar.close_time`/`is_early_close`/`next_trade_date` 改为 NULL（Tushare `trade_cal` 没有这些列），`limit_price.limit_type` 改为 NULL（`stk_limit` 没有该列）。这两处不是"补 case"，而是把样本改成与真实接口一致的形状。
+
+### case 覆盖核对表（§3.4 × 可能声明的市场）
+
+逐格核对脚本按 `_required_cases()`（生产逻辑）跑，覆盖 `SH` / `SZ` / `BJ` / `SH+SZ` / `SH+SZ+BJ` 五种声明组合：
+
+- `calendar`：5/5 组合全命中。
+- `security_list`：5/5 全命中。
+- `bars:1d`：**SH、SZ、SH+SZ、SH+SZ+BJ 全命中**（修复前 SH 与 SZ 永远缺 `ex_dividend`+`ipo_first_day`）；仅 `BJ` 单市场缺 `suspended`/`resumed`。
+- `bars:30m`：SH、SH+SZ 全命中；`BJ` 缺 `lunch_edge`/`suspended`。
+- `st_status`、`limit_price`、`adj_factor`、`security_history`：5/5 全命中。
+
+### 仍未解决（待维护者）
+
+1. **`bars:1d` × 仅北交所：缺 `suspended`/`resumed`。** Tushare `daily` 对停牌日**完全不返回行**（已用 `suspend_d` 对 000040.SZ / 600647.SH / 920690.BJ 逐一核对：停牌日 `daily` 无行），而 BaoStock 没有北交所覆盖，因此这条北交所停牌 bar 无法在不伪造的前提下写入（D-17）。沪深同两个 case 已由 BaoStock `tradestatus` 真实补上。
+2. **`bars:30m` × 北交所：缺 `lunch_edge`/`suspended`。** BaoStock 的能力声明本身只覆盖沪深（`BAOSTOCK_CAPABILITIES` 的 `markets=("SH","SZ")`），所以"声明 BJ 的 30m Provider"这一格在当前数据源下不可达。
+3. **AC-5225 的"内置 Provider 离线完整风洞得 PASS"仍不成立**：录制的 Tushare 夹具可以让 6 个核心数据集逐项通过，但 `bars:1d` 的必测 case 含 `suspended`/`resumed`，而内置 Tushare 适配器**结构上**产不出这两个 case（同上第 1 点）；BaoStock 内置只声明 30m。要么把内置日线适配器改为从 `suspend_d` 合成停牌行，要么把这两个 case 从"任意市场必测"里按数据源能力裁剪——两者都改已定稿契约或内置 Provider 的行为，本轮不擅自决定。
+4. `security_history` 的 `suspended_listing` 仍不写入（D-17 依旧成立：Tushare `namechange` 的 `change_reason` 枚举里没有"暂停上市"，已对 120 个退市/暂停标的核对）。代码侧已把 `wind_tunnel.REQUIRED_CASES["security_history"]` 收敛到 §3.4 表里的 `rename`/`code_change` 两项（原先多列了 `suspended_listing`，与表冲突）。

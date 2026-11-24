@@ -211,3 +211,9 @@
 - 选择：核心管线仍以 `include_minute=False` 跑完并上报完成，随后用独立任务下载 30 分钟窗口（自己的进度键 `minute30_progress`/`minute30_error`、自己的有界等待）。失败只记录，不回滚核心完成状态。
 - 理由：把可选数据集塞进核心管线会让"初始化完成"取决于 BaoStock 的可用性与预算；分开之后两者互不牵连。
 - 可逆性：高。
+
+## D-36 样本集原地升级到 v2，v0.6 前不考虑升级
+- 背景：v1 的 `bars:1d` 没有 `ex_dividend` 行，`ipo_first_day` 只有北交所一条，导致任何沪深 `bars:1d` Provider 永久 `INCONCLUSIVE`（见 PROGRESS 18:30 条目）。维护者决定"补样本并升版本"，并追加指示：v0.6 发布前不需要考虑升级与向后兼容。
+- 选择：**原地更新**——`quantide/assets/samples/` 下的目录由 `v1` 改名为 `v2`，直接写入新文件；不保留 v1 副本，不新建并存的 `samples/v2/` 双目录，不写 v1→v2 迁移或兼容代码。`SAMPLE_VERSION` 同步改为 `v2`；manifest 的 `sample_version`、每文件 `sha256`/行数/区间/case 清单全部重算。静态扫描的样本路径特征从 `samples/v1` 放宽为 `samples/v`，避免下次再改版本时漏检。
+- 理由：与 story"v0.6 前不考虑迁移/向后兼容"一致；保留双目录会让"当前样本集"出现两个真相，而 v0.6 前没有任何已发布版本需要兼容。指纹本身已含 `sample_version` 与 `sample_digest`，样本一改旧 `PASS` 自然失效（AC-5208 的通用机制），不需要额外的升级测试或迁移文档。
+- 可逆性：高。若将来需要多版本并存，把目录改回带版本的布局并让 `bundled_sample_dir()` 接受版本参数即可，manifest 结构不变。
