@@ -156,10 +156,8 @@ def run_smoke(
     budget_seconds: float,
 ) -> dict[str, Any]:
     """Run a write-time pre-check in an isolated, budgeted child process."""
-    try:
-        from quantide.factors.plugins import _plugin_budget
-    except Exception as exc:  # pragma: no cover - import failure is environmental
-        return smoke_failure("unavailable", str(exc))
+    from quantide.factors.plugins import _plugin_budget
+
     try:
         timeout, memory_bytes = _plugin_budget()
         outcome = run_isolated(

@@ -62,7 +62,9 @@ def _string_findings(node: ast.AST) -> list[ScanFinding]:
 def _collection_size(node: ast.AST) -> int:
     if isinstance(node, ast.Dict):
         return len(node.keys)
-    return len(node.elts)  # type: ignore[attr-defined]
+    if isinstance(node, (ast.Set, ast.Tuple, ast.List)):
+        return len(node.elts)
+    return 0
 
 
 def _literal_findings(tree: ast.AST) -> list[ScanFinding]:
