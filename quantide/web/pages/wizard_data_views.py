@@ -17,7 +17,7 @@ from fasthtml.common import (
     Tr,
 )
 
-from quantide.config.realtime_source import realtime_source
+from quantide.config.realtime_source import DAMAGED_CHOICE_MESSAGE, realtime_source
 from quantide.config.tencent_trial import trial_status
 from quantide.service.data_source_access import load_access_report
 from quantide.service.init_wizard import init_wizard
@@ -87,9 +87,16 @@ def AccessReport(
     )
 
 
-def _realtime_default(report: Any) -> str:
+def _realtime_choice() -> tuple[str, bool]:
+    """Read the stored choice, reporting whether it had to be discarded."""
+    try:
+        return realtime_source(), False
+    except ValueError:
+        return "", True
+
+
+def _realtime_default(report: Any, selected: str) -> str:
     """Pick a deliberate default without hiding the choice from the user."""
-    selected = realtime_source()
     ready = bool(report.get("realtime_ready"))
     expired = trial_status().expired
     state = init_wizard.get_state()
@@ -123,13 +130,16 @@ def RealtimeSetup() -> Any:
     """Explain the realtime requirement and offer a choice only when needed."""
     report = load_access_report(init_wizard.get_state()) or {}
     ready = bool(report.get("realtime_ready"))
-    selected = _realtime_default(report)
+    stored, damaged = _realtime_choice()
+    selected = _realtime_default(report, stored)
     if ready:
         return Div(
             P("您的 Tushare 账号已有实时行情权限，无须额外配置。请点击下一步继续。"),
             cls="w-full",
         )
+    notice = P(DAMAGED_CHOICE_MESSAGE, cls="mb-4 text-sm text-red-600") if damaged else None
     return Div(
+        notice,
         P(
             "您的 Tushare 账号不包含实时行情权限。出于演示本软件功能之目的，本软件集成了爬虫以"
             "从腾讯财经获取实时行情，但仅能启用30天。30天之后，将自动关闭。",
@@ -169,7 +179,12 @@ def HistoryConfirmation(state: Any) -> Any:
         "none": "暂不启用，仅研究回测",
     }
     history_source = str(state.get("data_source") or "tushare")
-    selected_realtime = realtime_source()
+    try:
+        selected_realtime = realtime_source()
+    except ValueError:
+        # The confirmation page must still render so the user can step back
+        # and pick a usable source instead of seeing a blank response.
+        selected_realtime = ""
     return Div(
         P("数据源配置已保存。请确认以下内容，再点击“开始下载历史数据”。", cls="mb-4"),
         P(f"历史数据源：{history.get(history_source, history_source)}"),

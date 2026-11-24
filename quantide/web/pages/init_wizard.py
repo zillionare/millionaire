@@ -25,7 +25,7 @@ from quantide.config.dev_stubs import (
     ensure_dev_stubs_started,
 )
 from quantide.config.features import supports_live_trading
-from quantide.config.realtime_source import configure_realtime_source, realtime_source
+from quantide.config.realtime_source import configure_realtime_source
 from quantide.config.tencent_trial import configure_trial
 from quantide.data.models.app_state import AppState
 from quantide.service.ai_assistant import (
@@ -131,6 +131,9 @@ from quantide.web.pages.wizard_layout import (
 )
 from quantide.web.pages.wizard_realtime import (
     configure_wizard_realtime as _configure_wizard_realtime,
+)
+from quantide.web.pages.wizard_realtime import (
+    realtime_download_gate,
 )
 from quantide.web.pages.wizard_runtime import (
     bootstrap_runtime_for_initialized_app as _bootstrap_runtime_for_initialized_app,
@@ -648,20 +651,7 @@ async def _check_configured_data_source(*, force: bool = False) -> FT | None:
 
 async def _validate_download_source(state: AppState) -> FT | None:
     result = await _check_configured_data_source()
-    report = load_access_report(state)
-    if not report or not report.get("history_ready"):
-        return result
-    selected = realtime_source()
-    needs_choice = not selected or (selected == "tushare" and not report.get("realtime_ready"))
-    if needs_choice and not supports_live_trading():
-        init_wizard.update_step(6)
-        return _render_wizard_main_content(
-            6,
-            state.to_dict(),
-            current_step_value=6,
-            error_message="请先选择实时行情方案，也可以暂不启用。",
-        )
-    return None
+    return realtime_download_gate(state, result, load_access_report(state))
 
 
 def _download_progress_view(state: AppState) -> FT:

@@ -137,3 +137,34 @@ def test_incomplete_wizard_ignores_stale_tencent_and_defaults_to_none():
         assert checked is not None
         assert checked["value"] == "none"
         assert "暂不启用，仅研究回测（仿真功能将不可用）" in response.text
+
+
+def test_damaged_realtime_choice_does_not_make_next_silently_do_nothing():
+    """A damaged saved choice must surface, not answer "下一步" with a 500.
+
+    htmx does not swap non-2xx responses, so a server error here looks exactly
+    like a click that did nothing.  The step must render and let the user pick
+    a source that repairs the file.
+    """
+    from quantide.config.paths import ensure_app_config_dir
+
+    with init_wizard_e2e_session() as session:
+        _advance_to_runtime_step(session.client, session.market_home)
+        assert _step(_configure(session)) == "6"
+
+        path = ensure_app_config_dir() / "realtime-source.json"
+        path.write_text("{oops", encoding="utf-8")
+
+        # Re-rendering the step (上一步 then 下一步) must also survive.
+        response = _next_step(session.client, 6, 5, epoch="2024-01-01",
+                              data_source="tushare", tushare_token="not-a-real-token",
+                              history_years="1")
+        assert response.status_code == 200
+        assert _step(response) == "6"
+        assert "启用爬虫获取实时行情" in response.text
+
+        response = _next_step(session.client, 7, 6, realtime_choice="tencent")
+        assert response.status_code == 200
+        assert _step(response) == "7"
+        assert realtime_source() == "tencent"
+        assert trial_status().enabled
