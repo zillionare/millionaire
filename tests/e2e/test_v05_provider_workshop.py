@@ -1,0 +1,346 @@
+"""Offline closed loops for the provider-authoring Skill and the provider studio.
+
+``AC-5219`` requires the exact sequence the Skill documents —
+``init → check(FAIL) → fix → check(PASS) → register → sync`` — to run through the
+real CLI in a child process.  ``AC-5217`` requires the same loop through the Web
+workbench with a Mock OpenAI-compatible server on loopback, and that the model
+never sees a token value.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from quantide.service import ai_agent
+from quantide.service.ai_studio_store import get_session, latest_assistant_cards
+from tests.e2e.support.openai_stub import OpenAIStub, _assistant
+from tests.e2e.support.system_settings_session import system_settings_e2e_session
+
+pytestmark = [pytest.mark.e2e, pytest.mark.release_gate]
+
+_PROVIDER_TOKEN = "sk-provider-e2e-secret-7777"
+
+#: A provider that backfills historical ST from today's snapshot: every row is
+#: marked ST, which the wind tunnel must reject with the ST hint.
+_BAD_UNITS = """
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+from quantide.data.datasets.samples import read_sample
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    frame = read_sample("st_status")
+    return frame.with_columns(pl.lit(True).alias("is_st"))
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="skill_st",
+    display_name="Skill st_status",
+    version="1.0.0",
+    capabilities=(DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
+    read=read,
+)
+"""
+
+_GOOD = _BAD_UNITS.replace(
+    '    return frame.with_columns(pl.lit(True).alias("is_st"))',
+    "    return frame",
+)
+
+
+def _runner(tmp_path: Path) -> Path:
+    path = tmp_path / "cli_runner.py"
+    path.write_text(
+        "from quantide.cli import main\nif __name__ == '__main__':\n    raise SystemExit(main())\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _env(tmp_path: Path, runner: Path, config_home: Path, data_home: Path) -> dict[str, str]:
+    return {
+        **os.environ,
+        "QUANTIDE_CONFIG_HOME": str(config_home),
+        "QUANTIDE_DATA_HOME": str(data_home),
+        "QUANTIDE_LOG_HOME": str(tmp_path / "logs"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "CLI_RUNNER": str(runner),
+        "SKILL_PROVIDER_TOKEN": _PROVIDER_TOKEN,
+    }
+
+
+def _run(env: dict[str, str], *args: str) -> tuple[int, dict[str, Any]]:
+    completed = subprocess.run(
+        [sys.executable, env["CLI_RUNNER"], *args],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        env=env,
+        check=False,
+    )
+    streams = completed.stdout + completed.stderr
+    assert "NaN" not in streams and "Infinity" not in streams, completed.stderr[-1000:]
+    assert _PROVIDER_TOKEN not in streams
+    assert completed.stdout.strip(), completed.stderr[-2000:]
+    return completed.returncode, json.loads(completed.stdout)
+
+
+@pytest.mark.timeout(300)
+def test_skill_closed_loop_init_check_fix_register_sync(tmp_path: Path) -> None:
+    """The Skill's documented sequence works end to end with the real CLI."""
+    config_home = tmp_path / "config"
+    data_home = tmp_path / "market"
+    env = _env(tmp_path, _runner(tmp_path), config_home, data_home)
+    provider_dir = config_home / "providers"
+
+    rc, created = _run(
+        env, "provider", "init", "skill_st", "--dataset", "st_status", "--json"
+    )
+    assert rc == 0 and created["ok"] is True
+    path = Path(str((created["data"] or {})["path"]))
+    assert path.parent.resolve() == provider_dir.resolve()
+
+    path.write_text(_BAD_UNITS, encoding="utf-8")
+    rc, bad = _run(env, "provider", "check", "skill_st", "--json")
+    assert rc == 3 and bad["status"] == "FAIL"
+    first = bad["diagnostics"][0]["first_difference"]
+    assert first["field"] == "is_st"
+    assert "当前快照" in (first["hint"] or "")
+
+    # Register must refuse the failing implementation and write nothing.
+    rc, refused = _run(env, "provider", "register", "skill_st", "--json")
+    assert rc == 3 and refused["data"]["registered"] is False
+    assert not (provider_dir / "registry.json").exists()
+
+    path.write_text(_GOOD, encoding="utf-8")
+    rc, passed = _run(env, "provider", "check", "skill_st", "--json")
+    assert rc == 0 and passed["status"] == "PASS"
+    assert passed["data"]["coverage"]["rows_compared"] > 0
+
+    rc, registered = _run(env, "provider", "register", "skill_st", "--json")
+    assert rc == 0 and registered["data"]["registered"] is True
+    registry = json.loads((provider_dir / "registry.json").read_text(encoding="utf-8"))
+    record = registry["providers"]["skill_st"]
+    assert record["status"] == "PASS"
+    for key in ("source_hash", "sample_version", "checker_version", "fingerprint"):
+        assert record[key]
+
+    for market in ("SH", "SZ"):
+        rc, enabled = _run(
+            env,
+            "provider",
+            "enable",
+            "skill_st",
+            "--dataset",
+            "st_status",
+            "--market",
+            market,
+            "--interval",
+            "-",
+            "--json",
+        )
+        assert rc == 0 and enabled["data"]["key"] == f"st_status|{market}|-"
+
+    rc, synced = _run(
+        env,
+        "provider",
+        "sync",
+        "skill_st",
+        "--dataset",
+        "st_status",
+        "--start",
+        "2024-01-01",
+        "--end",
+        "2024-12-31",
+        "--json",
+    )
+    assert rc == 0, synced
+    assert synced["data"]["rows_written"] > 0
+
+    # Editing the source after registration must make the badge STALE.
+    path.write_text(_GOOD + "\n# edited after registration\n", encoding="utf-8")
+    rc, listed = _run(env, "provider", "list", "--json")
+    status = {item["provider_id"]: item["status"] for item in listed["data"]["providers"]}
+    assert status["skill_st"] == "STALE"
+
+
+def _session_id(location: str) -> str:
+    values = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)
+    return str(values["session_id"][0])
+
+
+def _wait_until(predicate, timeout: float = 180.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.1)
+    raise AssertionError("timed out waiting for the provider studio round")
+
+
+def _save_ai_config(session, base_url: str, api_key: str) -> None:
+    response = session.client.post(
+        "/system/ai/save",
+        data={
+            "provider_preset": "custom",
+            "base_url": base_url,
+            "model": "mock-model",
+            "api_key": api_key,
+            "timeout_seconds": "5",
+            "max_repair_rounds": "3",
+            "max_tool_steps": "12",
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+
+
+@pytest.mark.timeout(300)
+def test_web_provider_studio_closed_loop_with_mock_model() -> None:
+    """AC-5217: the provider workbench runs the four tools, never the token."""
+    bad = _BAD_UNITS.replace('provider_id="skill_st"', 'provider_id="ai_st"')
+    good = _GOOD.replace('provider_id="skill_st"', 'provider_id="ai_st"')
+    responses = [
+        _assistant(calls=[("write_provider_plugin", {"provider_id": "ai_st", "code": bad})]),
+        _assistant(calls=[("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _assistant(calls=[("write_provider_plugin", {"provider_id": "ai_st", "code": good})]),
+        _assistant(calls=[("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _assistant(calls=[("register_provider", {"provider_id": "ai_st"})]),
+        _assistant(calls=[("sync_provider_sample", {"provider_id": "ai_st"})]),
+        _assistant(content="数据源已接入、注册；尚未启用任何键，同步被拒。"),
+    ]
+    with OpenAIStub(responses) as server, system_settings_e2e_session() as session:
+        _save_ai_config(session, server.base_url, server.api_key)
+        created = session.client.get("/factors/studio/?kind=data_provider")
+        assert created.status_code == 200
+        session_id = str(
+            [row for row in _provider_sessions() if row["artifact_kind"] == "data_provider"][0][
+                "session_id"
+            ]
+        )
+        posted = session.client.post(
+            f"/factors/studio/sessions/{session_id}/messages",
+            data={"message": "接入一个只提供 st_status 的数据源"},
+            follow_redirects=False,
+        )
+        assert posted.status_code == 303
+        _wait_until(lambda: (get_session(session_id) or {}).get("status") == "completed")
+
+        cards = latest_assistant_cards(session_id)
+        stages = [card.get("stage") for card in cards]
+        assert stages == [
+            "understand",
+            "generate",
+            "wind_tunnel",
+            "repair",
+            "generate",
+            "wind_tunnel",
+            "register",
+            "sync",
+        ]
+        failed = next(card for card in cards if card.get("stage") == "wind_tunnel" and card["status"] == "failed")
+        assert (failed.get("first_difference") or {}).get("field") == "is_st"
+        assert any(card.get("stage") == "repair" for card in cards)
+        passed = next(card for card in cards if card.get("stage") == "wind_tunnel" and card["status"] == "passed")
+        assert passed.get("fingerprint")
+        assert next(card for card in cards if card["stage"] == "register")["registered"] is True
+        # No key is enabled yet, so sync must refuse rather than write silently.
+        first_sync = next(card for card in cards if card["stage"] == "sync")
+        assert first_sync["status"] == "failed"
+        assert any(item["code"] == "not_enabled" for item in first_sync["diagnostics"])
+
+        # The model saw the four provider tools and never a token value.
+        payloads = [json.dumps(request, ensure_ascii=False) for request in server.state.requests]
+        assert all(_PROVIDER_TOKEN not in payload for payload in payloads)
+        tool_names = {item["function"]["name"] for item in server.state.requests[0]["tools"]}
+        assert tool_names == {
+            "write_provider_plugin",
+            "run_provider_wind_tunnel",
+            "register_provider",
+            "sync_provider_sample",
+        }
+        assert not any(
+            name in tool_names for name in ("run_shell", "read_file", "fetch_url")
+        )
+
+        panel = session.client.get(f"/factors/studio/sessions/{session_id}/panel")
+        assert panel.status_code == 200
+        for text in ("数据风洞体检", "注册数据源", "写入本地样本", "指纹"):
+            assert text in panel.text
+
+        # Enabling is the user's action on the data-source page; once the key is
+        # enabled, the same sync tool writes the sample window.  Driving the tool
+        # directly here keeps the assertion deterministic instead of depending on
+        # a second scripted model round.
+        from quantide.service import ai_provider_tools
+        from quantide.service.provider_service import enable
+
+        for market in ("SH", "SZ"):
+            enable("ai_st", dataset="st_status", market=market, interval=None)
+        synced = ai_provider_tools.sync_provider_sample({"provider_id": "ai_st"})
+        assert synced["ok"] is True, synced.get("diagnostics")
+        assert synced["rows_written"] > 0
+
+
+def _provider_sessions() -> list[dict[str, Any]]:
+    from quantide.service.ai_studio_store import list_sessions
+
+    return list_sessions()
+
+
+@pytest.mark.timeout(300)
+def test_web_strategy_studio_closed_loop_with_mock_model() -> None:
+    """AC-5319: the strategy workbench writes, tunnels and backtests, no shell."""
+    from tests.e2e.support.strategy_workbench import good_strategy_source, bad_strategy_source
+
+    bad = bad_strategy_source("ai_breakout")
+    good = good_strategy_source("ai_breakout")
+    responses = [
+        _assistant(calls=[("write_strategy_plugin", {"strategy_id": "ai_breakout", "code": bad})]),
+        _assistant(calls=[("run_strategy_wind_tunnel", {"strategy_id": "ai_breakout"})]),
+        _assistant(calls=[("write_strategy_plugin", {"strategy_id": "ai_breakout", "code": good})]),
+        _assistant(calls=[("run_strategy_wind_tunnel", {"strategy_id": "ai_breakout"})]),
+        _assistant(calls=[("run_strategy_backtest", {"strategy_id": "ai_breakout"})]),
+        _assistant(content="策略已通过风洞并完成回测。"),
+    ]
+    with OpenAIStub(responses) as server, system_settings_e2e_session() as session:
+        _save_ai_config(session, server.base_url, server.api_key)
+        created = session.client.get("/factors/studio/?kind=strategy")
+        assert created.status_code == 200
+        session_id = str(
+            [row for row in _provider_sessions() if row["artifact_kind"] == "strategy"][0][
+                "session_id"
+            ]
+        )
+        posted = session.client.post(
+            f"/factors/studio/sessions/{session_id}/messages",
+            data={"message": "写一个 30 分钟动量策略，只做已闭合 bar"},
+            follow_redirects=False,
+        )
+        assert posted.status_code == 303
+        _wait_until(lambda: (get_session(session_id) or {}).get("status") == "completed")
+
+        cards = latest_assistant_cards(session_id)
+        assert any(card.get("stage") == "backtest" for card in cards)
+        backtest = next(card for card in cards if card.get("stage") == "backtest")
+        assert backtest["badge_status"] in {"PASS", "FAIL", "INCONCLUSIVE"}
+        assert backtest["backtest"]
+
+        tool_names = {item["function"]["name"] for item in server.state.requests[0]["tools"]}
+        assert tool_names == {
+            "write_strategy_plugin",
+            "run_strategy_wind_tunnel",
+            "run_strategy_backtest",
+        }
+        assert not any(name in tool_names for name in ("run_shell", "read_file", "fetch_url"))
+        payloads = [json.dumps(request, ensure_ascii=False) for request in server.state.requests]
+        assert all(_PROVIDER_TOKEN not in payload for payload in payloads)
