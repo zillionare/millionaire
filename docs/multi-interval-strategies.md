@@ -67,7 +67,7 @@ millionaire backtest run --strategy my_breakout --start 2024-01-01 --end 2024-12
 | 策略风洞 S1–S5 与仿真硬门禁 | 已实现；S2–S5 由真实回测引擎执行（`quantide/service/strategy_engine.py`，离线样本、隔离子进程） |
 | 策略 CLI 与规则模板 | 已实现 |
 | 30 分钟策略的 ML 训练面板 | 已实现：五个 30m 内置因子 + 前一日日线因子、T+1 标签、purge、单线程确定性 LightGBM 截面排序 |
-| Shadow-Run 逐 bar 与重启幂等 | 沿用 v0.5-001 的恢复语义；30m 策略现在会发布逐槽位决策，Shadow 记录为可用信号 |
+| Shadow-Run 逐 bar 与重启幂等 | 30m 策略每个已闭合槽位发布决策（`engine=LightGBM`、目标与排名），Shadow 逐槽位落盘；进程重启后从最近已闭合槽位继续，不重发委托、不漏算窗口（`test_shadow_30m_ml.py`） |
 
 ## 相关
 
