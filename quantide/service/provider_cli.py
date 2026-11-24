@@ -11,11 +11,11 @@ from argparse import Namespace
 from pathlib import Path
 from typing import Any, cast
 
-from quantide.data.datasets.errors import ProviderError, classify
+from quantide.data.datasets.errors import ErrorCode, ProviderError, classify
 from quantide.data.datasets.registry import PROVIDER_ID_PATTERN, provider_dir
 from quantide.data.datasets.samples import SampleSetError, install_samples
 from quantide.data.datasets.schema import ALL_DATASETS, DatasetId
-from quantide.service.cli_exit import EXIT_CONTRACT, EXIT_INSUFFICIENT
+from quantide.service.cli_exit import EXIT_CONTRACT, EXIT_FAIL, EXIT_INSUFFICIENT
 from quantide.service.provider_service import (
     CheckOutcome,
     check_provider,
@@ -267,12 +267,28 @@ def _report_payload(command: str, outcome: CheckOutcome) -> dict[str, Any]:
 
 
 def _provider_error(command: str, exc: ProviderError) -> tuple[dict[str, Any], int]:
+    """Map one classified provider error onto its documented exit code.
+
+    ``not_supported`` is a declaration-layer refusal (2) and ``schema_mismatch``
+    is the provider returning the wrong table, which is a FAIL (3); every other
+    class means "not enough evidence" (4).
+    """
     code = classify(exc)
-    exit_code = EXIT_CONTRACT if code.value in {"not_supported"} else EXIT_INSUFFICIENT
+    if code is ErrorCode.NOT_SUPPORTED:
+        exit_code = EXIT_CONTRACT
+    elif code is ErrorCode.SCHEMA_MISMATCH:
+        exit_code = EXIT_FAIL
+    else:
+        exit_code = EXIT_INSUFFICIENT
+    status = {
+        EXIT_CONTRACT: "ERROR",
+        EXIT_FAIL: "FAIL",
+        EXIT_INSUFFICIENT: "INCONCLUSIVE",
+    }[exit_code]
     payload = envelope(
         command,
         ok=False,
-        status="INCONCLUSIVE" if exit_code == EXIT_INSUFFICIENT else "ERROR",
+        status=status,
         exit_code=exit_code,
         diagnostics=[{"code": error_code_for(exc), "message": str(exc)}],
     )

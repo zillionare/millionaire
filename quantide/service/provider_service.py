@@ -10,14 +10,14 @@ from __future__ import annotations
 import datetime as dt
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from quantide.data.datasets.discovery import (
     LoadedProvider,
     ProviderDiscovery,
     discover_providers,
 )
-from quantide.data.datasets.errors import classify
+from quantide.data.datasets.errors import ProviderError, classify
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest
 from quantide.data.datasets.registry import (
     ProviderRegistryError,
@@ -142,17 +142,70 @@ def _run_id(provider_id: str, fingerprint: str, now: dt.datetime) -> str:
     return f"provider-{digest[:16]}"
 
 
+def _static_scan_checks(provider: LoadedProvider) -> list[WindTunnelCheck]:
+    """Reject a provider that hard-codes the answer key before it runs."""
+    from quantide.data.datasets.static_scan import scan_file
+
+    result = scan_file(provider.path)
+    if result.ok:
+        return []
+    first = result.findings[0]
+    return [
+        WindTunnelCheck(
+            check_id="L0.static",
+            layer="L1",
+            dataset=provider.capabilities[0].dataset,
+            required=True,
+            status=Status.FAIL,
+            message=f"{first.code}: {first.message}",
+            details={"findings": [item.as_dict() for item in result.findings]},
+        )
+    ]
+
+
 def check_provider(
     provider_id_or_path: str,
     *,
     directory: str | Path | None = None,
     now: dt.datetime | None = None,
+    isolated: bool = False,
 ) -> CheckOutcome:
-    """Run L1/L2/L3 and build a fingerprinted report; does not persist."""
+    """Run L1/L2/L3 and build a fingerprinted report; does not persist.
+
+    ``isolated=True`` runs the provider import and the reads in a child process
+    (the default for the web and workbench paths); the CLI keeps the in-process
+    path so its output stays streamable and testable.
+    """
     discovery = discover_providers(directory)
     provider = _resolve(provider_id_or_path, discovery)
     manifest = load_manifest()
+    if isolated:
+        from quantide.service.provider_runner import run_provider_check
+
+        outcome = run_provider_check(
+            provider.provider_id, directory=directory or provider.path.parent
+        )
+        if not outcome.ok:
+            raise ProviderError(
+                f"Provider 风洞未能在受控子进程完成：{outcome.error or outcome.status}"
+            )
+        return _outcome_from_report(dict(outcome.value or {}))
+    checks = _static_scan_checks(provider)
+    if checks:
+        return _report_outcome(provider, manifest, checks, CoverageReport(), None, now)
     checks, coverage, first = _run_checks(provider, manifest)
+    return _report_outcome(provider, manifest, checks, coverage, first, now)
+
+
+def _report_outcome(
+    provider: LoadedProvider,
+    manifest: Any,
+    checks: list[WindTunnelCheck],
+    coverage: CoverageReport,
+    first: Any,
+    now: dt.datetime | None,
+) -> CheckOutcome:
+    """Fingerprint the inputs and compose the verdict into a report."""
     verdict = compose_verdict(checks)
     fingerprint = provider_fingerprint(
         source_hash=provider.source_hash,
@@ -175,6 +228,38 @@ def check_provider(
         generated_at=stamp.isoformat(),
     )
     return CheckOutcome(report=report, exit_code=STATUS_EXIT[verdict])
+
+
+def _outcome_from_report(payload: dict[str, Any]) -> CheckOutcome:
+    """Rebuild a CheckOutcome from the plain dict the child returned."""
+    from quantide.data.datasets.wind_tunnel import ProviderWindTunnelReport
+
+    status = Status(str(payload["status"]))
+    report = ProviderWindTunnelReport(
+        run_id=str(payload.get("run_id") or ""),
+        provider_id=str(payload.get("provider_id") or ""),
+        status=status,
+        fingerprint=str(payload.get("fingerprint") or ""),
+        sample_version=str(payload.get("sample_version") or ""),
+        checker_version=str(payload.get("checker_version") or ""),
+        coverage=CoverageReport(**dict(payload.get("coverage") or {})),
+        checks=tuple(
+            WindTunnelCheck(
+                check_id=str(item.get("check_id") or ""),
+                layer=cast(Any, str(item.get("layer") or "L1")),
+                dataset=cast(Any, str(item.get("dataset") or "")),
+                required=bool(item.get("required")),
+                status=Status(str(item.get("status") or Status.INCONCLUSIVE.value)),
+                message=str(item.get("message") or ""),
+                sample_size=item.get("sample_size"),
+                details=dict(item.get("details") or {}),
+            )
+            for item in payload.get("checks") or []
+        ),
+        first_difference=None,
+        generated_at=str(payload.get("generated_at") or ""),
+    )
+    return CheckOutcome(report=report, exit_code=STATUS_EXIT[status])
 
 
 def register_provider(

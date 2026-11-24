@@ -111,7 +111,7 @@ def _check_worker(payload: dict[str, Any]) -> dict[str, Any]:
     prepare_isolated_worker(payload)
     from quantide.service.provider_service import check_provider
 
-    outcome = check_provider(payload["provider_id"], directory=payload["directory"])
+    outcome = check_provider(payload["provider_id"], directory=payload["directory"], isolated=False)
     return {"exit_code": outcome.exit_code, **outcome.report.as_dict()}
 
 

@@ -258,3 +258,50 @@ def test_provider_enable_unknown_is_rejected(provider_dir, capsys):
     )
     assert code == 2
     assert payload["ok"] is False
+
+
+_HARDCODED = '''
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+from quantide.data.datasets.schema import empty_frame
+
+SAMPLE = "assets/samples/v1/bars_1d.parquet"
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    return empty_frame(request.dataset)
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="hardcoded_st",
+    capabilities=(DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
+    read=read,
+)
+'''
+
+
+def test_check_rejects_a_provider_that_reads_the_sample_path(provider_dir, capsys):
+    """AC-5213: a provider may not point at the answer key."""
+    _write(provider_dir, "hardcoded_st", _HARDCODED)
+    payload, code = _run(capsys, ["provider", "check", "hardcoded_st", "--json"])
+    assert code == 3
+    assert payload["status"] == "FAIL"
+    checks = {item["check_id"]: item["status"] for item in payload["data"]["checks"]}
+    assert checks == {"L0.static": "FAIL"}
+    assert payload["diagnostics"][0]["code"] == "WIND_TUNNEL_FAIL"
+    assert "sample_path" in payload["diagnostics"][0]["message"]
+
+
+def test_check_runs_isolated_when_asked(provider_dir):
+    """The web/workbench path runs the provider import in a child process."""
+    from quantide.service.provider_service import check_provider
+
+    _write(provider_dir, "good_st", _GOOD)
+    outcome = check_provider("good_st", isolated=True)
+    assert outcome.status.value == "PASS"
+    assert outcome.report.fingerprint
+    assert {item.check_id for item in outcome.report.checks} == {
+        "L1.contract",
+        "L2.sample",
+        "L3.invariants",
+    }
