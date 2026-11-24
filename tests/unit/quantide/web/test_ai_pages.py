@@ -20,11 +20,8 @@ from quantide.service.ai_studio_store import (
     update_session,
 )
 from quantide.web.pages.ai_config_views import ai_wizard_card
-from quantide.web.pages.factors_studio import (
-    _code_block,
-    _message_bubble,
-    _thread_scroll_script,
-)
+from quantide.web.pages.factors_studio import _message_bubble, _thread_scroll_script
+from quantide.web.pages.studio_cards import code_block as _code_block
 from tests.e2e.support.system_settings_session import system_settings_e2e_session
 
 FORM = {
@@ -522,3 +519,30 @@ def test_design_system_tab_button_overrides_pico_defaults() -> None:
     assert "border-bottom: 2px solid transparent !important" in tab_block
     assert "box-shadow: none !important" in tab_block
     assert "color: var(--fg-muted) !important" in tab_block
+
+
+def test_studio_offers_the_three_artifact_kinds() -> None:
+    with system_settings_e2e_session() as session:
+        session.client.post("/system/ai/save", data=FORM, follow_redirects=False)
+        response = session.client.get("/factors/studio")
+        assert "新建数据源会话" in response.text
+        assert "新建策略会话" in response.text
+
+
+def test_studio_kind_query_creates_a_session_of_that_kind() -> None:
+    with system_settings_e2e_session() as session:
+        session.client.post("/system/ai/save", data=FORM, follow_redirects=False)
+        for kind, label in (("data_provider", "数据源"), ("strategy", "策略")):
+            response = session.client.get(f"/factors/studio/?kind={kind}")
+            assert response.status_code == 200
+            assert f"当前{label}" in response.text or f"新的 AI {label}会话" in response.text
+            assert "sk-web-secret-4321" not in response.text
+        assert "非法工作台类型" not in response.text
+
+
+def test_studio_ignores_an_unknown_kind_query() -> None:
+    with system_settings_e2e_session() as session:
+        session.client.post("/system/ai/save", data=FORM, follow_redirects=False)
+        response = session.client.get("/factors/studio/?kind=portfolio")
+        assert response.status_code == 200
+        assert "sk-web-secret-4321" not in response.text

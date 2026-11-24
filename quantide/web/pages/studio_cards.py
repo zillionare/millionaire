@@ -1,0 +1,394 @@
+"""Evidence cards for the AI workbench (factor, data-provider and strategy).
+
+The cards are pure renderers over the step-card dicts the agent loop persists,
+so they can be tested without a session or a model.  Keeping them out of the
+page module also keeps that module inside the file-size budget.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from fasthtml.common import (
+    A,
+    Details,
+    Div,
+    Form,
+    Input,
+    P,
+    Pre,
+    Span,
+    Summary,
+    Table,
+    Tbody,
+    Td,
+    Th,
+    Thead,
+    Tr,
+)
+from fasthtml.common import Button as ActionButton
+
+
+def number(value: Any, digits: int = 3) -> str:
+    try:
+        return f"{float(value):.{digits}f}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def percent(value: Any, digits: int = 2) -> str:
+    try:
+        return f"{float(value) * 100:+.{digits}f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def status_badge(item: dict[str, Any]) -> Span:
+    status = str(item.get("status_text") or item.get("status") or "")
+    tone = {
+        "PASS": "bg-green-50 text-green-700",
+        "passed": "bg-green-50 text-green-700",
+        "FAIL": "bg-red-50 text-red-700",
+        "failed": "bg-red-50 text-red-700",
+        "done": "bg-blue-50 text-blue-700",
+        "running": "bg-amber-50 text-amber-700",
+    }.get(status, "bg-gray-100 text-gray-600")
+    return Span(status or "—", cls=f"rounded-full px-2 py-0.5 text-xs {tone}")
+
+
+def difference_note(item: dict[str, Any]) -> Any:
+    difference = item.get("first_difference")
+    if not isinstance(difference, dict):
+        return None
+    return P(
+        f"首次差异：{difference.get('date') or difference.get('time') or '—'} · "
+        f"{difference.get('asset') or '—'} · 期望 {difference.get('expected')} / "
+        f"实际 {difference.get('actual')}",
+        cls="mt-1 text-xs text-red-700",
+    )
+
+
+def code_block(item: dict[str, Any], index: int = 0) -> Any:
+    code = str(item.get("code") or "")
+    if not code:
+        return None
+    factor_id = str(item.get("factor_id") or "unknown")
+    return Details(
+        Summary("查看生成代码（默认折叠）", cls="cursor-pointer text-xs font-medium text-gray-600"),
+        Pre(
+            code,
+            cls="mt-2 max-h-80 overflow-auto rounded-lg bg-gray-950 p-3 text-xs text-gray-100",
+        ),
+        id=f"code-{factor_id}-{index}",
+        cls="mt-2",
+    )
+
+
+def ic_missing(item: dict[str, Any]) -> Any:
+    """Say plainly that no IC numbers exist yet instead of only a red badge."""
+    if item.get("results"):
+        return None
+    reason = str(item.get("message") or "").strip()
+    text = "IC 与十分位研究尚未完成，暂无可展示的 IC 数值。"
+    if reason:
+        text = f"{text}原因：{reason}"
+    return P(text, cls="mt-1 text-xs text-amber-800")
+
+
+def ic_table(item: dict[str, Any]) -> Any:
+    rows = item.get("results") or []
+    if not rows:
+        return None
+    body = []
+    for row in rows:
+        rank = row.get("rank_ic") or {}
+        deciles = row.get("deciles") or {}
+        body.append(
+            Tr(
+                Td(str(row.get("holding_days") or "—")),
+                Td(number(rank.get("mean"), 4)),
+                Td(number(rank.get("icir"), 3)),
+                Td(percent(deciles.get("d1_minus_d10"))),
+                Td(str(row.get("as_of_date") or "—")),
+            )
+        )
+    return Table(
+        Thead(Tr(Th("持有期"), Th("RankIC"), Th("ICIR"), Th("D1-D10"), Th("截至"))),
+        Tbody(*body),
+        cls="mt-2 w-full text-left text-xs",
+    )
+
+
+def orthogonality(item: dict[str, Any]) -> Any:
+    ortho = item.get("orthogonality") or {}
+    if not ortho:
+        return None
+    peer = ortho.get("nearest_peer_id") or "—"
+    corr = number(ortho.get("max_abs_rank_corr"), 3)
+    warning = " · 高共线性" if ortho.get("high_collinearity") else ""
+    return P(f"最高相关现有因子：{peer} · |ρ| {corr}{warning}", cls="mt-1 text-xs text-gray-600")
+
+
+def baseline_preset_id(factor_id: str) -> str:
+    from quantide.service.factor_presets import list_presets
+
+    try:
+        for preset in list_presets():
+            if factor_id not in preset.features:
+                return preset.preset_id
+    except Exception:
+        return ""
+    return ""
+
+
+def card_actions(item: dict[str, Any], session_id: str, factor_id: str) -> Any:
+    if not factor_id or item.get("stage") != "wind_tunnel" or item.get("status") != "passed":
+        return None
+    if item.get("provider_id") or item.get("strategy_id"):
+        # Provider/strategy cards link to their own surfaces, not the factor page.
+        return None
+    baseline_id = baseline_preset_id(factor_id)
+    return Div(
+        Form(
+            ActionButton("开启每日自动跟踪", type="submit", cls="q-btn"),
+            action=f"/factors/studio/sessions/{session_id}/actions/track",
+            method="post",
+            cls="inline",
+        ),
+        Form(
+            Input(type="hidden", name="baseline_preset_id", value=baseline_id),
+            ActionButton("加入因子组合做消融回测", type="submit", cls="q-btn ml-2"),
+            action=f"/factors/studio/sessions/{session_id}/actions/preset",
+            method="post",
+            cls="inline",
+        ),
+        A(
+            "查看因子详情页 →",
+            href=f"/factors/{factor_id}",
+            cls="ml-3 text-sm text-gray-600 underline hover:text-gray-900",
+        ),
+        cls="mt-3 flex flex-wrap items-center gap-2",
+    )
+
+
+def ablation_result(item: dict[str, Any]) -> Any:
+    ablation = item.get("ablation") or {}
+    baseline = ablation.get("baseline") or {}
+    variants = ablation.get("variants") or []
+    if not baseline or not variants:
+        return None
+    variant = variants[0]
+    baseline_metrics = baseline.get("metrics") or {}
+    equity = variant.get("equity_curve") or []
+    final_equity = equity[-1].get("total") if equity else None
+    shap_names = [
+        str(feature.get("feature") or feature.get("name") or "")
+        for feature in variant.get("shap_top_features") or []
+        if feature.get("feature") or feature.get("name")
+    ]
+    return Div(
+        P("消融回测结果", cls="mt-3 text-xs font-medium text-gray-800"),
+        P(
+            f"基准年化：{percent(baseline_metrics.get('annual_return'))} · "
+            f"变体年化：{percent(variant.get('annual_return'))} · "
+            f"超额：{percent(variant.get('annual_excess'))}",
+            cls="mt-1 text-xs text-gray-600",
+        ),
+        P(
+            f"变体最大回撤：{percent(variant.get('max_drawdown'))} · "
+            f"换手：{number(variant.get('turnover'))} · "
+            f"交易：{number(variant.get('trade_count'), 0)} 笔 · "
+            f"总费用：{number(variant.get('total_fees'), 2)}",
+            cls="mt-1 text-xs text-gray-600",
+        ),
+        P(
+            f"净值曲线：{len(equity)} 个交易日 · 期末净值：{number(final_equity, 2)}",
+            cls="mt-1 text-xs text-gray-600",
+        ),
+        P(
+            "SHAP：" + ("、".join(shap_names) if shap_names else "无可用归因"),
+            cls="mt-1 text-xs text-gray-600",
+        ),
+        cls="mt-2 rounded-lg bg-gray-50 p-3",
+    )
+
+
+def preset_section(item: dict[str, Any]) -> Div:
+    preset = item.get("preset") or {}
+    children: list[Any] = []
+    if preset:
+        children.append(
+            P(
+                f"因子组合：{preset.get('preset_id')} · {len(preset.get('features') or [])} 个因子",
+                cls="mt-1 text-xs text-gray-600",
+            )
+        )
+    children.append(ablation_result(item))
+    message = str(item.get("message") or "").strip()
+    if message and not item.get("ablation"):
+        children.append(P(message, cls="mt-1 text-xs text-red-600"))
+    return Div(*children)
+
+
+_UNIVERSE_WARNINGS = {
+    "st_history_unavailable": "缺少历史 ST 状态，ST 排除结果可能不完整。",
+    "st_history_incomplete": "部分日期或股票缺少 ST 状态，ST 排除结果可能不完整。",
+    "st_status_conflict": "ST 状态来源存在冲突，请核对数据。",
+    "calendar_unavailable": "缺少权威交易日历，上市天数过滤存在数据缺口。",
+    "market_cap_unavailable_amount_20d_cap": "缺少市值数据，已改按 20 日成交额限制证券池。",
+    "amount_unavailable_no_cap": "缺少成交额数据，证券池数量上限未能执行。",
+}
+
+
+def universe_config(config: dict[str, Any]) -> Any:
+    labels = (
+        ("exclude_st", "排除 ST"),
+        ("exclude_suspended", "排除停牌"),
+        ("exclude_limit_locked_on_close", "排除收盘涨跌停锁定"),
+    )
+    parts = [
+        f"{label}：{'启用' if config[key] else '关闭'}" for key, label in labels if key in config
+    ]
+    if "min_listing_days" in config:
+        parts.append(f"上市至少 {config['min_listing_days']} 个交易日")
+    if "max_universe_size" in config:
+        limit = config["max_universe_size"]
+        parts.append(f"证券池上限：{limit} 只" if limit is not None else "证券池数量不限")
+    return P(" · ".join(parts), cls="mt-1 text-xs text-gray-600")
+
+
+def study_universe(item: dict[str, Any], index: int = 0) -> Any:
+    universe = item.get("universe") or {}
+    if not universe:
+        return None
+    basis_names = {"market_cap": "市值", "amount_20d": "20 日成交额", "none": "未截取"}
+    bases = "、".join(basis_names.get(value, value) for value in universe.get("size_bases") or [])
+    return Div(
+        P("证券池与数据质量", cls="text-xs font-medium text-gray-800"),
+        *(
+            P(_UNIVERSE_WARNINGS.get(warning, str(warning)), cls="mt-1 text-xs text-amber-800")
+            for warning in universe.get("warnings") or []
+        ),
+        P("本次研究未应用证券池过滤。", cls="mt-1 text-xs text-amber-800")
+        if universe.get("applied") is False
+        else None,
+        Details(
+            Summary("生效过滤条件", cls="mt-2 cursor-pointer text-xs text-gray-700"),
+            universe_config(item.get("universe_filter") or universe.get("config") or {}),
+            P(
+                f"{universe.get('dates', 0)} 个信号日 · "
+                f"{universe.get('effective_rows', 0)} 个合格股票日期样本 · "
+                f"截取依据：{bases or '未知'}",
+                cls="mt-1 text-xs text-gray-600",
+            ),
+            id=f"universe-details-{index}",
+        ),
+        cls="mt-3 rounded-lg bg-gray-50 p-3",
+    )
+
+
+def smoke_check_note(item: dict[str, Any]) -> Any:
+    """Surface a failed write-time smoke check next to the generated code."""
+    smoke = item.get("smoke_check")
+    if not isinstance(smoke, dict) or smoke.get("passed") is not False:
+        return None
+    stage = str(smoke.get("stage") or "")
+    message = str(smoke.get("message") or "")
+    return P(
+        f"烟雾预检未通过（{stage}）：{message}",
+        cls="mt-1 text-xs text-gray-600",
+    )
+
+
+def detail_rows(item: dict[str, Any]) -> Any:
+    """Render the structured fields of a non-factor evidence card.
+
+    Provider and strategy cards carry their own keys (fingerprint, rows written,
+    backtest badge).  Showing them as a compact key/value list keeps the shared
+    page skeleton honest about what the tool actually returned.
+    """
+    rows = []
+    for key, label in _DETAIL_LABELS:
+        value = item.get(key)
+        if value in (None, "", [], {}):
+            continue
+        rendered = (
+            json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
+        )
+        rows.append(P(f"{label}：{rendered}", cls="mt-1 text-xs text-gray-600"))
+    return Div(*rows) if rows else None
+
+
+#: Fields worth surfacing on a provider/strategy evidence card.
+_DETAIL_LABELS = (
+    ("provider_id", "数据源"),
+    ("strategy_id", "策略"),
+    ("fingerprint", "指纹"),
+    ("status_text", "状态"),
+    ("badge", "徽章"),
+    ("rows_written", "写入行数"),
+    ("allowed", "写入范围"),
+    ("registered", "已注册"),
+    ("paper_eligible", "可进仿真"),
+    ("message", "说明"),
+)
+
+
+def card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) -> Any:
+    stage = str(item.get("stage") or "")
+    title = str(item.get("title") or stage)
+    children: list[Any] = [
+        Div(
+            Span(title, cls="font-medium text-gray-900"),
+            Span(status_badge(item), cls="ml-2"),
+            cls="flex items-center",
+        )
+    ]
+    if stage == "understand":
+        children.append(P(str(item.get("request") or ""), cls="mt-1 text-sm text-gray-600"))
+    if stage == "generate":
+        children.append(smoke_check_note(item))
+        children.append(code_block(item, index))
+    if stage in {"wind_tunnel", "repair"}:
+        children.append(difference_note(item))
+        children.append(orthogonality(item))
+        children.append(coverage_note(item))
+        for diagnostic in item.get("diagnostics") or []:
+            children.append(
+                P(
+                    f"{diagnostic.get('code')}: {diagnostic.get('message')}",
+                    cls="mt-1 text-xs text-gray-600",
+                )
+            )
+    if stage in {"register", "sync", "backtest"}:
+        children.append(detail_rows(item))
+        for diagnostic in item.get("diagnostics") or []:
+            children.append(
+                P(
+                    f"{diagnostic.get('code')}: {diagnostic.get('message')}",
+                    cls="mt-1 text-xs text-gray-600",
+                )
+            )
+    if stage == "study":
+        children.append(study_universe(item, index))
+        children.append(ic_missing(item))
+        children.append(ic_table(item))
+        children.append(orthogonality(item))
+    if stage == "preset":
+        children.append(preset_section(item))
+    children.append(card_actions(item, session_id, factor_id))
+    return Div(*children, cls="rounded-xl border border-gray-100 bg-white p-4 shadow-sm")
+
+
+def coverage_note(item: dict[str, Any]) -> Any:
+    """Show what a data wind tunnel actually compared."""
+    coverage = item.get("coverage") or {}
+    if not coverage:
+        return None
+    compared = f"{coverage.get('compared_start') or '—'} ~ {coverage.get('compared_end') or '—'}"
+    return P(
+        f"比较区间 {compared} · {coverage.get('rows_compared', 0)} 行 · "
+        f"{coverage.get('days_compared', 0)} 个交易日",
+        cls="mt-1 text-xs text-gray-600",
+    )

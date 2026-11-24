@@ -3,7 +3,7 @@
 from quantide.factors.universe import UniverseFilterConfig
 from quantide.service.ai_agent import _study_card
 from quantide.service.ai_factor_tools import _study_summary
-from quantide.web.pages.factors_studio import _card
+from quantide.web.pages.studio_cards import card as _card
 
 
 def test_study_diagnostics_reach_visible_user_card() -> None:
