@@ -222,3 +222,14 @@
 - 缺口 4：`Calendar._build_frames_arrow` 同时接受布尔与 0/1 的 `is_open`（provider 端口契约是布尔，Tushare/BaoStock 历史文件是整数），样本 `calendar.parquet` 现在可直接 `Calendar.load`；确认 002 契约本就规定布尔，因此改的是加载器而不是样本 schema。
 - 顺带修掉的真缺陷：`purge_mask` 把带时区的决策时刻折算成 UTC 再与交易所本地无时区的 bar 比较，带时区的 10:00 被当成 02:00，会放行尚未闭合的标签（D-30）；新增回归测试。
 - 说明：`ruff format` 在两次提交的 pre-commit 阶段改写了文件并中止提交，格式化后复跑测试再提交；全程未用 `--no-verify`。
+
+## 2026-11-24 12:40 全量回归发现的串扰与修复
+- 状态：完成
+- 提交：`bb22ec2` fix(strategies): scope the tunnel's global patches so nothing leaks（前序：`954cb68`、`bcfeebb`、`3d226b6`、`d05396d`、`18d1b30`）
+- 检查：`check_quality` 四项 PASS；`mypy quantide` 460 文件无错；单测受影响组合全过（见下）。
+- 修掉的三处自身缺陷（都是本轮新代码引入，全量套件才暴露）：
+  - **全局 preflight 被永久关闭**：风洞与一致性回放把 `data_coverage.validate_minute_backtest_coverage` 直接替换成 lambda 且不恢复，导致同进程后续调用（含 `tests/unit/quantide/web/test_strategy.py` 的 30m 预检用例）拿不到应有报错。改为有作用域的 `coverage_bypassed()` 上下文，退出即恢复。
+  - **单向行情状态残留**：`offline_market` 只恢复 calendar/股票列表/bar store，没恢复 `DailyBars` 自己的日期索引、包级分钟 store（preflight 读它）与面板缓存身份；后续读者会把样本日历当成仍在使用。三者都改为快照+恢复。
+  - **面板缓存键退化**：日线库未连接时 `_bars_fingerprint` 退化成常量，同进程里两个不同行情库可能共用同一条缓存面板；该状态下把 store 身份纳入指纹。
+  - 顺带：`ShadowBroker._order_size_price` 在没有任何限价记录时回退到执行参考价（此前会拒绝折算，把“缺限价”变成静默跳过下单，不符合该 Broker 契约）；`test_review_regressions.py` 的四个尺寸契约用例因此恢复通过。
+- 影响面确认：`tests/unit/quantide/service` + `strategies` + `ground_truth/datasets` 全过；e2e 分组 `test_v05_30m_ledger.py` + `paper` **34 passed**，`strategy_discovery` + `strategy_v2` + `test_v05_research_cli_skill.py` **58 passed**。
