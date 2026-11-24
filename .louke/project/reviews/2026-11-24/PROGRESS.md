@@ -236,3 +236,11 @@
 - 影响面确认：`tests/unit/quantide/service` + `strategies` + `ground_truth/datasets` 全过；e2e 分组 `test_v05_30m_ledger.py` + `paper` **34 passed**，`strategy_discovery` + `strategy_v2` + `test_v05_research_cli_skill.py` **58 passed**。
 
 - 本轮新增/更新测试：`test_strategy_parity.py` 13 项（一致性比较单元 + 三策略逐笔一致 + 三策略 Shadow 证据，后者同时断言同一窗口的一致性回放逐笔相同）、`test_strategy_timing_budget.py` 1 项（实测 p95）、`test_intraday_labels.py` 新增 purge 时区回归 1 项、`test_calendar.py` 新增布尔/整数 `is_open` 与样本日历可加载 3 项。
+
+## 2026-11-24 13:50 全量回归通过
+- 状态：完成
+- 提交：`48a06ef` fix(strategies): reset the execution clock when the market changes（前序 `bb22ec2`、`691df2f`、`784bf87`、`631ff3a`、`c0d1e9a`）
+- 检查：`tests/unit` + `tests/ground_truth` + `tests/quality` **6087 passed, 3 skipped**（631 秒，标准离线参数，零失败）；`check_quality` 四项 PASS；`mypy quantide` 460 文件无错；`--check-layout` 通过；`git diff --check` 干净。
+- 新增确认：`execution_clock` 会把第一次见到的交易日集合永久记忆，而实盘策略正是用它判断“今天能否决策”；同进程先加载过别的日历（测试夹具、上一份市场）就会静默禁止 paper 回放决策。进入离线市场时现在会清空该记忆，1D 一致性/Shadow 两个用例在全量顺序下稳定通过。
+- e2e 受影响分组：`test_v05_30m_ledger.py` + `paper` + `strategy_discovery` + `strategy_v2` **90 passed**。
+- 待维护者：既有 e2e 失败仍为 `strategy_example/test_dual_ma.py` ×2（滑点）与 `test_ai_studio_closed_loop.py` ×2（因子风洞超时，基线同样失败），均与本轮无关。
