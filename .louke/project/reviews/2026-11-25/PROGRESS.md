@@ -50,3 +50,12 @@
 - 新增：AC-5302 的 `bar_interval` 逐项断言、AC-5207 的 `InvalidMetadata`/重复 id 诊断、AC-5227 的 calendar 窗口语义、AC-5204 的成交额单位提示、AC-5315 的 `feature_intervals` 来源周期、AC-5225 的内置 Tushare 完整风洞（SH/SZ/SH+SZ/SH+SZ+BJ）、D-37 的北交所钉住用例。
 - 发现并记录（未擅自处理）：AC-5315 与实现直接矛盾（注册表拒绝 1d→30m）、AC-5323 的 30m 因子未注册为插件故风洞路径不可达、AC-5218 的“剩余预算”未实现、`DuplicateProviderId` 是死分支、**样本集 30m 聚合与日线不一致**（37 个可比交易日里 16 天 high/low、29 天成交量不一致）。
 - 下一步：等全量 e2e，然后提交。
+
+## 2026-11-26 00:45 提交主体产出与 cherry-pick
+
+- 状态：完成
+- 提交：`b4117b2 feat(v0.5): land the 11-25 strategy gate, provider isolation and readiness work`；`e5f9520 fix(wizard): keep the realtime step from failing silently`（cherry-pick 自 `codex/fix-wizard-realtime-next`）
+- 检查：`check_quality` 四项 PASS；`mypy quantide` 479 文件无错；`--check-layout` 通过；`git diff --check` 干净；`tests/unit/quantide/{service,data,factors}` 2427 passed；`test_wizard_realtime_choice.py` 9 passed；`test_init_wizard_data_sources.py` 8 passed。
+- 说明：`b4117b2` 首次提交被 `ruff-format` 改写 11 个文件而中止（纯折行，−73 行），重跑门禁后再次提交通过。
+- 全量 e2e：两次 297/298 passed，零 FAILED；其中一次出现 1 个 setup ERROR（`test_isolated_check_does_not_import_in_the_parent`），单独跑通过，第三次全量为 0 ERROR。判定为残余间歇性竞态，继续定位。
+- 下一步：定位残余 e2e 竞态；整理 AC 总表与汇报。

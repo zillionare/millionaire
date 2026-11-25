@@ -96,6 +96,36 @@ def test_volume_in_shares_is_fail():
     assert first is not None and "手" in (first.hint or "")
 
 
+def test_backfilling_history_with_the_current_st_snapshot_is_fail():
+    """AC-5211: a provider that stamps today's ST flag onto old rows is caught."""
+    from quantide.data.datasets.samples import read_sample
+
+    sample = read_sample("st_status")
+    current = bool(
+        sample.filter(pl.col("asset") == "000001.SZ").sort("date").tail(1)["is_st"][0]
+    )
+
+    def backfilled(request):
+        frame = sample.filter(
+            pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
+        )
+        return frame.with_columns(pl.lit(current).alias("is_st"))
+
+    checks, _, first = evaluate_provider(
+        provider_id="probe",
+        capability=DatasetCapability(dataset="st_status", markets=("SZ",)),
+        request=DatasetRequest(dataset="st_status", markets=("SZ",)),
+        read=backfilled,
+        samples=load_manifest(),
+        sample_frames={"st_status": sample},
+    )
+    assert compose_verdict(checks) is Status.FAIL
+    assert first is not None
+    assert first.field == "is_st"
+    assert first.case == "st_on"
+    assert "当前快照" in (first.hint or "")
+
+
 def test_missing_limit_filled_with_zero_is_fail_on_l1():
     def zeroed(request):
         del request

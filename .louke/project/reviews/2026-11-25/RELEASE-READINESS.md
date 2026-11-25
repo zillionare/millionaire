@@ -75,7 +75,7 @@
 | AC-5208 | `test_provider_cli.py::test_register_refuses_non_pass`、`test_provider_currentness.py`（同版本改摘要/改校验器/声明变化/旧格式/完整性/超时） | 已覆盖 |
 | AC-5209 | `test_registry.py::test_enable_key_is_single_market`、`::test_replacing_a_provider_writes_history`、`::test_different_markets_are_independent` | 已覆盖 |
 | AC-5210 | `test_wind_tunnel.py::test_insufficient_coverage_is_inconclusive`、`::test_missing_required_case_is_inconclusive`、`::test_calendar_uses_its_own_lower_floor` | 已覆盖 |
-| AC-5211 | `test_wind_tunnel.py::test_price_rounding_is_fail_with_hint`、`::test_volume_in_shares_is_fail`、`::test_missing_limit_filled_with_zero_is_fail_on_l1` | **部分覆盖**：四类坏 Provider 中“用当前快照回填历史 ST”无端到端 Provider 用例（由静态扫描 + 工作台 e2e 间接覆盖） |
+| AC-5211 | `test_wind_tunnel.py::test_price_rounding_is_fail_with_hint`、`::test_volume_in_shares_is_fail`、`::test_missing_limit_filled_with_zero_is_fail_on_l1`、`::test_backfilling_history_with_the_current_st_snapshot_is_fail` | 已覆盖（四类坏 Provider 各有一条端到端 `FAIL` + 首个差异断言） |
 | AC-5212 | `test_compare.py::test_adjust_is_compared_by_sign_only` | 已覆盖 |
 | AC-5213 | `test_static_scan.py`（9 项）、`test_provider_cli.py::test_check_rejects_a_provider_that_reads_the_sample_path`、`::test_cli_check_accepts_a_provider_file_path_without_parent_import`、`tests/e2e/web/test_provider_web_isolation.py` | 已覆盖 |
 | AC-5214 | `test_samples.py::test_install_is_idempotent`、`::test_failed_install_leaves_no_staging`、`::test_tampered_file_fails_verification` | 已覆盖 |
@@ -166,9 +166,19 @@
 | B6 | **`DuplicateProviderId` 是死分支** | 发现阶段要求 `文件名 == provider_id`，重复 id 会先被判 `FilenameMismatch`；实测两个文件声明同一 id 时只报 `FilenameMismatch`，`DUPLICATE_PROVIDER_ID` 永不触发 | 保留防御分支即可（无需改代码），但 AC-5207 的“重复 provider_id 独立诊断”在字面上不可达；已用 `FilenameMismatch` 覆盖“同一 id 不产生两个 Provider”的实质要求 |
 | B7 | **AC-5323 的“通过因子风洞 30m 路径”不可达** | 五个 30m 因子是 `quantide/factors/minute_factors.py` 里的纯函数，未实现为 `FactorPlugin`，`discover_factor_plugins` 看不到它们；因子风洞对内置 30m 因子无入口 | (a) 把五个因子包装成 `bar_interval="30m"` 的插件并纳入风洞；(b) 修订 AC-5323 为“由金标准函数级断言覆盖（`test_minute_factors.py` 9 项）”，风洞路径记为 v0.6 | (b)：包装成插件会改变内置因子注册表与 ML 默认因子清单，影响面大于本条的收益 |
 
-## 7. e2e 状态
+## 7. AC 总表结论
 
-全量 `tests/e2e`：**2 failed, 295 passed, 22 skipped, 21 deselected, 1 error**。
+| 版本 | 条目 | 已覆盖 | 部分覆盖 | 缺失 | 待维护者 |
+| --- | --- | --- | --- | --- | --- |
+| v0.5-001 | 26（AC-5009/5010 已撤销，不计） | 26 | 0 | 0 | 0 |
+| v0.5-002 | 27 | 25 | 2（AC-5205、AC-5218） | 0 | 0 |
+| v0.5-003 | 27 | 23 | 1（AC-5307） | 1（AC-5325） | 2（AC-5315、AC-5323） |
+
+说明：AC-5205 的“部分覆盖”是**测试形态**问题（oracle 在测试内实现，生产侧没有 `securities_on` 独立入口），不是功能缺失；AC-5218 缺的是“剩余预算”UI；AC-5307 缺的是 L3 检查且样本不一致（B3）；AC-5325 完全缺失（B1）；AC-5315/AC-5323 与实现直接冲突（B2/B7）。
+
+## 8. e2e 状态
+
+全量 `tests/e2e`（2026-11-26 最终态，含 cherry-pick）：**299 passed, 22 skipped, 21 deselected, 0 failed, 0 error**。
 
 三个问题用例单独运行全部通过，判定为**跨文件测试污染**，正在定位污染源：
 
