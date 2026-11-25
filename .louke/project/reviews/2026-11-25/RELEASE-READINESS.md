@@ -14,7 +14,7 @@
 | stash | 空 |
 | opencode 是否仍在写 | 否。最后改动 21:39；23:10–23:11 会话因 `no available account` 连续失败后停止；近 15 分钟无文件改动、无测试进程 |
 | 基线门禁 | `check_quality` 四项 PASS；`mypy quantide` 479 文件无错；`--check-layout` / `git diff --check` 通过 |
-| 基线全量单测 | `tests/unit` + `tests/ground_truth` + `tests/quality` **6380 passed, 3 skipped** |
+| 基线全量单测 | `tests/unit` + `tests/ground_truth` + `tests/quality` **6380 passed, 3 skipped**（收尾态 **6403 passed, 3 skipped**） |
 
 **与交接说明的差异**：交接说"产出体现在 git 提交里"，实际没有任何 11-25 的提交。本文件与 PROGRESS 以仓库实际状态为准。
 

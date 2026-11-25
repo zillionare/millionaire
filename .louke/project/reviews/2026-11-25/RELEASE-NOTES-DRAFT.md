@@ -65,6 +65,6 @@
 
 ## 5. 发布前必须为绿的门禁
 
-- `tests/unit` + `tests/ground_truth` + `tests/quality`：**6253 passed, 3 skipped**（2026-11-25 实测）。
-- `tests/e2e`：**297 passed, 22 skipped, 21 deselected**，剩 1 个 setup ERROR 待定位（跨文件污染）。
+- `tests/unit` + `tests/ground_truth` + `tests/quality`：**6403 passed, 3 skipped**（2026-11-26 最终态实测）。
+- `tests/e2e`：**299 passed, 22 skipped, 21 deselected, 0 failed, 0 error**。
 - `python -m scripts.check_quality` 四项 PASS；`python -m mypy quantide` 479 文件无错；`python -m scripts.artifact_paths --check-layout` 通过；`git diff --check` 干净。

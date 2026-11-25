@@ -59,3 +59,12 @@
 - 说明：`b4117b2` 首次提交被 `ruff-format` 改写 11 个文件而中止（纯折行，−73 行），重跑门禁后再次提交通过。
 - 全量 e2e：两次 297/298 passed，零 FAILED；其中一次出现 1 个 setup ERROR（`test_isolated_check_does_not_import_in_the_parent`），单独跑通过，第三次全量为 0 ERROR。判定为残余间歇性竞态，继续定位。
 - 下一步：定位残余 e2e 竞态；整理 AC 总表与汇报。
+
+## 2026-11-26 01:30 收尾验证
+
+- 状态：完成
+- 提交：`bcb09bb test(data): pin the fourth bad-provider class and record the release audit`
+- 检查：全量 `tests/unit` + `tests/ground_truth` + `tests/quality` **6403 passed, 3 skipped**（856s）；全量 `tests/e2e` **299 passed, 22 skipped, 21 deselected, 0 failed, 0 error**（560s）；`check_quality` 四项 PASS；`mypy quantide` 479 文件无错；`--check-layout` 通过；`git diff --check` 干净。
+- 抑制自查：本轮（4 个提交）净新增 0 处 `noqa` / `type: ignore` / `pragma: no cover`（移除了 2 处既有新增）；未改 `pyproject.toml` / `.flake8` / `scripts/check_quality.py`；token 未出现在 diff、日志或文档中。
+- 发布分支：`codex/v05-003-multi-interval`，HEAD `bcb09bb`；未 push、未 merge、未打 tag、未部署。
+- 阻塞/待维护者：B1（AC-5325）、B2（AC-5315）、B3（AC-5307 + 样本不一致）、B5（AC-5218 剩余预算）、B6（死分支，仅记录）、B7（AC-5323）、B4（52xx/53xx 无机器矩阵）。详见 RELEASE-READINESS §6。
