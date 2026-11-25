@@ -217,3 +217,15 @@
 - 选择：**原地更新**——`quantide/assets/samples/` 下的目录由 `v1` 改名为 `v2`，直接写入新文件；不保留 v1 副本，不新建并存的 `samples/v2/` 双目录，不写 v1→v2 迁移或兼容代码。`SAMPLE_VERSION` 同步改为 `v2`；manifest 的 `sample_version`、每文件 `sha256`/行数/区间/case 清单全部重算。静态扫描的样本路径特征从 `samples/v1` 放宽为 `samples/v`，避免下次再改版本时漏检。
 - 理由：与 story"v0.6 前不考虑迁移/向后兼容"一致；保留双目录会让"当前样本集"出现两个真相，而 v0.6 前没有任何已发布版本需要兼容。指纹本身已含 `sample_version` 与 `sample_digest`，样本一改旧 `PASS` 自然失效（AC-5208 的通用机制），不需要额外的升级测试或迁移文档。
 - 可逆性：高。若将来需要多版本并存，把目录改回带版本的布局并让 `bundled_sample_dir()` 接受版本参数即可，manifest 结构不变。
+
+## D-37 北交所 `bars:1d` 缺 `suspended`/`resumed` 列为 v0.5 已知限制
+- 背景：维护者决定，2026-11-25。`bars:1d` 的必测 case 含 `suspended`/`resumed`，而 Tushare `daily` 对停牌日**完全不返回行**（已用 `suspend_d` 对 SH/SZ/BJ 逐一核对），BaoStock 没有北交所覆盖，因此这一格无法在不伪造的前提下补齐。后果：北交所单市场 `bars:1d` 永远 `INCONCLUSIVE`，AC-5225"内置 Tushare Provider 完整 L1/L2/L3 得 `PASS`"在 BJ 上不成立。此前记为待维护者（见 PROGRESS 2026-11-24 20:55 条目）。
+- 选择：v0.5 接受该限制，v0.6 再处理。**不改**内置 Tushare 适配器行为（不用 `suspend_d` 合成停牌行），**不改** `interfaces.md` §3.4 的必测 case 表，**不伪造**样本行。北交所单市场 `bars:1d` 与 `bars:30m` 的北交所格判 `INCONCLUSIVE` 是预期结果。在 `acceptance.md` 的 AC-5225/AC-5215 加注"v0.5 已知限制，见 D-37"；补一条钉住"BJ 单市场 → `INCONCLUSIVE`，原因缺 `suspended`/`resumed`"的测试，防止被悄悄改成 `PASS`；已知限制写进 `docs/data-wind-tunnel.md` 与发布说明草案。AC-5225 的沪深部分仍须有完整证据。
+- 理由：三种"修法"（合成停牌行、裁剪必测 case、伪造样本）都会改动已定稿契约或让样本与真实接口不一致；而沪深与 `SH+SZ`/`SH+SZ+BJ` 组合已能 `PASS`，v0.5 的真实缺口只有"仅北交所"这一格。把它写成可见的已知限制比悄悄放宽门禁更诚实。
+- 可逆性：高。v0.6 若引入 BJ 覆盖的数据源（或决定按数据源能力裁剪必测 case），只需改动 `REQUIRED_CASES` 或适配器，钉住的测试会立刻提示语义变化。
+
+## D-38 `STRATEGY_ID` 保留类名，修订 v0.5-003 文档措辞
+- 背景：维护者决定，2026-11-25。AC-5301/AC-5302 的验收文字写 `strategy list --json` 返回 `lightgbm_1d`/`lightgbm_30m`/`lightgbm_1m`，而 D-23 已决定 `STRATEGY_ID` 用类名（`LightGBM1DStrategy` 等），实现与测试均按类名。这是验收文字与已定稿实现的冲突，此前记为待维护者。
+- 选择：保留 D-23 的类名约定，**修订验收文字**而不是改代码。修订 v0.5-003 `acceptance.md` 的 AC-5301/AC-5302、`spec.md` FR-5301 的命名表、`interfaces.md` §1/§6/§8 中把 snake_case 当作 `STRATEGY_ID` 的地方；**模板名**（`strategy init --template lightgbm_1d`）与**文件名**维持现状。已核对代码：`TEMPLATE_NAMES` 为 `lightgbm_1d`/`lightgbm_30m`/`lightgbm_1m`，`STRATEGY_ID` 为三个类名，`strategy list --json` 同时输出 `strategy_id`（类名）与 `bar_interval`，与 `test_list_reports_every_strategy_as_unverified` 一致。修订处注明"2026-11-25 维护者修订，见 D-23"。
+- 理由：D-23 的理由（`DEFAULT_STRATEGY_ID`、loader 缓存键、预设文件、Web 与测试都以类名为键）仍然成立，改代码会波及 80+ 处并改变已存预设解析；而 AC 文字只是描述性列举，修订文字的成本与风险都更低。模板名与文件名本来就是另一层命名（用户可见的 CLI 参数），无需与 `STRATEGY_ID` 一致。
+- 可逆性：高。若将来统一为 snake_case，仍需一次预设与发现键的迁移，届时同步改回验收文字即可。

@@ -30,9 +30,11 @@
 
    | 周期 | 类名 | `STRATEGY_ID` | `BAR_INTERVAL` |
    | --- | --- | --- | --- |
-   | `1d` | `LightGBM1DStrategy` | `lightgbm_1d` | `1d` |
-   | `30m` | `LightGBM30mStrategy` | `lightgbm_30m` | `30m` |
-   | `1M` | `LightGBM1MStrategy` | `lightgbm_1m` | `1M` |
+   | `1d` | `LightGBM1DStrategy` | `LightGBM1DStrategy` | `1d` |
+   | `30m` | `LightGBM30mStrategy` | `LightGBM30mStrategy` | `30m` |
+   | `1M` | `LightGBM1MStrategy` | `LightGBM1MStrategy` | `1M` |
+
+   `STRATEGY_ID` 取类名（2026-11-25 维护者修订，见 D-23）；文件名与模板名仍是 snake_case，二者是不同层命名。
 
 2. 文件按周期命名：`lightgbm_1d.py`、`lightgbm_30m.py`、`lightgbm_1m.py`；共享训练/决策支持留在 `_ml_support.py`。
 3. v0.6 前不保留别名：类名、`STRATEGY_ID`、文件名、预设中的 `strategy_id`、ModelStore 键、CLI 参数、`SKILL.md`、当前文档与测试直接改名。

@@ -202,11 +202,25 @@ class DatasetRequest:
       "version": "1.0.0",
       "source_hash": "...",
       "sample_version": "v1",
+      "sample_digest": "...",
       "checker_version": "1.0.0",
       "fingerprint": "...",
       "status": "PASS",
       "checked_at": "2026-11-24T01:00:00+09:00",
-      "capabilities": [{"dataset": "st_status", "markets": ["SH", "SZ"], "interval": null}]
+      "capabilities": [
+        {
+          "dataset": "st_status",
+          "markets": ["SH", "SZ"],
+          "sec_types": ["stock"],
+          "interval": null,
+          "start": null,
+          "end": null,
+          "fields": [],
+          "units": {},
+          "timezone": "Asia/Shanghai",
+          "pit": true
+        }
+      ]
     }
   },
   "enabled": {
@@ -234,7 +248,7 @@ fingerprint   = sha256(canonical_json({
 ```
 
 - 任一输入变化 → 旧记录 `STALE`。`sample_digest` 保证**同版本号下篡改样本文件**也会失效，而不只是版本号变化才失效。
-- `registry.json` 的 `ProviderRecord` 同时保存 `sample_version` 与 `fingerprint`；`provider check` 重算两者后与记录比较。
+- `registry.json` 的 `ProviderRecord` 同时保存 `sample_digest` 与完整 `declared_capabilities`（参与指纹的每个字段）以及 `fingerprint`；enable/listing/sync 重算完整指纹后与记录比较，缺项或旧格式记录一律 `STALE` 并要求重新 `check`/`register`。
 
 ## 3. 数据风洞报告契约
 

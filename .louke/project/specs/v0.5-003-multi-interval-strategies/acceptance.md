@@ -7,8 +7,8 @@
 
 | AC 编号 | 对应需求 | 验收判定标准 |
 | --- | --- | --- |
-| AC-5301 | FR-5301 | 三个类名、`STRATEGY_ID`、文件名与 `BAR_INTERVAL` 一致；仓库当前源码、测试、当前文档与 Skill 中不再出现 `MLMomentumReversalStrategy`/`LightGBM30mSmokeStrategy`（`.louke` 历史记录除外）；历史材料首行有更名指针。 |
-| AC-5302 | FR-5301 | 旧名在 `quantide/` 与 `skills/` 中零命中；改名后 `millionaire strategy list --json` 返回 `lightgbm_1d`/`lightgbm_30m`/`lightgbm_1m` 三项及正确周期。 |
+| AC-5301 | FR-5301 | 三个类名、`STRATEGY_ID`、文件名与 `BAR_INTERVAL` 一致（`STRATEGY_ID` 取类名，2026-11-25 维护者修订，见 D-23）；仓库当前源码、测试、当前文档与 Skill 中不再出现 `MLMomentumReversalStrategy`/`LightGBM30mSmokeStrategy`（`.louke` 历史记录除外）；历史材料首行有更名指针。 |
+| AC-5302 | FR-5301 | 旧名在 `quantide/` 与 `skills/` 中零命中；改名后 `millionaire strategy list --json` 返回 `LightGBM1DStrategy`/`LightGBM30mStrategy`/`LightGBM1MStrategy` 三项，且每项的 `bar_interval` 为 `1d`/`30m`/`1M`（`STRATEGY_ID` 取类名，2026-11-25 维护者修订，见 D-23；模板名与文件名仍为 snake_case）。 |
 | AC-5303 | FR-5303 | 30 分钟策略在每个交易日 8 个闭合槽位各决策一次；forming bar（未闭合）绝不触发决策；用带 forming bar 的行情喂入时，决策次数仍为 8。 |
 | AC-5304 | FR-5303 | 同一槽位对池内候选打分并选 top-k；`top_k=2`、5 只候选时恰好买入 2 只，排名依据可复现。 |
 | AC-5305 | FR-5304 | 标签为“次日首根 30m bar 开盘 / 信号次根 bar 开盘 − 1”；用 3 只股票 × 3 天的 30m 手算样本逐位核对；15:00 槽位的入场落在下一交易日首根。 |

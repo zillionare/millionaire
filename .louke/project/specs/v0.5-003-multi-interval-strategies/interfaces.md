@@ -7,7 +7,7 @@
 
 ```python
 class BaseStrategy:
-    STRATEGY_ID: str          # ^[a-z][a-z0-9_]{2,63}$
+    STRATEGY_ID: str          # 类名，如 LightGBM1DStrategy（D-23）
     VERSION: str              # semver
     DISPLAY_NAME: str
     BAR_INTERVAL: Literal["1d", "30m", "1M"]
@@ -17,7 +17,7 @@ class BaseStrategy:
 
 - 只通过 `get_bars(..., include_forming_bar=False)` 取数，只通过 Broker 下单。
 - 不访问网络、不读系统时间、不绕过框架直接读写数据存储。
-- 内置三策略的 ID 与周期固定为 `lightgbm_1d`/`1d`、`lightgbm_30m`/`30m`、`lightgbm_1m`/`1M`。
+- 内置三策略的 ID 与周期固定为 `LightGBM1DStrategy`/`1d`、`LightGBM30mStrategy`/`30m`、`LightGBM1MStrategy`/`1M`（2026-11-25 维护者修订，见 D-23）。
 
 ## 2. 标签与执行契约（对应 FR-5304、FR-5305、FR-5309）
 
@@ -180,6 +180,7 @@ millionaire backtest run --strategy <id> [--preset <id>] --start YYYY-MM-DD --en
 | `rule_rotation` | `1d` | 规则型多标的轮动（新增） |
 
 - 所有模板产出的策略走同一 S1–S5，不享受豁免。
+- 本节是**模板名**（`strategy init --template ...` 的取值），与策略的 `STRATEGY_ID` 是两层命名：模板名保持 snake_case，`STRATEGY_ID` 用类名（D-23，2026-11-25 维护者修订）。
 
 ## 9. 预设扩展（对应 FR-5309、FR-5303）
 
