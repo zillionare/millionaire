@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 from quantide.web.pages.provider_panel import (
@@ -83,6 +81,14 @@ def test_panel_lists_skipped_files():
     assert "data-provider-skipped" in html
 
 
+def test_panel_shows_why_a_verdict_is_stale():
+    listing = _listing("STALE")
+    listing["providers"][0]["stale_reason"] = "同版本样本集内容摘要已变化"
+    html = _html(provider_panel(listing))
+    assert "data-provider-stale-reason" in html
+    assert "同版本样本集内容摘要已变化" in html
+
+
 def test_panel_never_renders_a_token():
     html = _html(provider_panel(_listing()))
     assert "token" not in html.lower()
@@ -110,28 +116,149 @@ def test_enable_from_form_rejects_unknown_provider(tmp_path, monkeypatch):
     assert message.startswith("启用失败")
 
 
+_PROVIDER = '''
+from __future__ import annotations
+
+import polars as pl
+
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+from quantide.data.datasets.schema import empty_frame
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    return empty_frame(request.dataset)
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id={provider_id!r},
+    version="1.0",
+    capabilities=(DatasetCapability(dataset="st_status", markets=("SH",)),),
+    read=read,
+)
+'''
+
+
+def _pass_record(tmp_path, provider_id="good_st"):
+    from quantide.data.datasets.ports import DatasetCapability
+    from quantide.data.datasets.registry import record_check, source_hash_for
+    from quantide.data.datasets.samples import SAMPLE_VERSION, load_manifest
+    from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
+
+    provider_file = tmp_path / "providers" / f"{provider_id}.py"
+    provider_file.parent.mkdir(parents=True, exist_ok=True)
+    provider_file.write_text(_PROVIDER.format(provider_id=provider_id), encoding="utf-8")
+    capabilities = (DatasetCapability(dataset="st_status", markets=("SH",)),)
+    source_hash = source_hash_for(provider_file)
+    sample_digest = load_manifest().sample_digest
+    record_check(
+        provider_id=provider_id,
+        version="1.0",
+        source_hash=source_hash,
+        sample_version=SAMPLE_VERSION,
+        sample_digest=sample_digest,
+        checker_version=CHECKER_VERSION,
+        fingerprint=provider_fingerprint(
+            source_hash=source_hash,
+            capabilities=capabilities,
+            sample_version=SAMPLE_VERSION,
+            sample_digest=sample_digest,
+            checker_version=CHECKER_VERSION,
+        ),
+        status="PASS",
+        capabilities=capabilities,
+    )
+    return provider_file
+
+
 def test_enable_from_form_writes_the_shared_registry(tmp_path):
     from quantide.config.paths import set_app_config_dir_override
-    from quantide.data.datasets.ports import DatasetCapability
-    from quantide.data.datasets.registry import load_registry, record_check
+    from quantide.data.datasets.registry import load_registry
 
     previous = set_app_config_dir_override(tmp_path)
     try:
-        record_check(
-            provider_id="good_st",
-            version="1.0",
-            source_hash="h",
-            sample_version="v1",
-            checker_version="1.0",
-            fingerprint="fp",
-            status="PASS",
-            capabilities=(DatasetCapability(dataset="st_status", markets=("SH",)),),
-        )
+        _pass_record(tmp_path)
         message = enable_from_form("good_st", "st_status", "SH", None)
         assert load_registry().enabled["st_status|SH|-"] == "good_st"
     finally:
         set_app_config_dir_override(previous)
     assert "已启用" in message
+
+
+def test_enable_from_form_refuses_a_stale_pass(tmp_path):
+    """Editing the provider after registration invalidates the stored PASS."""
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.data.datasets.registry import load_registry
+
+    previous = set_app_config_dir_override(tmp_path)
+    try:
+        provider_file = _pass_record(tmp_path)
+        provider_file.write_text("PROVIDER_PLUGIN = None\n# edited\n", encoding="utf-8")
+        message = enable_from_form("good_st", "st_status", "SH", None)
+        assert "已过期" in message
+        assert "st_status|SH|-" not in load_registry().enabled
+    finally:
+        set_app_config_dir_override(previous)
+
+
+def test_enable_from_form_refuses_a_changed_sample_digest(tmp_path):
+    """A same-version sample content change must reach the web gate too."""
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.data.datasets.ports import DatasetCapability
+    from quantide.data.datasets.registry import load_registry, record_check, source_hash_for
+    from quantide.data.datasets.samples import SAMPLE_VERSION
+    from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
+
+    previous = set_app_config_dir_override(tmp_path)
+    try:
+        provider_file = tmp_path / "providers" / "good_st.py"
+        provider_file.parent.mkdir(parents=True, exist_ok=True)
+        provider_file.write_text(_PROVIDER.format(provider_id="good_st"), encoding="utf-8")
+        capabilities = (DatasetCapability(dataset="st_status", markets=("SH",)),)
+        source_hash = source_hash_for(provider_file)
+        record_check(
+            provider_id="good_st",
+            version="1.0",
+            source_hash=source_hash,
+            sample_version=SAMPLE_VERSION,
+            sample_digest="a-different-content-digest",
+            checker_version=CHECKER_VERSION,
+            fingerprint=provider_fingerprint(
+                source_hash=source_hash,
+                capabilities=capabilities,
+                sample_version=SAMPLE_VERSION,
+                sample_digest="a-different-content-digest",
+                checker_version=CHECKER_VERSION,
+            ),
+            status="PASS",
+            capabilities=capabilities,
+        )
+        message = enable_from_form("good_st", "st_status", "SH", None)
+        assert "已过期" in message
+        assert "st_status|SH|-" not in load_registry().enabled
+    finally:
+        set_app_config_dir_override(previous)
+
+
+def test_enable_from_form_refuses_when_declarations_cannot_be_read(tmp_path, monkeypatch):
+    """A timed-out child cannot prove the declaration, so the web gate refuses."""
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.data.datasets.registry import load_registry
+    from quantide.service.provider_runner import IsolatedOutcome
+
+    previous = set_app_config_dir_override(tmp_path)
+    try:
+        _pass_record(tmp_path)
+        monkeypatch.setattr(
+            "quantide.service.provider_runner.run_provider_discovery",
+            lambda _root, **_kwargs: IsolatedOutcome("timeout", error="budget exceeded"),
+        )
+        message = enable_from_form("good_st", "st_status", "SH", None)
+        assert message.startswith("启用失败")
+        assert "无法确认" in message
+        assert load_registry().enabled == {}
+        assert load_registry().enable_history == []
+    finally:
+        set_app_config_dir_override(previous)
 
 
 def test_interval_mismatch_is_rejected(tmp_path):

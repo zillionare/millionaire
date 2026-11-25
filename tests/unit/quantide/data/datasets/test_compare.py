@@ -97,6 +97,16 @@ def test_volume_hint_mentions_share_to_hand():
     assert differences[0].hint and "手" in differences[0].hint
 
 
+def test_amount_hint_mentions_kilo_yuan_when_reported_in_ten_thousands():
+    """AC-5204: an amount submitted in 万元 is a unit FAIL with a concrete hint."""
+    base = _bar()
+    other = _bar(amount=98.7654)  # the same value divided by 1000 again
+    differences = compare_frames("bars:1d", base, other, ["date", "asset"])
+    assert differences
+    assert differences[0].field == "amount"
+    assert differences[0].hint and "千元" in differences[0].hint
+
+
 def test_rounding_hint_for_close_prices():
     base = _bar(close=100.5)
     other = _bar(close=100.4)

@@ -23,6 +23,7 @@ def test_strategy_runtime_manager_extract_symbols():
         "000001.SZ",
         "000002.SZ",
     ]
+    assert manager._extract_symbols({"signal_asset": "000004.SZ"}) == ["000004.SZ"]
     assert manager._extract_symbols({}) == []
 
 
@@ -346,6 +347,26 @@ def test_create_backtest_runtime_persists_cheat_metadata(tmp_path: Path):
     assert spec.get("cheat_on_close_time") == "14:57"
 
 
+def test_create_backtest_runtime_persists_preset_id(tmp_path: Path):
+    """The gate re-checks the same preset a backtest was launched with."""
+    manager = StrategyRuntimeManager()
+    manager._state_file = lambda: tmp_path / "strategy_runtimes.json"
+    manager.create_backtest_runtime(
+        portfolio_id="p-preset",
+        strategy_name="DemoStrategy",
+        config={"symbol": "000001.SZ"},
+        interval="1d",
+        start_date="2024-01-01",
+        end_date="2024-01-31",
+        initial_cash=1000000,
+        preset_id="example:demo",
+    )
+
+    spec = manager._runtime_specs.get("backtest:p-preset")
+    assert spec is not None, "runtime_specs 应持久化 backtest:p-preset"
+    assert spec.get("preset_id") == "example:demo"
+
+
 def test_resolve_backtest_run_restores_cheat_from_persisted_specs(tmp_path: Path):
     """#49 followup: restart-time _resolve_backtest_run must restore cheat fields.
 
@@ -519,3 +540,40 @@ def test_strategy_loop_live_wires_broker_config_and_uses_real_time(monkeypatch):
     )
     assert runtime.status == "failed"
     assert runtime.error == "stop loop"
+
+
+def test_resolve_backtest_run_loads_specs_lazily_and_restores_principal(tmp_path: Path, monkeypatch):
+    """Standalone CLI processes resolve specs from disk even without bootstrap_from_runtime."""
+    from types import SimpleNamespace
+
+    from quantide.service import strategy_runtime as _rt_mod
+
+    state_file = tmp_path / "strategy_runtimes.json"
+    writer = StrategyRuntimeManager()
+    writer._state_file = lambda: state_file
+    writer._runtime_specs = {
+        "backtest:bt-lazy": {
+            "runtime_id": "backtest:bt-lazy",
+            "mode": "backtest",
+            "strategy_name": "DualMAStrategy",
+            "portfolio_id": "bt-lazy",
+            "account_kind": "bt",
+            "status": "finished",
+            "config": {"symbol": "600036.SH", "fast": 3, "slow": 10, "fill_mode": "next_open"},
+            "principal": 350000.0,
+            "interval": "1d",
+        }
+    }
+    writer._save_specs()
+
+    reader = StrategyRuntimeManager()
+    reader._state_file = lambda: state_file
+    portfolio = SimpleNamespace(
+        name="DualMAStrategy", start="2024-06-03", end="2024-08-30", info=""
+    )
+    monkeypatch.setattr(_rt_mod.db, "get_portfolio", lambda pid: portfolio if pid == "bt-lazy" else None)
+
+    run = reader._resolve_backtest_run("bt-lazy")
+    assert run.initial_cash == 350000.0
+    assert run.config["symbol"] == "600036.SH"
+    assert run.config["fill_mode"] == "next_open"

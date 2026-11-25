@@ -10,7 +10,7 @@ from __future__ import annotations
 import datetime as dt
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import polars as pl
 
@@ -19,11 +19,10 @@ from quantide.data.datasets.ports import DatasetCapability, DatasetRequest
 from quantide.data.datasets.registry import (
     ProviderRegistryError,
     RegistryState,
+    currentness_reason,
     enable_key,
     load_registry,
-    stale_record,
 )
-from quantide.data.datasets.samples import load_manifest
 from quantide.data.datasets.schema import DatasetId, normalize_market, schema_for
 from quantide.data.datasets.store import AUX_DATASETS, SyncResult, write_aux
 from quantide.data.datasets.validation import validate_frame
@@ -50,6 +49,24 @@ class SyncPlan:
         }
 
 
+@dataclass(frozen=True)
+class SyncOutcome:
+    """What a controlled sync child produced, or why it could not finish.
+
+    ``plan`` is populated only for a completed child; ``status`` keeps timeout,
+    memory, cancelled and failed distinct so a caller never reports a false
+    success.
+    """
+
+    status: str
+    plan: SyncPlan | None = None
+    error: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "succeeded" and self.plan is not None
+
+
 def _registered(provider: LoadedProvider) -> None:
     state = load_registry()
     record = state.providers.get(provider.provider_id)
@@ -57,12 +74,15 @@ def _registered(provider: LoadedProvider) -> None:
         raise SyncRefused(
             f"Provider {provider.provider_id} 尚未注册，请先 provider check 并 register"
         )
-    manifest = load_manifest()
-    if stale_record(
-        record, source_hash=provider.source_hash, sample_version=manifest.sample_version
-    ):
+    reason = currentness_reason(
+        record,
+        source_hash=provider.source_hash,
+        capabilities=provider.capabilities,
+    )
+    if reason is not None:
         raise SyncRefused(
-            f"Provider {provider.provider_id} 的指纹已变化（STALE），请重新 check 与 register"
+            f"Provider {provider.provider_id} 的结论已过期（STALE）：{reason}；"
+            "请重新 check 与 register"
         )
     if record.status != "PASS":
         raise SyncRefused(
@@ -203,6 +223,91 @@ def sync_provider(
     plan = plan_sync(provider, datasets=datasets, markets=markets)
     results = _run_writes(provider, plan, _date_bounds(start, end), home)
     return SyncPlan(allowed=plan.allowed, refused=plan.refused, results=tuple(results))
+
+
+def sync_provider_isolated(
+    provider_id: str,
+    *,
+    start: str | None = None,
+    end: str | None = None,
+    datasets: list[str] | None = None,
+    markets: list[str] | None = None,
+    directory: str | Path | None = None,
+    data_home: str | Path | None = None,
+    timeout: float | None = None,
+    cancel: Any = None,
+) -> SyncOutcome:
+    """Run the gated sync in a controlled child and rebuild its plain plan.
+
+    The caller's process never imports the provider or reads its data. The
+    child resolves the registration/current-fingerprint/enable-key gates and
+    performs the writes; the parent only reconstructs the reported counts and
+    refusals. A child that times out, exceeds memory, is cancelled or crashes
+    is reported as such and never as a successful sync.
+    """
+    from quantide.config.paths import normalize_data_home
+    from quantide.service.provider_runner import SYNC_TIMEOUT_SECONDS, run_provider_sync
+
+    outcome = run_provider_sync(
+        provider_id,
+        directory=None if directory is None else Path(directory).expanduser().absolute(),
+        data_home=normalize_data_home(data_home),
+        start=start,
+        end=end,
+        datasets=datasets,
+        markets=markets,
+        timeout=SYNC_TIMEOUT_SECONDS if timeout is None else timeout,
+        cancel=cancel,
+    )
+    if not outcome.ok:
+        return SyncOutcome(status=outcome.status, error=outcome.error)
+    return _interpret_sync_payload(dict(outcome.value or {}))
+
+
+def _interpret_sync_payload(payload: dict[str, Any]) -> SyncOutcome:
+    """Turn the child's plain payload into a plan or a classified outcome."""
+    state = str(payload.get("status") or "")
+    if state == "refused":
+        raise SyncRefused(str(payload.get("message") or "同步被拒绝"))
+    if state == "error":
+        message = str(payload.get("message") or "同步子进程拒绝了请求")
+        if str(payload.get("code") or "") == "invalid_request":
+            raise ProviderRegistryError(message)
+        return SyncOutcome(status="failed", error=message)
+    if state != "plan":
+        return SyncOutcome(status="failed", error=f"未知子进程结果：{state or 'empty'}")
+    return SyncOutcome(status="succeeded", plan=_plan_from_payload(dict(payload.get("plan") or {})))
+
+
+def _plan_from_payload(payload: dict[str, Any]) -> SyncPlan:
+    """Rebuild the child's plain plan without trusting unknown shapes."""
+    allowed: list[tuple[DatasetId, str]] = []
+    for item in payload.get("allowed") or []:
+        text = str(item)
+        dataset, _, market = text.partition("|")
+        if dataset and market:
+            allowed.append((cast(DatasetId, dataset), market))
+    refused = tuple(
+        {
+            "code": str(item.get("code") or ""),
+            "key": str(item.get("key") or ""),
+            "message": str(item.get("message") or ""),
+        }
+        for item in payload.get("refused") or []
+        if isinstance(item, dict)
+    )
+    results = tuple(
+        SyncResult(
+            dataset=cast(DatasetId, str(item.get("dataset") or "")),
+            rows_written=int(item.get("rows_written") or 0),
+            rows_merged_into_daily=int(item.get("rows_merged_into_daily") or 0),
+            rows_written_to_aux=int(item.get("rows_written_to_aux") or 0),
+            skipped=tuple(str(value) for value in item.get("skipped") or []),
+        )
+        for item in payload.get("results") or []
+        if isinstance(item, dict)
+    )
+    return SyncPlan(allowed=tuple(allowed), refused=refused, results=results)
 
 
 def _run_writes(

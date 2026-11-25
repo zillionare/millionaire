@@ -1,0 +1,984 @@
+"""Simulation gate: a local-market PASS admits paper; any change makes it stale.
+
+The only verdict that can admit paper trading is one produced on the *current*
+local market.  Sample evidence never authorises a production market, an edited
+bar or parameter invalidates the verdict, and an unwired interval or an
+incomplete store fails closed while its backtest still runs.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import shutil
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from quantide.config.paths import set_app_config_dir_override
+from quantide.core.strategy import BaseStrategy
+from quantide.data.datasets.wind_tunnel import Status
+from quantide.service.local_market_snapshot import (
+    LocalMarketIncomplete,
+    read_local_store_market,
+    read_materialized_market,
+    write_local_market,
+)
+from quantide.service.strategy_gate import (
+    LOCAL_REPLAY_GAP,
+    TunnelToolError,
+    config_for_run,
+    current_verdict,
+    declaration_for_config,
+    require_backtest_paper_gate,
+    run_class_check,
+)
+from quantide.service.strategy_reports import record_report
+from quantide.service.strategy_wind_tunnel import (
+    SimulationGateError,
+    StrategyCheck,
+    StrategyWindTunnelReport,
+    TunnelInputs,
+    TunnelScope,
+    evaluate_strategy,
+)
+from quantide.strategies.templates.rule_30m import Rule30mStrategy
+from quantide.strategies.templates.rule_rotation import RuleRotationStrategy
+
+START = dt.date(2024, 6, 3)
+END = dt.date(2024, 8, 30)
+THIRTY_START = dt.date(2024, 1, 2)
+THIRTY_END = dt.date(2024, 1, 10)
+THIRTY_SESSIONS = tuple(dt.date(2024, 1, day) for day in (2, 3, 4, 5, 8, 9, 10))
+MINUTE_PART = Path(
+    "data/bars/minute30/partition_key_year=2024/partition_key_month=01/part-0.parquet"
+)
+
+
+class _DailyPeek30mStrategy(BaseStrategy):
+    """S2 has T+1 trades; S3 exposes a same-session daily-close look-ahead."""
+
+    STRATEGY_ID = "DailyPeek30mStrategy"
+    VERSION = "1.0.0"
+    DISPLAY_NAME = "30m 日线前视测试策略"
+    BAR_INTERVAL = "30m"
+    REQUIRED_DATASETS = ("bars:30m", "bars:1d")
+    fill_mode = "next_open"
+    PARAMS = {"symbols": ["000001.SZ"], "invest": 100_000, "fill_mode": "next_open"}
+
+    @staticmethod
+    def default_config() -> dict:
+        return dict(_DailyPeek30mStrategy.PARAMS)
+
+    def __init__(self, broker, config=None):
+        super().__init__(broker, config or {})
+        self.seed_buy_sent = False
+        self.seed_sell_sent = False
+        self.leak_buy_sent = False
+
+    async def on_bar(self, tm: dt.datetime) -> None:
+        from quantide.data.models.daily_bars import daily_bars
+        from quantide.strategies.templates._pending import has_pending_order
+
+        position = self.broker.positions.get("000001.SZ")
+        if tm.date() == dt.date(2024, 1, 2) and not self.seed_buy_sent:
+            self.seed_buy_sent = True
+            await self.broker.buy_amount("000001.SZ", 100_000, price=0, order_time=tm)
+            return
+        if (
+            tm.date() > dt.date(2024, 1, 2)
+            and position is not None
+            and int(getattr(position, "avail", 0) or 0) > 0
+            and not self.seed_sell_sent
+            and not has_pending_order(self.broker, "000001.SZ")
+        ):
+            self.seed_sell_sent = True
+            await self.broker.sell(
+                "000001.SZ", int(position.avail), price=0, order_time=tm
+            )
+            return
+        if tm.date() < dt.date(2024, 1, 5) or position is not None or self.leak_buy_sent:
+            return
+        if has_pending_order(self.broker, "000001.SZ"):
+            return
+        daily = daily_bars.get_bars_in_range(
+            tm.date(), tm.date(), assets=["000001.SZ"]
+        )
+        if daily.is_empty():
+            return
+        row = daily.tail(1).to_dicts()[0]
+        # A same-day daily return is not knowable at an intraday decision time.
+        if float(row["close"]) <= float(row["open"]) * 1.03:
+            return
+        self.leak_buy_sent = True
+        await self.broker.buy_amount("000001.SZ", 100_000, price=0, order_time=tm)
+
+
+@pytest.fixture(scope="module")
+def seeded_market(tmp_path_factory) -> Path:
+    """Seed a real local 1d store from the committed A-share fixture."""
+    from tests.e2e.support.market_seed import seed_market_data
+
+    home = tmp_path_factory.mktemp("local-market")
+    seed_market_data(home)
+    return home
+
+
+@pytest.fixture
+def market(tmp_path, seeded_market, monkeypatch):
+    """Copy the seeded store so one test's mutation cannot leak into another."""
+    home = tmp_path / "market"
+    shutil.copytree(seeded_market, home)
+    monkeypatch.setattr("quantide.config.settings.get_data_home", lambda: str(home))
+    return home
+
+
+@pytest.fixture(autouse=True)
+def isolated_report_store(tmp_path):
+    previous = set_app_config_dir_override(tmp_path / "config")
+    yield
+    set_app_config_dir_override(previous)
+
+
+def _check(market: Path, strategy_cls=RuleRotationStrategy, **config) -> StrategyWindTunnelReport:
+    return run_class_check(
+        strategy_cls,
+        strategy_id=engine_name(strategy_cls),
+        preset_id=None,
+        start=START,
+        end=END,
+        data_home=market,
+    )
+
+
+def engine_name(strategy_cls: type) -> str:
+    return str(getattr(strategy_cls, "STRATEGY_ID", "") or strategy_cls.__name__)
+
+
+def _verdict(market: Path, config: dict | None = None, **kwargs):
+    return current_verdict(
+        kwargs.pop("strategy_cls", RuleRotationStrategy),
+        config=config,
+        preset_id=None,
+        start=kwargs.pop("start", START),
+        end=kwargs.pop("end", END),
+        data_home=market,
+    )
+
+
+def _edit_one_close(market: Path, asset: str, day: dt.date) -> None:
+    """Change one bar on disk; the store path, size and shape stay the same."""
+    partition = market / "data/bars/daily" / f"partition_key_year={day.year}" / (
+        f"partition_key_month={day.month:02d}/part-0.parquet"
+    )
+    frame = pl.read_parquet(partition)
+    edited = frame.with_columns(
+        pl.when((pl.col("asset") == asset) & (pl.col("date") == day))
+        .then(pl.col("close") + 0.01)
+        .otherwise(pl.col("close"))
+        .alias("close")
+    )
+    assert edited["close"].sum() != frame["close"].sum()
+    edited.write_parquet(partition)
+
+
+def test_a_local_pass_admits_paper_and_binds_the_signed_market(market):
+    report = _check(market)
+    assert report.status is Status.PASS
+    assert report.data_hash.startswith("local-daily:")
+    verdict = _verdict(market)
+    assert verdict.badge is Status.PASS, verdict.reason
+    assert verdict.paper_eligible is True
+    assert verdict.fingerprint == report.fingerprint
+
+
+def test_editing_one_bar_turns_the_pass_stale(market):
+    assert _check(market).status is Status.PASS
+    _edit_one_close(market, "600519.SH", dt.date(2024, 7, 1))
+    verdict = _verdict(market)
+    assert verdict.badge is Status.STALE
+    assert verdict.paper_eligible is False
+    assert "行情内容已变化" in verdict.reason
+
+
+def test_changing_a_strategy_parameter_turns_the_pass_stale(market):
+    assert _check(market).status is Status.PASS
+    verdict = _verdict(market, config={"top_k": 1})
+    assert verdict.badge is Status.STALE
+    assert verdict.paper_eligible is False
+
+
+def test_a_different_range_has_no_verdict(market):
+    assert _check(market).status is Status.PASS
+    verdict = _verdict(market, start=dt.date(2024, 7, 1), end=dt.date(2024, 8, 30))
+    assert verdict.badge is Status.UNVERIFIED
+    assert verdict.paper_eligible is False
+
+
+def test_sample_evidence_never_authorises_the_local_market(market):
+    config = config_for_run(engine_name(RuleRotationStrategy), RuleRotationStrategy)
+    report = evaluate_strategy(
+        declaration=declaration_for_config(RuleRotationStrategy, config),
+        inputs=TunnelInputs(),
+        scope=TunnelScope(start=START, end=END, data_hash="sample:fixture"),
+    )
+    record_report(
+        StrategyWindTunnelReport(
+            run_id=report.run_id,
+            strategy_id=report.strategy_id,
+            preset_id=None,
+            start=START.isoformat(),
+            end=END.isoformat(),
+            fingerprint=report.fingerprint,
+            status=Status.PASS,
+            checks=(StrategyCheck("S2.smoke", True, Status.PASS),),
+            first_difference=None,
+            generated_at=report.generated_at,
+            data_hash="sample:fixture",
+        )
+    )
+    verdict = _verdict(market)
+    assert verdict.badge is Status.STALE
+    assert verdict.paper_eligible is False
+    assert "离线样本" in verdict.reason
+
+
+def test_an_unwired_interval_is_inconclusive_but_the_backtest_still_runs(market):
+    class UnwiredFiveMinuteStrategy(BaseStrategy):
+        BAR_INTERVAL = "5m"
+        STRATEGY_ID = "UnwiredFiveMinuteStrategy"
+        VERSION = "1.0.0"
+        DISPLAY_NAME = "unsupported five-minute test"
+
+        @staticmethod
+        def default_config():
+            return {}
+
+    verdict = _verdict(market, strategy_cls=UnwiredFiveMinuteStrategy)
+    assert verdict.badge is Status.INCONCLUSIVE
+    assert verdict.reason == LOCAL_REPLAY_GAP
+    with pytest.raises(TunnelToolError) as exc:
+        _check(market, strategy_cls=UnwiredFiveMinuteStrategy)
+    assert exc.value.code == "local_replay_unavailable"
+
+
+def test_an_incomplete_store_refuses_the_gate(market):
+    from quantide.service.strategy_gate import config_for_run as _config
+
+    pool = _config(engine_name(RuleRotationStrategy), RuleRotationStrategy)["pool"]
+    missing = Path(market) / "data/bars/daily/partition_key_year=2024/partition_key_month=07/part-0.parquet"
+    frame = pl.read_parquet(missing)
+    frame = frame.filter(~((pl.col("asset") == pool[0]) & (pl.col("date") == dt.date(2024, 7, 1))))
+    frame.write_parquet(missing)
+    verdict = _verdict(market)
+    assert verdict.badge is Status.INCONCLUSIVE
+    assert "缺少 1 个交易日行情" in verdict.reason
+
+
+def test_the_materialised_market_refuses_bytes_that_moved(market, tmp_path):
+    frames = read_local_store_market(
+        market,
+        assets=["600519.SH", "000001.SZ", "600036.SH"],
+        start=START,
+        end=END,
+        warmup_sessions=80,
+    )
+    directory = write_local_market(frames, tmp_path / "materialised")
+    assert read_materialized_market(directory).snapshot.digest == frames.snapshot.digest
+    daily = directory / "daily.parquet"
+    frame = pl.read_parquet(daily)
+    frame.with_columns((pl.col("close") + 1.0).alias("close")).write_parquet(daily)
+    with pytest.raises(LocalMarketIncomplete, match="内容与签名不符"):
+        read_materialized_market(directory)
+
+
+def test_deploy_to_paper_is_blocked_without_a_current_pass(market):
+    from quantide.service.runtime_models import BacktestRun
+    from quantide.service.strategy_runtime import strategy_runtime_manager
+
+    run = BacktestRun(
+        runtime_id="backtest:bt-gate",
+        portfolio_id="bt-gate",
+        strategy_name=engine_name(RuleRotationStrategy),
+        config=config_for_run(engine_name(RuleRotationStrategy), RuleRotationStrategy),
+        interval="1d",
+        start_date=START.isoformat(),
+        end_date=END.isoformat(),
+        initial_cash=1_000_000.0,
+        status="finished",
+    )
+    with pytest.raises(SimulationGateError, match="PASS"):
+        require_backtest_paper_gate(run, run.config)
+    assert strategy_runtime_manager is not None
+    assert _check(market).status is Status.PASS
+    verdict = require_backtest_paper_gate(run, run.config)
+    assert verdict.badge is Status.PASS
+    # Changing initial capital/principal invalidates the PASS.
+    with pytest.raises(SimulationGateError, match="PASS"):
+        require_backtest_paper_gate(run, {**run.config, "initial_cash": 100_000.0})
+
+
+def test_strategy_params_keeps_extra_decision_keys():
+    from quantide.service.strategy_gate import strategy_params
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
+
+    params = strategy_params(
+        LightGBM1DStrategy,
+        {"features": ["ma20_slope"], "label_kind": "cs_rank", "horizon": 5, "invest": 50_000},
+    )
+    assert params["features"] == ["ma20_slope"]
+    assert params["label_kind"] == "cs_rank"
+    assert params["horizon"] == 5
+    assert params["invest"] == 50_000
+
+
+def test_execution_and_fee_changes_turn_a_local_pass_stale(market):
+    from quantide.service.risk_programs import RISK_PROGRAMS_KEY
+
+    assert _check(market).status is Status.PASS
+    for mutation in (
+        {"commission": 0.0005},
+        {"stamp_duty": 0.001},
+        {"transfer_fee": 0.00002},
+        {"min_commission": 10.0},
+        {"slippage": 0.003},
+        {"initial_cash": 500_000.0},
+        {"allow_same_bar_repurchase": False},
+        {RISK_PROGRAMS_KEY: [{"id": "fixed_stop", "params": {"stop_loss": 0.05}, "priority": 0}]},
+    ):
+        verdict = _verdict(market, config=mutation)
+        assert verdict.badge is Status.STALE, f"expected STALE for {mutation}"
+        assert verdict.paper_eligible is False
+
+
+def test_unaligned_fill_modes_are_explicitly_rejected(market):
+    from quantide.strategies.example.dual_ma import DualMAStrategy
+
+    # 1d cheat_on_close / auction_close are not aligned in paper simulation.
+    for cfg in (
+        {"fill_mode": "cheat_on_close"},
+        {"fill_timing": "auction_close"},
+        {"cheat_on_close": True},
+    ):
+        verdict = _verdict(market, config=cfg)
+        assert verdict.badge is Status.INCONCLUSIVE
+        assert "next_open" in verdict.reason
+
+    # Implicit DualMA (without fill_mode) runs immediate 9:30 in backtest vs queued in paper.
+    implicit = _verdict(market, strategy_cls=DualMAStrategy, config={"invest": 100_000})
+    assert implicit.badge is Status.INCONCLUSIVE
+    assert "fill_mode=next_open" in implicit.reason
+
+    with pytest.raises(TunnelToolError) as exc:
+        _check(market, strategy_cls=DualMAStrategy)
+    assert exc.value.code == "paper_execution_gap"
+
+
+def test_run_backtest_check_uses_persisted_config_without_rereading_presets(market, monkeypatch):
+    from quantide.service.factor_presets import resolve_preset_selection
+    from quantide.service.runtime_models import BacktestRun
+    from quantide.service.strategy_gate import run_backtest_check
+    from quantide.service.strategy_runtime import strategy_runtime_manager
+    from quantide.strategies.example.dual_ma import DualMAStrategy
+
+    custom_cfg = {
+        "symbol": "600036.SH",
+        "fast": 3,
+        "slow": 10,
+        "invest": 50_000,
+        "fill_mode": "next_open",
+        "slippage": 0.002,
+        "commission": 0.0002,
+        "stamp_duty": 0.0005,
+        "transfer_fee": 1e-5,
+        "min_commission": 5.0,
+    }
+    run = BacktestRun(
+        runtime_id="backtest:bt-custom-1d",
+        portfolio_id="bt-custom-1d",
+        strategy_name="DualMAStrategy",
+        config=custom_cfg,
+        interval="1d",
+        start_date=START.isoformat(),
+        end_date=END.isoformat(),
+        initial_cash=500_000.0,
+        status="finished",
+        preset_id="deleted-or-edited-preset",
+    )
+    monkeypatch.setattr(
+        strategy_runtime_manager,
+        "get_backtest_run_or_resolve",
+        lambda pid: run if pid == "bt-custom-1d" else None,
+    )
+    # Deleting/breaking preset lookup on disk must not break or alter the persisted run check.
+    def _broken_preset(_pid):
+        raise AssertionError("run_backtest_check must not re-read presets from disk")
+
+    monkeypatch.setattr("quantide.service.strategy_gate.resolve_preset_selection", _broken_preset)
+    assert resolve_preset_selection is not None
+
+    with pytest.raises(SimulationGateError):
+        require_backtest_paper_gate(run, run.config)
+
+    report = run_backtest_check("bt-custom-1d", data_home=market)
+    assert report.status is Status.PASS
+    assert report.preset_id == "deleted-or-edited-preset"
+    assert report.data_hash.startswith("local-daily:")
+
+    # Exact persisted identity passes deploy gate, while tampering fee/slippage/cash fails.
+    assert require_backtest_paper_gate(run, run.config).badge is Status.PASS
+    with pytest.raises(SimulationGateError):
+        require_backtest_paper_gate(run, {**run.config, "commission": 0.0005})
+    with pytest.raises(SimulationGateError):
+        require_backtest_paper_gate(run, {**run.config, "slippage": 0.005})
+    with pytest.raises(SimulationGateError):
+        require_backtest_paper_gate(run, {**run.config, "initial_cash": 250_000.0})
+
+    # Verify DualMAStrategy check never ran with default 000001.SZ.
+    verdict_default = _verdict(
+        market,
+        strategy_cls=DualMAStrategy,
+        config={"symbol": "000001.SZ", "fast": 5, "slow": 20, "fill_mode": "next_open"},
+    )
+    assert verdict_default.badge is not Status.PASS
+
+
+def test_gate_jobs_are_single_flight_per_scope(market, monkeypatch):
+    import threading
+    import time
+
+    from quantide.service.runtime_models import BacktestRun
+    from quantide.service.strategy_gate_jobs import (
+        get_backtest_gate_job,
+        reset_gate_jobs,
+        start_backtest_gate_check,
+    )
+    from quantide.service.strategy_runtime import strategy_runtime_manager
+
+    reset_gate_jobs()
+    run = BacktestRun(
+        runtime_id="backtest:bt-job",
+        portfolio_id="bt-job",
+        strategy_name=engine_name(RuleRotationStrategy),
+        config=config_for_run(engine_name(RuleRotationStrategy), RuleRotationStrategy),
+        interval="1d",
+        start_date=START.isoformat(),
+        end_date=END.isoformat(),
+        initial_cash=1_000_000.0,
+        status="finished",
+    )
+    monkeypatch.setattr(
+        strategy_runtime_manager,
+        "get_backtest_run_or_resolve",
+        lambda pid: run if pid == "bt-job" else None,
+    )
+    started_gate = threading.Event()
+    release_gate = threading.Event()
+    calls = 0
+
+    def _slow_check(pid: str):
+        nonlocal calls
+        calls += 1
+        started_gate.set()
+        release_gate.wait(timeout=5)
+        return StrategyWindTunnelReport(
+            run_id="strategy-slow",
+            strategy_id=engine_name(RuleRotationStrategy),
+            preset_id=None,
+            start=START.isoformat(),
+            end=END.isoformat(),
+            fingerprint="fp",
+            status=Status.PASS,
+            checks=(),
+            first_difference=None,
+            generated_at="2026-11-25T00:00:00+00:00",
+            data_hash="local-daily:abc",
+        )
+
+    monkeypatch.setattr("quantide.service.strategy_gate_jobs.run_backtest_check", _slow_check)
+    job1, created1 = start_backtest_gate_check("bt-job")
+    assert created1 is True
+    assert started_gate.wait(timeout=2)
+    job2, created2 = start_backtest_gate_check("bt-job")
+    assert created2 is False
+    assert job2.job_id == job1.job_id
+    release_gate.set()
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        latest = get_backtest_gate_job("bt-job")
+        if latest is not None and latest.status == "completed":
+            break
+        time.sleep(0.02)
+    latest = get_backtest_gate_job("bt-job")
+    assert latest is not None and latest.status == "completed"
+    assert calls == 1
+    reset_gate_jobs()
+
+
+def test_old_checker_version_report_is_stale_under_new_contract(market):
+    import quantide.service.strategy_wind_tunnel as wt
+    from quantide.service.strategy_gate import scope_for_local
+
+    frames = read_local_store_market(
+        market,
+        assets=["600519.SH", "000001.SZ", "600036.SH"],
+        start=START,
+        end=END,
+        warmup_sessions=80,
+    )
+    cfg = config_for_run(engine_name(RuleRotationStrategy), RuleRotationStrategy)
+    scope = scope_for_local(RuleRotationStrategy, cfg, frames, preset_id=None)
+    old_report = StrategyWindTunnelReport(
+        run_id="strategy-old-v1",
+        strategy_id=engine_name(RuleRotationStrategy),
+        preset_id=None,
+        start=START.isoformat(),
+        end=END.isoformat(),
+        fingerprint="legacy-v1-fingerprint",
+        status=Status.PASS,
+        checks=(StrategyCheck("S2.smoke", True, Status.PASS),),
+        first_difference=None,
+        generated_at="2026-11-24T00:00:00+00:00",
+        data_hash=frames.snapshot.digest,
+    )
+    record_report(old_report)
+    assert wt.CHECKER_VERSION != "1.0.0"
+    assert scope.execution_spec["fill_mode"] == "next_open"
+    verdict = _verdict(market)
+    assert verdict.badge is Status.STALE
+    assert verdict.paper_eligible is False
+
+
+
+
+# ------------------------------------------------------------- 30m local gate
+
+
+def _seed_30m(market: Path) -> None:
+    """Add deterministic closed 30m bars for the rule template's own universe."""
+    from tests.e2e.support.market_seed import ASSETS_ROOT
+    from tests.e2e.support.minute_seed import minute_bars_from_daily, seed_minute30
+
+    daily = pl.read_parquet(ASSETS_ROOT / "2024_bars.parquet")
+    seed_minute30(
+        market,
+        minute_bars_from_daily(daily, assets=["000001.SZ"], sessions=THIRTY_SESSIONS),
+    )
+
+
+@pytest.fixture(scope="module")
+def seeded_minute_market(tmp_path_factory, seeded_market) -> Path:
+    """Copy the seeded store so 30m bars never leak into 1d tests."""
+    home = tmp_path_factory.mktemp("local-minute-market") / "market"
+    shutil.copytree(seeded_market, home)
+    _seed_30m(home)
+    return home
+
+
+@pytest.fixture
+def minute_market(tmp_path, seeded_minute_market) -> Path:
+    home = tmp_path / "minute-market"
+    shutil.copytree(seeded_minute_market, home)
+    return home
+
+
+def _check_30m(market: Path) -> StrategyWindTunnelReport:
+    return run_class_check(
+        Rule30mStrategy,
+        strategy_id="Rule30mStrategy",
+        preset_id=None,
+        start=THIRTY_START,
+        end=THIRTY_END,
+        data_home=market,
+    )
+
+
+def _verdict_30m(market: Path, config: dict | None = None):
+    return current_verdict(
+        Rule30mStrategy,
+        config=config,
+        preset_id=None,
+        start=THIRTY_START,
+        end=THIRTY_END,
+        data_home=market,
+    )
+
+
+def _edit_one_minute_close(market: Path, moment: dt.datetime, delta: float = 0.05) -> None:
+    partition = market / MINUTE_PART
+    frame = pl.read_parquet(partition)
+    edited = frame.with_columns(
+        pl.when((pl.col("asset") == "000001.SZ") & (pl.col("date") == moment))
+        .then(pl.col("close") + delta)
+        .otherwise(pl.col("close"))
+        .alias("close")
+    )
+    assert edited["close"].sum() != frame["close"].sum()
+    edited.write_parquet(partition)
+
+
+def test_a_local_30m_pass_admits_paper_and_binds_the_closed_minute_market(
+    minute_market, monkeypatch, capsys
+):
+    report = _check_30m(minute_market)
+
+    assert report.status is Status.PASS
+    assert report.data_hash.startswith("local-30m:")
+    checks = {check.check_id: check for check in report.checks}
+    assert checks["S2.smoke"].details["trades"] > 0
+    assert checks["S3.future"].details["cutoffs"] == 1
+    assert checks["S4.account"].status is Status.PASS
+
+    verdict = _verdict_30m(minute_market)
+    assert verdict.badge is Status.PASS, verdict.reason
+    assert verdict.paper_eligible is True
+    assert verdict.data_hash == report.data_hash
+
+    from quantide.service.runtime_models import BacktestRun
+    from quantide.service.strategy_runtime import strategy_runtime_manager
+
+    monkeypatch.setattr(
+        "quantide.config.settings.get_data_home", lambda: str(minute_market)
+    )
+    run = BacktestRun(
+        runtime_id="backtest:bt-30m-gate",
+        portfolio_id="bt-30m-gate",
+        strategy_name="Rule30mStrategy",
+        config=config_for_run("Rule30mStrategy", Rule30mStrategy),
+        interval="30m",
+        start_date=THIRTY_START.isoformat(),
+        end_date=THIRTY_END.isoformat(),
+        initial_cash=1_000_000.0,
+        status="finished",
+    )
+    monkeypatch.setattr(
+        strategy_runtime_manager,
+        "get_backtest_run_or_resolve",
+        lambda portfolio_id: run if portfolio_id == run.portfolio_id else None,
+    )
+    from quantide.cli import main as cli_main
+
+    exit_code = cli_main(
+        ["strategy", "check", "--backtest", run.portfolio_id, "--json"]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == 0
+    assert payload["status"] == "PASS"
+    assert payload["data"]["data_hash"].startswith("local-30m:")
+    assert payload["data"]["paper_eligible"] is True
+    assert payload["data"]["backtest_id"] == run.portfolio_id
+    assert require_backtest_paper_gate(run, run.config).badge is Status.PASS
+
+
+def test_editing_one_closed_minute_bar_turns_the_30m_pass_stale(minute_market):
+    assert _check_30m(minute_market).status is Status.PASS
+
+    _edit_one_minute_close(minute_market, dt.datetime(2024, 1, 5, 14, 0))
+
+    verdict = _verdict_30m(minute_market)
+    assert verdict.badge is Status.STALE
+    assert verdict.paper_eligible is False
+    assert "行情内容已变化" in verdict.reason
+
+
+def test_changing_a_30m_strategy_parameter_turns_the_pass_stale(minute_market):
+    assert _check_30m(minute_market).status is Status.PASS
+
+    changed = {**config_for_run("Rule30mStrategy", Rule30mStrategy), "slow": 13}
+    verdict = _verdict_30m(minute_market, config=changed)
+    assert verdict.badge is Status.STALE
+    assert verdict.paper_eligible is False
+
+
+def test_sample_pass_never_authorises_the_30m_market(minute_market):
+    config = config_for_run("Rule30mStrategy", Rule30mStrategy)
+    sample = evaluate_strategy(
+        declaration=declaration_for_config(Rule30mStrategy, config),
+        inputs=TunnelInputs(),
+        scope=TunnelScope(start=THIRTY_START, end=THIRTY_END, data_hash="sample:fixture"),
+    )
+    record_report(
+        StrategyWindTunnelReport(
+            run_id=sample.run_id,
+            strategy_id=sample.strategy_id,
+            preset_id=None,
+            start=THIRTY_START.isoformat(),
+            end=THIRTY_END.isoformat(),
+            fingerprint=sample.fingerprint,
+            status=Status.PASS,
+            checks=(StrategyCheck("S2.smoke", True, Status.PASS),),
+            first_difference=None,
+            generated_at=sample.generated_at,
+            data_hash="sample:fixture",
+        )
+    )
+
+    verdict = _verdict_30m(minute_market)
+    assert verdict.badge is Status.STALE
+    assert verdict.paper_eligible is False
+    assert "离线样本" in verdict.reason
+
+
+def test_a_missing_30m_slot_is_inconclusive_not_filled(minute_market):
+    partition = minute_market / MINUTE_PART
+    frame = pl.read_parquet(partition).filter(
+        ~(
+            (pl.col("asset") == "000001.SZ")
+            & (pl.col("date") == dt.datetime(2024, 1, 4, 11, 0))
+        )
+    )
+    frame.write_parquet(partition)
+
+    verdict = _verdict_30m(minute_market)
+    assert verdict.badge is Status.INCONCLUSIVE
+    assert "缺少 30 分钟已收盘 bar" in verdict.reason
+
+
+def test_a_forming_30m_bar_is_inconclusive_not_used(minute_market):
+    partition = minute_market / MINUTE_PART
+    frame = pl.read_parquet(partition).with_columns(
+        pl.when(
+            (pl.col("asset") == "000001.SZ")
+            & (pl.col("date") == dt.datetime(2024, 1, 4, 10, 30))
+        )
+        .then(pl.lit(dt.datetime(2024, 1, 4, 10, 15)))
+        .otherwise(pl.col("date"))
+        .alias("date")
+    )
+    frame.write_parquet(partition)
+
+    verdict = _verdict_30m(minute_market)
+    assert verdict.badge is Status.INCONCLUSIVE
+    assert "未闭合或非标准槽位" in verdict.reason
+
+
+@pytest.mark.parametrize(
+    ("table", "column", "value"),
+    (
+        ("minute", "close", float("inf")),
+        ("minute", "open", float("inf")),
+        ("minute", "volume", float("nan")),
+        ("minute", "amount", float("inf")),
+        ("daily", "adjust", float("inf")),
+        ("daily", "up_limit", float("nan")),
+    ),
+)
+def test_non_finite_30m_inputs_are_inconclusive_not_a_gate_pass(
+    minute_market, table: str, column: str, value: float
+):
+    path = (
+        minute_market / MINUTE_PART
+        if table == "minute"
+        else minute_market
+        / "data/bars/daily/partition_key_year=2024/partition_key_month=01/part-0.parquet"
+    )
+    frame = pl.read_parquet(path).with_columns(
+        pl.when(
+            (pl.col("asset") == "000001.SZ")
+            & (
+                pl.col("date")
+                == (
+                    dt.datetime(2024, 1, 2, 10, 0)
+                    if table == "minute"
+                    else THIRTY_SESSIONS[0]
+                )
+            )
+        )
+        .then(pl.lit(value))
+        .otherwise(pl.col(column))
+        .alias(column)
+    )
+    frame.write_parquet(path)
+
+    verdict = _verdict_30m(minute_market)
+
+    assert verdict.badge is Status.INCONCLUSIVE
+    assert verdict.paper_eligible is False
+    assert "非有限" in verdict.reason
+    assert column in verdict.reason
+
+
+def test_an_empty_30m_store_never_falls_back_to_daily_or_sample(market):
+    verdict = _verdict_30m(market)
+    assert verdict.badge is Status.INCONCLUSIVE
+    assert "30 分钟" in verdict.reason
+    assert verdict.paper_eligible is False
+
+
+def test_lightgbm_30m_default_pool_is_not_shrunk_to_the_rule_fixture(minute_market):
+    from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
+
+    config = config_for_run("LightGBM30mStrategy", LightGBM30mStrategy)
+    assert len(config["pool"]) == 30
+
+    verdict = current_verdict(
+        LightGBM30mStrategy,
+        config=config,
+        preset_id=None,
+        start=THIRTY_START,
+        end=THIRTY_END,
+        data_home=minute_market,
+    )
+
+    assert verdict.badge is Status.INCONCLUSIVE
+    assert verdict.paper_eligible is False
+    assert "缺少" in verdict.reason
+    assert "30m" in verdict.reason or "30 分钟" in verdict.reason
+
+
+def test_a_30m_non_next_open_fill_mode_is_rejected(minute_market):
+    config = {**config_for_run("Rule30mStrategy", Rule30mStrategy), "fill_mode": "cheat_on_close"}
+    verdict = _verdict_30m(minute_market, config=config)
+    assert verdict.badge is Status.INCONCLUSIVE
+    assert "next_open" in verdict.reason
+
+
+# -------------------------------------------------------------- monthly gate
+
+
+@pytest.fixture
+def monthly_market(tmp_path) -> Path:
+    from tests.e2e.support.monthly_seed import seed_monthly_market
+
+    return seed_monthly_market(tmp_path / "monthly-market")
+
+
+def _monthly_verdict(market: Path, strategy_cls, config: dict | None = None):
+    return current_verdict(
+        strategy_cls,
+        config=config,
+        preset_id=None,
+        start=dt.date(2024, 5, 1),
+        end=dt.date(2024, 9, 27),
+        data_home=market,
+    )
+
+
+def test_monthly_local_market_is_signed_separately_and_starts_unverified(monthly_market):
+    from quantide.strategies.example.monthly_ma import MonthlyMAStrategy
+
+    verdict = _monthly_verdict(monthly_market, MonthlyMAStrategy)
+
+    assert verdict.badge is Status.UNVERIFIED
+    assert verdict.data_hash.startswith("local-monthly:")
+    assert verdict.paper_eligible is False
+
+
+def test_monthly_missing_warmup_bar_is_inconclusive_not_shortened(monthly_market):
+    from quantide.strategies.example.monthly_ma import MonthlyMAStrategy
+
+    partition = (
+        monthly_market
+        / "data/bars/daily/partition_key_year=2023/partition_key_month=12/part-0.parquet"
+    )
+    frame = pl.read_parquet(partition).filter(
+        ~(
+            (pl.col("asset") == "000001.SZ")
+            & (pl.col("date") == dt.date(2023, 12, 29))
+        )
+    )
+    frame.write_parquet(partition)
+
+    verdict = _monthly_verdict(monthly_market, MonthlyMAStrategy)
+
+    assert verdict.badge is Status.INCONCLUSIVE
+    assert "缺少 1 个交易日行情" in verdict.reason
+    assert verdict.paper_eligible is False
+
+
+def test_monthly_lightgbm_default_pool_is_not_shrunk(monthly_market):
+    from quantide.strategies.example.lightgbm_1m import LightGBM1MStrategy
+
+    config = config_for_run("LightGBM1MStrategy", LightGBM1MStrategy)
+    assert len(config["pool"]) == 30
+
+    verdict = _monthly_verdict(monthly_market, LightGBM1MStrategy, config)
+
+    assert verdict.badge is Status.INCONCLUSIVE
+    assert verdict.paper_eligible is False
+    assert "证券池缺少行情" in verdict.reason
+
+
+def test_monthly_gate_is_inconclusive_when_a_next_open_intent_cannot_fill(monthly_market):
+    from quantide.strategies.example.monthly_ma import MonthlyMAStrategy
+
+    report = run_class_check(
+        MonthlyMAStrategy,
+        strategy_id="MonthlyMAStrategy",
+        preset_id=None,
+        start=dt.date(2024, 5, 1),
+        end=dt.date(2024, 10, 31),
+        data_home=monthly_market,
+    )
+    smoke = next(check for check in report.checks if check.check_id == "S2.smoke")
+    future = next(check for check in report.checks if check.check_id == "S3.future")
+
+    assert smoke.status is Status.INCONCLUSIVE
+    assert "月线 next_open 意图未执行" in smoke.message
+    assert future.status is Status.PASS, repr(future.first_difference)
+    unresolved = [
+        check.as_dict()
+        for check in report.checks
+        if check.status in {Status.FAIL, Status.INCONCLUSIVE}
+    ]
+    assert report.status is Status.INCONCLUSIVE, unresolved
+
+
+def test_a_30m_daily_close_peek_is_caught_by_bar_level_s3(minute_market):
+    report = run_class_check(
+        _DailyPeek30mStrategy,
+        strategy_id="DailyPeek30mStrategy",
+        preset_id=None,
+        start=THIRTY_START,
+        end=THIRTY_END,
+        data_home=minute_market,
+    )
+    checks = {check.check_id: check for check in report.checks}
+
+    assert checks["S2.smoke"].status is Status.PASS
+    assert checks["S2.smoke"].details["trades"] > 0
+    assert checks["S3.future"].status is Status.FAIL
+    assert checks["S3.future"].first_difference["cutoff"] == "2024-01-05T13:30:00"
+    assert checks["S4.account"].status is Status.PASS
+    assert checks["S5.determinism"].status is Status.PASS
+    assert report.status is Status.FAIL
+
+
+def test_feature_intervals_records_each_factors_source_interval(tmp_path, monkeypatch):
+    """AC-5315: the fingerprint input names where every factor comes from.
+
+    Built-in daily factors report ``1d``; an external ``30m`` plugin reports
+    ``30m``.  The mapping is what a preset/fingerprint needs to stay auditable,
+    so it must be derived from the live plugin, not guessed from the strategy.
+    """
+    from quantide.factors.plugins import clear_plugin_cache
+    from quantide.service.strategy_gate import feature_intervals
+
+    plugin_dir = tmp_path / "factors"
+    plugin_dir.mkdir()
+    (plugin_dir / "ai_intraday.py").write_text(
+        "from quantide.factors.plugins import FactorPlugin\n"
+        "FACTOR_PLUGIN = FactorPlugin(\n"
+        '    factor_id="ai_intraday",\n'
+        '    display_name="intraday",\n'
+        "    compute=lambda panel: panel[\"close\"],\n"
+        '    required_columns=("close",),\n'
+        '    bar_interval="30m",\n'
+        ")\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("quantide.config.settings.get_factor_dir", lambda: str(plugin_dir))
+    clear_plugin_cache()
+    try:
+        mapping = feature_intervals(("ma20_slope", "ai_intraday"))
+    finally:
+        clear_plugin_cache()
+    assert mapping == {"ma20_slope": "1d", "ai_intraday": "30m"}
+
+
+def test_feature_intervals_is_empty_for_no_factors():
+    from quantide.service.strategy_gate import feature_intervals
+
+    assert feature_intervals(()) == {}

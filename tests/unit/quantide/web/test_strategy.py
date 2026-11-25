@@ -521,9 +521,7 @@ def test_strategy_backtest_history_shows_display_name(monkeypatch) -> None:
             "end": [datetime.date(2024, 1, 31)],
         }
     )
-    monkeypatch.setattr(
-        strategy_page.db, "get_portfolios_by_strategy", lambda name: portfolios
-    )
+    monkeypatch.setattr(strategy_page.db, "get_portfolios_by_strategy", lambda name: portfolios)
 
     html = to_xml(strategy_page._strategy_backtest_history("DualMAStrategy"))
 
@@ -531,7 +529,6 @@ def test_strategy_backtest_history_shows_display_name(monkeypatch) -> None:
     assert "pf-alpha"[:8] in html
     assert "双均线择时" not in html
     assert "DualMAStrategy" not in html
-
 
 
 def test_build_backtest_rows_keeps_paper_deploy_available_when_gateway_missing(
@@ -1775,9 +1772,7 @@ def test_strategy_dialog_uses_golden_ratio_max_height():
 def test_backtest_step1_leaves_feature_panel_controls_to_step_two():
     from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
-    html = to_xml(
-        strategy_backtest_views._build_backtest_step1(LightGBM1DStrategy, "1d", {})
-    )
+    html = to_xml(strategy_backtest_views._build_backtest_step1(LightGBM1DStrategy, "1d", {}))
 
     assert 'name="param_label_kind"' not in html
     assert 'name="param_bar_interval"' not in html
@@ -1788,6 +1783,54 @@ def test_feature_panel_owns_one_label_kind_control():
     html = to_xml(strategy_backtest_views._build_feature_selection_panel("1d"))
 
     assert html.count('name="param_label_kind"') == 1
+
+
+@pytest.mark.asyncio
+async def test_run_backtest_rejects_unready_datasets_before_launching(monkeypatch):
+    """Web 回测与 CLI 共用同一 readiness 预检：缺数据集时不创建 runtime。"""
+    from quantide.data.datasets.readiness import DatasetNotReady
+
+    class _Declared:
+        BAR_INTERVAL = "1d"
+        SUPPORTS_FEATURE_SELECTION = False
+
+    def _reject(*args, **kwargs):
+        raise DatasetNotReady("所需数据集未就绪：missing_market:bars:1d[SZ]")
+
+    coverage_calls: list[object] = []
+    monkeypatch.setattr(
+        strategy_page.strategy_loader,
+        "load_from_cache",
+        lambda: {"DeclaredStrategy": _Declared},
+    )
+    monkeypatch.setattr(
+        "quantide.service.run_readiness.require_run_ready",
+        _reject,
+    )
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_backtest_coverage",
+        lambda *args, **kwargs: coverage_calls.append(args),
+    )
+    monkeypatch.setattr(
+        strategy_page.strategy_runtime_manager,
+        "create_backtest_runtime",
+        lambda **kwargs: coverage_calls.append(kwargs),
+    )
+
+    form = {
+        "start_date": "2024-01-02",
+        "end_date": "2024-01-31",
+        "initial_cash": "1000000",
+        "interval": "1d",
+        "param_symbol": "000001.SZ",
+    }
+    out = await strategy_page.run_backtest(FakeRequest(form), name="DeclaredStrategy")
+    html = to_xml(out)
+
+    assert "missing_market:bars:1d[SZ]" in html
+    assert "回测启动失败" in html
+    assert "q-modal-overlay" in html
+    assert coverage_calls == []
 
 
 def test_strategy_table_keeps_headers_and_actions_on_one_line(monkeypatch):

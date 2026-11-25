@@ -49,6 +49,7 @@ class BacktestRun:
     created_at: datetime.datetime = field(default_factory=datetime.datetime.now)
     updated_at: datetime.datetime = field(default_factory=datetime.datetime.now)
     error: str = ""
+    preset_id: str = ""
 
 
 def build_backtest_spec(run: BacktestRun, feature_audit: dict[str, Any]) -> dict[str, Any]:
@@ -58,6 +59,7 @@ def build_backtest_spec(run: BacktestRun, feature_audit: dict[str, Any]) -> dict
         "mode": "backtest",
         "strategy_name": run.strategy_name,
         "strategy_id": "",
+        "preset_id": run.preset_id,
         "portfolio_id": run.portfolio_id,
         "source_backtest_portfolio_id": "",
         "account_kind": "bt",

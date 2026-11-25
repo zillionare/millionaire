@@ -779,6 +779,23 @@ async def test_run_data_sync_downloads_the_example_pool_after_core_init(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_run_data_sync_clamps_minute30_window_to_one_year(monkeypatch):
+    from quantide.data.datasets.example_pool import EXAMPLE_POOL_30M
+
+    fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.history_start_date = datetime.date(2022, 1, 1)
+    fake_wizard.state.minute30_mode = "example_pool"
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
+    core, minute = [call.args[0] for call in pipeline.create_task.call_args_list]
+    assert core.start_date == datetime.date(2022, 1, 1)
+    assert core.end_date == datetime.date(2024, 12, 31)
+    assert minute.include_minute is True
+    assert minute.minute_assets == list(EXAMPLE_POOL_30M)
+    assert minute.start_date == datetime.date(2023, 12, 31)
+    assert minute.end_date == datetime.date(2024, 12, 31)
+
+
+@pytest.mark.asyncio
 async def test_a_failing_minute_download_does_not_undo_core_initialization(monkeypatch):
     fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
     fake_wizard.state.minute30_mode = "example_pool"

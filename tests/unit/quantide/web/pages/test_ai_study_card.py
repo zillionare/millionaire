@@ -1,7 +1,7 @@
 """User-visible propagation of compact PIT research diagnostics."""
 
 from quantide.factors.universe import UniverseFilterConfig
-from quantide.service.ai_agent import _study_card
+from quantide.service.ai_cards import study_card
 from quantide.service.ai_factor_tools import _study_summary
 from quantide.web.pages.studio_cards import card as _card
 
@@ -35,7 +35,7 @@ def test_study_diagnostics_reach_visible_user_card() -> None:
     summary = _study_summary(report)
     assert summary["universe"]["size_bases"] == ["amount_20d", "none"]
     assert summary["universe"]["exclusion_counts"] == {"st": 3}
-    card = _study_card({"ok": True, **summary}, {})
+    card = study_card({"ok": True, **summary}, {})
     assert card["universe_filter"] == config
     assert card["universe"] == summary["universe"]
     html = str(_card(card, "session", "bias_5"))
@@ -58,7 +58,7 @@ def test_study_diagnostics_reach_visible_user_card() -> None:
 
 def test_failed_study_card_states_ic_is_missing() -> None:
     """A timeout must not leave the user with only a red badge."""
-    card = _study_card(
+    card = study_card(
         {"ok": False, "code": "timeout", "message": "计算超时，已终止受控子进程。"},
         {},
     )
@@ -82,6 +82,6 @@ def test_completed_study_card_does_not_claim_ic_is_missing() -> None:
             ],
         }
     )
-    html = str(_card(_study_card({"ok": True, **summary}, {}), "session", "bias_5"))
+    html = str(_card(study_card({"ok": True, **summary}, {}), "session", "bias_5"))
     assert "IC 与十分位研究尚未完成" not in html
     assert "0.0100" in html

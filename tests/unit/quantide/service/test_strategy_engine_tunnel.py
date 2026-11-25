@@ -151,13 +151,40 @@ def test_data_hash_binds_the_sample_content(tmp_path):
     [
         ("quantide.strategies.example.lightgbm_1d", "LightGBM1DStrategy"),
         ("quantide.strategies.example.lightgbm_30m", "LightGBM30mStrategy"),
-        ("quantide.strategies.example.lightgbm_1m", "LightGBM1MStrategy"),
     ],
 )
 def test_every_builtin_ml_strategy_passes_the_real_tunnel(module, attribute):
     import importlib
 
     strategy_class = getattr(importlib.import_module(module), attribute)
+    report = _run_sample_tunnel(strategy_class)
+    statuses = {check.check_id: check.status for check in report.checks}
+    assert statuses["S2.smoke"] is Status.PASS, report.first_difference
+    assert statuses["S4.account"] is Status.PASS
+    assert report.status is Status.PASS, [check.as_dict() for check in report.checks]
+
+
+def test_the_monthly_ml_strategy_is_inconclusive_on_the_sample_market():
+    """The sample market cannot fill the default 1M pool, so S2 must not pass.
+
+    ``600519.SH`` trades near ¥1,600 on the sample, so one lot costs more than
+    the strategy's ¥100,000 per-name budget: ``buy_amount`` floors to zero
+    shares and every month's ``next_open`` intent stays pending.  The documented
+    1M contract makes an unexecuted intent ``INCONCLUSIVE`` rather than a pass on
+    a decision whose fill could not be observed, so the real evidence path for
+    this strategy is the signed local market, not the sample set.
+    """
+    from quantide.strategies.example.lightgbm_1m import LightGBM1MStrategy
+
+    report = _run_sample_tunnel(LightGBM1MStrategy)
+    smoke = next(check for check in report.checks if check.check_id == "S2.smoke")
+
+    assert smoke.status is Status.INCONCLUSIVE
+    assert "月线 next_open 意图未执行" in smoke.message
+    assert report.status is Status.INCONCLUSIVE, [check.as_dict() for check in report.checks]
+
+
+def _run_sample_tunnel(strategy_class: type):
     bundle = build_bundle(strategy_class)
     declaration = declaration_from_class(strategy_class)
     inputs = TunnelInputs(
@@ -168,8 +195,4 @@ def test_every_builtin_ml_strategy_passes_the_real_tunnel(module, attribute):
         cutoffs=bundle.cutoffs,
     )
     scope = TunnelScope(start=bundle.start, end=bundle.end, data_hash="fixture")
-    report = evaluate_strategy(declaration=declaration, inputs=inputs, scope=scope)
-    statuses = {check.check_id: check.status for check in report.checks}
-    assert statuses["S2.smoke"] is Status.PASS, report.first_difference
-    assert statuses["S4.account"] is Status.PASS
-    assert report.status is Status.PASS, [check.as_dict() for check in report.checks]
+    return evaluate_strategy(declaration=declaration, inputs=inputs, scope=scope)

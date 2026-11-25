@@ -21,7 +21,6 @@ from quantide.service.provider_service import (
     check_provider,
     enable,
     error_code_for,
-    list_providers,
     register_provider,
 )
 from quantide.service.research_cli import envelope
@@ -119,16 +118,45 @@ def init_provider(args: Namespace) -> tuple[dict[str, Any], int]:
 
 
 def list_command(args: Namespace) -> tuple[dict[str, Any], int]:
-    """List providers with their live verdicts and skipped files."""
-    data = list_providers(getattr(args, "dir", None))
+    """List providers with live verdicts, discovered in a controlled child.
+
+    Discovery imports provider modules, so the CLI parent must not do it. A
+    child that times out, exceeds memory or dies is reported as a structured
+    diagnostic instead of an empty listing that looks like "no providers".
+    """
+    from quantide.service.provider_service import list_providers_isolated
+
+    data = list_providers_isolated(getattr(args, "dir", None))
+    failed = [item for item in data.get("skipped") or [] if item.get("reason") == "DiscoveryFailed"]
+    if failed:
+        payload = envelope(
+            "provider.list",
+            ok=False,
+            status="INCONCLUSIVE",
+            exit_code=EXIT_INSUFFICIENT,
+            data=data,
+            diagnostics=[
+                {
+                    "code": "DISCOVERY_FAILED",
+                    "message": item.get("detail") or "受控发现未完成",
+                    "path": item.get("path"),
+                }
+                for item in failed
+            ],
+        )
+        return payload, EXIT_INSUFFICIENT
     payload = envelope("provider.list", ok=True, status="OK", exit_code=0, data=data)
     return payload, 0
 
 
 def check_command(args: Namespace) -> tuple[dict[str, Any], int]:
-    """Run the data wind tunnel and emit the report envelope."""
+    """Run the data wind tunnel in a controlled child and emit the report."""
     try:
-        outcome = check_provider(args.provider, directory=getattr(args, "dir", None))
+        outcome = check_provider(
+            args.provider,
+            directory=getattr(args, "dir", None),
+            isolated=True,
+        )
     except ProviderError as exc:
         return _provider_error("provider.check", exc)
     return _report_payload("provider.check", outcome), outcome.exit_code
@@ -137,7 +165,11 @@ def check_command(args: Namespace) -> tuple[dict[str, Any], int]:
 def register_command(args: Namespace) -> tuple[dict[str, Any], int]:
     """Register a provider only when its current fingerprint is PASS."""
     try:
-        outcome = register_provider(args.provider_id, directory=getattr(args, "dir", None))
+        outcome = register_provider(
+            args.provider_id,
+            directory=getattr(args, "dir", None),
+            isolated=True,
+        )
     except ProviderError as exc:
         return _provider_error("provider.register", exc)
     payload = _report_payload("provider.register", outcome)
@@ -173,18 +205,43 @@ def enable_command(args: Namespace) -> tuple[dict[str, Any], int]:
     return payload, 0
 
 
+_SYNC_FAILURES: dict[str, tuple[str, str]] = {
+    "timeout": (
+        "SYNC_TIMEOUT",
+        "同步子进程超时，已终止；可能已写入部分合法切片，重跑为幂等覆盖，不会回滚整个数据集",
+    ),
+    "memory": (
+        "SYNC_MEMORY",
+        "同步子进程超出内存预算，已终止；可能已写入部分合法切片，重跑为幂等覆盖，不会回滚整个数据集",
+    ),
+    "cancelled": (
+        "SYNC_CANCELLED",
+        "同步子进程已取消；可能已写入部分合法切片，重跑为幂等覆盖，不会回滚整个数据集",
+    ),
+    "failed": (
+        "SYNC_FAILED",
+        "同步子进程异常退出，未产生完整写入结论；可能已写入部分合法切片，重跑为幂等覆盖，不会回滚整个数据集",
+    ),
+}
+
+
 def sync_command(args: Namespace) -> tuple[dict[str, Any], int]:
-    """Sync a registered PASS provider into the local standard storage."""
-    from quantide.service.provider_sync import SyncRefused, sync_provider
+    """Sync a registered PASS provider in a controlled child process."""
+    from quantide.config.paths import normalize_data_home
+    from quantide.data.datasets.registry import ProviderRegistryError
+    from quantide.service.provider_sync import SyncRefused, sync_provider_isolated
 
     try:
-        plan = sync_provider(
+        outcome = sync_provider_isolated(
             args.provider_id,
             start=getattr(args, "start", None),
             end=getattr(args, "end", None),
             datasets=list(getattr(args, "dataset", []) or []),
             markets=list(getattr(args, "market", []) or []),
             directory=getattr(args, "dir", None),
+            # The same resolution the storage writer would apply, made absolute
+            # here so the child cannot drift to a different home.
+            data_home=normalize_data_home(None),
         )
     except SyncRefused as exc:
         payload = envelope(
@@ -195,6 +252,31 @@ def sync_command(args: Namespace) -> tuple[dict[str, Any], int]:
             diagnostics=[{"code": "SYNC_REFUSED", "message": str(exc)}],
         )
         return payload, EXIT_INSUFFICIENT
+    except ProviderRegistryError as exc:
+        payload = envelope(
+            "provider.sync",
+            ok=False,
+            status="ERROR",
+            exit_code=EXIT_CONTRACT,
+            diagnostics=[{"code": "INVALID_REQUEST", "message": str(exc)}],
+        )
+        return payload, EXIT_CONTRACT
+    if not outcome.ok or outcome.plan is None:
+        code, message = _SYNC_FAILURES.get(
+            outcome.status,
+            ("SYNC_FAILED", "受控同步子进程未完成，未产生写入结论"),
+        )
+        if outcome.error:
+            message = f"{message}：{outcome.error}"
+        payload = envelope(
+            "provider.sync",
+            ok=False,
+            status="INCONCLUSIVE",
+            exit_code=EXIT_INSUFFICIENT,
+            diagnostics=[{"code": code, "message": message}],
+        )
+        return payload, EXIT_INSUFFICIENT
+    plan = outcome.plan
     diagnostics = [{"code": item["code"], "message": item["message"]} for item in plan.refused]
     data = plan.as_dict()
     payload = envelope(

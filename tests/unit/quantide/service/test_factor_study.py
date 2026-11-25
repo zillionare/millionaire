@@ -63,6 +63,32 @@ def test_calendar_version_is_content_sensitive() -> None:
     assert factor_study.calendar_version(first) != factor_study.calendar_version(second)
 
 
+def test_multi_horizon_study_prepares_the_panel_once(monkeypatch) -> None:
+    monkeypatch.setattr(
+        factor_study, "load_factor_panel", lambda start, end, **_kwargs: _panel()
+    )
+    monkeypatch.setattr(factor_study, "trading_days", _trading_days)
+    prepared: list[int] = []
+    real_prepare = factor_study.prepare_panel
+
+    def recording(panel, calendar=None):
+        prepared.append(panel.height)
+        return real_prepare(panel, calendar)
+
+    monkeypatch.setattr(factor_study, "prepare_panel", recording)
+    study = factor_study.run_custom_study(
+        "bias_5",
+        dt.date(2024, 1, 2),
+        dt.date(2024, 1, 8),
+        [1, 3, 5],
+        "open",
+    )
+
+    assert study.holding_days == (1, 3, 5)
+    assert len(study.results) == 3
+    assert prepared == [_panel().height]
+
+
 def test_custom_study_rejects_invalid_input(monkeypatch) -> None:
     monkeypatch.setattr(
         factor_study, "load_factor_panel", lambda start, end, **_kwargs: _panel()

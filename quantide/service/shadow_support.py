@@ -17,7 +17,7 @@ def config_symbols(
 ) -> list[str]:
     """Extract configured securities using the strategy's alias precedence."""
     values = config or {}
-    keys = ["symbols", "symbol", "asset", "assets", "security", "securities"]
+    keys = ["symbols", "symbol", "asset", "assets", "security", "securities", "signal_asset"]
     if include_universe:
         keys.insert(1, "universe")
     for key in keys:

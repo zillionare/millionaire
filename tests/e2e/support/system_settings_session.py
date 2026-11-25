@@ -128,7 +128,11 @@ def open_system_settings_client(app_config_dir: Path, market_home: Path | None =
             from quantide.config.settings import get_data_home
             from quantide.data import init_data
 
-            init_data(get_data_home(), init_db=False)
+            # ``_seed_market_data`` already wrote the calendar and stock list,
+            # so never fetch: with the dev-stub switch on, ``stock_list.load``
+            # would otherwise call the real Tushare fetcher (dev stubs force a
+            # refresh) and trip the offline socket guard.
+            init_data(get_data_home(), init_db=False, fetch_missing=False)
             runtime = RuntimeBootstrap().bootstrap()
             strategy_runtime_manager.bootstrap_from_runtime(runtime)
             app.state.runtime = runtime

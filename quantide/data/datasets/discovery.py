@@ -1,8 +1,9 @@
 """Provider plugin discovery with structured skip diagnostics.
 
-Discovery never executes provider code in the web process: it imports the
-module only to read the declaration, and all data reads go through the
-isolated runner in ``service``.
+Discovery reads a declaration by importing the module, so it must only run in a
+process that is allowed to execute user code: the CLI, or the controlled child
+started by ``provider_runner``. The web process uses the isolated path and only
+ever receives executable-free metadata.
 """
 
 from __future__ import annotations
@@ -16,7 +17,13 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from quantide.data.datasets.ports import DatasetCapability, ProviderDatasetPorts, ReadFn
+from quantide.data.datasets.ports import (
+    DatasetCapability,
+    ProviderDatasetPorts,
+    ReadFn,
+    capability_from_payload,
+    capability_payload,
+)
 from quantide.data.datasets.registry import PROVIDER_ID_PATTERN, provider_dir
 from quantide.data.datasets.schema import ALL_DATASETS
 
@@ -31,6 +38,7 @@ class SkippedProviderReason(StrEnum):
     DUPLICATE_PROVIDER_ID = "DuplicateProviderId"
     SOURCE_CHECKOUT_REJECTED = "SourceCheckoutRejected"
     FILENAME_MISMATCH = "FilenameMismatch"
+    DISCOVERY_FAILED = "DiscoveryFailed"
 
 
 @dataclass(frozen=True)
@@ -73,6 +81,161 @@ class ProviderDiscovery:
         return self.by_id.get(provider_id)
 
 
+@dataclass(frozen=True)
+class ProviderMetadata:
+    """Executable-free provider facts safe to cross a process boundary.
+
+    The web page and any other long-lived caller receive only this shape; the
+    ``read`` callable never leaves the isolated worker.
+    """
+
+    provider_id: str
+    display_name: str
+    version: str
+    path: str
+    source_hash: str
+    capabilities: tuple[DatasetCapability, ...]
+    env_requirements: tuple[str, ...] = ()
+    allowed_hosts: tuple[str, ...] = ()
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "provider_id": self.provider_id,
+            "display_name": self.display_name,
+            "version": self.version,
+            "path": self.path,
+            "source_hash": self.source_hash,
+            "capabilities": [capability_dict(item) for item in self.capabilities],
+            "env_requirements": list(self.env_requirements),
+            "allowed_hosts": list(self.allowed_hosts),
+        }
+
+    @classmethod
+    def from_payload(cls, item: dict[str, Any]) -> ProviderMetadata:
+        """Rebuild one metadata record; malformed declarations never become valid."""
+        return _metadata_from_payload(item)
+
+
+@dataclass(frozen=True)
+class ProviderMetadataDiscovery:
+    """A discovery result that contains no executable provider objects."""
+
+    directory: str
+    providers: tuple[ProviderMetadata, ...] = ()
+    skipped: tuple[SkippedProviderEntry, ...] = ()
+
+    @classmethod
+    def from_discovery(cls, discovery: ProviderDiscovery) -> ProviderMetadataDiscovery:
+        return cls(
+            directory=discovery.directory,
+            providers=tuple(provider_metadata(item) for item in discovery.providers),
+            skipped=discovery.skipped,
+        )
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> ProviderMetadataDiscovery:
+        """Rebuild the plain child payload; unknown states never become PASS."""
+        return cls(
+            directory=str(payload.get("directory") or ""),
+            providers=tuple(
+                _metadata_from_payload(item) for item in _mappings(payload.get("providers"))
+            ),
+            skipped=tuple(_skip_from_payload(item) for item in _mappings(payload.get("skipped"))),
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "directory": self.directory,
+            "providers": [item.as_dict() for item in self.providers],
+            "skipped": [
+                {"path": item.path, "reason": item.reason.value, "detail": item.detail}
+                for item in self.skipped
+            ],
+        }
+
+
+def capability_dict(capability: DatasetCapability) -> dict[str, Any]:
+    """Serialise a declaration with every fingerprint input.
+
+    The web process may only see this payload, so it must carry the complete
+    declaration; a partial payload could not be re-fingerprinted and would let a
+    stale PASS look current.
+    """
+    return capability_payload(capability)
+
+
+def checkout_rejection(
+    directory: str | Path | None, exc: ValueError
+) -> tuple[SkippedProviderEntry, ...]:
+    """Build the shared "provider dir is inside the checkout" diagnostic."""
+    path = str(directory or "")
+    return (SkippedProviderEntry(path, SkippedProviderReason.SOURCE_CHECKOUT_REJECTED, str(exc)),)
+
+
+def _mappings(value: Any) -> list[dict[str, Any]]:
+    """Keep only object entries; a malformed payload never becomes a provider."""
+    if not isinstance(value, list | tuple):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _strings(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, list | tuple):
+        return ()
+    return tuple(str(item) for item in value)
+
+
+def _metadata_from_payload(item: dict[str, Any]) -> ProviderMetadata:
+    return ProviderMetadata(
+        provider_id=str(item.get("provider_id") or ""),
+        display_name=str(item.get("display_name") or ""),
+        version=str(item.get("version") or ""),
+        path=str(item.get("path") or ""),
+        source_hash=str(item.get("source_hash") or ""),
+        capabilities=tuple(
+            capability
+            for entry in _mappings(item.get("capabilities"))
+            if (capability := _capability_from_payload(entry)) is not None
+        ),
+        env_requirements=_strings(item.get("env_requirements")),
+        allowed_hosts=_strings(item.get("allowed_hosts")),
+    )
+
+
+def _skip_from_payload(item: dict[str, Any]) -> SkippedProviderEntry:
+    try:
+        reason = SkippedProviderReason(str(item.get("reason") or ""))
+    except ValueError:
+        reason = SkippedProviderReason.IMPORT_ERROR
+    return SkippedProviderEntry(
+        path=str(item.get("path") or ""),
+        reason=reason,
+        detail=str(item.get("detail") or ""),
+    )
+
+
+def _capability_from_payload(entry: Any) -> DatasetCapability | None:
+    return capability_from_payload(entry)
+
+
+def provider_metadata(provider: LoadedProvider) -> ProviderMetadata:
+    return ProviderMetadata(
+        provider_id=provider.provider_id,
+        display_name=provider.display_name,
+        version=provider.version,
+        path=str(provider.path),
+        source_hash=provider.source_hash,
+        capabilities=provider.capabilities,
+        env_requirements=provider.env_requirements,
+        allowed_hosts=provider.allowed_hosts,
+    )
+
+
+def is_provider_file(name: str) -> bool:
+    """Return whether a file name is a candidate provider module."""
+    return not (name.startswith((".", "_")) or name == "__pycache__")
+
+
 class ProviderLoadError(Exception):
     def __init__(self, reason: SkippedProviderReason, detail: str) -> None:
         super().__init__(detail)
@@ -81,7 +244,7 @@ class ProviderLoadError(Exception):
 
 
 def _skip_name(name: str) -> bool:
-    return name.startswith((".", "_")) or name == "__pycache__"
+    return not is_provider_file(name)
 
 
 def _module_name(provider_id: str, source_hash: str) -> str:
@@ -213,13 +376,7 @@ def discover_providers(directory: str | Path | None = None) -> ProviderDiscovery
     except ValueError as exc:
         return ProviderDiscovery(
             str(directory or ""),
-            skipped=(
-                SkippedProviderEntry(
-                    str(directory or ""),
-                    SkippedProviderReason.SOURCE_CHECKOUT_REJECTED,
-                    str(exc),
-                ),
-            ),
+            skipped=checkout_rejection(directory, exc),
         )
     if not root.is_dir():
         return ProviderDiscovery(str(root))

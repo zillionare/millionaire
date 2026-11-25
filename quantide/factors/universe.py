@@ -493,6 +493,42 @@ def filter_universe_panel(
     )
 
 
+def _eligible_by_date(
+    history: pl.DataFrame,
+    config: UniverseFilterConfig,
+    *,
+    fill_timing: str,
+    status_frame: pl.DataFrame | None,
+    calendar_obj: Any,
+) -> tuple[list[tuple[dt.date, str]], dict[str, Any]]:
+    """Run the PIT rule for each date over only the history it can read.
+
+    The amount-based size cap reads exactly the last 20 panel dates, so each
+    date receives a contiguous window ending at itself instead of a rescan of
+    the whole panel.  Listing metadata is already joined by the caller.
+    """
+    grouped = history.group_by("date").len().sort("date")
+    trade_dates = grouped["date"].to_list()
+    ends = grouped["len"].cum_sum().to_list()
+    starts = [0, *ends[:-1]]
+    pairs: list[tuple[dt.date, str]] = []
+    by_date: dict[str, Any] = {}
+    for index, trade_date in enumerate(trade_dates):
+        begin = starts[max(0, index - 19)]
+        result = filter_universe_for_date(
+            history.slice(begin, ends[index] - begin),
+            trade_date,
+            config,
+            fill_timing=fill_timing,
+            status_frame=status_frame,
+            stock_meta=None,
+            calendar_obj=calendar_obj,
+        )
+        pairs.extend((trade_date, asset) for asset in result.assets)
+        by_date[trade_date.isoformat()] = result.as_dict()
+    return pairs, by_date
+
+
 def attach_universe_eligibility(
     frame: pl.DataFrame,
     config: UniverseFilterConfig | None = None,
@@ -513,20 +549,14 @@ def attach_universe_eligibility(
 
         stock_meta = stock_list.data if stock_list.size > 0 else None
     frame = frame.with_columns(pl.col("date").cast(pl.Date))
-    pairs: list[tuple[dt.date, str]] = []
-    by_date: dict[str, Any] = {}
-    for trade_date in sorted(frame["date"].unique().to_list()):
-        result = filter_universe_for_date(
-            frame.filter(pl.col("date") <= trade_date),
-            trade_date,
-            config,
-            fill_timing=fill_timing,
-            status_frame=status_frame,
-            stock_meta=stock_meta,
-            calendar_obj=calendar_obj,
-        )
-        pairs.extend((trade_date, asset) for asset in result.assets)
-        by_date[trade_date.isoformat()] = result.as_dict()
+    history = _attach_stock_meta(frame, stock_meta).sort("date")
+    pairs, by_date = _eligible_by_date(
+        history,
+        config,
+        fill_timing=fill_timing,
+        status_frame=status_frame,
+        calendar_obj=calendar_obj,
+    )
     eligible = pl.DataFrame(
         pairs or [(dt.date(1900, 1, 1), "__none__")], schema=["date", "asset"], orient="row"
     ).unique()

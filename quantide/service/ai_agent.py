@@ -21,6 +21,7 @@ from quantide.service.ai_assistant import (
     load_ai_assistant_config,
     redact_secrets,
 )
+from quantide.service.ai_cards import build_card
 from quantide.service.ai_factor_tools import TOOL_SCHEMAS, AIToolError, execute_tool
 from quantide.service.ai_protocol import (
     DetectedProtocol,
@@ -55,6 +56,7 @@ _ACTIVE: dict[str, threading.Event] = {}
 _GENERATION: dict[str, object] = {}
 _RUNNING: dict[str, object] = {}
 _CANCELLED: dict[str, object] = {}
+_ROUND_THREADS: dict[str, threading.Thread] = {}
 _ACTIVE_LOCK = threading.RLock()
 #: The profile of the round running on this thread; set once per round.
 _CURRENT_PROFILE: contextvars.ContextVar[WorkbenchProfile | None] = contextvars.ContextVar(
@@ -266,8 +268,7 @@ def _history(session_id: str) -> list[dict[str, str]]:
     return messages[-12:]
 
 
-def _card(stage: str, status: str, title: str, **extra: Any) -> dict[str, Any]:
-    return {"stage": stage, "status": status, "title": title, **extra}
+_card = build_card
 
 
 def _tool_call_parts(call: dict[str, Any]) -> tuple[str, str, dict[str, Any], str]:
@@ -404,73 +405,6 @@ def _safe_failure(
     if result is None:
         return {"status": "superseded", "content": "", "cards": []}
     return result
-
-
-def _generate_card(result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
-    return _card(
-        "generate",
-        "done" if result.get("ok") else "failed",
-        "生成因子代码",
-        factor_id=arguments.get("factor_id") or result.get("factor_id"),
-        code=arguments.get("code") or "",
-        source_hash=result.get("source_hash"),
-        smoke_check=result.get("smoke_check"),
-    )
-
-
-def _wind_card(result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
-    return _card(
-        "wind_tunnel",
-        "passed" if result.get("status") == "PASS" else "failed",
-        "风洞体检",
-        factor_id=arguments.get("factor_id"),
-        status_text=result.get("status"),
-        first_difference=result.get("first_difference"),
-        diagnostics=result.get("diagnostics") or [],
-        budget_limited=bool(result.get("budget_limited")),
-        orthogonality=result.get("orthogonality") or {},
-    )
-
-
-def _study_card(result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
-    return _card(
-        "study",
-        "done" if result.get("ok") else "failed",
-        "IC 与十分位结论",
-        factor_id=arguments.get("factor_id") or result.get("factor_id"),
-        results=result.get("results") or [],
-        common_cohort=result.get("common_cohort"),
-        universe_filter=result.get("universe_filter"),
-        universe=result.get("universe"),
-        data_cutoff=result.get("data_cutoff"),
-        message=result.get("message"),
-    )
-
-
-def _preset_card(result: dict[str, Any], _arguments: dict[str, Any]) -> dict[str, Any]:
-    return _card(
-        "preset",
-        "done" if result.get("ok") else "failed",
-        "保存因子组合与消融回测",
-        preset=result.get("preset"),
-        ablation=result.get("ablation"),
-        message=result.get("message") or result.get("ablation_error"),
-    )
-
-
-_TOOL_CARD_BUILDERS: dict[str, Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]] = {
-    "write_factor_plugin": _generate_card,
-    "run_factor_wind_tunnel": _wind_card,
-    "run_factor_ic_study": _study_card,
-    "save_preset_and_run_ablation": _preset_card,
-}
-
-
-def _tool_card(name: str, result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
-    builder = _TOOL_CARD_BUILDERS.get(name)
-    if builder is not None:
-        return builder(result, arguments)
-    return _card(name, "done" if result.get("ok") else "failed", name, result=result)
 
 
 def _record_tool(
@@ -906,6 +840,26 @@ def _current_factor_id(session_id: str) -> str:
     return str((get_session(session_id) or {}).get("active_factor_id") or "")
 
 
+def _release_round(
+    session_id: str,
+    event: threading.Event,
+    generation: object,
+    thread: threading.Thread | None,
+) -> None:
+    """Drop only the state owned by this round; a newer round keeps its own."""
+    with _ACTIVE_LOCK:
+        if _ACTIVE.get(session_id) is event:
+            _ACTIVE.pop(session_id, None)
+        if thread is not None and _ROUND_THREADS.get(session_id) is thread:
+            _ROUND_THREADS.pop(session_id, None)
+        if _GENERATION.get(session_id) is generation:
+            _GENERATION.pop(session_id, None)
+        if _RUNNING.get(session_id) is generation:
+            _RUNNING.pop(session_id, None)
+        if _CANCELLED.get(session_id) is generation:
+            _CANCELLED.pop(session_id, None)
+
+
 def start_agent_round(
     session_id: str,
     user_text: str,
@@ -936,12 +890,50 @@ def start_agent_round(
                 autorounds=auto_repair_rounds,
             )
         finally:
-            with _ACTIVE_LOCK:
-                if _ACTIVE.get(session_id) is event:
-                    _ACTIVE.pop(session_id, None)
+            _release_round(session_id, event, generation, thread)
 
-    threading.Thread(target=_target, name=f"ai-studio-{session_id}", daemon=True).start()
+    thread = threading.Thread(target=_target, name=f"ai-studio-{session_id}", daemon=True)
+    # Register and start under the same lock that ``shutdown_agent_rounds``
+    # snapshots with, so shutdown can never observe (and join) a thread that
+    # has not been started yet.
+    with _ACTIVE_LOCK:
+        _ROUND_THREADS[session_id] = thread
+        try:
+            thread.start()
+        except BaseException:
+            _release_round(session_id, event, generation, thread)
+            raise
     return event
+
+
+def shutdown_agent_rounds(timeout: float = 5.0) -> list[str]:
+    """Cancel every in-flight studio round and join it within one deadline.
+
+    Round progress is persisted under the app profile, so a round must stop
+    before the application closes that profile or its database.  The deadline
+    keeps a wedged model request or tool from holding shutdown open
+    indefinitely; the returned session ids are the ones still running so the
+    caller can log them instead of hiding a real failure.
+    """
+    deadline = time.monotonic() + max(0.0, timeout)
+    with _ACTIVE_LOCK:
+        sessions = list(_ACTIVE)
+        threads = {session: _ROUND_THREADS.get(session) for session in sessions}
+    for session_id in sessions:
+        try:
+            cancel_session(session_id)
+        except Exception:
+            logger.exception("AI 工坊轮次取消失败: {}", session_id)
+    for thread in threads.values():
+        remaining = deadline - time.monotonic()
+        # A thread that was never started has no ident and cannot be joined;
+        # registration and start share the lock above, so this is a guard
+        # against a future caller registering a thread without starting it.
+        if thread is None or thread.ident is None or remaining <= 0:
+            continue
+        thread.join(remaining)
+    with _ACTIVE_LOCK:
+        return [session_id for session_id in sessions if _ACTIVE.get(session_id) is not None]
 
 
 def cancel_session(session_id: str) -> bool:
@@ -990,5 +982,6 @@ __all__ = [
     "is_session_running",
     "register_transport",
     "run_agent_round",
+    "shutdown_agent_rounds",
     "start_agent_round",
 ]

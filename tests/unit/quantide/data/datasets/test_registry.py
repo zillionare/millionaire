@@ -10,6 +10,7 @@ import pytest
 from quantide.data.datasets.ports import DatasetCapability
 from quantide.data.datasets.registry import (
     ProviderRegistryError,
+    RegistryState,
     enable_key,
     enable_provider,
     load_registry,
@@ -17,20 +18,56 @@ from quantide.data.datasets.registry import (
     resolve_enabled,
     save_registry,
     stale_record,
-    RegistryState,
 )
+from quantide.data.datasets.wind_tunnel import provider_fingerprint
+
+SAMPLE_DIGEST = "digest-a"
+CHECKER_VERSION = "1.0.0"
+CAPABILITIES = (DatasetCapability(dataset="st_status", markets=("SH", "SZ")),)
+
+
+def _fingerprint(
+    *,
+    source_hash: str = "hash-a",
+    sample_version: str = "v1",
+    sample_digest: str = SAMPLE_DIGEST,
+    checker_version: str = CHECKER_VERSION,
+    capabilities: tuple[DatasetCapability, ...] = CAPABILITIES,
+) -> str:
+    return provider_fingerprint(
+        source_hash=source_hash,
+        capabilities=capabilities,
+        sample_version=sample_version,
+        sample_digest=sample_digest,
+        checker_version=checker_version,
+    )
 
 
 def _record(path, provider_id="my_st", status="PASS", source_hash="hash-a", **overrides):
+    capabilities = overrides.pop("capabilities", CAPABILITIES)
+    sample_version = overrides.pop("sample_version", "v1")
+    sample_digest = overrides.pop("sample_digest", SAMPLE_DIGEST)
+    checker_version = overrides.pop("checker_version", CHECKER_VERSION)
+    fingerprint = overrides.pop(
+        "fingerprint",
+        _fingerprint(
+            source_hash=source_hash,
+            sample_version=sample_version,
+            sample_digest=sample_digest,
+            checker_version=checker_version,
+            capabilities=capabilities,
+        ),
+    )
     payload = {
         "provider_id": provider_id,
         "version": "1.0.0",
         "source_hash": source_hash,
-        "sample_version": "v1",
-        "checker_version": "1.0.0",
-        "fingerprint": "fp",
+        "sample_version": sample_version,
+        "sample_digest": sample_digest,
+        "checker_version": checker_version,
+        "fingerprint": fingerprint,
         "status": status,
-        "capabilities": (DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
+        "capabilities": capabilities,
     }
     payload.update(overrides)
     return record_check(path=path, **payload)
@@ -128,11 +165,94 @@ def test_resolve_enabled_returns_the_record(tmp_path):
 
 
 def test_stale_detects_source_change():
-    path_source = "hash-a"
-    record = _record_frozen(path_source)
-    assert not stale_record(record, source_hash="hash-a", sample_version="v1")
-    assert stale_record(record, source_hash="hash-b", sample_version="v1")
-    assert stale_record(record, source_hash="hash-a", sample_version="v2")
+    record = _record_frozen("hash-a")
+    assert (
+        stale_record(
+            record,
+            source_hash="hash-a",
+            sample_version="v1",
+            sample_digest=SAMPLE_DIGEST,
+            checker_version=CHECKER_VERSION,
+            capabilities=CAPABILITIES,
+        )
+        is False
+    )
+    assert stale_record(
+        record,
+        source_hash="hash-b",
+        sample_version="v1",
+        sample_digest=SAMPLE_DIGEST,
+        checker_version=CHECKER_VERSION,
+        capabilities=CAPABILITIES,
+    )
+    assert stale_record(
+        record,
+        source_hash="hash-a",
+        sample_version="v2",
+        sample_digest=SAMPLE_DIGEST,
+        checker_version=CHECKER_VERSION,
+        capabilities=CAPABILITIES,
+    )
+
+
+def test_stale_detects_same_version_sample_digest_change():
+    record = _record_frozen("hash-a")
+    assert stale_record(
+        record,
+        source_hash="hash-a",
+        sample_version="v1",
+        sample_digest="digest-b",
+        checker_version=CHECKER_VERSION,
+        capabilities=CAPABILITIES,
+    )
+
+
+def test_stale_detects_checker_version_change():
+    record = _record_frozen("hash-a")
+    assert stale_record(
+        record,
+        source_hash="hash-a",
+        sample_version="v1",
+        sample_digest=SAMPLE_DIGEST,
+        checker_version="2.0.0",
+        capabilities=CAPABILITIES,
+    )
+
+
+def test_stale_detects_declared_capability_change():
+    record = _record_frozen("hash-a")
+    assert stale_record(
+        record,
+        source_hash="hash-a",
+        sample_version="v1",
+        sample_digest=SAMPLE_DIGEST,
+        checker_version=CHECKER_VERSION,
+        capabilities=(DatasetCapability("st_status", ("SH",)),),
+    )
+
+
+def test_stale_rejects_a_record_without_sample_digest():
+    """A legacy record cannot be proven current and must be re-checked."""
+    record = _record_frozen("hash-a")
+    legacy = type(record)(
+        provider_id=record.provider_id,
+        version=record.version,
+        source_hash=record.source_hash,
+        sample_version=record.sample_version,
+        checker_version=record.checker_version,
+        fingerprint=record.fingerprint,
+        status=record.status,
+        checked_at=record.checked_at,
+        capabilities=record.capabilities,
+    )
+    assert stale_record(
+        legacy,
+        source_hash="hash-a",
+        sample_version="v1",
+        sample_digest=SAMPLE_DIGEST,
+        checker_version=CHECKER_VERSION,
+        capabilities=CAPABILITIES,
+    )
 
 
 def _record_frozen(source_hash: str):
@@ -143,10 +263,12 @@ def _record_frozen(source_hash: str):
         version="1.0",
         source_hash=source_hash,
         sample_version="v1",
-        checker_version="1.0.0",
-        fingerprint="fp",
+        sample_digest=SAMPLE_DIGEST,
+        checker_version=CHECKER_VERSION,
+        fingerprint=_fingerprint(source_hash=source_hash),
         status="PASS",
         checked_at=dt.datetime.now(dt.timezone.utc).isoformat(),
+        capabilities=CAPABILITIES,
     )
 
 
@@ -163,6 +285,37 @@ def test_registry_round_trip_keeps_schema_version(tmp_path):
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert payload["schema_version"] == "1.0"
     assert payload["enabled"] == {}
+
+
+def test_registry_round_trip_keeps_complete_capabilities(tmp_path):
+    """A reloaded record must still reproduce the stored fingerprint."""
+    path = tmp_path / "registry.json"
+    capability = DatasetCapability(
+        dataset="bars:1d",
+        markets=("SH", "SZ"),
+        sec_types=("etf", "stock"),
+        interval="1d",
+        start="2020-01-01",
+        end="2024-12-31",
+        fields=("close", "volume"),
+        units={"volume": "share"},
+        timezone="Asia/Shanghai",
+        pit=True,
+    )
+    _record(path, capabilities=(capability,), sample_version="v1")
+    record = load_registry(path).providers["my_st"]
+    assert record.capabilities == (capability,)
+    assert (
+        stale_record(
+            record,
+            source_hash="hash-a",
+            sample_version="v1",
+            sample_digest=SAMPLE_DIGEST,
+            checker_version=CHECKER_VERSION,
+            capabilities=(capability,),
+        )
+        is False
+    )
 
 
 def test_registry_lock_file_is_created(tmp_path):

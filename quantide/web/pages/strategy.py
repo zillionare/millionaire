@@ -1,14 +1,12 @@
 """Strategy."""
 
 import asyncio
-import datetime
 import importlib
 import json
 import uuid
 from collections.abc import Mapping
 from typing import Any, cast
 
-import arrow
 import fasthtml.common as fh
 from fasthtml.common import *
 from fasthtml.common import (
@@ -58,6 +56,9 @@ from quantide.service.strategy_runtime import strategy_runtime_manager
 from quantide.web.layouts.main import MainLayout
 from quantide.web.pages.strategy_backtest_config import (
     _append_selected_risk_programs as _append_selected_risk_programs,
+)
+from quantide.web.pages.strategy_backtest_config import (
+    _backtest_form_values as _backtest_form_values,
 )
 from quantide.web.pages.strategy_backtest_config import (
     _decode_backtest_prefill as _decode_backtest_prefill,
@@ -672,22 +673,6 @@ def strategy_detail(req: Request, session: SessionData, name: str) -> Any:
     return layout.render(req)
 
 
-def _backtest_form_values(
-    form: Mapping[str, object],
-) -> tuple[datetime.date, datetime.date, float]:
-    """Parse and validate the date and cash fields of a backtest run request."""
-    start_value = form.get("start_date")
-    end_value = form.get("end_date")
-    cash_value = form.get("initial_cash", "1000000")
-    if (
-        not isinstance(start_value, str)
-        or not isinstance(end_value, str)
-        or not isinstance(cash_value, str)
-    ):
-        raise ValueError("Invalid backtest form values")
-    return arrow.get(start_value).date(), arrow.get(end_value).date(), float(cash_value)
-
-
 def _start_backtest_from_form(name: str, form: Mapping[str, object]) -> str:
     start_date, end_date, initial_cash = _backtest_form_values(form)
     save_logs = _parse_checkbox(form.get("save_logs"))
@@ -698,8 +683,16 @@ def _start_backtest_from_form(name: str, form: Mapping[str, object]) -> str:
         validate_backtest_coverage,
         validate_minute_backtest_coverage,
     )
+    from quantide.service.run_readiness import require_run_ready
 
     benchmark = validate_benchmark_selection(str(form.get("benchmark") or ""), start_date, end_date)
+    require_run_ready(
+        cls,
+        config=config,
+        start=start_date,
+        end=end_date,
+        interval=interval,
+    )
     validate_backtest_coverage(start_date, end_date, config=config)
     if normalize_interval(interval) == "30m":
         validate_minute_backtest_coverage(start_date, end_date, config=config)
@@ -714,6 +707,9 @@ def _start_backtest_from_form(name: str, form: Mapping[str, object]) -> str:
         initial_cash=initial_cash,
         save_logs=save_logs,
         benchmark=benchmark,
+        preset_id=str(form.get("preset_id") or "").strip()
+        if getattr(cls, "SUPPORTS_FEATURE_SELECTION", False)
+        else "",
     )
     _launch_backtest_job(
         cls,
@@ -757,8 +753,13 @@ def deploy_backtest_to_paper_modal(portfolio_id: str) -> Any:
     config, default_config = _load_backtest_run_config(portfolio_id)
     run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
     interval = run.interval if run is not None else "1d"
+    cash = float(getattr(run, "initial_cash", 0) or 0) if run is not None else 0.0
+    principal = (
+        str(int(cash)) if cash > 0 and cash == int(cash) else (str(cash) if cash > 0 else "1000000")
+    )
     return _paper_deploy_modal(
         portfolio_id,
+        principal=principal,
         config=config,
         default_config=default_config,
         interval=interval,

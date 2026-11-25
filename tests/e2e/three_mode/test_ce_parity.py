@@ -537,14 +537,15 @@ async def test_real_monthly_strategy_runs_across_three_brokers(tmp_path, counter
 
 
 class RunnerDailyFeed:
-    def __init__(self, frame: pl.DataFrame) -> None:
+    def __init__(self, frame: pl.DataFrame, *, up_limit: float = 10.0) -> None:
         self.frame = frame
+        self.up_limit = up_limit
 
     def get_price_for_match(self, asset, tm):
         return self.frame.filter((pl.col("asset") == asset) & (pl.col("date") == tm.date()))
 
     def get_trade_price_limits(self, asset, day):
-        return 1.0, 10.0
+        return 1.0, self.up_limit
 
     def get_bars(self, n, end=None, assets=None, **kwargs):
         frame = self.frame
@@ -617,6 +618,7 @@ async def test_backtest_runner_monthly_signal_does_not_fill_before_next_open(tmp
             "min_commission": 0.0,
             "transfer_fee": 0.0,
             "stamp_duty": 0.0,
+            "slippage": 0.0,
         },
         start_date=backtest_start,
         end_date=execution_day,
@@ -638,7 +640,91 @@ async def test_backtest_runner_monthly_signal_does_not_fill_before_next_open(tmp
     assert execution_cash == [10.0]
     trades = db.trades_all(portfolio_id).sort("tm")
     assert trades.height == 1
+    assert trades["tm"].to_list() == [
+        datetime.datetime.combine(execution_day, datetime.time(9, 30))
+    ]
     assert trades["tm"].dt.date().to_list() == [execution_day]
     assert trades["price"].to_list() == [9.99]
     assert trades["shares"].to_list() == [1000.0]
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_backtest_runner_monthly_default_slippage_fills_at_next_open(tmp_path, monkeypatch):
+    """Default 0.001 slippage still defers monthly execution strictly until next open."""
+    from quantide.data.models import daily_bars as daily_bars_module
+    from quantide.service import runner as runner_module
+    from quantide.strategies.example.monthly_ma import MonthlyMAStrategy
+
+    calendar.load(Path(__file__).parents[2] / "assets" / "baseline_calendar.parquet")
+    db.init(tmp_path / "runner-monthly-slip.db")
+    month_ends, execution_day = _monthly_days()
+    first_day = month_ends[0]
+    backtest_start = calendar.day_shift(first_day, 1)
+    dates = list(calendar.get_trade_dates(first_day, execution_day))
+    frame = pl.DataFrame(
+        [
+            {
+                "date": day,
+                "asset": SYMBOL,
+                "open": 9.99
+                if day == execution_day
+                else (120.0 if day >= month_ends[-1] else 100.0),
+                "close": 120.0 if day >= month_ends[-1] else 100.0,
+                "high": 120.0 if day >= month_ends[-1] else 100.0,
+                "low": 9.99 if day == execution_day else 100.0,
+                "volume": 10000.0,
+                "amount": 100000.0,
+                "adjust": 1.0,
+                "is_st": False,
+                "up_limit": 12.0,
+                "down_limit": 1.0,
+            }
+            for day in dates
+        ]
+    )
+    feed = RunnerDailyFeed(frame, up_limit=12.0)
+    monkeypatch.setattr(runner_module, "daily_bars", feed)
+    monkeypatch.setattr(daily_bars_module, "daily_bars", feed)
+    observations: list[tuple[str, float]] = []
+
+    class RecordingMonthly(MonthlyMAStrategy):
+        async def on_bar(self, tm):
+            await super().on_bar(tm)
+            observations.append((tm.isoformat(), self.broker.cash))
+
+    portfolio_id = "monthly-runner-default-slip"
+    await runner_module.BacktestRunner().run(
+        RecordingMonthly,
+        {
+            "signal_asset": SYMBOL,
+            "invest_amount": 11000,
+            "commission": 0.0,
+            "min_commission": 0.0,
+            "transfer_fee": 0.0,
+            "stamp_duty": 0.0,
+        },
+        start_date=backtest_start,
+        end_date=execution_day,
+        frame_type=FrameType.MONTH,
+        initial_cash=11000,
+        portfolio_id=portfolio_id,
+        db_path=str(tmp_path / "runner-monthly-slip.db"),
+    )
+    signal_tm = datetime.datetime.combine(
+        month_ends[-1], datetime.time(15), tzinfo=get_timezone()
+    ).isoformat()
+    execution_tm = datetime.datetime.combine(
+        execution_day, datetime.time(9, 30), tzinfo=get_timezone()
+    ).isoformat()
+    assert [cash for moment, cash in observations if moment == signal_tm] == [11000.0]
+    assert [cash for moment, cash in observations if moment == execution_tm] == [2000.0]
+    trades = db.trades_all(portfolio_id).sort("tm")
+    assert trades.height == 1
+    assert trades["tm"].to_list() == [
+        datetime.datetime.combine(execution_day, datetime.time(9, 30))
+    ]
+    assert trades["tm"].dt.date().to_list() == [execution_day]
+    assert trades["price"].to_list() == [10.0]
+    assert trades["shares"].to_list() == [900.0]
     db.close()

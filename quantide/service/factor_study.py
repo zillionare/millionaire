@@ -28,6 +28,7 @@ from quantide.factors.research import (
     HorizonResult,
     ICSummary,
     common_cohort,
+    prepare_panel,
     study_horizon,
 )
 from quantide.factors.universe import UniverseFilterConfig, attach_universe_eligibility
@@ -359,12 +360,20 @@ def _study_horizons(
     should_cancel: Any,
 ) -> list[HorizonResult]:
     results: list[HorizonResult] = []
+    # ``study_horizon`` reads only keys, availability, the entry/exit price and
+    # the factor.  Projecting first keeps the one shared Python row conversion
+    # from carrying dozens of unused feature columns.
+    wanted = ("asset", "date", "available_at", "open", "close", "_eligible", factor_id)
+    study_panel = panel.select(
+        [column for column in dict.fromkeys(wanted) if column in panel.columns]
+    )
+    prepared = prepare_panel(study_panel, days)
     for holding in holdings:
         if callable(should_cancel) and should_cancel():
             raise InterruptedError("custom study cancelled")
         results.append(
             study_horizon(
-                panel,
+                study_panel,
                 HorizonRequest(
                     factor=factor_id,
                     holding_days=holding,
@@ -374,6 +383,7 @@ def _study_horizons(
                     price=price_field,
                     calendar=days,
                 ),
+                prepared=prepared,
             )
         )
     return results

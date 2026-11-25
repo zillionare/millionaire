@@ -43,8 +43,10 @@ from quantide.service.strategy_market import (
     coverage_bypassed,
     daily_sessions,
     minute_sessions,
+    monthly_sessions,
     offline_market,
     perturb_market,
+    prepare_local_market,
     prepare_request_market,
     resolve_window,
     restrict_to_covered_assets,
@@ -68,6 +70,11 @@ class EngineRequest:
     fixtures_root: str
     #: When set, every bar strictly after this date is shocked (S3).
     cutoff: str = ""
+    #: ``sample`` replays the committed sample set; ``local`` replays the signed
+    #: local market materialised under ``fixtures_root``.
+    market_source: str = "sample"
+    #: The digest the materialised local market must still reproduce.
+    expected_digest: str = ""
 
     @property
     def start_date(self) -> dt.date:
@@ -86,6 +93,8 @@ class EngineRequest:
             "interval": self.interval,
             "fixtures_root": self.fixtures_root,
             "cutoff": self.cutoff,
+            "market_source": self.market_source,
+            "expected_digest": self.expected_digest,
         }
 
     def config(self) -> dict[str, Any]:
@@ -121,14 +130,22 @@ class BacktestEvidence:
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
-    def before(self, cutoff: dt.date) -> BacktestEvidence:
-        """Keep only facts *known* at the end of ``cutoff`` (S3 comparison).
+    def before(self, cutoff: dt.date | dt.datetime) -> BacktestEvidence:
+        """Keep only facts *known* at ``cutoff`` (S3 comparison).
 
-        An order placed on the cutoff day may fill at the next bar's open, which
-        is already in the future, so the prefix is keyed on the intent time:
-        orders by ``tm``, fills by the order that produced them.  A signal
-        published on the cutoff day stays; a later one does not.
+        A daily cutoff keeps an order placed on the cutoff day even though it
+        fills at the next open (intent time is known), and a fill is keyed on
+        the order that produced it.  A native-precision (30m) cutoff compares
+        the closed-bar timestamps instead: orders and fills at or before the
+        cutoff bar stay, later slots on the same day do not.
         """
+        if isinstance(cutoff, dt.datetime):
+            return BacktestEvidence(
+                orders=tuple(item for item in self.orders if _moment_at_or_before(item, cutoff)),
+                trades=tuple(item for item in self.trades if _moment_at_or_before(item, cutoff)),
+                signals=tuple(item for item in self.signals if _signal_at_or_before(item, cutoff)),
+                error=self.error,
+            )
         orders = tuple(item for item in self.orders if _at_or_before(item, cutoff))
         trades = tuple(
             item
@@ -139,7 +156,9 @@ class BacktestEvidence:
             orders=orders,
             trades=trades,
             signals=tuple(
-                item for item in self.signals if _at_or_before(item, cutoff, "signal_date")
+                prefix
+                for item in self.signals
+                if (prefix := _signal_prefix(item, cutoff)) is not None
             ),
             error=self.error,
         )
@@ -176,7 +195,16 @@ class BacktestEvidence:
 
 
 def market_for(request: EngineRequest, scratch: Path) -> tuple[Any, Any, Path, Path]:
-    """Build one request's offline market frames and their calendar/stock files."""
+    """Build one request's market frames and their calendar/stock files."""
+    if request.market_source == "local":
+        return prepare_local_market(
+            Path(request.fixtures_root),
+            scratch,
+            request.start_date,
+            request.end_date,
+            request.interval,
+            request.cutoff,
+        )
     return prepare_request_market(
         Path(request.fixtures_root),
         scratch,
@@ -276,9 +304,52 @@ def reduce_signals(payload: Any) -> tuple[dict[str, Any], ...]:
                 "status": str(item.get("status") or ""),
                 "targets": targets,
                 "ranking": ranked,
+                **({"slot": str(item["slot"])} if str(item.get("slot") or "").strip() else {}),
             }
         )
     return tuple(rows)
+
+
+def reduce_monthly_intents() -> tuple[dict[str, Any], ...]:
+    """Publish deterministic signal-time evidence from the isolated 1M ledger.
+
+    A monthly next-open intent is created at month-end but its order/fill is at
+    the next session's 09:30. Keeping the signal date here lets S3 compare the
+    decision before the cutoff without incorrectly dropping it because its
+    execution is later.
+    """
+    from quantide.service import monthly_intents
+
+    store = monthly_intents.monthly_intent_store
+    ledger = store.ledger()
+    rows: list[dict[str, Any]] = []
+    for state in ("pending", "completed"):
+        for intent in ledger[state].values():
+            rows.append(
+                {
+                    "signal_date": str(intent.get("signal_date") or ""),
+                    "status": "monthly_intent",
+                    "intent_status": state,
+                    "targets": (str(intent.get("asset") or ""),),
+                    "ranking": (),
+                    "direction": str(intent.get("direction") or ""),
+                    "execute_date": str(intent.get("execute_date") or ""),
+                    "amount": _number(intent.get("amount"), 6),
+                    "shares": _number(intent.get("shares"), 6),
+                }
+            )
+    return tuple(
+        sorted(
+            rows,
+            key=lambda row: (
+                row["signal_date"],
+                row["execute_date"],
+                row["targets"],
+                row["direction"],
+                row["status"],
+            ),
+        )
+    )
 
 
 def _parse_moment(value: Any) -> dt.datetime | None:
@@ -297,6 +368,33 @@ def _parse_moment(value: Any) -> dt.datetime | None:
 def _at_or_before(item: dict[str, Any], cutoff: dt.date, field: str = "tm") -> bool:
     moment = _parse_moment(item.get(field))
     return moment is not None and moment.date() <= cutoff
+
+
+def _signal_prefix(item: dict[str, Any], cutoff: dt.date) -> dict[str, Any] | None:
+    """Keep decisions made by ``cutoff`` without later monthly fill outcomes."""
+    if not _at_or_before(item, cutoff, "signal_date"):
+        return None
+    if item.get("status") == "monthly_intent":
+        return {key: value for key, value in item.items() if key != "intent_status"}
+    return item
+
+
+def _moment_at_or_before(item: dict[str, Any], cutoff: dt.datetime) -> bool:
+    """Compare a fact's own timestamp with a native-precision cutoff bar."""
+    moment = _parse_moment(item.get("tm"))
+    return moment is not None and moment <= cutoff.replace(tzinfo=None)
+
+
+def _signal_at_or_before(item: dict[str, Any], cutoff: dt.datetime) -> bool:
+    """Keep a 30m signal when it was published by the cutoff slot."""
+    raw = item.get("slot") or item.get("signal_date")
+    moment = _parse_moment(raw)
+    if moment is None:
+        return False
+    if moment.time() == dt.time.min:
+        # A date-only signal covers that whole session, including the cutoff bar.
+        return moment.date() <= cutoff.date()
+    return moment <= cutoff.replace(tzinfo=None)
 
 
 def replay_oversell(trades: Sequence[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
@@ -468,6 +566,23 @@ def _recording_broker(outcome: RunOutcome) -> type[RecordingBacktestBroker]:
     return type("ObservedBacktestBroker", (RecordingBacktestBroker,), namespace)
 
 
+def _isolate_monthly_intents(scratch: Path) -> None:
+    """Keep a replay's monthly ledger inside its scratch directory.
+
+    The real engine writes durable month-end intents.  An isolated S1–S5 child
+    must never read or overwrite a user's live ledger, and each replay needs a
+    deterministic starting ledger so S3 compares only this run's decisions.
+    """
+    from quantide.service import monthly_intents
+    from quantide.service.monthly_intents import MonthlyIntentStore
+    from quantide.strategies.example import lightgbm_1m, monthly_ma
+
+    store = MonthlyIntentStore(scratch / "monthly-intents.json")
+    monthly_intents.monthly_intent_store = store
+    monthly_ma.monthly_intent_store = store
+    lightgbm_1m.monthly_intent_store = store
+
+
 def run_backtest(request: EngineRequest) -> BacktestEvidence:
     """Drive the real engine once and reduce it.  Called inside the child."""
     from quantide.data.sqlite import db
@@ -476,24 +591,43 @@ def run_backtest(request: EngineRequest) -> BacktestEvidence:
     config = request.config()
     scratch = Path(tempfile.mkdtemp(prefix="quantide-tunnel-"))
     try:
+        _require_signed_market(request)
         market = market_for(request, scratch)
+        if request.interval == "1M":
+            _isolate_monthly_intents(scratch)
         db.init(":memory:")
         outcome = RunOutcome()
         observed = _observed_class(strategy_class, request.interval, outcome)
+        monthly_signals: tuple[dict[str, Any], ...] = ()
         with coverage_bypassed(), offline_market(*market, scratch):
             error = _replay_run(observed, config, request, outcome)
             if error:
                 return BacktestEvidence(error=error, oversold=outcome.sell_attempts)
+            if request.interval == "1M":
+                monthly_signals = reduce_monthly_intents()
         return BacktestEvidence(
             orders=reduce_orders(db.orders_all(PORTFOLIO_ID)),
             trades=reduce_trades(db.trades_all(PORTFOLIO_ID)),
-            signals=reduce_signals(outcome.decisions),
+            signals=(*reduce_signals(outcome.decisions), *monthly_signals),
             oversold=outcome.sell_attempts,
         )
     finally:
         import shutil
 
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _require_signed_market(request: EngineRequest) -> None:
+    """Refuse a local replay whose materialised bytes moved after signing."""
+    if request.market_source != "local":
+        return
+    from quantide.service.local_market_snapshot import read_materialized_market
+
+    snapshot = read_materialized_market(Path(request.fixtures_root)).snapshot
+    if request.expected_digest and snapshot.digest != request.expected_digest:
+        raise TunnelEnvironmentError(
+            f"本地行情在签名后发生变化：{snapshot.digest} != {request.expected_digest}"
+        )
 
 
 def _replay_run(
@@ -542,21 +676,44 @@ def execute(request: EngineRequest) -> BacktestEvidence:
 # ------------------------------------------------------- fixture perturbation
 
 
-def truncation_cutoffs(request: EngineRequest, count: int = 1) -> tuple[dt.date, ...]:
-    """Interior session dates strictly inside the window, at native precision."""
+def truncation_cutoffs(request: EngineRequest, count: int = 1) -> tuple[dt.date | dt.datetime, ...]:
+    """Interior session (1d) or closed-bar (30m) cutoffs inside the window."""
     from quantide.audit.cutoffs import interior_cutoffs
 
     root = Path(request.fixtures_root)
-    if request.interval == "30m":
+    if request.market_source == "local":
+        from quantide.service.local_market_snapshot import (
+            materialized_month_ends,
+            materialized_sessions,
+            materialized_slots,
+        )
+
+        if request.interval == "30m":
+            values: list[Any] = list(materialized_slots(root, request.start_date, request.end_date))
+        elif request.interval == "1M":
+            values = list(materialized_month_ends(root, request.start_date, request.end_date))
+        else:
+            values = list(materialized_sessions(root, request.start_date, request.end_date))
+    elif request.interval == "30m":
         values = [
             day for day in minute_sessions(root) if request.start_date <= day <= request.end_date
+        ]
+    elif request.interval == "1M":
+        values = [
+            day for day in monthly_sessions(root) if request.start_date <= day <= request.end_date
         ]
     else:
         values = [
             day for day in daily_sessions(root) if request.start_date <= day <= request.end_date
         ]
     picks = interior_cutoffs(values, count)
-    return tuple(value for value in picks if request.start_date < value <= request.end_date)
+    return tuple(
+        value for value in picks if request.start_date < _cutoff_day(value) <= request.end_date
+    )
+
+
+def _cutoff_day(value: dt.date | dt.datetime) -> dt.date:
+    return value.date() if isinstance(value, dt.datetime) else value
 
 
 # ------------------------------------------------------------ tunnel assembly
@@ -569,19 +726,31 @@ class EngineBundle:
     request: EngineRequest
     start: dt.date
     end: dt.date
-    cutoffs: tuple[dt.date, ...]
+    cutoffs: tuple[dt.date | dt.datetime, ...]
 
     def smoke(self) -> dict[str, Any]:
         evidence = execute(self.request)
         if evidence.error:
             return {"error": evidence.error, "trades": 0}
+        pending_monthly = sum(
+            item.get("status") == "monthly_intent" and item.get("intent_status") == "pending"
+            for item in evidence.signals
+        )
+        if self.request.interval == "1M" and pending_monthly:
+            return {
+                "trades": evidence.trade_count,
+                "inconclusive": (
+                    f"回测结束时仍有 {pending_monthly} 个月线 next_open 意图未执行；"
+                    "须把真实下月首个交易日纳入回测区间"
+                ),
+            }
         return {
             "trades": evidence.trade_count,
             "orders": len(evidence.orders),
             "signals": len(evidence.signals),
         }
 
-    def future(self, cutoff: dt.date) -> dict[str, Any]:
+    def future(self, cutoff: dt.date | dt.datetime) -> dict[str, Any]:
         baseline = execute(self.request)
         if baseline.error:
             return {"error": f"基线回测失败：{baseline.error}"}
@@ -631,14 +800,16 @@ class EngineBundle:
         }
 
 
-def _with_cutoff(request: EngineRequest, cutoff: dt.date) -> EngineRequest:
+def _with_cutoff(request: EngineRequest, cutoff: dt.date | dt.datetime) -> EngineRequest:
     payload = request.as_dict()
     payload["cutoff"] = cutoff.isoformat()
     return EngineRequest(**payload)
 
 
 def _first_difference(
-    baseline: BacktestEvidence, shocked: BacktestEvidence, cutoff: dt.date
+    baseline: BacktestEvidence,
+    shocked: BacktestEvidence,
+    cutoff: dt.date | dt.datetime,
 ) -> dict[str, Any]:
     for kind, left, right in (
         ("order", baseline.orders, shocked.orders),
@@ -709,6 +880,56 @@ def build_bundle(
     )
 
 
+def build_local_bundle(
+    strategy_class: type,
+    frames: Any,
+    directory: str | Path,
+    *,
+    config: dict[str, Any] | None = None,
+    start: dt.date | None = None,
+    end: dt.date | None = None,
+    cutoffs: int = 1,
+) -> EngineBundle:
+    """Materialise a signed local market and point the engine at *those* bytes.
+
+    The frames are written once; the request carries the signed digest so the
+    child refuses to replay a directory that changed between signing and running.
+    The signed interval must match the strategy's own, so a 30m verdict can only
+    be produced from a 30m snapshot.
+    """
+    from quantide.service.local_market_snapshot import write_local_market
+
+    bar_interval = str(getattr(strategy_class, "BAR_INTERVAL", "1d"))
+    if bar_interval not in {"1d", "30m", "1M"}:
+        raise TunnelEnvironmentError(
+            f"本地行情重放只接入了 1d/30m/1M；{bar_interval} 的本地重放尚未接入"
+        )
+    snapshot = frames.snapshot
+    if snapshot.interval != bar_interval:
+        raise TunnelEnvironmentError(
+            f"签名行情周期为 {snapshot.interval}，不能用于 {bar_interval} 重放"
+        )
+    window_start = start or snapshot.window_start
+    window_end = end or snapshot.end
+    write_local_market(frames, Path(directory))
+    request = EngineRequest(
+        strategy_class=f"{strategy_class.__module__}.{strategy_class.__name__}",
+        config_json=json.dumps(config or {}, sort_keys=True, default=str),
+        start=window_start.isoformat(),
+        end=window_end.isoformat(),
+        interval=bar_interval,
+        fixtures_root=str(directory),
+        market_source="local",
+        expected_digest=snapshot.digest,
+    )
+    return EngineBundle(
+        request=request,
+        start=window_start,
+        end=window_end,
+        cutoffs=truncation_cutoffs(request, cutoffs),
+    )
+
+
 __all__ = [
     "BacktestEvidence",
     "SAMPLE_FILES",
@@ -723,6 +944,7 @@ __all__ = [
     "SAMPLE_FILES",
     "TunnelEnvironmentError",
     "build_bundle",
+    "build_local_bundle",
     "execute",
     "reduce_orders",
     "reduce_signals",

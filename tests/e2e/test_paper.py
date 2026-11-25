@@ -44,17 +44,27 @@ def test_paper_journey_covers_accounts_trade_history_and_data_pages(paper_sessio
 @pytest.mark.e2e
 @pytest.mark.e2e_paper
 def test_paper_journey_promotes_backtest_and_blocks_live_mode_in_ce(paper_session):
-    """回测报告可转入仿真；CE 仍阻止实盘部署和实盘页面。"""
+    """回测报告可转入仿真；CE 仍阻止实盘部署和实盘页面。
+
+    AC-5318：没有当前本地行情 PASS 时，转入仿真被拒；运行同一标的、参数和
+    区间的本地重检并拿到 PASS 后，正常入口才放行。
+    """
+    import datetime as dt
+
+    from quantide.service.strategy_gate import run_backtest_check
+
     portfolio_id = "shield-paper-promote"
+    start, end = dt.date(2024, 1, 1), dt.date(2024, 12, 31)
     strategy_runtime_manager.create_backtest_runtime(
         portfolio_id=portfolio_id,
         strategy_name="DualMAStrategy",
-        config={"fast": 5, "slow": 10, "invest": 100000},
+        config={"invest": 100000, "fill_mode": "next_open"},
         interval="1d",
-        start_date="2024-01-01",
-        end_date="2024-01-31",
+        start_date=start.isoformat(),
+        end_date=end.isoformat(),
         initial_cash=200000,
     )
+    strategy_runtime_manager.complete_backtest_runtime(portfolio_id)
 
     strategy_page = StrategyPage(paper_session.client).open()
     strategy_page.require("回测报告列表")
@@ -66,9 +76,22 @@ def test_paper_journey_promotes_backtest_and_blocks_live_mode_in_ce(paper_sessio
     assert paper_modal.status_code == 200
     assert "确认转入仿真" in paper_modal.text
 
+    blocked = paper_session.client.post(
+        f"/strategy/backtest/{portfolio_id}/deploy/paper",
+        data={"paper_principal": "200000"},
+        follow_redirects=True,
+    )
+    assert blocked.status_code == 200
+    assert "已转入仿真" not in blocked.text
+    assert "转入仿真失败" in blocked.text
+    assert "PASS" in blocked.text
+
+    report = run_backtest_check(portfolio_id)
+    assert report.status.value == "PASS", report.first_difference
+
     paper_response = paper_session.client.post(
         f"/strategy/backtest/{portfolio_id}/deploy/paper",
-        data={"paper_principal": "1000000"},
+        data={"paper_principal": "200000"},
         follow_redirects=True,
     )
     assert paper_response.status_code == 200

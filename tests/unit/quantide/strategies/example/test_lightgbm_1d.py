@@ -123,6 +123,20 @@ def test_default_config_and_params_expose_required_keys() -> None:
     assert LightGBM1DStrategy.default_config() is not (LightGBM1DStrategy.PARAMS)
 
 
+def test_required_datasets_match_the_columns_the_strategy_reads() -> None:
+    """AC-5313: the declaration names real inputs, not a wish list."""
+    from quantide.data.datasets.schema import CORE_DATASETS
+
+    assert LightGBM1DStrategy.REQUIRED_DATASETS == (
+        "bars:1d",
+        "security_list",
+        "st_status",
+        "limit_price",
+        "adj_factor",
+    )
+    assert set(LightGBM1DStrategy.REQUIRED_DATASETS) <= set(CORE_DATASETS)
+
+
 # ---------------------------------------------------------------------------
 # 2. Feature engineering (5 groups)
 # ---------------------------------------------------------------------------

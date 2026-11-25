@@ -10,7 +10,7 @@ import pytest
 
 from quantide.config.paths import set_app_config_dir_override
 from quantide.data.datasets import discovery as discovery_module
-from quantide.data.datasets.samples import SAMPLE_VERSION
+from quantide.data.datasets.samples import SAMPLE_VERSION, load_manifest
 from quantide.data.datasets.registry import (
     ProviderRegistryError,
     enable_provider,
@@ -79,16 +79,25 @@ def _write(directory: Path, name: str, body: str) -> None:
 
 def _register(provider_id: str, status: str = "PASS", markets=("SH", "SZ")) -> None:
     from quantide.data.datasets.ports import DatasetCapability
+    from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
+    capabilities = (DatasetCapability(dataset="st_status", markets=markets),)
     record_check(
         provider_id=provider_id,
         version="1.0.0",
         source_hash="hash",
         sample_version=SAMPLE_VERSION,
-        checker_version="1.0.0",
-        fingerprint="fp",
+        sample_digest=load_manifest().sample_digest,
+        checker_version=CHECKER_VERSION,
+        fingerprint=provider_fingerprint(
+            source_hash="hash",
+            capabilities=capabilities,
+            sample_version=SAMPLE_VERSION,
+            sample_digest=load_manifest().sample_digest,
+            checker_version=CHECKER_VERSION,
+        ),
         status=status,
-        capabilities=(DatasetCapability(dataset="st_status", markets=markets),),
+        capabilities=capabilities,
     )
 
 
@@ -100,16 +109,26 @@ def _current_hash(directory: Path, provider_id: str) -> str:
 
 def _register_current(directory: Path, provider_id: str, status="PASS") -> None:
     from quantide.data.datasets.ports import DatasetCapability
+    from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
+    capabilities = (DatasetCapability(dataset="st_status", markets=("SH", "SZ")),)
+    source_hash = _current_hash(directory, provider_id)
     record_check(
         provider_id=provider_id,
         version="1.0.0",
-        source_hash=_current_hash(directory, provider_id),
+        source_hash=source_hash,
         sample_version=SAMPLE_VERSION,
-        checker_version="1.0.0",
-        fingerprint="fp",
+        sample_digest=load_manifest().sample_digest,
+        checker_version=CHECKER_VERSION,
+        fingerprint=provider_fingerprint(
+            source_hash=source_hash,
+            capabilities=capabilities,
+            sample_version=SAMPLE_VERSION,
+            sample_digest=load_manifest().sample_digest,
+            checker_version=CHECKER_VERSION,
+        ),
         status=status,
-        capabilities=(DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
+        capabilities=capabilities,
     )
 
 
@@ -199,3 +218,71 @@ def test_dataset_filter_limits_the_scope(env):
 def test_unknown_provider_raises(env):
     with pytest.raises(ProviderRegistryError, match="找不到"):
         sync_provider("ghost", directory=env[0])
+
+
+_CALENDAR = """
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+from quantide.data.datasets.samples import read_sample
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    return read_sample("calendar")
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="cal_st",
+    capabilities=(DatasetCapability(dataset="calendar", markets=("SH", "SZ")),),
+    read=read,
+)
+"""
+
+
+def test_calendar_window_filters_returned_rows_without_changing_the_snapshot(env):
+    """AC-5227: `--start/--end` narrows calendar rows, it never rewrites the snapshot.
+
+    A calendar/security_list provider hands back a full snapshot; the sync
+    reports only the rows inside the requested window, and the same call with
+    no window reports the whole snapshot.  Neither path changes the other's
+    semantics.
+    """
+    from quantide.data.datasets.ports import DatasetCapability
+    from quantide.data.datasets.registry import source_hash_for
+    from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
+
+    directory, _ = env
+    _write(directory, "cal_st", _CALENDAR)
+    capabilities = (DatasetCapability(dataset="calendar", markets=("SH", "SZ")),)
+    source_hash = source_hash_for(directory / "cal_st.py")
+    record_check(
+        provider_id="cal_st",
+        version="1.0.0",
+        source_hash=source_hash,
+        sample_version=SAMPLE_VERSION,
+        sample_digest=load_manifest().sample_digest,
+        checker_version=CHECKER_VERSION,
+        fingerprint=provider_fingerprint(
+            source_hash=source_hash,
+            capabilities=capabilities,
+            sample_version=SAMPLE_VERSION,
+            sample_digest=load_manifest().sample_digest,
+            checker_version=CHECKER_VERSION,
+        ),
+        status="PASS",
+        capabilities=capabilities,
+    )
+    enable_provider("cal_st", dataset="calendar", market="SH")
+
+    full = sync_provider("cal_st", directory=directory)
+    windowed = sync_provider(
+        "cal_st", start="2024-01-01", end="2024-12-31", directory=directory
+    )
+    full_rows = sum(result.rows_written for result in full.results)
+    windowed_rows = sum(result.rows_written for result in windowed.results)
+    assert full_rows > windowed_rows > 0
+    assert windowed_rows < full_rows
+    # The window is a view of the same snapshot, so re-running it is stable.
+    again = sync_provider(
+        "cal_st", start="2024-01-01", end="2024-12-31", directory=directory
+    )
+    assert sum(result.rows_written for result in again.results) == windowed_rows

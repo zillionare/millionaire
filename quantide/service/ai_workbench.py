@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from quantide.service import ai_factor_tools, ai_provider_tools, ai_strategy_tools
+from quantide.service.ai_cards import tool_card
 from quantide.service.ai_studio_store import ARTIFACT_KINDS
 from quantide.service.ai_tool_support import AIToolError
 
@@ -232,9 +233,7 @@ def _card(stage: str, status: str, title: str, **extra: Any) -> dict[str, Any]:
 
 
 def _factor_card(name: str, result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
-    from quantide.service.ai_agent import _tool_card
-
-    return _tool_card(name, result, arguments)
+    return tool_card(name, result, arguments)
 
 
 #: Card title and the fields each provider tool contributes, per tool name.

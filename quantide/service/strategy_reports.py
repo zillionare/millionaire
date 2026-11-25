@@ -43,11 +43,13 @@ def _reports(path: Path | None = None) -> dict[str, dict[str, Any]]:
 def _load(path: Path | None = None) -> dict[str, Any]:
     payload = read_json_dict(path or _store_path())
     if payload.get("schema_version") != REPORT_SCHEMA_VERSION:
-        return {"schema_version": REPORT_SCHEMA_VERSION, "reports": {}}
+        return {"schema_version": REPORT_SCHEMA_VERSION, "reports": {}, "by_fingerprint": {}}
     reports = payload.get("reports")
+    by_fingerprint = payload.get("by_fingerprint")
     return {
         "schema_version": REPORT_SCHEMA_VERSION,
         "reports": reports if isinstance(reports, dict) else {},
+        "by_fingerprint": by_fingerprint if isinstance(by_fingerprint, dict) else {},
     }
 
 
@@ -67,12 +69,14 @@ def _quarantine_corrupt(target: Path) -> None:
 
 
 def record_report(report: StrategyWindTunnelReport, *, path: Path | None = None) -> dict[str, Any]:
-    """Persist one verdict under its own scope key."""
+    """Persist one verdict under both its scope key and exact fingerprint."""
     target = path or _store_path()
     payload = _load(target)
     key = _scope_key(report.strategy_id, report.preset_id, report.start, report.end)
     entry = report.as_dict()
     payload["reports"][key] = entry
+    if report.fingerprint:
+        payload["by_fingerprint"][report.fingerprint] = entry
     _quarantine_corrupt(target)
     write_json(target, payload)
     return entry
@@ -84,9 +88,16 @@ def load_report(
     preset_id: str | None = None,
     start: str = "",
     end: str = "",
+    fingerprint: str | None = None,
     path: Path | None = None,
 ) -> dict[str, Any] | None:
-    return _reports(path).get(_scope_key(strategy_id, preset_id, start, end))
+    payload = _load(path)
+    if fingerprint:
+        exact = payload["by_fingerprint"].get(fingerprint)
+        if isinstance(exact, dict) and str(exact.get("strategy_id") or "") == strategy_id:
+            return dict(exact)
+    entry = payload["reports"].get(_scope_key(strategy_id, preset_id, start, end))
+    return dict(entry) if isinstance(entry, dict) else None
 
 
 def latest_report(strategy_id: str, *, path: Path | None = None) -> dict[str, Any] | None:
@@ -97,7 +108,8 @@ def latest_report(strategy_id: str, *, path: Path | None = None) -> dict[str, An
     return max(scoped, key=lambda entry: str(entry.get("generated_at") or ""))
 
 
-def _report_from_dict(payload: dict[str, Any]) -> StrategyWindTunnelReport:
+def report_from_dict(payload: dict[str, Any]) -> StrategyWindTunnelReport:
+    """Rebuild one stored verdict as the immutable report the badge reads."""
     from quantide.service.strategy_wind_tunnel import StrategyCheck
 
     checks = tuple(
@@ -123,6 +135,7 @@ def _report_from_dict(payload: dict[str, Any]) -> StrategyWindTunnelReport:
         checks=checks,
         first_difference=payload.get("first_difference"),
         generated_at=payload.get("generated_at"),
+        data_hash=str(payload.get("data_hash") or ""),
     )
 
 
@@ -133,7 +146,7 @@ def current_badge(
     stored = latest_report(strategy_id, path=path)
     if stored is None:
         return Status.UNVERIFIED
-    return badge_for(_report_from_dict(stored), current_fingerprint=current_fingerprint)
+    return badge_for(report_from_dict(stored), current_fingerprint=current_fingerprint)
 
 
 __all__ = [
@@ -143,4 +156,5 @@ __all__ = [
     "latest_report",
     "load_report",
     "record_report",
+    "report_from_dict",
 ]

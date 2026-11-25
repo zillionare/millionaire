@@ -90,13 +90,23 @@ async def _run_minute30_sync(state: object, start: datetime.date, end: datetime.
     completed core initialization, and it must not delay it either.  The
     backfill resumes from existing coverage, so re-running is cheap.
     """
+    from quantide.service.minute30_plan import minute30_request
+
     request = _minute30_request(state)
     if not request.downloads:
         return
     try:
+        mode = getattr(request, "mode", None)
+        scoped = (
+            minute30_request(str(mode), end=end)
+            if mode in {"example_pool", "all_shsz"}
+            else request
+        )
+        minute_start = max(start, scoped.start) if scoped.start is not None else start
+        minute_end = scoped.end if scoped.end is not None else end
         params = SyncParams(
-            start,
-            end,
+            minute_start,
+            minute_end,
             include_minute=True,
             minute_assets=list(request.assets),
         )

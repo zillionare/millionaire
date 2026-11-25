@@ -2,11 +2,13 @@
 
 import ast
 import base64
+import datetime
 import json
 import re
 from collections.abc import Mapping
 from typing import Any, cast
 
+import arrow
 from fasthtml.common import *
 from monsterui.all import *
 from starlette.requests import Request
@@ -166,6 +168,22 @@ def _decode_backtest_prefill(req: Request | None) -> dict[str, Any]:
     except Exception:
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _backtest_form_values(
+    form: Mapping[str, object],
+) -> tuple[datetime.date, datetime.date, float]:
+    """Parse and validate the date and cash fields of a backtest run request."""
+    start_value = form.get("start_date")
+    end_value = form.get("end_date")
+    cash_value = form.get("initial_cash", "1000000")
+    if (
+        not isinstance(start_value, str)
+        or not isinstance(end_value, str)
+        or not isinstance(cash_value, str)
+    ):
+        raise ValueError("Invalid backtest form values")
+    return arrow.get(start_value).date(), arrow.get(end_value).date(), float(cash_value)
 
 
 def _parse_risk_program_selection(

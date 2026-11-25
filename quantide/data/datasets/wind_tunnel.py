@@ -17,7 +17,7 @@ import polars as pl
 
 from quantide.data.datasets.compare import Difference, compare_frames, missing_keys
 from quantide.data.datasets.errors import ErrorCode, ProviderError, classify
-from quantide.data.datasets.ports import DatasetCapability, DatasetRequest
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, capability_payload
 from quantide.data.datasets.samples import SampleManifest
 from quantide.data.datasets.schema import (
     CORE_DATASETS,
@@ -197,18 +197,7 @@ def provider_fingerprint(
     payload = {
         "source_hash": source_hash,
         "capabilities": [
-            {
-                "dataset": capability.dataset,
-                "markets": sorted(capability.markets),
-                "sec_types": sorted(capability.sec_types),
-                "interval": capability.interval,
-                "start": capability.start,
-                "end": capability.end,
-                "fields": sorted(capability.fields),
-                "units": dict(sorted(capability.units.items())),
-                "timezone": capability.timezone,
-                "pit": capability.pit,
-            }
+            capability_payload(capability)
             for capability in sorted(
                 capabilities, key=lambda item: (item.dataset, item.interval or "")
             )

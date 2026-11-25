@@ -23,6 +23,7 @@ from quantide.service.factor_audit import (
 )
 from quantide.service.factor_presets import (
     FactorPreset,
+    class_interval,
     load_preset,
     resolve_strategy,
     strategy_interval,
@@ -243,12 +244,13 @@ def _contract_conflicts(baseline: dict[str, Any], variant: dict[str, Any]) -> li
     ]
 
 
-def _config_for(
+def backtest_config_for_class(
     strategy_id: str,
+    cls: Any,
     preset: FactorPreset | None,
     params: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    cls = resolve_strategy(strategy_id)
+    """Effective backtest config: strategy defaults, then preset, then explicit params."""
     default_fn = getattr(cls, "default_config", None)
     config = dict(default_fn() if callable(default_fn) else getattr(cls, "PARAMS", {}) or {})
     if preset is not None:
@@ -259,12 +261,20 @@ def _config_for(
         config.update(preset.to_config())
     if params:
         config.update(params)
-    interval = strategy_interval(strategy_id)
+    interval = class_interval(cls)
     supplied = str(config.get("bar_interval") or interval).strip()
     if supplied != interval:
         raise ValueError(f"配置周期 {supplied} 与策略周期 {interval} 不匹配")
     config["bar_interval"] = interval
     return config
+
+
+def _config_for(
+    strategy_id: str,
+    preset: FactorPreset | None,
+    params: dict[str, Any] | None,
+) -> dict[str, Any]:
+    return backtest_config_for_class(strategy_id, resolve_strategy(strategy_id), preset, params)
 
 
 def _signal_date(tm: Any) -> dt.date | None:

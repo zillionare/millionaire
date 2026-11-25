@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime as dt
+
 import pytest
 
 from quantide.config.dev_stubs import (
@@ -12,6 +14,7 @@ from quantide.config.dev_stubs import (
 from quantide.core.runtime.gateway_broker import GatewayBrokerAdapter
 from quantide.core.runtime.gateway_client import GatewayClient
 from quantide.data.fetchers.registry import get_data_fetcher
+from quantide.service.strategy_gate import run_backtest_check
 from quantide.service.strategy_runtime import strategy_runtime_manager
 from quantide.web.middleware_feature import get_feature_status
 from tests.e2e.support.system_settings_session import system_settings_e2e_session
@@ -39,12 +42,13 @@ def test_dev_stub_switch_starts_gateway_and_tushare(monkeypatch) -> None:
             strategy_runtime_manager.create_backtest_runtime(
                 portfolio_id=portfolio_id,
                 strategy_name="DualMAStrategy",
-                config={"fast": 5, "slow": 10, "invest": 100000},
+                config={"invest": 100000, "fill_mode": "next_open"},
                 interval="1d",
                 start_date="2024-01-01",
-                end_date="2024-01-31",
+                end_date="2024-12-31",
                 initial_cash=200000,
             )
+            strategy_runtime_manager.complete_backtest_runtime(portfolio_id)
 
             try:
                 strategy_page_response = session.client.get("/strategy/", follow_redirects=True)
@@ -52,14 +56,29 @@ def test_dev_stub_switch_starts_gateway_and_tushare(monkeypatch) -> None:
                 assert "策略列表" in strategy_page_response.text
                 assert "回测报告列表" in strategy_page_response.text
 
-                paper_modal = session.client.get(f"/strategy/backtest/{portfolio_id}/deploy/paper/modal")
+                paper_modal = session.client.get(
+                    f"/strategy/backtest/{portfolio_id}/deploy/paper/modal"
+                )
                 assert paper_modal.status_code == 200
                 assert "确认转入仿真" in paper_modal.text
                 assert f'hx-post="/strategy/backtest/{portfolio_id}/deploy/paper"' in paper_modal.text
 
+                # AC-5318: without a current local PASS the normal entry refuses.
+                blocked = session.client.post(
+                    f"/strategy/backtest/{portfolio_id}/deploy/paper",
+                    data={"paper_principal": "200000"},
+                    follow_redirects=True,
+                )
+                assert blocked.status_code == 200
+                assert "已转入仿真" not in blocked.text
+                assert "转入仿真失败" in blocked.text
+
+                report = run_backtest_check(portfolio_id)
+                assert report.status.value == "PASS", report.first_difference
+
                 paper_response = session.client.post(
                     f"/strategy/backtest/{portfolio_id}/deploy/paper",
-                    data={"paper_principal": "1000000"},
+                    data={"paper_principal": "200000"},
                     follow_redirects=True,
                 )
                 assert paper_response.status_code == 200

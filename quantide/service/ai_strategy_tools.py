@@ -119,23 +119,50 @@ def write_strategy_plugin(
     )
 
 
-def _wind_worker(payload: dict[str, Any]) -> dict[str, Any]:
-    prepare_isolated_worker(payload)
-    from quantide.service.strategy_wind_tunnel import (
-        TunnelScope,
-        badge_label,
-        declaration_from_class,
-        evaluate_strategy,
-        may_enter_paper,
-        real_engine_inputs,
-    )
-
-    strategy_class = load_strategy_source(Path(payload["path"]), payload["strategy_id"])
-    declaration = declaration_from_class(strategy_class)
+def _payload_window(payload: dict[str, Any]) -> tuple[dt.date | None, dt.date | None]:
+    """Read the optional evaluation window carried by a worker payload."""
     start = dt.date.fromisoformat(payload["start"]) if payload.get("start") else None
     end = dt.date.fromisoformat(payload["end"]) if payload.get("end") else None
+    return start, end
+
+
+def _sample_report(
+    strategy_class: type,
+    strategy_id: str,
+    payload: dict[str, Any],
+    preset_id: str | None,
+) -> tuple[Any, Any]:
+    """Evaluate S1–S5 on the offline sample market for one loaded strategy."""
+    from quantide.service import strategy_gate, strategy_wind_tunnel
+    from quantide.service.factor_presets import resolve_preset_selection
+
+    preset = resolve_preset_selection(preset_id) if preset_id else None
+    config = strategy_gate.config_for_run(strategy_id, strategy_class, preset)
+    start, end = _payload_window(payload)
+    inputs, scope = strategy_wind_tunnel.real_engine_inputs(
+        strategy_class, config=config, start=start, end=end, preset_id=preset_id
+    )
+    report = strategy_wind_tunnel.evaluate_strategy(
+        declaration=strategy_gate.declaration_for_config(strategy_class, config),
+        inputs=inputs,
+        scope=scope,
+    )
+    return report, scope
+
+
+def _wind_worker(payload: dict[str, Any]) -> dict[str, Any]:
+    prepare_isolated_worker(payload)
+    from quantide.service.strategy_gate import PRODUCTION_DATA_GAP
+    from quantide.service.strategy_reports import record_report
+    from quantide.service.strategy_wind_tunnel import badge_label
+
+    strategy_class = load_strategy_source(Path(payload["path"]), payload["strategy_id"])
     try:
-        inputs, scope = real_engine_inputs(strategy_class, start=start, end=end)
+        report, _scope = _sample_report(
+            strategy_class, payload["strategy_id"], payload, payload.get("preset_id") or None
+        )
+    except ValueError as exc:
+        return {"__tool_error__": {"code": "preset_invalid", "message": str(exc)}}
     except Exception as exc:
         return {
             "__tool_error__": {
@@ -143,18 +170,13 @@ def _wind_worker(payload: dict[str, Any]) -> dict[str, Any]:
                 "message": f"离线市场不可用：{type(exc).__name__}: {exc}",
             }
         }
-    scope = TunnelScope(
-        start=scope.start,
-        end=scope.end,
-        preset_id=payload.get("preset_id") or None,
-        data_hash=scope.data_hash,
-        alignment_rules=scope.alignment_rules,
-    )
-    report = evaluate_strategy(declaration=declaration, inputs=inputs, scope=scope)
+    record_report(report)
     return {
         **report.as_dict(),
         "badge": badge_label(report.status),
-        "paper_eligible": may_enter_paper(report.status),
+        "evidence": "offline_sample",
+        "paper_eligible": False,
+        "paper_gate": PRODUCTION_DATA_GAP,
     }
 
 
@@ -196,30 +218,12 @@ def _backtest_worker(payload: dict[str, Any]) -> dict[str, Any]:
     """
     from pathlib import Path
 
-    from quantide.service.strategy_wind_tunnel import (
-        TunnelScope,
-        badge_label,
-        declaration_from_class,
-        evaluate_strategy,
-        may_enter_paper,
-        real_engine_inputs,
-    )
+    from quantide.service.strategy_gate import PRODUCTION_DATA_GAP
+    from quantide.service.strategy_wind_tunnel import badge_label
 
     prepare_isolated_worker(payload)
     strategy_class = load_strategy_source(Path(payload["path"]), payload["strategy_id"])
-    start = dt.date.fromisoformat(payload["start"]) if payload.get("start") else None
-    end = dt.date.fromisoformat(payload["end"]) if payload.get("end") else None
-    inputs, scope = real_engine_inputs(strategy_class, start=start, end=end)
-    report = evaluate_strategy(
-        declaration=declaration_from_class(strategy_class),
-        inputs=inputs,
-        scope=TunnelScope(
-            start=scope.start,
-            end=scope.end,
-            data_hash=scope.data_hash,
-            alignment_rules=scope.alignment_rules,
-        ),
-    )
+    report, scope = _sample_report(strategy_class, payload["strategy_id"], payload, None)
     data = _sample_market_backtest(strategy_class, payload["strategy_id"])
     return {
         "backtest": data,
@@ -227,7 +231,9 @@ def _backtest_worker(payload: dict[str, Any]) -> dict[str, Any]:
         "end": scope.end.isoformat(),
         "badge_status": report.status.value,
         "badge": badge_label(report.status),
-        "paper_eligible": may_enter_paper(report.status),
+        "evidence": "offline_sample",
+        "paper_eligible": False,
+        "paper_gate": PRODUCTION_DATA_GAP,
         "fingerprint": report.fingerprint,
     }
 

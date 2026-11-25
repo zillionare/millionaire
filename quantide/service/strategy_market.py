@@ -36,6 +36,8 @@ DEFAULT_WINDOWS: dict[str, int] = {"30m": 8, "1d": 120, "1M": 18}
 #: Deterministic shock applied to every bar strictly after a truncation point.
 FUTURE_PRICE_FACTOR = 1.37
 FUTURE_VOLUME_FACTOR = 3.0
+#: The final closed 30m slot: the daily bar is complete from this moment on.
+CLOSE_SLOT = dt.time(15, 0)
 
 
 class TunnelEnvironmentError(RuntimeError):
@@ -68,6 +70,19 @@ def read_sample_frame(root: Path, key: str) -> pl.DataFrame:
 def daily_sessions(root: Path) -> list[dt.date]:
     dates = read_sample_frame(root, "bars_1d")["date"].to_list()
     return sorted({value for value in dates if isinstance(value, dt.date)})
+
+
+def monthly_sessions(root: Path) -> list[dt.date]:
+    """Return actual calendar month-ends for 1M sample cutoffs."""
+    from quantide.service.monthly_bars import monthly_grid
+
+    calendar = read_sample_frame(root, "calendar")
+    days = [
+        value
+        for value, is_open in zip(calendar["date"], calendar["is_open"], strict=True)
+        if bool(is_open)
+    ]
+    return list(monthly_grid(days).values())
 
 
 def minute_sessions(root: Path) -> list[dt.date]:
@@ -358,7 +373,8 @@ def _connect_market(
     calendar.load(calendar_path, fetch_missing=False)
     daily_bars.connect(daily_path, calendar_path, fetch_missing=False)
     stock_list.load(stock_path, fetch_missing=False)
-    daily_basic.load(scratch / "absent-daily-basic.parquet")
+    basic_path = scratch / "daily_basic.parquet"
+    daily_basic.load(basic_path if basic_path.exists() else scratch / "absent-daily-basic.parquet")
     state.minute_store = _connect_minutes(minutes, scratch)
 
     def restore() -> None:
@@ -553,7 +569,7 @@ def prepare_request_market(
     minutes = minute_window(root, start, end) if interval == "30m" else None
     daily, minutes = restrict_market(daily, minutes, start, end, interval)
     if cutoff:
-        daily, minutes = perturb_market(daily, minutes, dt.date.fromisoformat(cutoff))
+        daily, minutes = perturb_market(daily, minutes, parse_cutoff(cutoff))
     sessions = set(daily["date"].to_list())
     if minutes is not None:
         sessions.update(minutes["date"].dt.date().unique().to_list())
@@ -561,25 +577,142 @@ def prepare_request_market(
     return daily, minutes, calendar_path, stock_path
 
 
+def prepare_local_market(
+    directory: Path,
+    scratch: Path,
+    start: dt.date,
+    end: dt.date,
+    interval: str,
+    cutoff: str = "",
+) -> tuple[pl.DataFrame, pl.DataFrame | None, Path, Path]:
+    """Build one run's market from the *signed* local frames, byte for byte.
+
+    The materialised directory is re-verified against its own recorded digest
+    before anything is read, so a replay can only ever run on the exact content
+    the gate signed.  Nothing is forward-filled, restricted or completed: the
+    local store's real gaps are part of what was signed. A 30m run receives its
+    closed minute frame and daily reference rows; a 1d or 1M run receives its
+    signed daily frame.
+    """
+    from quantide.service.local_market_snapshot import (
+        MARKET_FILES,
+        read_materialized_market,
+    )
+
+    if interval not in {"1d", "30m", "1M"}:
+        raise TunnelEnvironmentError(
+            f"本地行情重放只接入了 1d/30m/1M；{interval} 的本地重放尚未接入，不能作为仿真依据"
+        )
+    frames = read_materialized_market(Path(directory))
+    if frames.snapshot.interval != interval:
+        raise TunnelEnvironmentError(
+            f"签名行情周期为 {frames.snapshot.interval}，不能用于 {interval} 重放"
+        )
+    calendar_path = scratch / MARKET_FILES["calendar"]
+    stock_path = scratch / MARKET_FILES["security_list"]
+    frames.calendar.write_parquet(calendar_path)
+    frames.security_list.write_parquet(stock_path)
+    frames.daily_basic.write_parquet(scratch / MARKET_FILES["daily_basic"])
+    daily = frames.daily
+    minutes = frames.minute if interval == "30m" else None
+    if interval == "30m" and minutes is None:
+        raise TunnelEnvironmentError("签名行情缺少已收盘 30 分钟 bar，不能重放")
+    if cutoff:
+        daily, minutes = perturb_market(daily, minutes, parse_cutoff(cutoff))
+    return daily, minutes, calendar_path, stock_path
+
+
+def parse_cutoff(value: str | dt.date | dt.datetime) -> dt.date | dt.datetime:
+    """Parse a date or native-precision bar cutoff from the request."""
+    if isinstance(value, (dt.date, dt.datetime)):
+        return value
+    text = str(value or "").strip()
+    try:
+        return dt.date.fromisoformat(text)
+    except ValueError:
+        return dt.datetime.fromisoformat(text)
+
+
 def perturb_market(
     daily: pl.DataFrame,
     minutes: pl.DataFrame | None,
-    cutoff: dt.date,
+    cutoff: dt.date | dt.datetime,
 ) -> tuple[pl.DataFrame, pl.DataFrame | None]:
-    """Shock every bar strictly after ``cutoff``; the past stays bit-identical."""
+    """Shock every bar strictly after ``cutoff``; the past stays bit-identical.
+
+    An intraday (30m) cutoff also shocks the daily *decision* fields of the
+    cutoff day: that day's close is not known at, say, 10:00, so a strategy
+    reading it intraday must be caught.  At the 15:00 close the daily bar is
+    complete, so that day's decision fields stay and only later sessions are
+    shocked.  The execution fields of the cutoff day (limits, adjustment and ST)
+    always stay intact because they are known before the session opens and a
+    correct fill must not change.
+    """
+    if isinstance(cutoff, dt.datetime):
+        shocked_daily = _perturb_intraday_daily(daily, cutoff)
+        shocked_minutes = None if minutes is None else perturb_frame(minutes, cutoff)
+        return shocked_daily, shocked_minutes
     shocked_daily = perturb_frame(daily, cutoff) if not daily.is_empty() else daily
     shocked_minutes = None if minutes is None else perturb_frame(minutes, cutoff)
     return shocked_daily, shocked_minutes
 
 
-def perturb_frame(frame: pl.DataFrame, cutoff: dt.date) -> pl.DataFrame:
+def _perturb_intraday_daily(frame: pl.DataFrame, cutoff: dt.datetime) -> pl.DataFrame:
+    """Shock the daily factor inputs but keep that day's execution metadata.
+
+    The close side and the open side move in opposite directions, so a daily
+    factor that only reads their ratio (``close/open``) cannot survive the
+    shock unchanged; a strategy peeking at the current session's daily bar
+    intraday is therefore caught, not merely rescaled.
+    """
+    if frame.is_empty():
+        return frame
+    day = cutoff.date()
+    if cutoff.time() >= CLOSE_SLOT:
+        decision_future = pl.col("date") > pl.lit(day)
+    else:
+        decision_future = pl.col("date") >= pl.lit(day)
+    execution_future = pl.col("date") > pl.lit(day)
+    up_scale = pl.when(decision_future).then(pl.lit(FUTURE_PRICE_FACTOR)).otherwise(pl.lit(1.0))
+    down_scale = (
+        pl.when(decision_future).then(pl.lit(1.0 / FUTURE_PRICE_FACTOR)).otherwise(pl.lit(1.0))
+    )
+    execution_scale = (
+        pl.when(execution_future).then(pl.lit(FUTURE_PRICE_FACTOR)).otherwise(pl.lit(1.0))
+    )
+    volume_scale = (
+        pl.when(decision_future).then(pl.lit(FUTURE_VOLUME_FACTOR)).otherwise(pl.lit(1.0))
+    )
+    exprs = []
+    if "open" in frame.columns:
+        exprs.append((pl.col("open") * down_scale).alias("open"))
+    if "low" in frame.columns:
+        exprs.append((pl.col("low") * down_scale).alias("low"))
+    exprs.extend(
+        (pl.col(name) * up_scale).alias(name) for name in ("high", "close") if name in frame.columns
+    )
+    if "volume" in frame.columns:
+        exprs.append((pl.col("volume") * volume_scale).alias("volume"))
+    if "amount" in frame.columns:
+        exprs.append((pl.col("amount") * volume_scale * up_scale).alias("amount"))
+    exprs.extend(
+        (pl.col(name) * execution_scale).alias(name)
+        for name in ("up_limit", "down_limit", "adjust")
+        if name in frame.columns
+    )
+    return frame.with_columns(exprs)
+
+
+def perturb_frame(frame: pl.DataFrame, cutoff: dt.date | dt.datetime) -> pl.DataFrame:
     """Multiply prices (and volumes) for rows whose session is after ``cutoff``."""
     stamp = pl.col("date")
-    is_future = (
-        stamp > pl.lit(cutoff)
-        if frame.schema["date"] == pl.Date
-        else stamp.dt.date() > pl.lit(cutoff)
-    )
+    if frame.schema["date"] == pl.Date:
+        day = cutoff.date() if isinstance(cutoff, dt.datetime) else cutoff
+        is_future = stamp > pl.lit(day)
+    elif isinstance(cutoff, dt.datetime):
+        is_future = stamp > pl.lit(cutoff.replace(tzinfo=None))
+    else:
+        is_future = stamp.dt.date() > pl.lit(cutoff)
     price_scale = pl.when(is_future).then(pl.lit(FUTURE_PRICE_FACTOR)).otherwise(pl.lit(1.0))
     volume_scale = pl.when(is_future).then(pl.lit(FUTURE_VOLUME_FACTOR)).otherwise(pl.lit(1.0))
     exprs = [

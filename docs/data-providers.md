@@ -65,7 +65,15 @@ millionaire provider list --json
 
 退出码：`0` 成功/`PASS`，`2` 参数或契约错误，`3` 风洞 `FAIL`，`4` 证据不足（`INCONCLUSIVE`/`STALE`/`UNVERIFIED`）。
 
-`sync` 只允许已注册且当前指纹 `PASS` 的 Provider；它只写启用表里归属于它的键，遇到别人的键会报 `not_enabled`，不会覆盖。
+`sync` 只允许已注册且当前指纹 `PASS` 的 Provider；它只写启用表里归属于它的键，遇到别人的键会报 `not_enabled`，不会覆盖。注册记录保存完整能力声明、样本版本与内容摘要、校验器版本和指纹；任一输入变化（包括同版本样本内容变化或样本文件校验失败）都会显示 `STALE` 并要求重新 `check`/`register`。
+
+`check` 与 `register` 默认在受控子进程中导入 Provider 并完成 L1/L2/L3：CLI 父进程只消费子进程返回的报告与声明元数据，不把 Provider 模块载入自身进程。注册的源码与样本复核仍在 registry 事务锁内进行，因此“检查后源码/样本被改动”会被拒绝而不是记成新证据；子进程超时、超内存或崩溃按“证据不足”处理，绝不写成 `PASS`。这是进程隔离，不是操作系统级沙箱。
+
+`list` 同样经隔离子进程发现；子进程超时、超预算或崩溃时输出 `DISCOVERY_FAILED` 诊断并返回退出码 `4`，不会把失败伪装成“没有 Provider”的空列表。
+
+`sync` 默认在受控子进程中导入 Provider、执行读取与写入。CLI 父进程只传入已解析的绝对配置目录与数据目录、`--start/--end/--dataset/--market` 筛选以及执行预算，并只接收结构化 `SyncPlan`/诊断，不导入 Provider、不反序列化可执行对象。子进程在写入前验证注册状态、当前完整指纹和启用键所有权：未注册/非当前 `PASS` 返回 `4`，未拥有的键输出 `not_enabled` 且不覆盖。子进程超时、超内存、取消或异常退出分别输出 `SYNC_TIMEOUT`/`SYNC_MEMORY`/`SYNC_CANCELLED`/`SYNC_FAILED`（退出码 `4`），绝不报成功；若此前已写入合法切片，这些分区会保留，重跑是幂等覆盖，不声称跨数据集全部回滚。`sync` 的进程隔离同样不是操作系统级沙箱。
+
+`enable` 还要在受控子进程中确认 Provider **当前**仍能正常导入并给出有效声明：受控发现超时、失败、未返回该 Provider，或报告的源码哈希与当前文件不一致时，一律拒绝并提示重新 `check`/`register`，不会退回使用注册时保存的声明，也不会写 registry。Web 父进程始终不导入 Provider 代码。
 
 ## 当前实现状态
 
@@ -74,8 +82,18 @@ millionaire provider list --json
 | 数据集 schema、端口、L1/L2/L3 风洞、样本集 | 已实现（v0.5-002） |
 | `provider init/check/register/enable/sync/list`、`sample install` | 已实现 |
 | 内置 Tushare（六项核心）与 BaoStock（`bars:30m`）映射 | 已实现，离线夹具验收 |
-| Web 数据源页 | 规划中 |
+| Web 数据源页 | 已实现：列表经隔离子进程发现；启用/替换与 CLI 共用 registry |
 | 初始化向导 30 分钟线三档 | 规划中 |
 | 多 Provider 热切换 / 自动回退 | 不做（见路线图） |
 
 内置 Provider 的真实源证据在 `tests/live`（`live_data` 标记）单独记录，不作为离线门禁。
+
+## 回测/研究启动前的数据就绪预检
+
+Web 回测表单与 CLI `millionaire backtest run` 共用同一入口：先合并策略默认值、所选因子组合和显式参数，再用**生效后的**标的池、市场、起止日期和周期检查每个 `REQUIRED_DATASETS` 项。
+
+- 显式 `symbols`/`pool`/`custom_assets` 决定市场；`index_pit` 用已落地的指数成分快照；`market_cap_trim` 等全市场池用证券主数据（`data/stock_list.parquet`）的市场集合，不会因为本地只有 SH 日线就把“全市场”缩成 SH。
+- 来源检查按市场逐个进行：已启用的扩展 Provider 必须以当前指纹 `PASS` 且声明覆盖该数据集/市场/周期；未启用时回退到当前配置的内置源能力矩阵（Tushare 六项核心、BaoStock 的 `bars:30m`），空 registry 不直接放行。
+- 本地覆盖必须落在请求区间和请求市场/标的：目录非空、远期分区、其他市场行都不能算覆盖。ST/涨跌停/复权既接受 `data/aux/*` 与 `data/limit_price`，也接受日线融合列（`is_st`、`up_limit`/`down_limit`、`adjust` 及对应状态列）。
+- 失败时不启动回测，返回逐数据集/市场的缺口和补齐入口（`provider enable`、`provider check/register`、`provider sync` 或初始化向导）。CLI 以 `INSUFFICIENT_DATA` 信封、退出码 `4` 返回；Web 在向导弹窗内显示同一诊断。
+- 30 分钟策略仍保留原有的“已收盘分钟线”整段覆盖检查；工坊/风洞的离线样本例外只作用于它们自己的隔离市场，不透传给常规 Web/CLI 请求。

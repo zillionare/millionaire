@@ -961,3 +961,92 @@ def test_wind_followup_repairs_and_names_the_budget_blocked_check(db, monkeypatc
     assert any("plugin.contract" in text and "预算" in text for text in texts)
     stages = [card.get("stage") for card in state.cards]
     assert "repair" in stages
+
+
+def test_shutdown_cancels_and_joins_an_in_flight_round(db, monkeypatch) -> None:
+    ensure_ai_studio_tables()
+    session_id = create_session("shutdown round")["session_id"]
+    entered = threading.Event()
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return _tool_response([("run_factor_wind_tunnel", {"factor_id": "ai_owned"})])
+
+    def execute(name: str, _arguments: dict[str, Any], *, cancel=None) -> dict[str, Any]:
+        if name == "run_factor_wind_tunnel":
+            entered.set()
+            assert cancel is not None and cancel.wait(5)
+            raise ai_agent.AIToolError("cancelled", "任务已取消。")
+        raise AssertionError(name)
+
+    monkeypatch.setattr(ai_agent, "execute_tool", execute)
+    register_transport(session_id, httpx.MockTransport(handler))
+    try:
+        ai_agent.start_agent_round(session_id, "写一个因子", _config())
+        assert entered.wait(3)
+
+        lingering = ai_agent.shutdown_agent_rounds(timeout=5)
+
+        assert lingering == []
+        assert (get_session(session_id) or {}).get("status") == "cancelled"
+        with ai_agent._ACTIVE_LOCK:
+            assert session_id not in ai_agent._ACTIVE
+            assert session_id not in ai_agent._ROUND_THREADS
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+
+def test_shutdown_rounds_is_bounded_when_a_tool_ignores_cancel(db, monkeypatch) -> None:
+    import time as time_module
+
+    ensure_ai_studio_tables()
+    session_id = create_session("shutdown deadline")["session_id"]
+    entered = threading.Event()
+    release = threading.Event()
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return _tool_response([("run_factor_wind_tunnel", {"factor_id": "ai_owned"})])
+
+    def execute(name: str, _arguments: dict[str, Any], *, cancel=None) -> dict[str, Any]:
+        if name == "run_factor_wind_tunnel":
+            entered.set()
+            release.wait(5)
+            raise ai_agent.AIToolError("cancelled", "任务已取消。")
+        raise AssertionError(name)
+
+    monkeypatch.setattr(ai_agent, "execute_tool", execute)
+    register_transport(session_id, httpx.MockTransport(handler))
+    try:
+        ai_agent.start_agent_round(session_id, "写一个因子", _config())
+        assert entered.wait(3)
+
+        started = time_module.monotonic()
+        lingering = ai_agent.shutdown_agent_rounds(timeout=0.2)
+        elapsed = time_module.monotonic() - started
+
+        assert lingering == [session_id]
+        assert elapsed < 2.0
+        release.set()
+        assert ai_agent.shutdown_agent_rounds(timeout=5) == []
+    finally:
+        release.set()
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+
+def test_shutdown_never_joins_a_round_thread_that_has_not_started(db) -> None:
+    """A registered-but-unstarted thread is reported, not joined."""
+    ensure_ai_studio_tables()
+    session_id = create_session("unstarted round")["session_id"]
+    event = threading.Event()
+    thread = threading.Thread(target=lambda: None, name="never-started", daemon=True)
+    with ai_agent._ACTIVE_LOCK:
+        ai_agent._ACTIVE[session_id] = event
+        ai_agent._ROUND_THREADS[session_id] = thread
+    try:
+        lingering = ai_agent.shutdown_agent_rounds(timeout=0.1)
+
+        assert lingering == [session_id]
+        assert event.is_set()
+    finally:
+        with ai_agent._ACTIVE_LOCK:
+            ai_agent._ACTIVE.pop(session_id, None)
+            ai_agent._ROUND_THREADS.pop(session_id, None)

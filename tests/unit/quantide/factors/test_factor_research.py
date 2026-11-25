@@ -394,6 +394,126 @@ def test_pit_single_day_amount_cap_cannot_use_future_history():
     assert result.size_basis == "amount_20d"
 
 
+def test_attach_eligibility_matches_full_history_date_by_date():
+    from quantide.factors.universe import (
+        UniverseFilterConfig,
+        attach_universe_eligibility,
+        filter_universe_for_date,
+    )
+
+    start = dt.date(2024, 1, 1)
+    dates = [start + dt.timedelta(days=index) for index in range(26)]
+
+    class _Calendar:
+        def get_trade_dates(self, first, last):
+            return [day for day in dates if first <= day <= last]
+
+    # Ranking by the 20-day mean amount keeps C (5.0) then B (3.7); ranking by
+    # the full history keeps C then A (A and B both 3.08, ties break by asset),
+    # so a lookback that is not the documented 20 sessions is observable.
+    amounts = {
+        "A": [10.0] * 6 + [1.0] * 20,
+        "B": [1.0] * 20 + [10.0] * 6,
+        "C": [5.0] * 26,
+    }
+    rows = []
+    for asset, series in amounts.items():
+        for day, amount in zip(dates, series, strict=True):
+            rows.append({"date": day, "asset": asset, "close": 10.0, "amount": amount})
+    frame = pl.DataFrame(rows)
+    config = UniverseFilterConfig(
+        exclude_st=False,
+        min_listing_days=2,
+        exclude_suspended=False,
+        exclude_limit_locked_on_close=False,
+        max_universe_size=2,
+    )
+    stock_meta = pl.DataFrame(
+        {
+            "asset": ["A", "B", "C"],
+            "list_date": [start - dt.timedelta(days=400)] * 2 + [dates[20]],
+            "delist_date": [None, None, None],
+        },
+        schema={"asset": pl.String, "list_date": pl.Date, "delist_date": pl.Date},
+    )
+
+    marked, report = attach_universe_eligibility(
+        frame,
+        config,
+        fill_timing="next_open",
+        status_frame=pl.DataFrame(),
+        stock_meta=stock_meta,
+        calendar_obj=_Calendar(),
+    )
+
+    assert marked.height == frame.height
+    assert "_eligible" in marked.columns
+    for day in dates:
+        expected = filter_universe_for_date(
+            frame.filter(pl.col("date") <= day),
+            day,
+            config,
+            fill_timing="next_open",
+            status_frame=None,
+            stock_meta=stock_meta,
+            calendar_obj=_Calendar(),
+        )
+        actual = report["by_date"][day.isoformat()]
+        assert actual["assets"] == list(expected.assets)
+        assert actual["exclusion_counts"] == expected.exclusion_counts
+
+    on_last = marked.filter(pl.col("date") == dates[-1])
+    # A 20-session mean amount ranks C (5.0) then B (3.7); an all-history mean
+    # would rank C then A, so this pins the documented lookback.
+    assert set(on_last.filter(pl.col("_eligible"))["asset"].to_list()) == {"B", "C"}
+    assert report["by_date"][dates[-1].isoformat()]["size_basis"] == "amount_20d"
+
+
+def test_attach_eligibility_market_cap_cap_uses_only_the_current_cross_section():
+    from quantide.factors.universe import (
+        UniverseFilterConfig,
+        attach_universe_eligibility,
+        filter_universe_for_date,
+    )
+
+    start = dt.date(2024, 1, 1)
+    dates = [start + dt.timedelta(days=index) for index in range(26)]
+    rows = []
+    for asset, base in {"A": 1.0, "B": 3.0, "C": 2.0}.items():
+        for index, day in enumerate(dates):
+            rows.append(
+                {
+                    "date": day,
+                    "asset": asset,
+                    "close": 10.0,
+                    "amount": 1.0,
+                    "total_mv": base * (100 + index),
+                }
+            )
+    frame = pl.DataFrame(rows)
+    config = UniverseFilterConfig(
+        exclude_st=False,
+        min_listing_days=0,
+        exclude_suspended=False,
+        exclude_limit_locked_on_close=False,
+        max_universe_size=2,
+    )
+
+    marked, report = attach_universe_eligibility(frame, config, status_frame=pl.DataFrame())
+    for day in dates:
+        expected = filter_universe_for_date(
+            frame.filter(pl.col("date") <= day),
+            day,
+            config,
+            status_frame=None,
+        )
+        actual = report["by_date"][day.isoformat()]
+        assert actual["assets"] == list(expected.assets)
+        assert actual["size_basis"] == "market_cap"
+
+    assert marked.filter(pl.col("_eligible"))["asset"].unique().sort().to_list() == ["B", "C"]
+
+
 def test_horizon_uses_exact_exit_bar_and_never_stale_suspension_price():
     days = [dt.date(2024, 1, day) for day in (2, 3, 4, 5, 8)]
     rows = []

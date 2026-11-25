@@ -310,3 +310,209 @@ def test_30m_eod_writes_daily_summary_from_bars(tmp_path, monkeypatch):
     assert daily[0]["nav"] == 100200.0
     assert daily[0]["bar_interval"] == "30m"
     assert len(daily[0]["trades"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_attach_after_0925_in_active_loop_executes_next_open_once(tmp_path, monkeypatch):
+    import datetime
+    import warnings
+    from unittest.mock import AsyncMock
+
+    import quantide.service.strategy_runtime as runtime_module
+    import quantide.service.strategy_tasks as module
+    from quantide.core.ports.broker import ExecutionResult
+
+    store = TrackingStore(tmp_path / "track-active-loop.db")
+    monkeypatch.setattr(module, "tracking_store", store)
+    monkeypatch.setattr(module.scheduler, "add_job", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module.scheduler.scheduler, "get_job", lambda _: None)
+
+    day = datetime.date(2026, 10, 28)
+    now_after_open = datetime.datetime(2026, 10, 28, 10, 15, 0)
+    monkeypatch.setattr(
+        module,
+        "datetime",
+        SimpleNamespace(
+            datetime=SimpleNamespace(now=lambda: now_after_open),
+            time=datetime.time,
+            date=datetime.date,
+            timedelta=datetime.timedelta,
+        ),
+    )
+
+    broker = SimpleNamespace(
+        cash=100000.0,
+        positions={},
+        supports_idempotent_orders=True,
+        buy_amount=AsyncMock(return_value=ExecutionResult.empty()),
+    )
+    runtime = SimpleNamespace(
+        runtime_id="paper:p1:s1",
+        portfolio_id="p1",
+        strategy_name="Dummy",
+        strategy_id="s1",
+        mode="paper",
+        status="running",
+        interval="1d",
+        config={"fill_mode": "next_open"},
+        principal=100000.0,
+        broker=broker,
+        source_backtest_portfolio_id="bt-1",
+    )
+    other_runtime = SimpleNamespace(
+        runtime_id="paper:p2:s2",
+        portfolio_id="p2",
+        mode="paper",
+        status="running",
+        interval="1d",
+        config={"fill_mode": "next_open"},
+        broker=SimpleNamespace(cash=100000.0, positions={}, supports_idempotent_orders=True),
+    )
+
+    store.enqueue_next_open_intent(
+        runtime_id="paper:p1:s1",
+        portfolio_id="p1",
+        strategy_id="s1",
+        signal_date=datetime.date(2026, 10, 27),
+        target_date=day,
+        method="buy_amount",
+        args=["000001.SZ", 10000.0],
+        kwargs={"price": 0},
+        intent_key="intent-p1",
+    )
+    store.enqueue_next_open_intent(
+        runtime_id="paper:p2:s2",
+        portfolio_id="p2",
+        strategy_id="s2",
+        signal_date=datetime.date(2026, 10, 27),
+        target_date=day,
+        method="buy_amount",
+        args=["600036.SH", 20000.0],
+        kwargs={"price": 0},
+        intent_key="intent-p2",
+    )
+
+    mgr = runtime_module.StrategyRuntimeManager(tracking=store)
+    mgr._strategy_runtimes = {"paper:p1:s1": runtime, "paper:p2:s2": other_runtime}
+    monkeypatch.setattr(runtime_module, "strategy_runtime_manager", mgr)
+
+    task_mgr = StrategyTaskManager()
+    monkeypatch.setattr(
+        task_mgr,
+        "_runtime",
+        lambda rid: runtime if rid == "paper:p1:s1" else (
+            other_runtime if rid == "paper:p2:s2" else None
+        ),
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        task_mgr.attach(runtime)
+        task = task_mgr._next_open_tasks.get("paper:p1:s1")
+        assert task is not None
+        assert await task == 1
+
+    broker.buy_amount.assert_awaited_once()
+    assert store.list_next_open_intents(runtime_id="paper:p1:s1", status="pending") == []
+    assert len(store.list_next_open_intents(runtime_id="paper:p1:s1", status="processed")) == 1
+    assert len(store.list_next_open_intents(runtime_id="paper:p2:s2", status="pending")) == 1
+
+    # Re-running after completion is idempotent and does not submit again.
+    second = task_mgr.run_next_open("paper:p1:s1", now_after_open)
+    if second is not None:
+        assert await second == 0
+    assert broker.buy_amount.await_count == 1
+    task_mgr.detach("paper:p1:s1")
+
+
+@pytest.mark.asyncio
+async def test_run_next_open_in_active_loop_surfaces_failure_and_cleans_on_shutdown(monkeypatch):
+    import asyncio
+    import datetime
+
+    import quantide.service.strategy_runtime as runtime_module
+    from quantide.service.background import stop_background
+
+    async def _explode(_runtime_id, _now=None):
+        raise RuntimeError("broker gateway unreachable")
+
+    monkeypatch.setattr(runtime_module.strategy_runtime_manager, "process_next_open_intents", _explode)
+    task_mgr = StrategyTaskManager()
+    monkeypatch.setattr(
+        task_mgr,
+        "_runtime",
+        lambda rid: SimpleNamespace(runtime_id=rid, status="running"),
+    )
+
+    task = task_mgr.run_next_open("paper:p1:err", datetime.datetime(2026, 10, 28, 10, 0))
+    assert task is not None
+    with pytest.raises(RuntimeError, match="broker gateway unreachable"):
+        await task
+    assert isinstance(task.exception(), RuntimeError)
+    assert "broker gateway unreachable" in str(task.exception())
+    assert "paper:p1:err" not in task_mgr._next_open_tasks
+
+    # Pending tasks are also cancelled cleanly on shutdown / detach.
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def _blocked(_runtime_id, _now=None):
+        started.set()
+        await gate.wait()
+        return 0
+
+    monkeypatch.setattr(runtime_module.strategy_runtime_manager, "process_next_open_intents", _blocked)
+    task2 = task_mgr.run_next_open("paper:p1:stop", datetime.datetime(2026, 10, 28, 10, 0))
+    assert task2 is not None
+    await started.wait()
+    # Second trigger for same runtime does not start a duplicate task.
+    assert task_mgr.run_next_open("paper:p1:stop", datetime.datetime(2026, 10, 28, 10, 0)) is task2
+    await stop_background()
+    assert task2.cancelled()
+
+
+def test_run_next_open_cron_sync_path_drains_intents(tmp_path, monkeypatch):
+    import datetime
+    from unittest.mock import AsyncMock
+
+    import quantide.service.strategy_runtime as runtime_module
+    import quantide.service.strategy_tasks as module
+    from quantide.core.ports.broker import ExecutionResult
+
+    store = TrackingStore(tmp_path / "track-sync.db")
+    monkeypatch.setattr(module, "tracking_store", store)
+    day = datetime.date(2026, 10, 28)
+    broker = SimpleNamespace(
+        supports_idempotent_orders=True,
+        buy_amount=AsyncMock(return_value=ExecutionResult.empty()),
+    )
+    runtime = SimpleNamespace(
+        runtime_id="paper:p1:cron",
+        portfolio_id="p1",
+        mode="paper",
+        status="running",
+        interval="1d",
+        broker=broker,
+    )
+    store.enqueue_next_open_intent(
+        runtime_id="paper:p1:cron",
+        portfolio_id="p1",
+        strategy_id="s1",
+        signal_date=datetime.date(2026, 10, 27),
+        target_date=day,
+        method="buy_amount",
+        args=["000001.SZ", 10000.0],
+        kwargs={"price": 0},
+        intent_key="intent-cron",
+    )
+    mgr = runtime_module.StrategyRuntimeManager(tracking=store)
+    mgr._strategy_runtimes = {"paper:p1:cron": runtime}
+    monkeypatch.setattr(runtime_module, "strategy_runtime_manager", mgr)
+
+    task_mgr = StrategyTaskManager()
+    monkeypatch.setattr(task_mgr, "_runtime", lambda rid: runtime if rid == "paper:p1:cron" else None)
+
+    assert task_mgr.run_next_open("paper:p1:cron", datetime.datetime(2026, 10, 28, 9, 25)) is None
+    broker.buy_amount.assert_awaited_once()
+    assert store.list_next_open_intents(runtime_id="paper:p1:cron", status="pending") == []
+    assert len(store.list_next_open_intents(runtime_id="paper:p1:cron", status="processed")) == 1

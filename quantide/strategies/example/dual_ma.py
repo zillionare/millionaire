@@ -11,6 +11,8 @@ class DualMAStrategy(BaseStrategy):
     STRATEGY_ID = "DualMAStrategy"
     VERSION = "1.0.0"
     DISPLAY_NAME = "双均线择时"
+    BAR_INTERVAL = "1d"
+    REQUIRED_DATASETS = ("bars:1d",)
 
     @staticmethod
     def default_config() -> dict[str, Any]:

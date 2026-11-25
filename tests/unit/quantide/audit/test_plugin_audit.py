@@ -330,3 +330,42 @@ def test_memory_pressure_is_classified_as_a_budget_shortfall(error, memory_bytes
         _plugin_outcome_value(outcome, 30.0, memory_bytes=memory_bytes, rows=100)
 
     assert caught.value.resource.startswith("memory")
+
+
+def test_naive_30m_bars_audit_with_aware_cutoffs(tmp_path: Path) -> None:
+    """Intraday bars keep their wall clock when compared to +08:00 cutoffs."""
+    from zoneinfo import ZoneInfo
+
+    plugin = _plugin(
+        tmp_path, 'lambda panel: panel.select(pl.col("close").shift(1).over("asset")).to_series()'
+    )
+    bars = [
+        dt.datetime(2025, 1, 2, 10, 0) + dt.timedelta(minutes=30 * index)
+        for index in range(12)
+    ]
+    rows = []
+    for asset in range(3):
+        for index, bar in enumerate(bars):
+            rows.append(
+                {
+                    "date": bar,
+                    "asset": f"{asset:06d}.SZ",
+                    "close": 10.0 + asset + index * 0.1,
+                    "open": 10.0,
+                    "high": 10.5,
+                    "low": 9.5,
+                    "volume": 100.0,
+                    "amount": 1000.0,
+                    "adjust": 1.0,
+                }
+            )
+    frame = pl.DataFrame(rows).sort(["asset", "date"]).with_columns(
+        pl.col("date").cast(pl.Datetime("ms"))
+    )
+    cutoffs = tuple(
+        bars[index].replace(tzinfo=ZoneInfo("Asia/Shanghai")) for index in (4, 6, 8)
+    )
+
+    report = audit_factor_plugin(plugin, frame, cutoffs=cutoffs)
+
+    assert report.status is AuditStatus.PASS, [check.message for check in report.checks]

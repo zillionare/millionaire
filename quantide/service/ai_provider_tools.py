@@ -119,7 +119,9 @@ def _register_worker(payload: dict[str, Any]) -> dict[str, Any]:
     prepare_isolated_worker(payload)
     from quantide.service.provider_service import register_provider
 
-    outcome = register_provider(payload["provider_id"], directory=payload["directory"])
+    outcome = register_provider(
+        payload["provider_id"], directory=payload["directory"], isolated=False
+    )
     return {
         "exit_code": outcome.exit_code,
         "registered": outcome.exit_code == 0,

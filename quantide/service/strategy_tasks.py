@@ -11,6 +11,7 @@ from loguru import logger
 from quantide.core.market_time import market_now
 from quantide.core.scheduler import scheduler
 from quantide.data.models.calendar import calendar
+from quantide.service.background import start_background
 from quantide.service.model_store import model_store
 from quantide.service.shadow_broker import ShadowBroker
 from quantide.service.shadow_intraday import first_slot_at_or_after, intraday_shadow_runner
@@ -138,6 +139,7 @@ class StrategyTaskManager:
         self._attached: set[str] = set()
         self._next_open_attached: set[str] = set()
         self._intraday_attached: set[str] = set()
+        self._next_open_tasks: dict[str, asyncio.Task[Any]] = {}
 
     @staticmethod
     def _interval_and_slot(runtime: StrategyRuntime) -> tuple[str, str]:
@@ -261,6 +263,9 @@ class StrategyTaskManager:
                     scheduler.scheduler.remove_job(job.id)
             except Exception:
                 pass
+        pending = self._next_open_tasks.pop(runtime_id, None)
+        if pending is not None and not pending.done():
+            pending.cancel()
         self._attached.discard(runtime_id)
         self._next_open_attached.discard(runtime_id)
         self._intraday_attached.discard(runtime_id)
@@ -612,17 +617,46 @@ class StrategyTaskManager:
                 bar_interval="30m",
             )
 
-    def run_next_open(self, runtime_id: str, now: datetime.datetime | None = None) -> None:
-        """Submit durable 1d intents at the next trading day's open."""
-        runtime = self._runtime(runtime_id)
-        if runtime is None or runtime.status != "running":
-            return
-        try:
-            from quantide.service.strategy_runtime import strategy_runtime_manager
+    def _clear_next_open_task(self, runtime_id: str, task: asyncio.Task[Any]) -> None:
+        if self._next_open_tasks.get(runtime_id) is task:
+            self._next_open_tasks.pop(runtime_id, None)
 
-            asyncio.run(strategy_runtime_manager.process_next_open_intents(runtime_id, now))
+    async def _execute_next_open(self, runtime_id: str, now: datetime.datetime | None) -> int:
+        from quantide.service.strategy_runtime import strategy_runtime_manager
+
+        try:
+            return await strategy_runtime_manager.process_next_open_intents(runtime_id, now)
         except Exception as exc:
             logger.warning("next_open 任务失败 {}: {}", runtime_id, exc)
+            raise
+
+    def run_next_open(
+        self, runtime_id: str, now: datetime.datetime | None = None
+    ) -> asyncio.Task[Any] | None:
+        """Submit durable 1d intents at the next trading day's open.
+
+        Called both synchronously from APScheduler worker threads and inside an
+        active ASGI event loop when ``attach`` reconciles after 09:25.
+        """
+        runtime = self._runtime(runtime_id)
+        if runtime is None or runtime.status != "running":
+            return None
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                asyncio.run(self._execute_next_open(runtime_id, now))
+            except Exception:
+                pass
+            return None
+        existing = self._next_open_tasks.get(runtime_id)
+        if existing is not None and not existing.done():
+            return existing
+        task = start_background(self._execute_next_open(runtime_id, now))
+        if task is not None:
+            self._next_open_tasks[runtime_id] = task
+            task.add_done_callback(lambda done: self._clear_next_open_task(runtime_id, done))
+        return task
 
 
 strategy_task_manager = StrategyTaskManager()

@@ -2,12 +2,81 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from quantide.config.paths import get_backtest_log_path
 from quantide.core.intervals import normalize_interval
 
 if TYPE_CHECKING:
     from quantide.core.strategy import Strategy
+    from quantide.service.runtime_models import BacktestRun
+
+
+def portfolio_info_config(portfolio_info: str) -> dict[str, Any] | None:
+    """Extract persisted ``config`` JSON from a portfolio's ``info`` metadata."""
+    if not portfolio_info or not isinstance(portfolio_info, str):
+        return None
+    try:
+        payload = json.loads(portfolio_info)
+    except (TypeError, ValueError):
+        return None
+    raw = payload.get("config") if isinstance(payload, dict) else None
+    return dict(raw) if isinstance(raw, dict) else None
+
+
+def close_variant_time(plan: Any, close_time_fn: Callable[[], str]) -> str:
+    """Format the close-mode decision time using ``close_time_fn`` for plain close."""
+    if getattr(plan, "variant", "") == "auction_close":
+        return "14:57"
+    return close_time_fn()
+
+
+def _restore_legacy_config(
+    strategy_name: str,
+    portfolio_info: str,
+    loader: Any,
+    close_time_fn: Callable[[], str],
+) -> tuple[dict[str, Any], bool, str, type[Strategy] | None]:
+    from quantide.service.backtest_options import resolve_execution
+
+    strategy_cls = loader.load_from_cache().get(strategy_name)
+    info_cfg = portfolio_info_config(portfolio_info)
+    config = (
+        info_cfg
+        if info_cfg is not None
+        else (dict(getattr(strategy_cls, "PARAMS", {})) if strategy_cls else {})
+    )
+    plan = resolve_execution(config, strategy_cls)
+    cheat = plan.mode == "cheat_on_close"
+    cheat_tm = close_variant_time(plan, close_time_fn) if cheat else ""
+    return config, cheat, cheat_tm, strategy_cls
+
+
+def restored_backtest_config(
+    spec: dict[str, Any] | None,
+    strategy_name: str,
+    *,
+    portfolio_info: str = "",
+    loader: Any | None = None,
+    close_time_fn: Callable[[], str] | None = None,
+) -> tuple[dict[str, Any], bool, str, type[Strategy] | None]:
+    """Restore persisted parameters or the strategy defaults for a legacy record."""
+    from quantide.config.settings import get_cheat_on_close_time
+    from quantide.service.backtest_options import resolve_execution
+    from quantide.service.discovery import strategy_loader
+
+    if spec is None:
+        return _restore_legacy_config(
+            strategy_name,
+            portfolio_info,
+            loader or strategy_loader,
+            close_time_fn or get_cheat_on_close_time,
+        )
+    config = dict(spec.get("config") or {})
+    plan = resolve_execution(config, None)
+    return config, plan.mode == "cheat_on_close", str(spec.get("cheat_on_close_time") or ""), None
 
 
 def persisted_backtest_interval(
@@ -32,4 +101,64 @@ def persisted_backtest_interval(
     return resolved_interval
 
 
-__all__ = ["persisted_backtest_interval"]
+def backtest_execution(config: dict[str, Any], strategy_name: str) -> tuple[bool, str]:
+    """Resolve the cheat-on-close metadata for a new backtest run."""
+    from quantide.service.backtest_options import resolve_execution
+    from quantide.service.discovery import strategy_loader
+
+    strategy_cls = None
+    try:
+        strategy_cls = strategy_loader.load_from_cache().get(strategy_name)
+    except Exception:
+        strategy_cls = None
+    plan = resolve_execution(config, strategy_cls)
+    if plan.mode != "cheat_on_close":
+        return False, ""
+    return True, f"{plan.decision_time[0]:02d}:{plan.decision_time[1]:02d}"
+
+
+def new_backtest_run(
+    portfolio_id: str,
+    strategy_name: str,
+    config: dict[str, Any],
+    interval: str,
+    start_date: str,
+    end_date: str,
+    initial_cash: float,
+    *,
+    save_logs: bool,
+    benchmark: str,
+    preset_id: str,
+) -> BacktestRun:
+    """Build the persisted identity of a freshly submitted backtest."""
+    from quantide.service.benchmarks import normalize_benchmark
+    from quantide.service.runtime_models import BacktestRun
+
+    cheat, cheat_tm = backtest_execution(config, strategy_name)
+    return BacktestRun(
+        runtime_id=f"backtest:{portfolio_id}",
+        portfolio_id=portfolio_id,
+        strategy_name=strategy_name,
+        config=config,
+        interval=interval,
+        start_date=start_date,
+        end_date=end_date,
+        initial_cash=initial_cash,
+        status="running",
+        save_logs=save_logs,
+        log_path=str(get_backtest_log_path(portfolio_id)),
+        cheat_on_close=cheat,
+        cheat_on_close_time=cheat_tm,
+        benchmark=normalize_benchmark(benchmark),
+        preset_id=str(preset_id or ""),
+    )
+
+
+__all__ = [
+    "backtest_execution",
+    "close_variant_time",
+    "new_backtest_run",
+    "persisted_backtest_interval",
+    "portfolio_info_config",
+    "restored_backtest_config",
+]

@@ -225,6 +225,11 @@ def test_backtest_cli_serializes_isolated_run_payload(monkeypatch, capsys) -> No
             "diagnostics": ["shap_unavailable"],
         }
 
+    # This test pins envelope serialization, not data readiness; the scoped
+    # readiness gate has its own tests.
+    monkeypatch.setattr(
+        "quantide.service.run_readiness.require_run_ready", lambda *args, **kwargs: None
+    )
     monkeypatch.setattr(research_backtest, "run_single_backtest", fake_run)
     assert (
         cli.main(
@@ -263,6 +268,11 @@ def test_backtest_cli_reports_missing_index_snapshot_as_insufficient_data(
     def missing_snapshot(strategy_id: str, **kwargs) -> dict[str, object]:
         raise IndexPitUnavailableError(dt.date(2024, 1, 31), ["000905.SH"])
 
+    # The readiness gate now runs before the engine; this test pins the
+    # domain-error envelope for a run that did pass the gate.
+    monkeypatch.setattr(
+        "quantide.service.run_readiness.require_run_ready", lambda *args, **kwargs: None
+    )
     monkeypatch.setattr(research_backtest, "run_single_backtest", missing_snapshot)
     assert (
         cli.main(
@@ -289,6 +299,66 @@ def test_backtest_cli_reports_missing_index_snapshot_as_insufficient_data(
     assert diagnostic["code"] == "INSUFFICIENT_DATA"
     assert "000905.SH" in diagnostic["message"]
     assert "2024-01-31" in diagnostic["message"]
+
+
+def test_backtest_cli_returns_structured_envelope_when_datasets_are_not_ready(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """缺失本地覆盖时必须返回 INSUFFICIENT_DATA 信封，而不是 traceback。"""
+    import datetime as dt
+
+    import polars as pl
+
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.service import research_backtest
+
+    home = tmp_path / "market"
+    target = home / "data" / "bars" / "daily" / "partition_key_year=2024"
+    target.mkdir(parents=True)
+    pl.DataFrame(
+        [
+            {"date": dt.date(2024, 1, 2), "asset": "600000.SH", "close": 10.0},
+            {"date": dt.date(2024, 1, 3), "asset": "600000.SH", "close": 10.1},
+        ]
+    ).write_parquet(target / "part-0.parquet")
+    previous = set_app_config_dir_override(tmp_path / "config")
+    monkeypatch.setattr("quantide.config.settings.get_data_home", lambda: str(home))
+    called: list[str] = []
+
+    def fake_run(strategy_id: str, **kwargs):
+        called.append(strategy_id)
+        return {"portfolio_id": "should-not-run"}
+
+    monkeypatch.setattr(research_backtest, "run_single_backtest", fake_run)
+    try:
+        assert (
+            cli.main(
+                [
+                    "backtest",
+                    "run",
+                    "--strategy",
+                    "DualMAStrategy",
+                    "--params",
+                    '{"symbol": "000001.SZ"}',
+                    "--start",
+                    "2024-01-02",
+                    "--end",
+                    "2024-01-31",
+                    "--json",
+                ]
+            )
+            == 4
+        )
+    finally:
+        set_app_config_dir_override(previous)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["status"] == "INCONCLUSIVE"
+    diagnostic = payload["diagnostics"][0]
+    assert diagnostic["code"] == "INSUFFICIENT_DATA"
+    assert "bars:1d" in diagnostic["message"]
+    assert "000001.SZ" in diagnostic["message"]
+    assert called == []
 
 
 def test_json_cli_survives_cp1252_pipe_with_non_bmp_roundtrip(monkeypatch) -> None:

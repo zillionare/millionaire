@@ -1,0 +1,318 @@
+"""Local daily snapshot: content digest, and fail-closed on incomplete local bars."""
+
+from __future__ import annotations
+
+import datetime as dt
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from quantide.data.models.daily_bars import DailyBars
+from quantide.service.local_market_snapshot import (
+    LocalMarketIncomplete,
+    materialized_sessions,
+    read_local_daily_snapshot,
+    read_local_store_market,
+    read_materialized_market,
+    sign_local_daily,
+    write_local_market,
+)
+
+ASSETS = ("000001.SZ", "600000.SH")
+SESSIONS = tuple(
+    dt.date(2024, 1, day) for day in (2, 3, 4, 5, 8)
+)
+
+
+@pytest.fixture(autouse=True)
+def _restore_data_singletons():
+    """Leave ``daily_bars``/``calendar`` exactly as this module found them.
+
+    ``DailyBars`` is a process-wide singleton; connecting it to a tmp store here
+    would otherwise leak into later tests that assert on its initial state.
+    """
+    from quantide.data.models.calendar import calendar
+    from quantide.data.models.daily_bars import daily_bars
+
+    daily_state = (daily_bars._initialized, daily_bars._calendar)
+    calendar_state = (
+        calendar._path,
+        calendar._data,
+        calendar.day_frames,
+        calendar.week_frames,
+        calendar.month_frames,
+    )
+    yield
+    daily_bars._initialized, daily_bars._calendar = daily_state
+    (
+        calendar._path,
+        calendar._data,
+        calendar.day_frames,
+        calendar.week_frames,
+        calendar.month_frames,
+    ) = calendar_state
+
+
+def _bars() -> pl.DataFrame:
+    rows = []
+    for asset_index, asset in enumerate(ASSETS):
+        for index, day in enumerate(SESSIONS):
+            close = 10.0 + asset_index + index * 0.5
+            rows.append(
+                {
+                    "date": day,
+                    "asset": asset,
+                    "open": close - 0.1,
+                    "high": close + 0.2,
+                    "low": close - 0.3,
+                    "close": close,
+                    "volume": 1_000_000.0 + index,
+                    "amount": 10_000_000.0 + index,
+                    "adjust": 1.0,
+                    "is_st": False,
+                    "up_limit": round(close * 1.1, 2),
+                    "down_limit": round(close * 0.9, 2),
+                }
+            )
+    return pl.DataFrame(rows).with_columns(pl.col("date").cast(pl.Date))
+
+
+def _calendar(root: Path) -> Path:
+    path = root / "calendar.parquet"
+    pl.DataFrame({"date": list(SESSIONS)}).with_columns(
+        pl.col("date").cast(pl.Date), pl.lit(1, dtype=pl.Int64).alias("is_open")
+    ).write_parquet(path)
+    return path
+
+
+def _store(root: Path, frame: pl.DataFrame) -> Path:
+    path = root / "daily_bars.parquet"
+    frame.write_parquet(path)
+    return path
+
+
+def _read(store: Path, calendar: Path, *, assets=ASSETS):
+    reader = DailyBars()
+    reader.connect(store, calendar, fetch_missing=False)
+    return read_local_daily_snapshot(
+        reader,
+        assets=list(assets),
+        window_start=SESSIONS[0],
+        end=SESSIONS[-1],
+        sessions=SESSIONS,
+    )
+
+
+def test_unchanged_local_content_yields_a_stable_local_digest(tmp_path):
+    calendar = _calendar(tmp_path)
+    store = _store(tmp_path, _bars())
+
+    first = _read(store, calendar)
+    second = _read(store, calendar)
+
+    assert first.digest == second.digest
+    assert first.digest.startswith("local-daily:")
+    assert first.source == "local_store"
+    assert first.rows == len(ASSETS) * len(SESSIONS)
+    assert first.assets == tuple(sorted(ASSETS))
+
+
+def test_changing_one_price_on_the_same_store_path_changes_the_digest(tmp_path):
+    calendar = _calendar(tmp_path)
+    store = _store(tmp_path, _bars())
+    before = _read(store, calendar)
+
+    edited = _bars().with_columns(
+        pl.when((pl.col("asset") == "600000.SH") & (pl.col("date") == SESSIONS[2]))
+        .then(pl.col("close") + 0.01)
+        .otherwise(pl.col("close"))
+        .alias("close")
+    )
+    _store(tmp_path, edited)
+    after = _read(store, calendar)
+
+    assert after.digest != before.digest
+    assert after.assets == before.assets
+    assert after.window_start == before.window_start and after.end == before.end
+
+
+def test_changing_the_universe_or_window_changes_the_digest(tmp_path):
+    calendar = _calendar(tmp_path)
+    store = _store(tmp_path, _bars())
+    both = _read(store, calendar)
+    one = _read(store, calendar, assets=ASSETS[:1])
+
+    assert one.digest != both.digest
+    assert one.assets == (ASSETS[0],)
+
+
+def test_missing_required_column_is_reported_and_not_signed(tmp_path):
+    calendar = _calendar(tmp_path)
+    store = _store(tmp_path, _bars().drop("is_st"))
+
+    with pytest.raises(LocalMarketIncomplete, match="is_st"):
+        _read(store, calendar)
+
+
+def test_a_missing_session_for_one_asset_is_incomplete_not_filled(tmp_path):
+    calendar = _calendar(tmp_path)
+    frame = _bars().filter(~((pl.col("asset") == "600000.SH") & (pl.col("date") == SESSIONS[1])))
+    store = _store(tmp_path, frame)
+
+    with pytest.raises(LocalMarketIncomplete, match="缺少 1 个交易日行情"):
+        _read(store, calendar)
+
+
+def test_a_zero_price_limit_is_not_filled_into_a_usable_snapshot(tmp_path):
+    calendar = _calendar(tmp_path)
+    frame = _bars().with_columns(
+        pl.when((pl.col("asset") == "000001.SZ") & (pl.col("date") == SESSIONS[0]))
+        .then(0.0)
+        .otherwise(pl.col("up_limit"))
+        .alias("up_limit")
+    )
+    store = _store(tmp_path, frame)
+
+    with pytest.raises(LocalMarketIncomplete, match="up_limit<=0"):
+        _read(store, calendar)
+
+
+def test_a_null_field_is_reported_and_not_forward_filled(tmp_path):
+    calendar = _calendar(tmp_path)
+    frame = _bars().with_columns(
+        pl.when((pl.col("asset") == "000001.SZ") & (pl.col("date") == SESSIONS[3]))
+        .then(None)
+        .otherwise(pl.col("is_st"))
+        .alias("is_st")
+    )
+    store = _store(tmp_path, frame)
+
+    with pytest.raises(LocalMarketIncomplete, match="is_st=1"):
+        _read(store, calendar)
+
+
+# --------------------------------------------------------------- local store I/O
+
+WARMUP = 3
+WINDOW = SESSIONS[WARMUP:]
+HISTORY = SESSIONS[:WARMUP]
+
+
+def _seed_store(root: Path, *, assets=ASSETS, bars: pl.DataFrame | None = None) -> Path:
+    """Write a minimal ``data/`` home the way the real store lays it out."""
+    data = root / "data"
+    (data / "bars" / "daily").mkdir(parents=True, exist_ok=True)
+    _calendar(data)
+    frame = _bars() if bars is None else bars
+    frame = frame.filter(pl.col("asset").is_in(list(assets)))
+    frame.sort(["asset", "date"]).write_parquet(data / "bars" / "daily" / "part-0.parquet")
+    return root
+
+
+def _read_store(root: Path, *, assets=ASSETS, start=WINDOW[0], end=WINDOW[-1]):
+    universe = None if assets is None else list(assets)
+    return read_local_store_market(
+        root, assets=universe, start=start, end=end, warmup_sessions=WARMUP
+    )
+
+
+def test_the_store_read_signs_the_window_plus_the_requested_warmup(tmp_path):
+    frames = _read_store(_seed_store(tmp_path))
+
+    assert frames.snapshot.window_start == WINDOW[0]
+    assert frames.snapshot.history_start == HISTORY[0]
+    assert frames.snapshot.warmup_sessions == WARMUP
+    assert frames.snapshot.session_dates == SESSIONS
+    assert frames.daily["date"].min() == HISTORY[0]
+
+
+def test_warmup_rows_are_signed_but_do_not_need_price_limits(tmp_path):
+    """A provider may record "no limit" for old history; only the window must have it."""
+    frame = _bars().with_columns(
+        pl.when(pl.col("date").is_in(list(HISTORY)))
+        .then(0.0)
+        .otherwise(pl.col("down_limit"))
+        .alias("down_limit")
+    )
+    frames = _read_store(_seed_store(tmp_path, bars=frame))
+
+    assert frames.snapshot.session_dates == SESSIONS
+
+
+def test_a_missing_window_limit_still_refuses_the_store(tmp_path):
+    frame = _bars().with_columns(
+        pl.when(pl.col("date") == WINDOW[1])
+        .then(0.0)
+        .otherwise(pl.col("down_limit"))
+        .alias("down_limit")
+    )
+    with pytest.raises(LocalMarketIncomplete, match="down_limit<=0"):
+        _read_store(_seed_store(tmp_path, bars=frame))
+
+
+def test_an_asset_that_does_not_cover_the_window_is_excluded_not_filled(tmp_path):
+    frame = _bars().filter(
+        ~((pl.col("asset") == "600000.SH") & (pl.col("date") == WINDOW[1]))
+    )
+    frames = _read_store(_seed_store(tmp_path, bars=frame), assets=None)
+
+    assert frames.snapshot.assets == ("000001.SZ",)
+    assert frames.snapshot.excluded_assets == 1
+
+
+def test_missing_daily_basic_is_recorded_as_absent_not_invented(tmp_path):
+    frames = _read_store(_seed_store(tmp_path))
+    tables = {table.name: table for table in frames.snapshot.tables}
+
+    assert tables["daily_basic"].present is False
+    assert tables["daily_basic"].rows == 0
+    assert frames.daily_basic.is_empty()
+    assert tables["bars:1d"].present is True
+
+
+def test_materialised_market_round_trips_the_same_digest(tmp_path):
+    frames = _read_store(_seed_store(tmp_path / "store"))
+    directory = write_local_market(frames, tmp_path / "materialised")
+
+    restored = read_materialized_market(directory)
+
+    assert restored.snapshot.digest == frames.snapshot.digest
+    assert restored.snapshot.assets == frames.snapshot.assets
+    assert restored.daily.equals(frames.daily)
+    assert materialized_sessions(directory, WINDOW[0], WINDOW[-1]) == WINDOW
+
+
+def test_a_materialised_market_refuses_a_bar_that_moved(tmp_path):
+    frames = _read_store(_seed_store(tmp_path / "store"))
+    directory = write_local_market(frames, tmp_path / "materialised")
+    daily = directory / "daily.parquet"
+    pl.read_parquet(daily).with_columns((pl.col("close") + 1.0).alias("close")).write_parquet(
+        daily
+    )
+
+    with pytest.raises(LocalMarketIncomplete, match="内容与签名不符"):
+        read_materialized_market(directory)
+
+
+def test_a_materialised_market_refuses_a_deleted_file(tmp_path):
+    frames = _read_store(_seed_store(tmp_path / "store"))
+    directory = write_local_market(frames, tmp_path / "materialised")
+    (directory / "snapshot.json").unlink()
+
+    with pytest.raises(LocalMarketIncomplete, match="缺少文件"):
+        read_materialized_market(directory)
+
+
+def test_signing_the_same_frames_twice_is_deterministic(tmp_path):
+    frame = _bars()
+    first = sign_local_daily(
+        frame, assets=ASSETS, window_start=WINDOW[0], end=WINDOW[-1], sessions=WINDOW
+    )
+    shuffled = frame.sample(fraction=1.0, shuffle=True, seed=7)
+    second = sign_local_daily(
+        shuffled, assets=ASSETS, window_start=WINDOW[0], end=WINDOW[-1], sessions=WINDOW
+    )
+
+    assert first.snapshot.digest == second.snapshot.digest
+    assert first.daily.equals(second.daily)

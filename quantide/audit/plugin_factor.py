@@ -66,24 +66,40 @@ def _warmup_violation(
     plugin: FactorPlugin,
     date_col: str,
 ) -> FirstDifference | None:
-    if plugin.warmup_bars <= 0:
+    if plugin.warmup_bars <= 0 or output.is_empty():
         return None
-    for asset in output["asset"].unique(maintain_order=True).to_list():
-        group = output.filter(pl.col("asset") == asset).sort(date_col)
-        limit = min(plugin.warmup_bars, group.height)
-        early = group.head(limit).filter(pl.col(plugin.factor_id).is_not_null())
-        if early.height:
-            row = early.row(0, named=True)
-            return FirstDifference(
-                time=str(row.get(date_col, "")),
-                asset=str(asset),
-                column=plugin.factor_id,
-                expected="null during warmup",
-                actual=row.get(plugin.factor_id),
-                kind="warmup_violation",
-                minimal_input={"warmup_bars": plugin.warmup_bars},
-            )
-    return None
+    order = {
+        str(asset): index
+        for index, asset in enumerate(output["asset"].unique(maintain_order=True).to_list())
+    }
+    ordered = output.sort(["asset", date_col]).with_columns(
+        pl.col("asset")
+        .cast(pl.String)
+        .replace_strict(order, return_dtype=pl.Int64)
+        .alias("_asset_order")
+    )
+    within_asset = pl.int_range(0, pl.len()).over("asset")
+    early = (
+        ordered.filter(
+            pl.col("asset").is_not_null()
+            & (within_asset < plugin.warmup_bars)
+            & pl.col(plugin.factor_id).is_not_null()
+        )
+        .sort(["_asset_order", date_col])
+        .drop("_asset_order")
+    )
+    if early.is_empty():
+        return None
+    row = early.row(0, named=True)
+    return FirstDifference(
+        time=str(row.get(date_col, "")),
+        asset=str(row.get("asset", "")),
+        column=plugin.factor_id,
+        expected="null during warmup",
+        actual=row.get(plugin.factor_id),
+        kind="warmup_violation",
+        minimal_input={"warmup_bars": plugin.warmup_bars},
+    )
 
 
 def _budget_check(check_id: str, exc: PluginBudgetError) -> AuditCheck:

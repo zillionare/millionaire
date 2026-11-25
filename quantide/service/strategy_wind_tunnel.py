@@ -23,7 +23,7 @@ from typing import Any, Literal, Protocol
 from quantide.data.datasets.schema import ALL_DATASETS, DatasetId
 from quantide.data.datasets.wind_tunnel import Status
 
-CHECKER_VERSION = "1.0.0"
+CHECKER_VERSION = "1.1.0"
 #: Strategy IDs follow the existing loader/preset convention: either a class
 #: name (``LightGBM1DStrategy``) or a lower snake_case key (``lightgbm_1d``).
 _STRATEGY_ID = re.compile(r"^(?:[A-Z][A-Za-z0-9]{2,63}|[a-z][a-z0-9_]{2,63})$")
@@ -85,6 +85,9 @@ class StrategyWindTunnelReport:
     checks: tuple[StrategyCheck, ...]
     first_difference: dict[str, Any] | None
     generated_at: str | None
+    #: The market signature the verdict was produced from; ``sample:`` evidence
+    #: can never authorise a production market.
+    data_hash: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -98,6 +101,7 @@ class StrategyWindTunnelReport:
             "checks": [check.as_dict() for check in self.checks],
             "first_difference": self.first_difference,
             "generated_at": self.generated_at,
+            "data_hash": self.data_hash,
         }
 
 
@@ -145,7 +149,7 @@ class SmokeRunner(Protocol):
 
 
 class FutureRunner(Protocol):
-    def __call__(self, cutoff: dt.date) -> dict[str, Any]: ...
+    def __call__(self, cutoff: dt.date | dt.datetime) -> dict[str, Any]: ...
 
 
 class AccountRunner(Protocol):
@@ -160,7 +164,7 @@ class TunnelInputs:
     future: FutureRunner | None = None
     account: AccountRunner | None = None
     rerun: Callable[[], Any] | None = None
-    cutoffs: tuple[dt.date, ...] = ()
+    cutoffs: tuple[dt.date | dt.datetime, ...] = ()
 
 
 def _smoke_check(inputs: TunnelInputs, start: dt.date, end: dt.date) -> StrategyCheck:
@@ -173,6 +177,8 @@ def _smoke_check(inputs: TunnelInputs, start: dt.date, end: dt.date) -> Strategy
     trades = int(outcome.get("trades", 0) or 0)
     if outcome.get("error"):
         return StrategyCheck("S2.smoke", True, Status.FAIL, str(outcome["error"]))
+    if outcome.get("inconclusive"):
+        return StrategyCheck("S2.smoke", True, Status.INCONCLUSIVE, str(outcome["inconclusive"]))
     if trades <= 0:
         return StrategyCheck("S2.smoke", True, Status.INCONCLUSIVE, "样本区间零成交，无法判定")
     return StrategyCheck("S2.smoke", True, Status.PASS, details={"trades": trades})
@@ -254,6 +260,7 @@ def strategy_fingerprint(
     feature_intervals: dict[str, str] | None = None,
     label_spec: dict[str, Any] | None = None,
     alignment_rules: dict[str, str] | None = None,
+    execution_spec: dict[str, Any] | None = None,
 ) -> str:
     """Fingerprint everything a verdict depends on."""
     payload = {
@@ -266,6 +273,7 @@ def strategy_fingerprint(
         "feature_intervals": dict(sorted((feature_intervals or {}).items())),
         "label_spec": label_spec or {},
         "alignment_rules": dict(sorted((alignment_rules or {}).items())),
+        "execution_spec": execution_spec or {},
         "preset_id": preset_id,
         "start": start,
         "end": end,
@@ -291,6 +299,23 @@ class TunnelScope:
     feature_intervals: dict[str, str] = field(default_factory=dict)
     label_spec: dict[str, Any] = field(default_factory=dict)
     alignment_rules: dict[str, str] = field(default_factory=dict)
+    execution_spec: dict[str, Any] = field(default_factory=dict)
+
+
+def scope_fingerprint(declaration: StrategyDeclaration, scope: TunnelScope) -> str:
+    """Fingerprint one declaration over one scope; shared by verdicts and the gate."""
+    return strategy_fingerprint(
+        declaration=declaration,
+        preset_id=scope.preset_id,
+        start=scope.start.isoformat(),
+        end=scope.end.isoformat(),
+        data_hash=scope.data_hash,
+        feature_ids=scope.feature_ids,
+        feature_intervals=scope.feature_intervals,
+        label_spec=scope.label_spec,
+        alignment_rules=scope.alignment_rules,
+        execution_spec=scope.execution_spec,
+    )
 
 
 def evaluate_strategy(
@@ -308,17 +333,7 @@ def evaluate_strategy(
         _account_check(inputs),
         _determinism_check(inputs),
     ]
-    fingerprint = strategy_fingerprint(
-        declaration=declaration,
-        preset_id=scope.preset_id,
-        start=scope.start.isoformat(),
-        end=scope.end.isoformat(),
-        data_hash=scope.data_hash,
-        feature_ids=scope.feature_ids,
-        feature_intervals=scope.feature_intervals,
-        label_spec=scope.label_spec,
-        alignment_rules=scope.alignment_rules,
-    )
+    fingerprint = scope_fingerprint(declaration, scope)
     digest = hashlib.sha256((declaration.strategy_id + fingerprint).encode()).hexdigest()
     return StrategyWindTunnelReport(
         run_id=f"strategy-{digest[:16]}",
@@ -333,6 +348,7 @@ def evaluate_strategy(
             (check.first_difference for check in checks if check.status is Status.FAIL), None
         ),
         generated_at=(now or dt.datetime.now(dt.UTC)).isoformat(),
+        data_hash=scope.data_hash,
     )
 
 
@@ -375,12 +391,13 @@ class SimulationGateError(RuntimeError):
     """Raised when a non-PASS strategy is about to enter paper trading."""
 
 
-def require_paper_eligible(strategy_id: str, badge: Status) -> None:
+def require_paper_eligible(strategy_id: str, badge: Status, *, hint: str = "") -> None:
     if may_enter_paper(badge):
         return
+    action = hint or "请先运行 millionaire strategy check"
     raise SimulationGateError(
-        f"{strategy_id} 的当前风洞状态为 {badge.value}，只有当前指纹 PASS 可进入仿真；"
-        "请先运行 millionaire strategy check"
+        f"{strategy_id} 的当前风洞状态为 {badge.value}（{badge_label(badge)}），"
+        f"只有当前指纹 PASS 可转入仿真。{action}"
     )
 
 
@@ -411,6 +428,7 @@ def real_engine_inputs(
     start: dt.date | None = None,
     end: dt.date | None = None,
     fixtures: str | Path | None = None,
+    preset_id: str | None = None,
 ) -> tuple[TunnelInputs, TunnelScope]:
     """Build S2–S5 runners backed by the real backtest engine, offline.
 
@@ -438,6 +456,7 @@ def real_engine_inputs(
     scope = TunnelScope(
         start=bundle.start,
         end=bundle.end,
+        preset_id=preset_id,
         data_hash=sample_data_hash(fixtures),
         alignment_rules={"cutoffs": ",".join(value.isoformat() for value in bundle.cutoffs)},
     )
@@ -454,7 +473,7 @@ def sample_data_hash(fixtures: str | Path | None = None) -> str:
         from quantide.data.datasets.samples import load_manifest
 
         root = Path(fixtures) if fixtures is not None else None
-        return load_manifest(root).fingerprint
+        return f"sample:{load_manifest(root).fingerprint}"
     except Exception as exc:
         return f"unavailable:{type(exc).__name__}: {exc}"
 

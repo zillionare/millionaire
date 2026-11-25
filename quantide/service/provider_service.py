@@ -1,30 +1,57 @@
 """Shared provider service: check, register, enable and report.
 
 The CLI and the web data-source page call these functions so both surfaces
-write the same registry and apply the same gate. Provider code never runs in
-the web process.
+write the same registry and apply the same gate. By default the provider is
+imported and read only in the controlled child; parent processes consume plain
+report and metadata.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from quantide.data.datasets.compare import Difference
 from quantide.data.datasets.discovery import (
     LoadedProvider,
     ProviderDiscovery,
+    ProviderMetadata,
+    ProviderMetadataDiscovery,
+    SkippedProviderEntry,
+    SkippedProviderReason,
+    capability_dict,
+    checkout_rejection,
     discover_providers,
+    provider_metadata,
 )
-from quantide.data.datasets.errors import ProviderError, classify
+from quantide.data.datasets.errors import (
+    BudgetExceededError,
+    EmptyResponseError,
+    ErrorCode,
+    InvalidCredentialError,
+    NetworkError,
+    NoPermissionError,
+    NotSupportedError,
+    ProviderError,
+    ProviderTimeoutError,
+    RateLimitedError,
+    SchemaMismatchError,
+    classify,
+)
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest
 from quantide.data.datasets.registry import (
     ProviderRegistryError,
+    currentness_reason,
     enable_provider,
     load_registry,
+    provider_dir,
     record_check,
-    stale_record,
+    sample_gate,
+    source_hash_for,
+    stale_reason,
 )
 from quantide.data.datasets.samples import SampleManifest, load_manifest, read_sample
 from quantide.data.datasets.schema import DatasetId, exchange_for_market, normalize_market
@@ -136,8 +163,6 @@ def _run_checks(
 
 
 def _run_id(provider_id: str, fingerprint: str, now: dt.datetime) -> str:
-    import hashlib
-
     digest = hashlib.sha256(f"{provider_id}:{fingerprint}:{now.isoformat()}".encode()).hexdigest()
     return f"provider-{digest[:16]}"
 
@@ -168,33 +193,89 @@ def check_provider(
     *,
     directory: str | Path | None = None,
     now: dt.datetime | None = None,
-    isolated: bool = False,
+    isolated: bool = True,
 ) -> CheckOutcome:
     """Run L1/L2/L3 and build a fingerprinted report; does not persist.
 
-    ``isolated=True`` runs the provider import and the reads in a child process
-    (the default for the web and workbench paths); the CLI keeps the in-process
-    path so its output stays streamable and testable.
+    By default the provider import, the reads and the static scan all happen in
+    a controlled child, so neither the CLI nor the web process ever loads user
+    code. ``isolated=False`` exists only for callers that already run inside
+    their own controlled worker (the workbench) and must not nest another child.
+    ``now`` applies to the in-process path; the child stamps its own report.
+    A missing provider is reported by the child, not by a parent-side import.
     """
+    if isolated:
+        return _isolated_check(provider_id_or_path, directory=directory)[0]
+    return _check_in_process(provider_id_or_path, directory=directory, now=now)[0]
+
+
+def _check_in_process(
+    provider_id_or_path: str,
+    *,
+    directory: str | Path | None = None,
+    now: dt.datetime | None = None,
+) -> tuple[CheckOutcome, LoadedProvider]:
+    """Run the tunnel in-process for the controlled child or an existing worker."""
     discovery = discover_providers(directory)
     provider = _resolve(provider_id_or_path, discovery)
     manifest = load_manifest()
-    if isolated:
-        from quantide.service.provider_runner import run_provider_check
-
-        outcome = run_provider_check(
-            provider.provider_id, directory=directory or provider.path.parent
-        )
-        if not outcome.ok:
-            raise ProviderError(
-                f"Provider 风洞未能在受控子进程完成：{outcome.error or outcome.status}"
-            )
-        return _outcome_from_report(dict(outcome.value or {}))
     checks = _static_scan_checks(provider)
     if checks:
-        return _report_outcome(provider, manifest, checks, CoverageReport(), None, now)
+        outcome = _report_outcome(provider, manifest, checks, CoverageReport(), None, now)
+        return outcome, provider
     checks, coverage, first = _run_checks(provider, manifest)
-    return _report_outcome(provider, manifest, checks, coverage, first, now)
+    return _report_outcome(provider, manifest, checks, coverage, first, now), provider
+
+
+def _isolated_check(
+    provider_id_or_path: str, *, directory: str | Path | None
+) -> tuple[CheckOutcome, ProviderMetadata | None]:
+    """Run the tunnel in a controlled child and rebuild plain parent-side data."""
+    from quantide.service.provider_runner import run_provider_check
+
+    target, child_directory = _isolated_target(provider_id_or_path, directory)
+    outcome = run_provider_check(target, directory=child_directory)
+    if not outcome.ok:
+        raise ProviderError(f"Provider 风洞未能在受控子进程完成：{outcome.error or outcome.status}")
+    payload = dict(outcome.value or {})
+    if payload.get("status") == "error":
+        raise _child_error(payload)
+    checked = _outcome_from_report(dict(payload.get("report") or {}))
+    metadata = payload.get("metadata")
+    return checked, ProviderMetadata.from_payload(dict(metadata)) if metadata else None
+
+
+#: Map a child-reported diagnostic code back to the exception the CLI already maps.
+_CHILD_ERRORS: dict[str, type[ProviderError]] = {
+    ErrorCode.NOT_SUPPORTED.value: NotSupportedError,
+    ErrorCode.SCHEMA_MISMATCH.value: SchemaMismatchError,
+    ErrorCode.NO_PERMISSION.value: NoPermissionError,
+    ErrorCode.INVALID_CREDENTIAL.value: InvalidCredentialError,
+    ErrorCode.RATE_LIMITED.value: RateLimitedError,
+    ErrorCode.NETWORK_ERROR.value: NetworkError,
+    ErrorCode.EMPTY_RESPONSE.value: EmptyResponseError,
+    ErrorCode.TIMEOUT.value: ProviderTimeoutError,
+    ErrorCode.BUDGET_EXCEEDED.value: BudgetExceededError,
+}
+
+
+def _child_error(payload: dict[str, Any]) -> Exception:
+    """Rebuild the classified refusal the child reported, never a traceback."""
+    message = str(payload.get("message") or "Provider 风洞子进程拒绝了请求")
+    code = str(payload.get("code") or "")
+    if code == "invalid_request":
+        return ValueError(message)
+    factory = _CHILD_ERRORS.get(code, ProviderError)
+    return factory(message)
+
+
+def _isolated_target(provider_id_or_path: str, directory: str | Path | None) -> tuple[str, str]:
+    """Resolve the child's scan root without importing provider code in this process."""
+    candidate = Path(provider_id_or_path).expanduser()
+    if candidate.suffix == ".py":
+        path = candidate.resolve()
+        return str(path), str(path.parent)
+    return provider_id_or_path, str(provider_dir(directory))
 
 
 def _report_outcome(
@@ -231,10 +312,15 @@ def _report_outcome(
 
 
 def _outcome_from_report(payload: dict[str, Any]) -> CheckOutcome:
-    """Rebuild a CheckOutcome from the plain dict the child returned."""
+    """Rebuild a CheckOutcome from the plain dict the child returned.
+
+    ``first_difference`` is part of the contract: dropping it would replace the
+    actionable diagnostic with an empty one, so it round-trips field by field.
+    """
     from quantide.data.datasets.wind_tunnel import ProviderWindTunnelReport
 
     status = Status(str(payload["status"]))
+    difference = payload.get("first_difference")
     report = ProviderWindTunnelReport(
         run_id=str(payload.get("run_id") or ""),
         provider_id=str(payload.get("provider_id") or ""),
@@ -256,10 +342,29 @@ def _outcome_from_report(payload: dict[str, Any]) -> CheckOutcome:
             )
             for item in payload.get("checks") or []
         ),
-        first_difference=None,
+        first_difference=_difference_from_payload(difference),
         generated_at=str(payload.get("generated_at") or ""),
     )
     return CheckOutcome(report=report, exit_code=STATUS_EXIT[status])
+
+
+def _difference_from_payload(payload: Any) -> Difference | None:
+    """Rebuild the first sample mismatch the child reported, if any."""
+    if not isinstance(payload, dict):
+        return None
+    dataset = str(payload.get("dataset") or "")
+    if not dataset:
+        return None
+    return Difference(
+        dataset=cast(DatasetId, dataset),
+        asset=str(payload.get("asset") or ""),
+        date=str(payload.get("date") or ""),
+        field=str(payload.get("field") or ""),
+        expected=payload.get("expected"),
+        got=payload.get("got"),
+        case=payload.get("case"),
+        hint=payload.get("hint"),
+    )
 
 
 def register_provider(
@@ -267,32 +372,186 @@ def register_provider(
     *,
     directory: str | Path | None = None,
     now: dt.datetime | None = None,
+    isolated: bool = True,
 ) -> CheckOutcome:
-    """Re-check and persist only when the current fingerprint is PASS."""
-    outcome = check_provider(provider_id, directory=directory, now=now)
-    discovery = discover_providers(directory)
-    provider = _resolve(provider_id, discovery)
-    manifest = load_manifest()
+    """Re-check in a child and persist only when the current fingerprint is PASS.
+
+    The parent consumes the child's plain report and metadata; it never imports
+    the provider. Registration still re-verifies the source bytes and sample
+    evidence under the registry lock, so a change between the tunnel run and the
+    write is refused instead of being recorded as current evidence.
+    ``isolated=False`` is only for a caller that already runs in its own
+    controlled worker (the workbench) and must not nest another child.
+    """
+    if isolated:
+        outcome, metadata = _isolated_check(provider_id, directory=directory)
+    else:
+        outcome, provider = _check_in_process(provider_id, directory=directory, now=now)
+        metadata = provider_metadata(provider)
     if outcome.status is not Status.PASS:
         return outcome
-    record_check(
-        provider_id=provider.provider_id,
-        version=provider.version,
-        source_hash=provider.source_hash,
-        sample_version=manifest.sample_version,
-        checker_version=CHECKER_VERSION,
-        fingerprint=outcome.report.fingerprint,
-        status=outcome.status.value,
-        capabilities=provider.capabilities,
-        now=now,
+    if (
+        metadata is None
+        or not metadata.capabilities
+        or not metadata.source_hash
+        or not metadata.path
+    ):
+        raise ProviderError(
+            "Provider 风洞未返回可验证的声明元数据，已拒绝注册；请重新 check/register"
+        )
+    sample_version, sample_digest, checker_version, problem = sample_gate()
+    if problem is not None:
+        raise ProviderError(problem)
+    # Re-fingerprint with the current sample evidence. The source bytes are
+    # re-hashed again under the registry lock by ``record_check`` below, so an
+    # edit during the child run cannot be recorded as evidence for new bytes.
+    current = provider_fingerprint(
+        source_hash=metadata.source_hash,
+        capabilities=metadata.capabilities,
+        sample_version=sample_version,
+        sample_digest=sample_digest,
+        checker_version=checker_version,
     )
+    if current != outcome.report.fingerprint:
+        raise ProviderError(
+            "Provider 源码或样本集在检查期间发生变化，旧结论不能作为新证据；请重新 check/register"
+        )
+    try:
+        record_check(
+            provider_id=metadata.provider_id,
+            version=metadata.version,
+            source_hash=metadata.source_hash,
+            sample_version=sample_version,
+            sample_digest=sample_digest,
+            checker_version=checker_version,
+            fingerprint=current,
+            status=outcome.status.value,
+            capabilities=metadata.capabilities,
+            source_path=Path(metadata.path),
+            expect_current_sample=True,
+            now=now,
+        )
+    except ProviderRegistryError as exc:
+        # The registry lock re-hashed the source/samples and found them moved
+        # after the child run: that is fresh STALE evidence, not a contract bug.
+        raise ProviderError(str(exc)) from exc
     return outcome
 
 
-def enable(provider_id: str, *, dataset: DatasetId, market: str, interval: str | None) -> str:
-    """Enable a registered provider for one atomic key."""
+def enable(
+    provider_id: str,
+    *,
+    dataset: DatasetId,
+    market: str,
+    interval: str | None,
+    directory: str | Path | None = None,
+) -> str:
+    """Enable a registered provider only while its current fingerprint is PASS."""
     _validate_interval(dataset, interval)
-    return enable_provider(provider_id, dataset=dataset, market=market, interval=interval)
+    fingerprint = _require_current_pass(provider_id, directory)
+    return enable_provider(
+        provider_id,
+        dataset=dataset,
+        market=market,
+        interval=interval,
+        expected_fingerprint=fingerprint,
+    )
+
+
+def _declared_metadata(
+    directory: str | Path | None,
+) -> ProviderMetadataDiscovery | None:
+    """Discover declarations in a controlled child, or ``None`` if it failed.
+
+    The web process must not import provider code, so this is the only way it
+    can see a declaration that changed without touching the source bytes (for
+    example a capability read from the environment at import time).
+    """
+    from quantide.service.provider_runner import run_provider_discovery
+
+    try:
+        root = provider_dir(directory)
+    except ValueError:
+        return None
+    if not root.is_dir():
+        return None
+    outcome = run_provider_discovery(root)
+    if not outcome.ok:
+        return None
+    return ProviderMetadataDiscovery.from_payload(dict(outcome.value or {}))
+
+
+def _capabilities_now(
+    provider_id: str,
+    directory: str | Path | None,
+    *,
+    source_hash: str,
+) -> tuple[DatasetCapability, ...]:
+    """Return the declarations the provider publishes today, or refuse.
+
+    There is deliberately no fallback to the persisted declaration: identical
+    source bytes can declare different capabilities at import time, so only a
+    live declaration can prove the current fingerprint. A failed, timed-out or
+    empty discovery is a refusal, not evidence.
+    """
+    discovery = _declared_metadata(directory)
+    if discovery is None:
+        raise ProviderRegistryError(
+            f"Provider {provider_id} 的当前声明无法确认（受控发现失败或不可用），已拒绝启用；"
+            "请确认 Provider 可正常导入后重新 check/register"
+        )
+    for provider in discovery.providers:
+        if provider.provider_id == provider_id:
+            if provider.source_hash != source_hash:
+                raise ProviderRegistryError(
+                    f"Provider {provider_id} 的结论已过期（STALE）："
+                    "受控发现报告的源码与当前文件不一致；请先重新 check/register"
+                )
+            return provider.capabilities
+    raise ProviderRegistryError(
+        f"Provider {provider_id} 的当前声明无法确认（受控发现未返回该 Provider），已拒绝启用；"
+        "请确认 Provider 可正常导入后重新 check/register"
+    )
+
+
+def _require_current_pass(provider_id: str, directory: str | Path | None) -> str | None:
+    """Refuse STALE or otherwise non-current records before writing the registry.
+
+    The stored status alone is not enough: source bytes, the complete declared
+    capability set, the sample version and its verified digest, and the checker
+    version all participate in the fingerprint. The caller's process never
+    imports provider code; real declarations come from a controlled child.
+    """
+    state = load_registry()
+    record = state.providers.get(provider_id)
+    if record is None:
+        return None  # enable_provider reports the missing registration.
+    if record.status != Status.PASS.value:
+        raise ProviderRegistryError(
+            f"Provider {provider_id} 的当前风洞状态为 {record.status}，只有 PASS 可启用"
+        )
+    path = provider_dir(directory) / f"{provider_id}.py"
+    if not path.is_file():
+        raise ProviderRegistryError(
+            f"Provider {provider_id} 的源文件不存在，无法确认当前指纹，已拒绝启用"
+        )
+    source_hash = source_hash_for(path)
+    if record.source_hash != source_hash:
+        raise ProviderRegistryError(
+            f"Provider {provider_id} 的结论已过期（STALE）：Provider 源码已变化；"
+            "请先重新 check/register"
+        )
+    capabilities = _capabilities_now(provider_id, directory, source_hash=source_hash)
+    reason = currentness_reason(
+        record,
+        source_hash=source_hash,
+        capabilities=capabilities,
+    )
+    if reason is not None:
+        raise ProviderRegistryError(
+            f"Provider {provider_id} 的结论已过期（STALE）：{reason}；请先重新 check/register"
+        )
+    return record.fingerprint
 
 
 def _validate_interval(dataset: DatasetId, interval: str | None) -> None:
@@ -304,10 +563,66 @@ def _validate_interval(dataset: DatasetId, interval: str | None) -> None:
 
 
 def list_providers(directory: str | Path | None = None) -> dict[str, Any]:
-    """Discovery plus the persisted registry, with staleness recomputed live."""
-    discovery = discover_providers(directory)
+    """Discovery plus the persisted registry, with staleness recomputed live.
+
+    This in-process variant is for tests and callers that already own a
+    controlled worker. The CLI and web both use
+    :func:`list_providers_isolated`, so production processes never import
+    provider code just to render a listing.
+    """
+    return _listing(ProviderMetadataDiscovery.from_discovery(discover_providers(directory)))
+
+
+def list_providers_isolated(directory: str | Path | None = None) -> dict[str, Any]:
+    """Discover providers in a child process and return executable-free metadata.
+
+    A child that times out, exceeds memory or dies is reported as a skipped
+    diagnostic so the settings page still renders; it is never treated as a
+    provider that passed. Every call re-discovers, so a source or manifest edit
+    is visible on the next refresh without a cache to invalidate.
+    """
+    from quantide.service.provider_runner import run_provider_discovery
+
+    try:
+        root = provider_dir(directory)
+    except ValueError as exc:
+        return _listing(
+            ProviderMetadataDiscovery(
+                str(directory or ""),
+                skipped=checkout_rejection(directory, exc),
+            )
+        )
+    if not root.is_dir() or not any(root.glob("*.py")):
+        # Nothing can execute; avoid paying for a child process for an empty dir.
+        return _listing(ProviderMetadataDiscovery(str(root)))
+    outcome = run_provider_discovery(root)
+    if not outcome.ok:
+        return _listing(
+            ProviderMetadataDiscovery(
+                str(root),
+                skipped=(
+                    SkippedProviderEntry(
+                        str(root),
+                        SkippedProviderReason.DISCOVERY_FAILED,
+                        f"{outcome.status}: {outcome.error or '受控子进程未返回结果'}",
+                    ),
+                ),
+            )
+        )
+    return _listing(ProviderMetadataDiscovery.from_payload(dict(outcome.value or {})))
+
+
+def _listing(discovery: ProviderMetadataDiscovery) -> dict[str, Any]:
+    """Join discovery metadata with the registry without touching user code."""
     state = load_registry()
-    manifest = load_manifest()
+    sample_version, sample_digest, checker_version, sample_problem = sample_gate()
+    manifest_version = sample_version
+    if not manifest_version:
+        # Only for display when verification failed; the verdict stays STALE.
+        try:
+            manifest_version = load_manifest().sample_version
+        except Exception:
+            manifest_version = ""
     providers = []
     for provider in discovery.providers:
         record = state.providers.get(provider.provider_id)
@@ -316,7 +631,7 @@ def list_providers(directory: str | Path | None = None) -> dict[str, Any]:
             "display_name": provider.display_name,
             "version": provider.version,
             "source_hash": provider.source_hash,
-            "path": str(provider.path),
+            "path": provider.path,
             "capabilities": [
                 {
                     "dataset": capability.dataset,
@@ -328,15 +643,19 @@ def list_providers(directory: str | Path | None = None) -> dict[str, Any]:
             "status": Status.UNVERIFIED.value,
         }
         if record is not None:
-            entry["status"] = (
-                Status.STALE.value
-                if stale_record(
+            reason = sample_problem
+            if reason is None:
+                reason = stale_reason(
                     record,
                     source_hash=provider.source_hash,
-                    sample_version=manifest.sample_version,
+                    sample_version=sample_version,
+                    sample_digest=sample_digest,
+                    checker_version=checker_version,
+                    capabilities=provider.capabilities,
                 )
-                else record.status
-            )
+            entry["status"] = Status.STALE.value if reason is not None else record.status
+            if reason is not None:
+                entry["stale_reason"] = reason
             entry["checked_at"] = record.checked_at
             entry["enabled_keys"] = sorted(
                 key for key, owner in state.enabled.items() if owner == provider.provider_id
@@ -344,7 +663,7 @@ def list_providers(directory: str | Path | None = None) -> dict[str, Any]:
         providers.append(entry)
     return {
         "directory": discovery.directory,
-        "sample_version": manifest.sample_version,
+        "sample_version": manifest_version,
         "providers": providers,
         "skipped": [
             {"path": item.path, "reason": item.reason.value, "detail": item.detail}
@@ -356,11 +675,7 @@ def list_providers(directory: str | Path | None = None) -> dict[str, Any]:
 
 def describe_capability(capability: DatasetCapability) -> dict[str, Any]:
     return {
-        "dataset": capability.dataset,
-        "markets": list(capability.markets),
-        "interval": capability.interval,
-        "start": capability.start,
-        "end": capability.end,
+        **capability_dict(capability),
         "exchanges": [exchange_for_market(market) for market in capability.markets],
     }
 

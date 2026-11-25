@@ -37,12 +37,11 @@ def _path(preset_id: str) -> Path:
 
 
 def _strategy_class(strategy_id: str) -> Any:
-    if strategy_id in {"LightGBM1DStrategy", "lightgbm_1d"}:
-        from quantide.strategies.example.lightgbm_1d import (
-            LightGBM1DStrategy,
-        )
-
-        return LightGBM1DStrategy
+    builtin = _builtin_strategies().get(strategy_id)
+    if builtin is not None:
+        return builtin
+    if strategy_id == "lightgbm_1d":
+        return _builtin_strategies()["LightGBM1DStrategy"]
     try:
         from quantide.service.discovery import strategy_loader
 
@@ -64,10 +63,50 @@ def _strategy_class(strategy_id: str) -> Any:
     raise ValueError(f"未知策略: {strategy_id}")
 
 
-def _strategy_interval(strategy_id: str) -> str:
-    cls = _strategy_class(strategy_id)
-    raw = getattr(cls, "BAR_INTERVAL", None) or getattr(cls, "bar_interval", None)
+def _builtin_strategy_map() -> dict[str, Any]:
+    """Return the built-in classes the CLI can check and list, by class name.
+
+    Resolution used to special-case ``LightGBM1DStrategy`` only, so a backtest
+    of any other built-in strategy could not be gated by its own identity.
+    """
+    from quantide.strategies.example.dual_ma import DualMAStrategy
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
+    from quantide.strategies.example.lightgbm_1m import LightGBM1MStrategy
+    from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
+    from quantide.strategies.example.monthly_ma import MonthlyMAStrategy
+    from quantide.strategies.templates.rule_30m import Rule30mStrategy
+    from quantide.strategies.templates.rule_rotation import RuleRotationStrategy
+
+    classes = (
+        LightGBM1DStrategy,
+        LightGBM30mStrategy,
+        LightGBM1MStrategy,
+        MonthlyMAStrategy,
+        DualMAStrategy,
+        Rule30mStrategy,
+        RuleRotationStrategy,
+    )
+    return {cls.__name__: cls for cls in classes}
+
+
+_BUILTIN_STRATEGIES: dict[str, Any] | None = None
+
+
+def _builtin_strategies() -> dict[str, Any]:
+    """Import the built-in classes once; lazily, to keep import order free."""
+    global _BUILTIN_STRATEGIES
+    if _BUILTIN_STRATEGIES is None:
+        _BUILTIN_STRATEGIES = _builtin_strategy_map()
+    return _BUILTIN_STRATEGIES
+
+
+def class_interval(strategy_cls: Any) -> str:
+    raw = getattr(strategy_cls, "BAR_INTERVAL", None) or getattr(strategy_cls, "bar_interval", None)
     return str(raw or "1d").strip()
+
+
+def _strategy_interval(strategy_id: str) -> str:
+    return class_interval(_strategy_class(strategy_id))
 
 
 def resolve_strategy(strategy_id: str) -> Any:
@@ -373,6 +412,17 @@ def create_factor_combination(
     return preset
 
 
+def resolve_preset_selection(selection: str) -> FactorPreset:
+    """Resolve a wizard/CLI selector: ``example:<id>`` or a saved preset ID."""
+    source, _, preset_id = str(selection).partition(":")
+    try:
+        if source == "example":
+            return FactorPreset.from_dict(load_example_preset(preset_id).to_config())
+        return load_preset(str(selection), validate=False)
+    except KeyError as exc:
+        raise ValueError(f"因子组合不存在: {selection}") from exc
+
+
 def apply_backtest_combination(
     config: dict[str, Any], selection: object, interval: str, *, supports_features: bool
 ) -> None:
@@ -387,14 +437,7 @@ def apply_backtest_combination(
     if not supports_features:
         raise ValueError("此策略不支持因子组合")
     config.pop("features", None)
-    source, _, preset_id = str(selection).partition(":")
-    try:
-        if source == "example":
-            preset = FactorPreset.from_dict(load_example_preset(preset_id).to_config())
-        else:
-            preset = load_preset(str(selection), validate=False)
-    except KeyError as exc:
-        raise ValueError(f"因子组合不存在: {selection}") from exc
+    preset = resolve_preset_selection(str(selection))
     if preset.bar_interval != interval:
         raise ValueError(f"因子组合周期 {preset.bar_interval} 与策略周期 {interval} 不匹配")
     config["features"] = list(_validate_features(list(preset.features), interval))

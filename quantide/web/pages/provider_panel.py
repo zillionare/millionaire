@@ -1,8 +1,8 @@
 """Data-source provider panel: per-key enablement and live verdict badges.
 
-The panel is a thin view over ``provider_service.list_providers``; enable and
-replace call the same service function the CLI uses, so both write one registry.
-It never renders a token and never offers source editing.
+The panel is a thin view over ``provider_service.list_providers_isolated``;
+enable and replace call the same service function the CLI uses, so both write
+one registry. It never renders a token and never offers source editing.
 """
 
 from __future__ import annotations
@@ -43,6 +43,21 @@ def status_badge(status: str) -> Any:
     )
 
 
+def _status_cell(provider: dict[str, Any]) -> Any:
+    """Badge plus the reason a stored verdict is no longer current."""
+    badge = status_badge(provider["status"])
+    reason = provider.get("stale_reason")
+    if not reason:
+        return Td(badge, cls="px-3 py-2")
+    return Td(
+        Div(
+            badge,
+            P(reason, cls="mt-1 text-xs text-slate-500", data_provider_stale_reason="1"),
+        ),
+        cls="px-3 py-2",
+    )
+
+
 def _capability_rows(
     provider: dict[str, Any], capability: dict[str, Any], enabled: dict[str, str]
 ) -> list[Any]:
@@ -59,7 +74,7 @@ def _capability_rows(
                 Td(market, cls="px-3 py-2 text-sm"),
                 Td(interval, cls="px-3 py-2 text-sm"),
                 Td(provider["provider_id"], cls="px-3 py-2 text-sm"),
-                Td(status_badge(provider["status"]), cls="px-3 py-2"),
+                _status_cell(provider),
                 Td(
                     "已启用" if is_owner else (owner or "—"),
                     cls="px-3 py-2 text-sm text-gray-600",
@@ -133,11 +148,16 @@ def provider_panel(listing: dict[str, Any]) -> Any:
 
 
 def provider_listing() -> dict[str, Any]:
-    """Fetch the live listing for the page; tolerant of a broken provider file."""
-    from quantide.service.provider_service import list_providers
+    """Fetch the live listing for the page; tolerant of a broken provider file.
+
+    Discovery runs in a controlled child process, so the long-lived web process
+    never imports user provider modules and a hanging provider cannot block the
+    settings page.
+    """
+    from quantide.service.provider_service import list_providers_isolated
 
     try:
-        return list_providers()
+        return list_providers_isolated()
     except Exception as exc:  # discovery must never break the settings page
         return {"providers": [], "skipped": [], "enabled": {}, "error": str(exc)}
 

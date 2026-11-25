@@ -11,6 +11,7 @@ from quantide.service.strategy_engine import (
     DEFAULT_WINDOWS,
     FUTURE_PRICE_FACTOR,
     BacktestEvidence,
+    EngineBundle,
     EngineRequest,
     TunnelEnvironmentError,
     perturb_market,
@@ -257,3 +258,61 @@ def test_offline_market_restores_the_shared_singletons(tmp_path):
     with offline_market(daily, minutes, calendar_path, stock_path, tmp_path):
         assert calendar._path == calendar_path
     assert (calendar._path, calendar.day_frames, stock_list.data, daily_bars._initialized) == before
+
+
+def test_monthly_intent_evidence_survives_cutoff_before_next_open_fill(monkeypatch, tmp_path):
+    from quantide.service import strategy_engine
+
+    cutoff = dt.date(2024, 8, 30)
+    baseline = BacktestEvidence(
+        orders=({"tm": "2024-09-02 09:30:00", "asset": "A", "side": "buy"},),
+        trades=({"tm": "2024-09-02 09:30:00", "asset": "A", "side": "buy"},),
+        signals=(
+            {
+                "signal_date": cutoff.isoformat(),
+                "status": "monthly_intent",
+                "intent_status": "completed",
+                "targets": ("A",),
+                "ranking": (),
+                "direction": "buy",
+                "execute_date": "2024-09-02",
+            },
+        ),
+    )
+    future_peek = BacktestEvidence(
+        orders=({"tm": "2024-09-02 09:30:00", "asset": "A", "side": "sell"},),
+        trades=({"tm": "2024-09-02 09:30:00", "asset": "A", "side": "sell"},),
+        signals=(
+            {
+                "signal_date": cutoff.isoformat(),
+                "status": "monthly_intent",
+                "intent_status": "pending",
+                "targets": ("A",),
+                "ranking": (),
+                "direction": "sell",
+                "execute_date": "2024-09-02",
+            },
+        ),
+    )
+    request = EngineRequest(
+        strategy_class="monthly.MonthlyStrategy",
+        config_json="{}",
+        start="2024-01-02",
+        end="2024-12-31",
+        interval="1M",
+        fixtures_root=str(tmp_path),
+    )
+
+    def _execute(candidate):
+        return future_peek if candidate.cutoff else baseline
+
+    monkeypatch.setattr(strategy_engine, "execute", _execute)
+    bundle = EngineBundle(request, request.start_date, request.end_date, (cutoff,))
+
+    outcome = bundle.future(cutoff)
+
+    assert outcome["changed"] is True
+    difference = outcome["first_difference"]
+    assert difference["kind"] == "signal"
+    assert difference["expected"]["direction"] == "buy"
+    assert difference["actual"]["direction"] == "sell"

@@ -115,3 +115,39 @@ def test_beijing_still_supplies_its_own_limit_and_ipo_cases():
     assert {"limit_30pct", "ipo_first_day"} <= cases
     # Beijing must not be credited with Shanghai/Shenzhen-only limit cases.
     assert "limit_20pct" not in cases
+
+
+def test_a_beijing_only_provider_stays_inconclusive_on_the_two_suspension_cases():
+    """D-37: the accepted v0.5 limitation, pinned so it cannot drift to PASS.
+
+    A fully correct Beijing-only provider returns every sample row it has; the
+    verdict must still be INCONCLUSIVE and must name exactly the two cases no
+    real source can supply.  If a future data source closes the gap this test
+    fails, which is the signal to revise D-37 rather than to accept a silent
+    PASS.
+    """
+    verdict, coverage = _verdict(("BJ",))
+    assert verdict is Status.INCONCLUSIVE
+    assert coverage.rows_compared > 0
+
+    frame = read_sample(BARS)
+    capability = DatasetCapability(dataset=BARS, markets=("BJ",), interval="1d")
+    checks, _, _ = evaluate_provider(
+        provider_id="probe",
+        capability=capability,
+        request=DatasetRequest(dataset=BARS, markets=("BJ",), interval="1d"),
+        read=_market_read(frame),
+        samples=load_manifest(),
+        sample_frames={BARS: frame},
+    )
+    reasons = [check.message for check in checks if check.status is Status.INCONCLUSIVE]
+    assert len(reasons) == 1
+    assert "缺少关键 case" in reasons[0]
+    assert "suspended" in reasons[0] and "resumed" in reasons[0]
+
+
+def test_shanghai_shenzhen_with_beijing_mixed_still_passes():
+    """The BJ gap must not infect a declaration that also covers SH/SZ."""
+    verdict, coverage = _verdict(("SH", "SZ", "BJ"))
+    assert verdict is Status.PASS
+    assert coverage.rows_compared > 0

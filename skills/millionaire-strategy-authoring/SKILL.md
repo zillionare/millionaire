@@ -14,13 +14,19 @@ truth; the Web AI workbench calls the same service functions.
 1. Start from a template, then edit only the generated file:
    `millionaire strategy init <id> --template <name> --json`.
 2. Run `millionaire strategy check <id> --json` before claiming anything works.
+   Add `--start/--end` to replay the signed **local** market; that is the only
+   evidence that can clear the simulation gate. Without a window the check runs
+   the committed sample set and reports `evidence: offline_sample` with
+   `paper_eligible: false`, so a sample `PASS` never authorises real data.
 3. Never change check thresholds, seeds, cutoffs, tolerances, the checker version
    or `scripts/check_quality.py` to turn `FAIL` into `PASS`.
 4. Only a **current** `PASS` may enter paper trading. `FAIL`, `INCONCLUSIVE`,
-   `STALE` and `UNVERIFIED` all block the simulation gate. Editing the strategy
-   makes an old `PASS` `STALE`; re-run the check.
+   `STALE` and `UNVERIFIED` all block the simulation gate. Editing the strategy,
+   its parameters, the range or a single local bar makes an old `PASS` `STALE`;
+   re-run the check.
 5. Backtests may run on a non-`PASS` strategy, but the report must show the
-   badge. Do not describe such a run as validated.
+   badge. Do not describe such a run as validated. A 30m/1M strategy whose local
+   replay is not wired is `INCONCLUSIVE` for paper and still backtests.
 
 ## Closed loop
 

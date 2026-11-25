@@ -471,6 +471,39 @@ def preset_save_payload(
     return preset.as_dict()
 
 
+def _load_run_presets(
+    preset_id: str | None, ablation_vs: str | None
+) -> tuple[Any | None, Any | None]:
+    from quantide.service.factor_presets import load_preset
+
+    preset = load_preset(preset_id) if preset_id else None
+    baseline = load_preset(ablation_vs) if ablation_vs is not None else None
+    return baseline, preset
+
+
+def _require_effective_datasets(
+    strategy_id: str,
+    presets: tuple[Any | None, Any | None],
+    params: dict[str, Any] | None,
+    *,
+    start: dt.date,
+    end: dt.date,
+) -> None:
+    from quantide.service.factor_presets import resolve_strategy
+    from quantide.service.research_backtest import backtest_config_for_class
+    from quantide.service.run_readiness import require_run_ready
+
+    baseline, preset = presets
+    strategy_class = resolve_strategy(strategy_id)
+    for selected in (baseline, preset) if baseline is not None else (preset,):
+        require_run_ready(
+            strategy_class,
+            config=backtest_config_for_class(strategy_id, strategy_class, selected, params),
+            start=start,
+            end=end,
+        )
+
+
 def backtest_run_payload(
     strategy_id: str,
     *,
@@ -490,23 +523,24 @@ def backtest_run_payload(
     reading a partial market (``AC-5221``).  ``require_datasets=False`` is for
     callers that supply their own offline market (the workbench sample run).
     """
-    from quantide.data.datasets.readiness import require_strategy_ready
-    from quantide.service.factor_presets import load_preset, resolve_strategy
     from quantide.service.research_backtest import (
         AblationStudySpec,
         run_ablation,
         run_single_backtest,
     )
 
+    if ablation_vs is not None and preset_id is None:
+        raise ValueError("--ablation-vs 需要同时提供 --preset 作为 Variant")
+    baseline, preset = _load_run_presets(preset_id, ablation_vs)
     if require_datasets:
-        require_strategy_ready(resolve_strategy(strategy_id))
-    if ablation_vs is not None:
-        if preset_id is None:
-            raise ValueError("--ablation-vs 需要同时提供 --preset 作为 Variant")
+        # Merge the preset and explicit params first: the readiness scope must
+        # be the effective symbols/markets/window the engine will read.
+        _require_effective_datasets(strategy_id, (baseline, preset), params, start=start, end=end)
+    if baseline is not None:
         return run_ablation(
             AblationStudySpec(
-                baseline_preset_id=ablation_vs,
-                variant_preset_ids=(preset_id,),
+                baseline_preset_id=ablation_vs or "",
+                variant_preset_ids=(preset_id or "",),
                 start=start,
                 end=end,
                 principal=initial_cash,
@@ -517,7 +551,7 @@ def backtest_run_payload(
         strategy_id,
         start=start,
         end=end,
-        preset=load_preset(preset_id) if preset_id else None,
+        preset=preset,
         params=params,
         initial_cash=initial_cash,
         benchmark=benchmark,

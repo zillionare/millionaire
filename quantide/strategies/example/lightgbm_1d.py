@@ -13,6 +13,7 @@ import polars as pl
 from quantide.core.enums import FrameType
 from quantide.core.ports.broker import StrategyBroker
 from quantide.core.strategy import BaseStrategy
+from quantide.data.datasets.schema import DatasetId
 from quantide.data.models.calendar import calendar
 from quantide.data.models.daily_bars import daily_bars
 from quantide.data.models.daily_basic import daily_basic
@@ -122,6 +123,16 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
     _pipeline_version = PIPELINE_VERSION
     VERSION = "v1.0.0"
     BAR_INTERVAL = "1d"
+    #: Datasets this strategy cannot run without (FR-5307 / AC-5313): daily
+    #: bars, the security master, and the ST / limit / adjustment inputs the
+    #: engine reads from the merged daily partition or the aux store.
+    REQUIRED_DATASETS: tuple[DatasetId, ...] = (
+        "bars:1d",
+        "security_list",
+        "st_status",
+        "limit_price",
+        "adj_factor",
+    )
     #: 声明本策略支持逐次预测归因（web 层据此动态加载 SHAP 面板）
     ATTRIBUTION = "shap"
     #: 声明回测向导应展示“选择因子”步骤。

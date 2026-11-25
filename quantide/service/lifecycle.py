@@ -163,6 +163,14 @@ async def application_lifespan(app: Starlette) -> AsyncIterator[None]:
         alive = stop_warmup(warmup, warmup_stop)
         if alive:
             logger.warning("页面缓存预热未在关闭前结束；它只导入第三方库，数据库照常关闭")
+        # A studio round persists cards into this app's profile; stop and join
+        # it before the background drain and component shutdown close that
+        # database, otherwise a late write lands on a removed profile.
+        from quantide.service.ai_agent import shutdown_agent_rounds
+
+        lingering = shutdown_agent_rounds()
+        if lingering:
+            logger.warning("AI 工坊轮次未在关闭前结束: {}", ", ".join(lingering))
         # Scheduled jobs may be running against this app's database; drain
         # them before any background task or component shutdown closes it.
         await stop_background()

@@ -10,6 +10,7 @@ from quantide.config.settings import get_timezone
 from quantide.core.enums import FrameType
 from quantide.core.ports.broker import StrategyBroker
 from quantide.core.strategy import BaseStrategy
+from quantide.data.datasets.schema import DatasetId
 from quantide.data.models.calendar import calendar
 from quantide.service.monthly_bars import aggregate_monthly, monthly_ma_signals
 from quantide.service.monthly_intents import (
@@ -29,6 +30,7 @@ class MonthlyMAStrategy(BaseStrategy):
     STRATEGY_ID = "MonthlyMAStrategy"
     VERSION = "1.0.0"
     DISPLAY_NAME = "月线均线择时"
+    REQUIRED_DATASETS: tuple[DatasetId, ...] = ("bars:1d",)
     fill_timing = "next_open"
     HISTORY_TRADING_DAYS = 800
     PARAMS: dict[str, Any] = {

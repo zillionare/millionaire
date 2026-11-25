@@ -16,6 +16,15 @@ from typing import Any
 from quantide.config.settings import get_strategy_dir
 from quantide.service.cli_exit import STATUS_EXIT
 from quantide.service.research_cli import envelope
+from quantide.service.strategy_gate import (
+    TunnelToolError,
+    backtest_gate_badge,
+    config_for_run,
+    declaration_for_config,
+    resolve_backtest_identity,
+    run_backtest_check,
+    run_class_check,
+)
 from quantide.service.strategy_wind_tunnel import (
     Status,
     StrategyDeclaration,
@@ -96,55 +105,272 @@ def _declaration_for(name: str, classes: dict[str, type]) -> StrategyDeclaration
 
 
 def check_strategy(args: Namespace) -> tuple[dict[str, Any], int]:
-    """Run S1–S5 for one strategy over a preset and date range."""
+    """Run S1–S5 over the requested market and store the verdict.
+
+    ``--backtest <portfolio_id>`` reads the persisted config, preset and range
+    from a completed backtest and replays the local store under that exact
+    identity.  With a class name and ``--start/--end`` it replays the class
+    defaults (and optional ``--preset``).  Omitting the range falls back to the
+    offline sample set, whose verdict never authorises paper trading.
+    """
+    backtest_id = str(getattr(args, "backtest", None) or "").strip() or None
+    name = str(getattr(args, "strategy", None) or "").strip() or None
+    preset_id = str(getattr(args, "preset", None) or "") or None
+    start = _date(getattr(args, "start", None))
+    end = _date(getattr(args, "end", None))
+    if backtest_id is not None:
+        if any(item is not None for item in (name, preset_id, start, end)):
+            raise ValueError("--backtest 不能与策略名、--preset、--start 或 --end 混用")
+        report, verdict = _backtest_check(backtest_id)
+        evidence = "local_market"
+        return _check_payload(report, verdict, evidence=evidence, backtest_id=backtest_id)
+    if not name:
+        raise ValueError("请提供策略名或 --backtest <portfolio_id>")
     classes = _load_classes()
-    name = str(args.strategy)
     strategy_class = classes.get(name)
     if strategy_class is None:
         raise ValueError(f"找不到策略：{name}")
-    declaration = declaration_from_class(strategy_class)
-    start = _date(getattr(args, "start", None))
-    end = _date(getattr(args, "end", None))
-    inputs, scope = _engine_inputs(strategy_class, start=start, end=end)
-    scope = TunnelScope(
-        start=scope.start,
-        end=scope.end,
-        preset_id=getattr(args, "preset", None),
-        data_hash=scope.data_hash,
-        alignment_rules=scope.alignment_rules,
-    )
-    report = evaluate_strategy(declaration=declaration, inputs=inputs, scope=scope)
+    if (start is None) != (end is None):
+        raise ValueError("--start 与 --end 必须同时提供，或在本地行情上重检时省略二者")
+    if start and end:
+        report = _local_check(strategy_class, name, preset_id, start, end)
+        evidence = "local_market"
+    else:
+        report = _sample_check(strategy_class, name, preset_id, start, end)
+        evidence = "offline_sample"
+    verdict = _verdict_for(strategy_class, preset_id, report, start, end)
+    return _check_payload(report, verdict, evidence=evidence)
+
+
+def _check_payload(
+    report: StrategyWindTunnelReport,
+    verdict: Any,
+    *,
+    evidence: str,
+    backtest_id: str | None = None,
+) -> tuple[dict[str, Any], int]:
+    data: dict[str, Any] = {
+        "strategy_id": report.strategy_id,
+        "preset_id": report.preset_id,
+        "run_id": report.run_id,
+        "badge": badge_label(report.status),
+        "start": report.start,
+        "end": report.end,
+        "checks": [check.as_dict() for check in report.checks],
+        "first_difference": report.first_difference,
+        "evidence": evidence,
+        "data_hash": report.data_hash,
+        "paper_eligible": verdict.paper_eligible,
+        "paper_gate": verdict.reason,
+    }
+    if backtest_id is not None:
+        data["backtest_id"] = backtest_id
     payload = envelope(
         "strategy.check",
         ok=report.status is Status.PASS,
         status=report.status.value,
         exit_code=STATUS_EXIT[report.status],
         fingerprints={"strategy_fingerprint": report.fingerprint},
-        data={
-            "strategy_id": report.strategy_id,
-            "run_id": report.run_id,
-            "badge": badge_label(report.status),
-            "start": report.start,
-            "end": report.end,
-            "checks": [check.as_dict() for check in report.checks],
-            "first_difference": report.first_difference,
-            "paper_eligible": may_enter_paper(report.status),
-        },
+        data=data,
         diagnostics=_diagnostics(report),
     )
     return payload, STATUS_EXIT[report.status]
 
 
+def _backtest_check(backtest_id: str) -> tuple[StrategyWindTunnelReport, Any]:
+    try:
+        run, strategy_class, effective = resolve_backtest_identity(backtest_id)
+    except TunnelToolError as exc:
+        raise ValueError(str(exc)) from exc
+    start = dt.date.fromisoformat(str(run.start_date))
+    end = dt.date.fromisoformat(str(run.end_date))
+    preset_id = run.preset_id or None
+    try:
+        report = run_backtest_check(backtest_id)
+    except TunnelToolError as exc:
+        if exc.code in {"backtest_not_found", "backtest_incomplete", "strategy_not_found"}:
+            raise ValueError(str(exc)) from exc
+        gap_report = _gap_report(
+            strategy_class,
+            run.strategy_name,
+            preset_id,
+            start,
+            end,
+            str(exc),
+            config=effective,
+        )
+        return gap_report, _sample_verdict(
+            gap_report.strategy_id, preset_id, gap_report, reason=str(exc)
+        )
+    try:
+        verdict = backtest_gate_badge(
+            strategy_class,
+            config=effective,
+            preset_id=preset_id,
+            start=start,
+            end=end,
+            initial_cash=run.initial_cash,
+        )
+    except Exception as exc:
+        verdict = _sample_verdict(
+            report.strategy_id, preset_id, report, reason=f"无法核对仿真门禁：{exc}"
+        )
+    return report, verdict
+
+
+def _local_check(
+    strategy_class: type,
+    name: str,
+    preset_id: str | None,
+    start: dt.date,
+    end: dt.date,
+) -> StrategyWindTunnelReport:
+    """Run the local replay; an unavailable market is a refusal, not a fallback."""
+    try:
+        return run_class_check(
+            strategy_class,
+            strategy_id=name,
+            preset_id=preset_id,
+            start=start,
+            end=end,
+        )
+    except TunnelToolError as exc:
+        if exc.code == "preset_invalid":
+            raise ValueError(str(exc)) from exc
+        return _gap_report(strategy_class, name, preset_id, start, end, str(exc))
+
+
+def _gap_report(
+    strategy_class: type,
+    name: str,
+    preset_id: str | None,
+    start: dt.date,
+    end: dt.date,
+    reason: str,
+    *,
+    config: dict[str, Any] | None = None,
+) -> StrategyWindTunnelReport:
+    """Report a local refusal with no fabricated checks and no PASS."""
+    import hashlib
+
+    from quantide.service.strategy_wind_tunnel import StrategyCheck
+
+    resolved = config if config is not None else config_for_run(name, strategy_class, None)
+    declaration = declaration_for_config(strategy_class, resolved)
+    gap = StrategyCheck("S0.local_replay", True, Status.INCONCLUSIVE, reason)
+    fingerprint = hashlib.sha256(
+        f"{declaration.strategy_id}|local-unavailable|{start.isoformat()}|{end.isoformat()}".encode()
+    ).hexdigest()
+    return StrategyWindTunnelReport(
+        run_id=None,
+        strategy_id=declaration.strategy_id,
+        preset_id=preset_id,
+        start=start.isoformat(),
+        end=end.isoformat(),
+        fingerprint=fingerprint,
+        status=Status.INCONCLUSIVE,
+        checks=(gap,),
+        first_difference=None,
+        generated_at=None,
+        data_hash=f"unavailable:{reason}",
+    )
+
+
+def _sample_check(
+    strategy_class: type,
+    name: str,
+    preset_id: str | None,
+    start: dt.date | None,
+    end: dt.date | None,
+) -> StrategyWindTunnelReport:
+    from quantide.service.factor_presets import resolve_preset_selection
+    from quantide.service.strategy_reports import record_report
+
+    preset = resolve_preset_selection(preset_id) if preset_id else None
+    config = config_for_run(name, strategy_class, preset)
+    declaration = declaration_for_config(strategy_class, config)
+    inputs, scope = _engine_inputs(
+        strategy_class, config=config, start=start, end=end, preset_id=preset_id
+    )
+    report = evaluate_strategy(declaration=declaration, inputs=inputs, scope=scope)
+    record_report(report)
+    return report
+
+
+def _verdict_for(
+    strategy_class: type,
+    preset_id: str | None,
+    report: StrategyWindTunnelReport,
+    start: dt.date | None,
+    end: dt.date | None,
+) -> Any:
+    """Describe whether the current gate admits this identity.
+
+    A local check just replayed the live store, so recomputing the verdict reads
+    the same content; a sample check never clears the gate.
+    """
+    from quantide.service.local_market_snapshot import is_local_digest
+    from quantide.service.strategy_gate import current_verdict
+
+    del start, end
+    if not is_local_digest(report.data_hash):
+        return _sample_verdict(report.strategy_id, preset_id, report)
+    try:
+        return current_verdict(
+            strategy_class,
+            config=None,
+            preset_id=preset_id,
+            start=dt.date.fromisoformat(report.start),
+            end=dt.date.fromisoformat(report.end),
+        )
+    except Exception as exc:  # the gate stays closed with the reason attached
+        return _sample_verdict(
+            report.strategy_id, preset_id, report, reason=f"无法核对仿真门禁：{exc}"
+        )
+
+
+def _sample_verdict(
+    strategy_id: str,
+    preset_id: str | None,
+    report: StrategyWindTunnelReport,
+    *,
+    reason: str = "",
+) -> Any:
+    from quantide.service.strategy_gate import GateVerdict
+
+    return GateVerdict(
+        strategy_id=strategy_id,
+        preset_id=preset_id,
+        start=report.start,
+        end=report.end,
+        badge=Status.UNVERIFIED,
+        reason=reason
+        or (
+            "只有离线样本证据，不能授权实际行情；请在本地行情上用 --start/--end 重检后才能转入仿真"
+        ),
+        fingerprint=report.fingerprint,
+        data_hash=report.data_hash,
+    )
+
+
 def _engine_inputs(
-    strategy_class: type, *, start: dt.date | None, end: dt.date | None
+    strategy_class: type,
+    *,
+    config: dict[str, Any],
+    start: dt.date | None,
+    end: dt.date | None,
+    preset_id: str | None,
 ) -> tuple[TunnelInputs, TunnelScope]:
     """Real-engine inputs; an unusable environment is reported, never faked."""
     try:
-        return real_engine_inputs(strategy_class, start=start, end=end)
+        return real_engine_inputs(
+            strategy_class, config=config, start=start, end=end, preset_id=preset_id
+        )
     except Exception as exc:
         fallback = TunnelScope(
             start=start or dt.date(2024, 1, 2),
             end=end or dt.date(2024, 3, 29),
+            preset_id=preset_id,
             data_hash=f"unavailable:{type(exc).__name__}: {exc}",
         )
         return TunnelInputs(), fallback

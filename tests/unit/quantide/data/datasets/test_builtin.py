@@ -183,3 +183,62 @@ def test_vendor_errors_are_classified(message, expected):
 def test_every_capability_dataset_is_canonical():
     for capability in TUSHARE_CAPABILITIES + BAOSTOCK_CAPABILITIES:
         assert capability.dataset in ALL_DATASETS
+
+
+def _sample_as_raw_tushare_daily(markets: tuple[str, ...]) -> pl.DataFrame:
+    """Re-shape bundled ``bars:1d`` sample rows back into raw Tushare ``daily``.
+
+    The point is to drive the *production* ``tushare_read`` path — fetch, map,
+    contract check — rather than the mapper alone, so the recorded-frame test
+    below is the offline stand-in for a live Tushare run.
+    """
+    from quantide.data.datasets.samples import read_sample
+
+    sample = read_sample("bars:1d")
+    scoped = sample.filter(pl.col("asset").str.split(".").list.last().is_in(list(markets)))
+    return scoped.select(
+        pl.col("asset").alias("ts_code"),
+        pl.col("date").cast(pl.Utf8).str.replace_all("-", "").alias("trade_date"),
+        pl.col("open"),
+        pl.col("high"),
+        pl.col("low"),
+        pl.col("close"),
+        pl.col("open").alias("pre_close"),
+        (pl.col("close") - pl.col("open")).alias("change"),
+        pl.lit(0.0).alias("pct_chg"),
+        pl.col("volume").alias("vol"),
+        pl.col("amount").alias("amount"),
+    )
+
+
+@pytest.mark.parametrize("markets", [("SH",), ("SZ",), ("SH", "SZ"), ("SH", "SZ", "BJ")])
+def test_builtin_tushare_bars_passes_the_full_wind_tunnel(markets, monkeypatch):
+    """AC-5225 (Shanghai/Shenzhen part): real read path, full L1/L2/L3 -> PASS.
+
+    ``fetch_tushare_bars`` is replaced with the bundled sample reshaped into
+    Tushare's raw column names; everything after the HTTP call is production
+    code.  Beijing alone is expected INCONCLUSIVE under D-37 and is pinned in
+    ``test_sample_case_coverage.py`` instead.
+    """
+    from quantide.data.datasets import builtin, builtin_fetch
+    from quantide.data.datasets.ports import DatasetCapability, DatasetRequest
+    from quantide.data.datasets.samples import load_manifest, read_sample
+    from quantide.data.datasets.wind_tunnel import Status, compose_verdict, evaluate_provider
+
+    raw = _sample_as_raw_tushare_daily(markets)
+    monkeypatch.setattr(builtin_fetch, "fetch_tushare_bars", lambda request: raw)
+    sample = read_sample("bars:1d")
+    capability = DatasetCapability(dataset="bars:1d", markets=markets, interval="1d")
+    checks, coverage, first = evaluate_provider(
+        provider_id="tushare",
+        capability=capability,
+        request=DatasetRequest(dataset="bars:1d", markets=markets, interval="1d"),
+        read=builtin.tushare_read,
+        samples=load_manifest(),
+        sample_frames={"bars:1d": sample},
+    )
+    assert first is None
+    assert compose_verdict(checks) is Status.PASS
+    assert {check.check_id for check in checks} == {"L1.contract", "L2.sample", "L3.invariants"}
+    assert all(check.status is Status.PASS for check in checks)
+    assert coverage.rows_compared > 0

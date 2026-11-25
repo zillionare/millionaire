@@ -106,9 +106,10 @@ def _variant_from_values(values: Mapping[str, Any]) -> FillVariant | None:
 def _variant_from_class(strategy_cls: type[Any] | None) -> FillVariant | None:
     if strategy_cls is None:
         return None
-    variant = _normalize_variant(getattr(strategy_cls, "fill_timing", None))
-    if variant is not None:
-        return variant
+    for key in _FILL_KEYS:
+        variant = _normalize_variant(getattr(strategy_cls, key, None))
+        if variant is not None:
+            return variant
     cheat = getattr(strategy_cls, "cheat_on_close", None)
     if cheat is not None:
         return "close" if bool(cheat) else "next_open"

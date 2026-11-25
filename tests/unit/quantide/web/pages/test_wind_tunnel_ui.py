@@ -65,6 +65,186 @@ def test_backtest_without_external_factors_omits_audit_card(monkeypatch) -> None
     assert "通过" in text
 
 
+def test_backtest_report_shows_the_strategy_gate_without_blocking(monkeypatch) -> None:
+    """The report shows the gate verdict next to the backtest; the backtest still renders."""
+    from types import SimpleNamespace
+
+    from quantide.data.datasets.wind_tunnel import Status
+    from quantide.web.pages import strategy_report_views
+
+    run = SimpleNamespace(
+        strategy_name="RuleRotationStrategy",
+        config={},
+        preset_id=None,
+        start_date="2024-01-01",
+        end_date="2024-12-31",
+    )
+    monkeypatch.setattr(
+        strategy_report_views.strategy_runtime_manager,
+        "get_backtest_run_or_resolve",
+        lambda _pid: run,
+    )
+    monkeypatch.setattr(
+        "quantide.service.factor_presets.resolve_strategy", lambda _name: object()
+    )
+    monkeypatch.setattr(
+        "quantide.service.strategy_gate.backtest_gate_badge",
+        lambda *_a, **_k: SimpleNamespace(
+            badge=Status.UNVERIFIED, reason="该策略、预设与区间尚未在本地行情上通过风洞"
+        ),
+    )
+    html = str(Div(strategy_report_views._report_strategy_gate("bt-gate")))
+    assert "策略风洞（仿真门禁）" in html
+    assert "UNVERIFIED" in html
+    assert "尚未在本地行情上通过风洞" in html
+
+
+def test_backtest_report_gate_degrades_to_unverified_on_errors(monkeypatch) -> None:
+    from quantide.web.pages import strategy_report_views
+
+    def explode(_pid: str) -> None:
+        raise RuntimeError("no runtime")
+
+    monkeypatch.setattr(
+        strategy_report_views.strategy_runtime_manager,
+        "get_backtest_run_or_resolve",
+        explode,
+    )
+    html = str(Div(strategy_report_views._report_strategy_gate("bt-gate")))
+    assert "UNVERIFIED" in html
+    assert "无法核对策略风洞" in html
+
+
+def test_backtest_report_gate_renders_recheck_button_and_job_states(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from quantide.data.datasets.wind_tunnel import Status
+    from quantide.service.strategy_gate_jobs import GateCheckJob
+    from quantide.web.pages import strategy_report_views
+
+    run = SimpleNamespace(
+        strategy_name="DualMAStrategy",
+        config={"fill_mode": "next_open"},
+        preset_id=None,
+        start_date="2024-06-03",
+        end_date="2024-08-30",
+        initial_cash=500_000.0,
+        status="finished",
+    )
+    monkeypatch.setattr(
+        strategy_report_views.strategy_runtime_manager,
+        "get_backtest_run_or_resolve",
+        lambda _pid: run,
+    )
+    monkeypatch.setattr("quantide.service.factor_presets.resolve_strategy", lambda _name: object())
+    monkeypatch.setattr(
+        "quantide.service.strategy_gate.backtest_gate_badge",
+        lambda *_a, **_k: SimpleNamespace(badge=Status.UNVERIFIED, reason="尚未通过风洞"),
+    )
+
+    monkeypatch.setattr(strategy_report_views, "_current_gate_job", lambda _pid: None)
+    idle_html = str(Div(strategy_report_views._report_strategy_gate("bt-ui")))
+    assert 'action="/strategy/backtest/bt-ui/gate/check"' in idle_html
+    assert "在本地行情上重检" in idle_html
+    assert "every 1s" not in idle_html
+
+    running_job = GateCheckJob(
+        job_id="j1",
+        scope_key="s1",
+        portfolio_id="bt-ui",
+        status="running",
+        message="正在本地重放",
+    )
+    monkeypatch.setattr(strategy_report_views, "_current_gate_job", lambda _pid: running_job)
+    running_html = str(Div(strategy_report_views._report_strategy_gate("bt-ui")))
+    assert 'hx-get="/strategy/backtest/bt-ui/gate/status"' in running_html
+    assert 'hx-trigger="every 1s"' in running_html
+    assert "正在本地重放" in running_html
+    assert "disabled" in running_html
+
+    failed_job = GateCheckJob(
+        job_id="j2",
+        scope_key="s1",
+        portfolio_id="bt-ui",
+        status="failed",
+        message="重检失败",
+        error="本地行情不完整",
+    )
+    monkeypatch.setattr(strategy_report_views, "_current_gate_job", lambda _pid: failed_job)
+    failed_html = str(Div(strategy_report_views._report_strategy_gate("bt-ui")))
+    assert "本地行情不完整" in failed_html
+    assert "every 1s" not in failed_html
+
+
+def test_backtest_report_gate_polls_while_running_without_scanning_and_stops_on_terminal(
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from starlette.requests import Request
+
+    from quantide.data.datasets.wind_tunnel import Status
+    from quantide.web.auth.manager import AuthManager
+    from quantide.web.pages import strategy_report_views
+
+    # The request below carries no session.  Auth stays disabled for this
+    # check even when an earlier module-scoped app left its (closed) singleton.
+    monkeypatch.setattr(AuthManager, "get_instance", staticmethod(lambda: None))
+    badge_calls = 0
+    run = SimpleNamespace(
+        strategy_name="DualMAStrategy",
+        config={"fill_mode": "next_open"},
+        preset_id=None,
+        start_date="2024-06-03",
+        end_date="2024-08-30",
+        initial_cash=500_000.0,
+        status="running",
+        error="",
+    )
+    monkeypatch.setattr(
+        strategy_report_views.strategy_runtime_manager,
+        "get_backtest_run_or_resolve",
+        lambda _pid: run,
+    )
+    monkeypatch.setattr(strategy_report_views, "_current_gate_job", lambda _pid: None)
+    monkeypatch.setattr("quantide.service.factor_presets.resolve_strategy", lambda _name: object())
+
+    def _fake_badge(*_a, **_k):
+        nonlocal badge_calls
+        badge_calls += 1
+        return SimpleNamespace(badge=Status.UNVERIFIED, reason="尚未在本地行情上通过风洞")
+
+    monkeypatch.setattr("quantide.service.strategy_gate.backtest_gate_badge", _fake_badge)
+
+    req = Request({"type": "http", "method": "GET", "path": "/gate/status", "query_string": b""})
+
+    # While running: polls every 1s, button disabled, zero market/fingerprint scan.
+    running_html = str(Div(strategy_report_views._report_strategy_gate("bt-poll")))
+    assert 'hx-get="/strategy/backtest/bt-poll/gate/status"' in running_html
+    assert 'hx-trigger="every 1s"' in running_html
+    assert "回测完成后可重检" in running_html
+    assert "disabled" in running_html
+    assert badge_calls == 0
+
+    # Once finished: /gate/status returns enabled button and stops polling.
+    run.status = "finished"
+    finished_html = str(Div(strategy_report_views.backtest_gate_status(req, "bt-poll")))
+    assert "在本地行情上重检" in finished_html
+    assert "disabled" not in finished_html
+    assert "every 1s" not in finished_html
+    assert badge_calls == 1
+
+    # Failed backtest stops polling, stays disabled, shows error, skips market scan.
+    run.status = "failed"
+    run.error = "missing bars"
+    failed_html = str(Div(strategy_report_views.backtest_gate_status(req, "bt-poll")))
+    assert "回测未成功完成，不可重检" in failed_html
+    assert "missing bars" in failed_html
+    assert "disabled" in failed_html
+    assert "every 1s" not in failed_html
+    assert badge_calls == 1
+
+
 def test_factor_overview_marks_failed_factor_as_risk_block() -> None:
     from quantide.web.pages import factors_overview
 

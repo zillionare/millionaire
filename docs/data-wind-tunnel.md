@@ -40,6 +40,15 @@
 
 必测 case 按数据集定义，且只在 Provider 声明了对应市场时要求。只做沪深的 Provider 不因缺北交所 `limit_30pct` 被判 `INCONCLUSIVE`。
 
+## 已知限制
+
+**北交所 `bars:1d` 的 `suspended`/`resumed` 无法取证（v0.5，见 DECISIONS D-37）。**
+
+- 成因：Tushare `daily` 对停牌日**完全不返回行**，而 BaoStock 没有北交所覆盖，所以这两条 case 的北交所样本无法在不伪造的前提下写入；内置 Tushare 适配器也因此**结构上产不出**它们。
+- 结果：只声明北交所的 `bars:1d`（以及 `bars:30m` 的北交所格）判 `INCONCLUSIVE`，原因是“缺少关键 case：suspended, resumed”。这是**预期结果**，不是 Provider 实现有错。
+- 不受影响：`SH`、`SZ`、`SH+SZ`、`SH+SZ+BJ` 的 `bars:1d` 都能 `PASS`；沪深部分有完整的 L1/L2/L3 离线证据。
+- v0.6 处理；在此之前请不要用 `suspend_d` 合成停牌行、裁剪必测 case 或伪造样本行来“修复”它。
+
 ## 诊断
 
 失败时输出 `dataset / asset / date / field / expected / got / case` 与提示：

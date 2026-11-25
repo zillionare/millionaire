@@ -16,6 +16,7 @@ import polars as pl
 
 from quantide.data.datasets.errors import NotSupportedError
 from quantide.data.datasets.schema import (
+    ALL_DATASETS,
     DatasetId,
     empty_frame,
     market_for_asset,
@@ -57,6 +58,58 @@ class DatasetCapability:
 
     def covers(self, market: str) -> bool:
         return normalize_market(market) in self.normalized_markets()
+
+
+def capability_payload(capability: DatasetCapability) -> dict[str, Any]:
+    """Canonical serialisable declaration; exactly the fingerprint inputs.
+
+    ``provider_fingerprint`` hashes this shape, so persisting it lets a stored
+    declaration be re-fingerprinted without importing the provider module.
+    Ordering is canonical (sorted) so a round-trip cannot change the hash.
+    """
+    return {
+        "dataset": capability.dataset,
+        "markets": sorted(capability.markets),
+        "sec_types": sorted(capability.sec_types),
+        "interval": capability.interval,
+        "start": capability.start,
+        "end": capability.end,
+        "fields": sorted(capability.fields),
+        "units": dict(sorted(capability.units.items())),
+        "timezone": capability.timezone,
+        "pit": capability.pit,
+    }
+
+
+def _string_tuple(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
+    if not isinstance(value, list | tuple):
+        return default
+    return tuple(str(item) for item in value)
+
+
+def capability_from_payload(entry: Any) -> DatasetCapability | None:
+    """Rebuild a declaration from :func:`capability_payload` or return ``None``."""
+    if not isinstance(entry, dict):
+        return None
+    dataset = str(entry.get("dataset") or "")
+    if dataset not in ALL_DATASETS:
+        return None
+    units = entry.get("units")
+    normalized_units = (
+        {str(key): str(value) for key, value in units.items()} if isinstance(units, dict) else {}
+    )
+    return DatasetCapability(
+        dataset=dataset,
+        markets=_string_tuple(entry.get("markets"), ()),
+        sec_types=_string_tuple(entry.get("sec_types"), ("stock",)),
+        interval=entry.get("interval"),
+        start=entry.get("start"),
+        end=entry.get("end"),
+        fields=_string_tuple(entry.get("fields"), ()),
+        units=normalized_units,
+        timezone=str(entry.get("timezone") or "Asia/Shanghai"),
+        pit=bool(entry.get("pit", True)),
+    )
 
 
 class ReadFn(Protocol):

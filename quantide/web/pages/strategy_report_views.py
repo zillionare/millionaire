@@ -9,7 +9,9 @@ from fasthtml.common import *
 from fasthtml.common import (
     H3,
     A,
+    Button,
     Div,
+    Form,
     Input,
     P,
     Script,
@@ -20,11 +22,12 @@ from fasthtml.common import (
     Th,
     Thead,
     Tr,
+    to_xml,
 )
 from monsterui.all import *
 from monsterui.all import TableT
 from starlette.requests import Request
-from starlette.responses import RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from quantide.service.factor_audit import (
     backtest_audit_binding,
@@ -147,6 +150,7 @@ def _render_backtest_report(
             portfolio_id=portfolio_id, status=status, rows=_build_log_rows(portfolio_id, limit=200)
         ),
     }[active_tab]
+    gate = _report_strategy_gate(portfolio_id) if active_tab == "overview" else None
     evidence = _report_factor_evidence(portfolio_id) if active_tab == "overview" else None
     back_link = _report_back_link(portfolio_id)
     layout.set_main_block(
@@ -158,6 +162,7 @@ def _render_backtest_report(
                     _report_error_panel(backtest_error),
                     _build_cheat_on_close_badge(portfolio_id),
                     active_panel,
+                    gate,
                     evidence,
                     cls="max-w-6xl mx-auto py-8",
                 )
@@ -189,6 +194,156 @@ def _report_strategy_identity(portfolio_id: str) -> tuple[str, str]:
     portfolio = db.get_portfolio(portfolio_id)
     name = str(getattr(portfolio, "name", "") or "")
     return name, _resolve_strategy_display_name(name) if name else ""
+
+
+def _gate_job_status_line(job: Any, error: str) -> Any:
+    if error:
+        return P(
+            f"重检失败：{error}",
+            id="strategy_gate_job_status",
+            cls="text-xs text-red-600 mt-2",
+        )
+    if job is None:
+        return None
+    if job.status == "failed":
+        return P(
+            f"重检状态：failed · {job.error or job.message}",
+            id="strategy_gate_job_status",
+            cls="text-xs text-red-600 mt-2",
+        )
+    tone = "text-green-700" if job.status == "completed" else "text-blue-600"
+    return P(
+        f"重检状态：{job.status} · {job.message}",
+        id="strategy_gate_job_status",
+        cls=f"text-xs {tone} mt-2",
+    )
+
+
+_PENDING_BACKTEST_STATUSES = frozenset({"running", "pending", "stopping"})
+
+
+def _gate_action_control(portfolio_id: str, run_status: str, job: Any) -> Any:
+    from quantide.service.strategy_gate_jobs import ACTIVE_JOB_STATUSES
+
+    active = job is not None and job.status in ACTIVE_JOB_STATUSES
+    if active:
+        label = "正在本地行情上重检…"
+        disabled = True
+    elif run_status in _PENDING_BACKTEST_STATUSES:
+        label = "回测完成后可重检"
+        disabled = True
+    elif run_status != "finished":
+        label = "回测未成功完成，不可重检"
+        disabled = True
+    else:
+        label = "在本地行情上重检"
+        disabled = False
+    return Form(
+        Button(
+            label,
+            type="submit",
+            disabled=disabled,
+            id="strategy_gate_check_btn",
+            cls="q-btn q-btn--sm mt-3",
+        ),
+        method="post",
+        action=f"/strategy/backtest/{portfolio_id}/gate/check",
+        hx_post=f"/strategy/backtest/{portfolio_id}/gate/check",
+        hx_target="#strategy_gate",
+        hx_swap="outerHTML",
+    )
+
+
+def _current_gate_job(portfolio_id: str) -> Any:
+    from quantide.service.strategy_gate_jobs import get_backtest_gate_job
+
+    try:
+        return get_backtest_gate_job(portfolio_id)
+    except Exception:
+        return None
+
+
+def _strategy_gate_verdict(portfolio_id: str) -> tuple[Any | None, Any, str]:
+    import datetime as dt
+
+    from quantide.data.datasets.wind_tunnel import Status
+    from quantide.service.factor_presets import resolve_strategy
+    from quantide.service.strategy_gate import backtest_gate_badge
+
+    run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
+    if run is None:
+        return None, Status.UNVERIFIED, "未找到回测记录"
+    run_status = str(getattr(run, "status", "finished") or "finished")
+    if run_status in _PENDING_BACKTEST_STATUSES:
+        return run, Status.UNVERIFIED, "回测运行中，完成后可核对风洞状态并发起本地重检。"
+    if run_status != "finished":
+        err = str(getattr(run, "error", "") or "").strip()
+        detail = f"：{err}" if err else ""
+        return run, Status.UNVERIFIED, f"回测状态为 {run_status}{detail}，不可发起风洞重检。"
+    verdict = backtest_gate_badge(
+        resolve_strategy(run.strategy_name),
+        config=run.config,
+        preset_id=run.preset_id or None,
+        start=dt.date.fromisoformat(str(run.start_date)),
+        end=dt.date.fromisoformat(str(run.end_date)),
+        initial_cash=getattr(run, "initial_cash", None),
+    )
+    return run, verdict.badge, verdict.reason
+
+
+def _gate_card_attrs(portfolio_id: str, polling: bool) -> dict[str, Any]:
+    attrs: dict[str, Any] = {
+        "cls": "mt-6 rounded-lg border border-gray-200 bg-white p-4",
+        "id": "strategy_gate",
+    }
+    if polling:
+        attrs.update(
+            hx_get=f"/strategy/backtest/{portfolio_id}/gate/status",
+            hx_trigger="every 1s",
+            hx_target="#strategy_gate",
+            hx_swap="outerHTML",
+        )
+    return attrs
+
+
+def _report_strategy_gate(portfolio_id: str, *, error: str = "") -> Any:
+    """Strategy wind-tunnel gate state for this backtest; informational, never blocking."""
+    from quantide.data.datasets.wind_tunnel import Status
+    from quantide.service.strategy_gate_jobs import ACTIVE_JOB_STATUSES
+    from quantide.service.strategy_wind_tunnel import badge_label
+
+    run = None
+    try:
+        run, badge, reason = _strategy_gate_verdict(portfolio_id)
+        if run is None and not error:
+            return None
+    except Exception as exc:
+        badge, reason = Status.UNVERIFIED, f"无法核对策略风洞：{type(exc).__name__}: {exc}"
+    job = _current_gate_job(portfolio_id)
+    run_status = str(getattr(run, "status", "finished") or "finished")
+    polling = (job is not None and job.status in ACTIVE_JOB_STATUSES) or (
+        run is not None and run_status in _PENDING_BACKTEST_STATUSES
+    )
+    tone = "text-green-700" if badge is Status.PASS else "text-amber-700"
+    items = [
+        H3("策略风洞（仿真门禁）", cls="text-sm font-semibold mb-2"),
+        P(
+            f"{badge.value} · {badge_label(badge)}",
+            id="strategy_gate_badge",
+            cls=f"text-base font-bold {tone} mb-1",
+        ),
+        P(
+            "这是策略本身的风洞判定，决定能否转入仿真；回测结果仍可查看。",
+            cls="text-xs text-gray-500 mb-1",
+        ),
+        P(reason, cls="text-xs text-gray-600"),
+        _gate_job_status_line(job, error),
+        _gate_action_control(portfolio_id, run_status, job) if run is not None else None,
+    ]
+    return Div(
+        *[item for item in items if item is not None],
+        **_gate_card_attrs(portfolio_id, polling),
+    )
 
 
 def _report_factor_evidence(portfolio_id: str) -> Any:
@@ -280,6 +435,84 @@ def _build_cheat_on_close_badge(portfolio_id: str) -> Any:
         cls="mb-4 flex items-center",
         id="cheat_badge",
     )
+
+
+def _require_gate_operator(req: Request) -> JSONResponse | None:
+    """Verify an active authenticated session when auth is enabled."""
+    from quantide.web.auth.manager import AuthManager
+
+    user = req.scope.get("user")
+    if user is None:
+        if AuthManager.get_instance() is not None:
+            return JSONResponse({"error": "请先登录"}, status_code=401)
+        return None
+    if not getattr(user, "active", True):
+        return JSONResponse({"error": "账户已停用"}, status_code=403)
+    role = str(getattr(user, "role", "user") or "user")
+    if role not in {"user", "manager", "admin"}:
+        return JSONResponse({"error": "无权执行策略风洞重检"}, status_code=403)
+    return None
+
+
+@rt("/backtest/{portfolio_id}/gate/check", methods=["POST"])
+async def run_backtest_gate_check(req: Request, portfolio_id: str) -> Any:
+    """Trigger an isolated single-flight local re-check for this backtest."""
+    from quantide.service.strategy_gate import TunnelToolError
+    from quantide.service.strategy_gate_jobs import start_backtest_gate_check
+
+    denied = _require_gate_operator(req)
+    if denied is not None:
+        return denied
+    try:
+        start_backtest_gate_check(portfolio_id)
+    except TunnelToolError as exc:
+        code = 404 if exc.code == "backtest_not_found" else 409
+        if req.headers.get("HX-Request"):
+            return HTMLResponse(
+                to_xml(_report_strategy_gate(portfolio_id, error=str(exc))),
+                status_code=code,
+            )
+        return JSONResponse({"error": str(exc), "code": exc.code}, status_code=code)
+    if req.headers.get("HX-Request"):
+        return _report_strategy_gate(portfolio_id)
+    return RedirectResponse(f"/strategy/backtest/{portfolio_id}", status_code=303)
+
+
+@rt("/backtest/{portfolio_id}/gate/status")
+def backtest_gate_status(req: Request, portfolio_id: str) -> Any:
+    """Return the current gate re-check job state (HTML partial or JSON)."""
+    from quantide.service.strategy_gate_jobs import get_backtest_gate_job
+
+    denied = _require_gate_operator(req)
+    if denied is not None:
+        return denied
+    if req.query_params.get("format") == "json":
+        job = get_backtest_gate_job(portfolio_id)
+        try:
+            run, badge, reason = _strategy_gate_verdict(portfolio_id)
+        except Exception as exc:
+            return JSONResponse(
+                {
+                    "portfolio_id": portfolio_id,
+                    "job": job.as_dict() if job is not None else None,
+                    "badge": "UNVERIFIED",
+                    "paper_eligible": False,
+                    "reason": f"无法核对策略风洞：{type(exc).__name__}: {exc}",
+                }
+            )
+        if run is None:
+            return JSONResponse({"error": f"回测记录不存在：{portfolio_id}"}, status_code=404)
+        return JSONResponse(
+            {
+                "portfolio_id": portfolio_id,
+                "backtest_status": str(getattr(run, "status", "finished") or "finished"),
+                "job": job.as_dict() if job is not None else None,
+                "badge": badge.value,
+                "paper_eligible": badge.value == "PASS",
+                "reason": reason,
+            }
+        )
+    return _report_strategy_gate(portfolio_id)
 
 
 @rt("/backtest/{portfolio_id}/audit/run", methods=["post"])
