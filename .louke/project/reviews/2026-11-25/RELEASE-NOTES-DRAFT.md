@@ -43,28 +43,54 @@
 - `LightGBM1DStrategy` 补齐 `REQUIRED_DATASETS`（AC-5313）。
 - 策略工坊（`artifact_kind=strategy`）与策略 Skill（AC-5319/5320）。
 
-## 3. 计划中 / 未包含（v0.6 或以后）
+## 3. 行为变更（升级须知）
 
-| 项 | 现状 | 相关 AC |
+- **回测默认滑点 0 → 0.001**：`main` 无此默认，升级后同参数回测的收益会变化。显式传 `slippage: 0.0` 可得旧结果。
+- **`cheat_on_close_time` → 收盘前 n 分钟（D-47）**：决策时点改为“当日收盘时间 − n 分钟”，`n` 默认 3（即 14:57）。持久化的旧 `cheat_on_close_time` 字符串**直接忽略、不迁移**，统一按默认 n=3；自定义过收盘决策时间的用户需在设置里重新设定 `n`（`cheat_on_close_lead_minutes`）。30 分钟策略要求 1 ≤ n ≤ 29。
+- **`auction_close` 与 `close` 合并（D-47）**：两者都解析为同一个 `cheat_on_close` 计划，`fill_timing="auction_close"`/`"close"`、`cheat_on_close=True` 作为输入别名，解析结果相同。集合竞价窗口（14:57–15:00）仍是交易所规则，只用于撮合，不参与决策时刻计算。
+- **跨周期因子开放（D-40）**：30m/1M 策略现在可通过预设使用日线因子（此前注册表拒绝 1d→30m）；日线因子按 D-39 的交易所日历规则对齐，`cheat_on_close` 下最后槽位可用当日 forming bar。
+- **策略指纹收窄（D-48）**：`quantide/` 框架模块不再进策略指纹，用户侧策略文件、其 import 的用户模块与所用插件因子源码进指纹；升级框架版本即令旧 `PASS` 失效。
+
+## 4. 已知限制（v0.5）
+
+| 项 | 现状 | 相关 |
 | --- | --- | --- |
 | 北交所 `bars:1d` 的 `suspended`/`resumed` | 无真实来源，仅北交所判 `INCONCLUSIVE`；**v0.5 已知限制**（D-37） | AC-5215 / AC-5225 |
-| 跨周期因子由预设驱动（30m 用 1d 因子、1M 用月末日线因子） | 30m/1M 策略的因子集是固定的；注册表当前**拒绝** 1d→30m | AC-5315 / AC-5325 |
-| 跨周期因子子集消融、预设记录来源周期 | 未实现 | AC-5325 |
-| 30 分钟聚合与日线一致的 L3 检查 | 未实现；且样本集当前在该口径上不一致 | AC-5307 |
-| 五个 30m 内置因子走因子风洞 30m 路径 | 目前是纯函数 + 金标准断言 | AC-5323 |
-| `all_shsz` 的 BaoStock 剩余预算展示 | 只有进度与北交所提示 | AC-5218 |
-| 52xx/53xx 的机器 AC 矩阵 | 目前只有 AC-50xx 有 | AC-5223 / AC-5321 |
+| 30 分钟聚合与日线一致 | 按 D-42 口径判定（首末相等、high/low 包含、量额 ≤2%），整项为 `WARN`；样本 `000040.SZ 2024-07-10` 因 BaoStock 不可达未重取核实 | AC-5307 |
+| 风洞重放的自动股票池 | 仍按“窗口内逐日完整”过滤，剔除停牌/次新/退市（幸存者偏差，R-08）；显式股票池遇停牌会判 `LocalMarketIncomplete` | AC-5316 / AC-5318 |
+| 滑点后成交价未按最小价位取整（如 8.008） | 回测与仿真规则一致，不影响一致性；v0.6 处理 | — |
+| Provider 子进程环境 | 只清理 `SAMPLE` 相关变量，`TUSHARE_TOKEN` 等密钥仍会传给 Provider 子进程 | AC-5213 |
+| 52xx/53xx 机器 AC 矩阵 | 已建立（D-45），v0.5 scope 80 项；RELEASE-READINESS §7 为运行结果 | AC-5223 / AC-5321 |
 
-## 4. 发布前必须由维护者决定的事项
+## 5. v0.6 计划
 
-1. AC-5307：先修样本集还是只记 v0.6（改样本会推翻 D-36）。
-2. AC-5315/AC-5325：改实现（允许跨周期）还是改验收文字（记 v0.6）。
-3. AC-5323：把 30m 因子注册成插件，还是修订验收口径。
-4. AC-5218 的“剩余预算”：补实现还是修订验收口径。
-5. 是否为 52xx/53xx 建机器 AC 矩阵（否则“发布就绪”只能靠人工核对表）。
+| 项 | 现状 | 相关 |
+| --- | --- | --- |
+| 跨周期因子子集消融、含跨周期因子的 SHAP 可复现 | 未实现（D-41） | AC-5325 |
+| 五个 30m 内置因子走因子风洞 30m 路径 | 目前是纯函数 + 金标准断言（D-43） | AC-5323 |
+| `all_shsz` 的 BaoStock 剩余预算展示 | 只有进度与北交所提示（D-44，BaoStock 无公开额度接口） | AC-5218 |
+| dev stub 模式移出生产代码（D-49） | `quantide/` 内的 `dev_stubs_enabled()` 分支与 `--stub` 改为独立的开发启动脚本，启动前打补丁 | — |
+| readiness 逐（市场 × 交易日）覆盖（R-12） | 当前“窗口内有一行即覆盖” | AC-5221 |
+| 风洞重放股票池按决策日可见性（R-08） | 当前剔除停牌/次新/退市 | AC-5316 |
+| 实盘部署的风洞门禁（R-05 实盘半边） | 社区版一律拒绝实盘，未加 | AC-5318 |
+| 窗口内指数成分快照纳入重放签名（R-11） | 已复制到 scratch，未纳入摘要 | AC-5316 |
+| 滑点成交价按最小价位取整 | 当前未取整 | — |
+| P2 清单（`polars.hash_rows` 摘要稳定性、`lightgbm_1d` 漏 `daily_basic`、AI 自报 `STRATEGY_ID` 越权、CLI 退出码、provider check 同目录 import 等） | 保持现状 | — |
 
-## 5. 发布前必须为绿的门禁
+## 6. 发布前必须由维护者决定的事项（2026-11-26 已裁决，见 D-39～D-49）
 
-- `tests/unit` + `tests/ground_truth` + `tests/quality`：**6403 passed, 3 skipped**（2026-11-26 最终态实测）。
-- `tests/e2e`：**299 passed, 22 skipped, 21 deselected, 0 failed, 0 error**。
-- `python -m scripts.check_quality` 四项 PASS；`python -m mypy quantide` 479 文件无错；`python -m scripts.artifact_paths --check-layout` 通过；`git diff --check` 干净。
+以下原“待决定”项已由维护者裁决，仅列结果：
+1. AC-5307：按 D-42 口径判定；样本 `000040.SZ 2024-07-10` 因 BaoStock 不可达未重取核实（**仍待维护者在可联网环境执行**）。
+2. AC-5315/AC-5325：AC-5315 按 D-40 实现（允许跨周期）；AC-5325 消融/SHAP 记 v0.6（D-41）。
+3. AC-5323：按 D-43 改为金标准函数级断言。
+4. AC-5218 的“剩余预算”：按 D-44 修订验收口径，剩余预算记 v0.6。
+5. 52xx/53xx 机器 AC 矩阵：按 D-45 已建立。
+
+**仍需维护者裁决**：R-12 逐（市场 × 交易日）覆盖、R-08 幸存者偏差、R-11 成分入签名（见 RELEASE-READINESS §9.3）。
+
+## 7. 发布前必须为绿的门禁
+
+- `tests/unit` + `tests/ground_truth` + `tests/quality`：本轮收尾后数字见 RELEASE-READINESS §9 与最终验证。
+- `tests/e2e`：本轮收尾后数字见最终验证。
+- `python -m scripts.check_quality` 四项 PASS；`python -m mypy quantide` 481 文件无错；`python -m scripts.artifact_paths --check-layout` 通过；`git diff --check` 干净。
+- `scripts/run_v05_acceptance.py`：覆盖 AC-50/52/53（80 项），输出到 `/tmp/millionaire-v05/`。

@@ -13,6 +13,10 @@ truth; the Web AI workbench calls the same service functions.
 
 1. Start from a template, then edit only the generated file:
    `millionaire strategy init <id> --template <name> --json`.
+   `quantide/` is the framework and is **not** editable; put every custom helper
+   in the user strategy directory next to your strategy file. The fingerprint
+   signs your strategy file, the user-directory modules it imports, and the
+   source of any factor plugin you use — not framework modules.
 2. Run `millionaire strategy check <id> --json` before claiming anything works.
    Add `--start/--end` to replay the signed **local** market; that is the only
    evidence that can clear the simulation gate. Without a window the check runs

@@ -37,6 +37,8 @@ class MyDailyMAStrategy(DualMAStrategy):
 
 ## 自己编写逻辑时
 
+`quantide/` 包是**框架**，由开发期的测试与代码审查保证正确，**不支持修改**。自定义逻辑（策略、因子、数据源）放在用户目录：策略放 `strategy_dir`、因子插件放 `factor_dir`、Provider 放 `provider_dir`。策略指纹只对**用户侧代码**签名——策略源文件、它 import 的用户目录模块、以及所用插件因子的源码；框架模块不进指纹（框架版本号进指纹，升级框架后旧 `PASS` 失效）。修改框架不会被视为“用户代码变更”，也不会被门禁追踪，请勿依赖。
+
 内置策略分别声明 `STRATEGY_ID`、`VERSION` 和 `DISPLAY_NAME`：稳定标识用于配置与记录，版本用于区分实现，中文显示名用于页面。插件加载器仍通过 Python 类名定位实现，因此现阶段请让 `STRATEGY_ID` 与类名一致；只调整显示名不需要改动策略标识。
 
 常用生命周期是 `init()`、`on_start()`、`on_bar(tm)`、`on_day_open(tm)`、`on_day_close(tm)` 和 `on_stop()`。异步下单要 `await`，使用传入的 `tm`，不要在回测决策里调用电脑当前日期。

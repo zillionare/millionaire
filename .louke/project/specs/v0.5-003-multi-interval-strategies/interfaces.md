@@ -81,6 +81,7 @@ CROSS_INTERVAL_SAMPLING: dict[str, dict[str, str]] = {
 - `month_end_close`：取已闭合月份最后一个交易日收盘值；残月不参与。
 - 粗周期策略引用细周期因子（如 `30m` 用于 `1d`）时，注册直接拒绝并说明原因。
 - 所选因子、来源周期与采样规则写入 `FactorPreset` 并纳入指纹。
+- **2026-11-26 维护者修订，见 D-39/D-40**：`previous_day_close` 的“前一交易日”按交易所日历取（`bar_access.previous_session`），不从数据帧推断；唯一例外是 `cheat_on_close` 下最后一个槽位在收盘前 n 分钟（D-47）决策时可用 d 日的 forming bar（30m 与 1d forming bar 都可用）。训练与推理调用同一规则函数。`30m`/`1M` 可引用 `1d`，`1d` 引用 `30m` 仍拒绝。
 
 ## 4. 策略风洞报告契约（对应 FR-5310）
 

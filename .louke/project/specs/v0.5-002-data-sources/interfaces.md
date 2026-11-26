@@ -349,7 +349,7 @@ class ProviderDifference:
 - **L3 抽样**：以 `sha256(provider_id + sample_version + checker_version)` 为种子，从**该 Provider 声明区间内、且不在样本集日期集合中**的本地日历交易日里固定抽 5 个；查询标的取自该 Provider 声明市场内的样本标的（不扫全市场，避免限频）。种子固定后结果确定可复现。命中休市日（本地日历判定为非交易日）时跳过并补抽下一个，不判失败。
 - **L3 离线可判定性**：离线录制夹具按同一算法生成日期，因此断言可复现；Provider 若因限频/超时未能返回这些日期，记 `INCONCLUSIVE`（`rate_limited`/`timeout`），不判 `FAIL`。
 - **L3 按声明裁剪**：Provider 只覆盖单一数据集时，只跑该数据集能独立判定的不变量（如 `high >= max(open, close)`、`adjust > 0`、重复取数一致）；依赖跨数据集的项（日线 ⊆ 日历、限价区间）只在相关 Provider 同时声明了所需数据集时执行，否则记为 `NOT_APPLICABLE` 而非 `FAIL`。
-- **L3 判定**：任一适用的不变量失败 → `FAIL`；30 分钟聚合一致性失败 → `WARN`（记入报告，不单独降级）。
+- **L3 判定**：任一适用的不变量失败 → `FAIL`；30 分钟聚合一致性失败 → `WARN`（记入报告，不单独降级）。（2026-11-26 维护者修订，见 D-42：聚合一致性按“首根 open / 末根 close 相等（容差 0.5 最小价位）、high/low 只要求包含关系、volume/amount 相对误差 ≤ 2%、一边停牌另一边有成交记差异”判定；检查由同一服务层函数供给数据风洞、本地跨源检查与初始化向导/enable 三个入口。）
 - **整体**：任一 `required` 检查 `FAIL` → `FAIL`；无 `FAIL` 但存在 `required` 的 `INCONCLUSIVE` → `INCONCLUSIVE`；否则 `PASS`。
 
 ## 4. CLI 与 JSON 契约

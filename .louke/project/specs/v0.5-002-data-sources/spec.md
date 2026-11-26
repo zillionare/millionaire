@@ -67,7 +67,7 @@
 
 1. **L1 契约**：列名与 dtype、主键唯一、按主键有序、空结果带标准列、`*_status` 取值合法且与数值列空值一致、单位抽查（价格为正、成交量非负）、扩展列放行、未声明能力返回 `NOT_SUPPORTED`。
 2. **L2 样本比对**：只在“样本集 ∩ 声明覆盖范围”内逐行逐字段比较。容差见[接口契约 §3.3](interfaces.md#33-容差)：价格与涨跌停**精确相等**（绝对值 ≤ 1e-9，不做 0.01 取整放宽），成交量换算为手后精确相等，成交额相对误差 ≤ 1e-6，`name`/`pinyin` 不比，复权因子不比数值。
-3. **L3 不变量**：在样本集之外的随机日期上检查 `high >= max(open, close)`、`low <= min(open, close)`、有限价时 `down_limit <= close <= up_limit`、日线日期 ⊆ 日历、`adjust > 0`、同一请求重复取数逐位一致；同时存在 `bars:30m` 时检查当日聚合与日线一致（首根 open、末根 close、high/low 极值、volume 求和），该项初期为**警告级**，记入报告但不单独判 `FAIL`。
+3. **L3 不变量**：在样本集之外的随机日期上检查 `high >= max(open, close)`、`low <= min(open, close)`、有限价时 `down_limit <= close <= up_limit`、日线日期 ⊆ 日历、`adjust > 0`、同一请求重复取数逐位一致；同时存在 `bars:30m` 时检查当日聚合与日线一致（首根 open、末根 close、high/low 极值、volume 求和），该项初期为**警告级**，记入报告但不单独判 `FAIL`。**2026-11-26 维护者修订，见 D-42**：聚合一致性判定改为——首根 open / 末根 close 对日线相等（容差 0.5 个最小价位）；`high`/`low` 只要求包含关系（`max(high_30m) <= high_1d`、`min(low_30m) >= low_1d`），不要求相等；`volume`/`amount` 求和相对误差 ≤ 2%；一边停牌另一边有成交记差异。整项仍为 `WARN`。
 4. **判定**：交集内全部一致且行数与关键 `case` 覆盖达到下限 → `PASS`；交集过小或关键类别未覆盖 → `INCONCLUSIVE`；任一不一致 → `FAIL`；代码、声明或样本集版本变化导致旧结论失效 → `STALE`；从未检验 → `UNVERIFIED`。下限按数据集分别定义，见[接口契约 §3.4](interfaces.md#34-判定阈值与覆盖下限)。
 5. **诊断**：失败逐条输出 `dataset / asset / date / field / expected / got / case` 与提示（如“价格被舍入到 1 位小数”“成交量疑似单位为股”“疑似用当前名称回填历史 ST”），按首个差异优先排序。
 6. **防硬编码**：检验在隔离子进程运行；Provider 进程的环境变量与工作目录都不包含样本目录，样本路径只存在于校验器父进程；L3 使用样本集之外的日期；静态扫描（AST）拒绝两类：① 字符串字面量包含样本目录名或 `samples/v1` 路径片段；② 单个 `set`/`dict`/`tuple`/`list` 字面量元素超过 50 项（字段映射表应按数据集拆成多个小表）。阈值与规则在 `quantide/data/datasets/static_scan.py` 单点定义并纳入 `checker_version`。
