@@ -72,7 +72,8 @@ def _reimport(module_name: str, path: Path):
 def _unreadable_strategy_class() -> type:
     """A valid strategy class whose source text cannot be recovered."""
     namespace: dict[str, object] = {}
-    exec(  # noqa: S102 - deliberately creating a sourceless class for the test
+    # Deliberately create a class whose source text cannot be recovered.
+    exec(
         textwrap.dedent(
             """
             from quantide.core.strategy import BaseStrategy
