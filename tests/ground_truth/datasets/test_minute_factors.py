@@ -160,6 +160,16 @@ def test_features_expose_every_contract_id():
     assert set(MINUTE_FACTOR_IDS) <= set(frame.columns)
 
 
+class _Calendar:
+    """A fixed exchange calendar so D-39's previous_session is deterministic."""
+
+    def __init__(self, days: list[dt.date]) -> None:
+        self._days = days
+
+    def day_shift(self, start: dt.date, offset: int) -> dt.date:
+        return self._days[self._days.index(start) + offset]
+
+
 def test_daily_factors_align_from_the_next_session_only():
     slots = pl.DataFrame(
         {
@@ -182,7 +192,8 @@ def test_daily_factors_align_from_the_next_session_only():
             "vol_ratio_5_20": [0.0, 0.0, 0.0],
         }
     )
-    aligned = align_daily_to_slots(slots, daily).sort("date")
+    calendar = _Calendar([dt.date(2024, 1, 1), dt.date(2024, 1, 2), dt.date(2024, 1, 3)])
+    aligned = align_daily_to_slots(slots, daily, calendar=calendar).sort("date")
     values = aligned["rev_5d_shrink_vol_d1"].to_list()
     # 2024-01-02 slots see 2024-01-01's value; 2024-01-03 sees 2024-01-02's.
     assert values == pytest.approx([0.1, 0.1, 0.2])
@@ -204,5 +215,6 @@ def test_alignment_never_leaks_the_same_day_value():
             "vol_ratio_5_20": [0.0],
         }
     )
-    aligned = align_daily_to_slots(slots, daily)
+    calendar = _Calendar([dt.date(2024, 1, 1), dt.date(2024, 1, 2), dt.date(2024, 1, 3)])
+    aligned = align_daily_to_slots(slots, daily, calendar=calendar)
     assert aligned["rev_5d_shrink_vol_d1"].to_list() == [None]

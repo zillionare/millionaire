@@ -32,7 +32,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     manifest = collect_manifest()
     v05_nodes = sorted(
-        {node for ac, nodes in manifest.items() if ac.startswith("AC-50") for node in nodes}
+        {
+            node
+            for ac, nodes in manifest.items()
+            if ac.startswith(("AC-50", "AC-52", "AC-53"))
+            for node in nodes
+        }
     )
     release_nodes = _collected(["tests/e2e", "-m", _MARKERS])
     nodes = sorted(set(v05_nodes) | set(release_nodes))

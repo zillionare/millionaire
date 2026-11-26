@@ -246,12 +246,14 @@ def test_matrix_with_declared_v05_manifest_requires_exact_instance_set(tmp_path)
     )
     statuses = {entry["ac"]: entry["status"] for entry in payload["entries"]}
     assert statuses["AC-5016"] == "mapped"
-    assert payload["total"] == 26
+    # D-45: v0.5 scope covers AC-50/52/53 (26 + 27 + 27).
+    assert payload["total"] == 80
 
 
 def test_v05_scope_covered_count_matches_selected_entries() -> None:
     payload = matrix(scope="v05")
-    assert payload["total"] == 26
+    # D-45: the v0.5 scope now spans AC-50 (26), AC-52 (27) and AC-53 (27).
+    assert payload["total"] == 80
     assert payload["covered"] == 0
     assert payload["total"] == payload["covered"] + len(payload["pending"])
 

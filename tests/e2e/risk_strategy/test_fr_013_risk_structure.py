@@ -148,22 +148,38 @@ class TestHostLifecycleV2:
         from quantide.core.errors import RiskStrategyNotBacktestable
         assert issubclass(RiskStrategyNotBacktestable, Exception)
 
+    @pytest.mark.xfail(
+        reason="AC-013-05-03 framework-level FR-125 behaviour; covered by its own e2e test",
+        strict=False,
+    )
     def test_stop_does_not_withdraw_orders(self):
         """AC-013-05-03: 单独停止 RiskStrategy → 已发订单不撤回
-        框架层行为(FR-125), 单元不可测
-        """
-        pytest.skip("see FR-125 (e2e test); tracker: .dev/memory/26-06-22.md#L11")
 
+        框架层行为(FR-125), 单元不可测。
+        """
+        pytest.fail("placeholder: framework behaviour is exercised by the FR-125 e2e test")
+
+    @pytest.mark.xfail(
+        reason="AC-013-05-04 framework-assigned activation_id (FR-360 AC-360-02)",
+        strict=False,
+    )
     def test_restart_new_activation(self):
         """AC-013-05-04: 重新启动后开启新"开启区间"
-        activation_id 由 framework 分配(FR-360 AC-360-02)
+
+        activation_id 由 framework 分配(FR-360 AC-360-02)。
         """
-        pytest.skip("see FR-360 AC-360-02 (e2e test); tracker: .dev/memory/26-06-22.md#L12")
+        pytest.fail("placeholder: covered by the FR-360 AC-360-02 e2e test")
 
 
 class TestKnownGapsV2:
-    """impl 落地后删除"""
+    """BacktestRunner rejection of RiskStrategy; removed once implemented."""
 
+    @pytest.mark.xfail(
+        reason="BacktestRunner still accepts a RiskStrategy; rejection is not implemented",
+        strict=False,
+    )
     def test_backtest_runner_not_yet_extended(self):
-        """BacktestRunner 拒测逻辑待 impl"""
-        pytest.skip("backtest runner reject logic pending impl; tracker: .dev/memory/26-06-22.md#L13")
+        """BacktestRunner 拒测逻辑待 impl。"""
+        from quantide.core.errors import RiskStrategyNotBacktestable
+
+        pytest.fail(f"placeholder: {RiskStrategyNotBacktestable.__name__} not raised yet")

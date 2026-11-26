@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from quantide.audit.acceptance_v05 import _V05_EVIDENCE
+from quantide.audit.acceptance_v05_002 import _V05_002_EVIDENCE
+from quantide.audit.acceptance_v05_003 import _V05_003_EVIDENCE
 
 
 @dataclass(frozen=True)
@@ -475,11 +477,88 @@ ENTRIES: tuple[AcceptanceEntry, ...] = (
         "accessibility and audit boundaries",
         (f"{W}/test_factors.py", f"{F}/test_factor_research.py"),
     ),
+    # v0.5-002 (D-45): dataset / provider contracts.
+    *(
+        AcceptanceEntry(ac, req, behaviour, evidence)
+        for ac, req, behaviour, evidence in (
+            ("AC-5201", "FR-5201", "typed ports reject undeclared scopes", ()),
+            ("AC-5202", "FR-5202", "wind tunnel reports missing core datasets", ()),
+            ("AC-5203", "FR-5203", "missing values stay null, never 0/1", ()),
+            ("AC-5204", "FR-5204", "unit and rounding defects fail with a hint", ()),
+            ("AC-5205", "FR-5205", "capability membership is explicit", ()),
+            ("AC-5206", "FR-5206", "eight closed slots skip the lunch break", ()),
+            ("AC-5207", "FR-5207", "broken provider files are isolated", ()),
+            ("AC-5208", "FR-5208", "a PASS binds the sample digest and checker", ()),
+            ("AC-5209", "FR-5209", "enable keys are single-market", ()),
+            ("AC-5210", "FR-5210", "insufficient coverage is inconclusive", ()),
+            ("AC-5211", "FR-5211", "bad providers fail at the first difference", ()),
+            ("AC-5212", "FR-5212", "adjust is compared by sign", ()),
+            ("AC-5213", "FR-5213", "wind tunnel runs in an isolated child", ()),
+            ("AC-5214", "FR-5214", "sample install is idempotent and tamper-proof", ()),
+            ("AC-5215", "FR-5215", "sample cases cover the required set", ()),
+            ("AC-5216", "FR-5216", "CLI JSON has no NaN and maps exit codes", ()),
+            ("AC-5217", "FR-5217", "provider workbench exposes four tools", ()),
+            ("AC-5218", "FR-5218", "all_shsz is a background job with a BJ note", ()),
+            ("AC-5219", "FR-5219", "Skill closed loop init/check/fix/register/sync", ()),
+            ("AC-5220", "FR-5220", "aux datasets merge into the daily store", ()),
+            ("AC-5221", "FR-5221", "readiness gate blocks an uncovered run", ()),
+            ("AC-5222", "FR-5222", "Web/CLI share one registry in a child", ()),
+            ("AC-5223", "FR-5223", "offline run honours the CE edition boundary", ()),
+            ("AC-5225", "FR-5225", "built-in Tushare passes the full tunnel", ()),
+            ("AC-5226", "FR-5226", "classified child errors rebuild as their types", ()),
+            ("AC-5227", "FR-5227", "CLI list/check/register/sync run in a child", ()),
+            ("AC-5228", "FR-5228", "docs build passes the release surface", ()),
+        )
+    ),
+    # v0.5-003 (D-45): multi-interval strategies and the strategy workshop.
+    *(
+        AcceptanceEntry(ac, req, behaviour, evidence)
+        for ac, req, behaviour, evidence in (
+            ("AC-5301", "FR-5301", "three strategies named by interval", ()),
+            ("AC-5302", "FR-5301", "strategy list reports class name + interval", ()),
+            ("AC-5303", "FR-5303", "one decision per closed slot, never forming", ()),
+            ("AC-5304", "FR-5303", "top-k limits the target set", ()),
+            ("AC-5305", "FR-5304", "T+1 realizable labels", ()),
+            ("AC-5306", "FR-5304", "missing exit bar yields null", ()),
+            ("AC-5307", "FR-5304", "30m aggregation matches the daily bar (D-42)", ()),
+            ("AC-5308", "FR-5305", "sell at the next bar open by fill-time avail", ()),
+            ("AC-5309", "FR-5305", "fill-time oversell fails S4", ()),
+            ("AC-5310", "FR-5305", "limit-locked intents are unfilled, not skipped", ()),
+            ("AC-5311", "FR-5306", "previous-day daily factors, no leak (D-39)", ()),
+            ("AC-5312", "FR-5307", "purge keeps only matured exits", ()),
+            ("AC-5313", "FR-5308", "1d strategy declares required datasets", ()),
+            ("AC-5314", "FR-5309", "1M decides at month-end, executes next open", ()),
+            ("AC-5315", "FR-5310", "30m/1M may use 1d factors (D-40)", ()),
+            ("AC-5316", "FR-5311", "legal strategy passes S1-S5", ()),
+            ("AC-5317", "FR-5311", "S3/S5 determinism and STALE on edit", ()),
+            ("AC-5318", "FR-5311", "paper gate requires a current PASS", ()),
+            ("AC-5319", "FR-5312", "strategy workbench reuses the session core", ()),
+            ("AC-5320", "FR-5313", "CLI JSON, exit codes, Skill, docs", ()),
+            ("AC-5321", "NFR-5301-5305", "offline tests and gates pass", ()),
+            ("AC-5322", "FR-5302", "default pool and timing budget", ()),
+            ("AC-5323", "FR-5306", "30m factors by golden assertions (D-43)", ()),
+            ("AC-5324", "FR-5307", "declared retrain cadence per interval", ()),
+            ("AC-5325", "FR-5309", "preset records source interval (D-41)", ()),
+            ("AC-5326", "story 3.2.6/3.2.8", "shadow-run evidence per strategy", ()),
+            ("AC-5327", "FR-5305", "backtest and paper fill identically", ()),
+        )
+    ),
 )
 
 
+#: Evidence tables merged by prefix; each maps AC id -> file::test selectors.
+_V05_CROSS_EVIDENCE: dict[str, tuple[str, ...]] = {
+    **_V05_002_EVIDENCE,
+    **_V05_003_EVIDENCE,
+}
+
+
 ENTRIES = tuple(
-    replace(entry, evidence=_V05_EVIDENCE.get(entry.ac, entry.evidence)) for entry in ENTRIES
+    replace(
+        entry,
+        evidence=_V05_EVIDENCE.get(entry.ac) or _V05_CROSS_EVIDENCE.get(entry.ac, entry.evidence),
+    )
+    for entry in ENTRIES
 )
 
 
@@ -648,13 +727,22 @@ def _entry_status(
     if entry.status in {"manual", "partial"}:
         return entry.status
     required = set(expected.get(entry.ac, ()))
-    if entry.ac.startswith("AC-50") and declared is not None:
+    if _in_scope(entry.ac, "v05") and declared is not None:
         expanded = set(declared.get(entry.ac, ()))
         if not required or not expanded or required != expanded:
             return "mapped"
     if required and all(outcomes.get(nodeid) == "passed" for nodeid in required):
         return "covered"
     return "mapped"
+
+
+def _in_scope(ac: str, scope: str) -> bool:
+    """Whether an AC belongs to a matrix scope (D-45 extends v05 to 52xx/53xx)."""
+    if scope == "all":
+        return True
+    if scope == "v05":
+        return ac.startswith(("AC-50", "AC-52", "AC-53"))
+    return ac.startswith(scope)
 
 
 def validate_manifest(
@@ -664,7 +752,7 @@ def validate_manifest(
     entries: tuple[AcceptanceEntry, ...] = ENTRIES,
 ) -> None:
     """Reject manifests that add unknown nodes or omit declared node instances."""
-    v05 = {entry.ac for entry in entries if entry.ac.startswith("AC-50")}
+    v05 = {entry.ac for entry in entries if _in_scope(entry.ac, "v05")}
     for ac in v05:
         required = set(declared.get(ac, ()))
         supplied = set(manifest.get(ac, ()))
@@ -697,11 +785,7 @@ def matrix(
     result_paths = list(results or ())
     outcomes = _junit_outcomes(result_paths) if result_paths else {}
     expected = manifest or {}
-    selected = (
-        tuple(entry for entry in ENTRIES if entry.ac.startswith("AC-50"))
-        if scope == "v05"
-        else ENTRIES
-    )
+    selected = tuple(entry for entry in ENTRIES if _in_scope(entry.ac, scope))
     entries = [
         entry.as_dict(status=_entry_status(entry, outcomes, expected, declared))
         for entry in selected
