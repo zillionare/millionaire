@@ -29,6 +29,8 @@ from quantide.factors.plugins import (
 )
 
 EXTERNAL_GROUP = "自定义因子"
+#: Group name for the built-in 30m factors (D-40).
+MINUTE_GROUP = "30分钟内置"
 
 #: Cross-interval factor availability (D-40 / FR-5310).  A strategy of interval
 #: ``I`` may use factors of ``J`` when ``J`` is listed; the daily factors align by
@@ -96,11 +98,11 @@ def factor_plugin(factor_id: str) -> FactorPlugin | None:
 def all_factor_ids(interval: str | None = None) -> list[str]:
     """Return builtins and external factor IDs, optionally for one interval.
 
-    Built-in 30m factors (D-40) are part of the catalog so a 30m preset can
-    reference them; they are listed for ``30m`` and the unfiltered catalog only.
+    Built-in 30m factors (D-40) appear only for ``30m`` so the unfiltered (daily)
+    catalog is unchanged; a 30m preset resolves them via ``feature_groups``.
     """
     builtins = list(FEATURE_COLS) if interval in (None, "1d") else []
-    minute = list(_minute_factor_ids()) if interval in (None, "30m") else []
+    minute = list(_minute_factor_ids()) if interval == "30m" else []
     return [
         *builtins,
         *minute,
@@ -118,11 +120,41 @@ def _minute_factor_ids() -> tuple[str, ...]:
     return tuple(MINUTE_FACTOR_IDS)
 
 
+_MINUTE_FACTOR_META: dict[str, tuple[str, str, str]] = {
+    "m30_open_return": ("30 分钟开盘收益", "close / 当日首根 open − 1", "当日已闭合 bar"),
+    "m30_vwap_dev": ("30 分钟 VWAP 偏离", "close / 当日累计 VWAP − 1", "当日已闭合 bar"),
+    "m30_volume_ratio": ("30 分钟量比", "本根 volume / 近 N 根均值", "近 N 根已闭合 bar"),
+    "m30_realized_vol": ("30 分钟已实现波动", "当日已闭合 bar 对数收益标准差", "当日已闭合 bar"),
+    "m30_limit_distance": ("30 分钟涨停距离", "(up_limit − close) / close", "up_limit"),
+}
+
+
+def _minute_definitions() -> dict[str, FactorDefinition]:
+    """Minimal definitions for the built-in 30m factors (D-40)."""
+    return {
+        factor_id: FactorDefinition(
+            factor_id=factor_id,
+            display_name=display,
+            group=MINUTE_GROUP,
+            direction="positive",
+            principle=display,
+            formula=formula,
+            parameters=(),
+            example="",
+            data_requirements=requirements,
+            caveats="up_limit 缺失时为 null" if factor_id == "m30_limit_distance" else "",
+        )
+        for factor_id, (display, formula, requirements) in _MINUTE_FACTOR_META.items()
+    }
+
+
 def feature_groups(interval: str | None = None) -> OrderedDict[str, list[str]]:
     """Return factor groups, optionally filtered to one bar interval."""
     groups: OrderedDict[str, list[str]] = OrderedDict()
     if interval in (None, "1d"):
         groups.update((group, list(ids)) for group, ids in FEATURE_GROUPS.items())
+    if interval == "30m":
+        groups.setdefault(MINUTE_GROUP, []).extend(_minute_factor_ids())
     for plugin in discovery().plugins:
         if interval is not None and plugin.bar_interval != interval:
             continue
@@ -145,6 +177,8 @@ def feature_docs() -> dict[str, str]:
 
 def factor_metadata(interval: str | None = None) -> dict[str, FactorDefinition]:
     metadata = _builtin_definitions() if interval in (None, "1d") else {}
+    if interval == "30m":
+        metadata.update(_minute_definitions())
     for plugin in discovery().plugins:
         if interval is None or plugin.bar_interval == interval:
             metadata[plugin.factor_id] = plugin_definition(plugin)
@@ -192,12 +226,15 @@ def resolve_feature_selection(
     returned in catalog order, minus any FAIL wind-tunnel factor.
     """
     allowed = allowed_factor_intervals(interval)
-    ordered = _ordered_for_intervals(allowed)
+    # The unfiltered catalog (``interval is None``) stays the daily builtins so
+    # the factors overview and default selection are unchanged; 30m factors are
+    # surfaced only when an interval is given (D-40).
+    ordered = _ordered_for_intervals({"1d"} if interval is None else allowed)
     if not requested:
         failed = _failed_wind_tunnel_ids(ordered)
         return [name for name in ordered if name not in failed]
     known = set(ordered)
-    all_known = set(all_factor_ids())
+    all_known = set(all_factor_ids()) | set(_minute_factor_ids())
     unknown = [name for name in requested if name not in known]
     cross_period = [name for name in unknown if name in all_known]
     if cross_period:

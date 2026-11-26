@@ -135,12 +135,13 @@ def _validate_features(features: list[str], bar_interval: str) -> tuple[str, ...
     A preset for a ``30m``/``1M`` strategy may include ``1d`` factors (aligned by
     D-39); a finer factor for a coarser strategy is rejected.
     """
+    from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
     from quantide.factors.registry import allowed_factor_intervals
 
     if not features:
         raise ValueError("因子组合必须至少包含一个因子")
     allowed = allowed_factor_intervals(bar_interval)
-    known = set(all_factor_ids())
+    known = set(all_factor_ids()) | set(MINUTE_FACTOR_IDS)
     for factor_id in features:
         if factor_id not in known:
             raise ValueError(f"组合引用缺失因子: {factor_id}")

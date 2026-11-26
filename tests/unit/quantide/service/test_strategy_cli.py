@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -72,6 +73,9 @@ def test_rule_templates_pass_s1_unchanged():
             value for value in module.values() if isinstance(value, type) and value.__name__ != "object"
         )
         declaration = declaration_from_class(strategy_class)
+        # R-01: an exec'd class has no readable source file, so supply the known
+        # template source directly (this test validates the template text).
+        declaration = replace(declaration, source=source, source_resolved=True)
         report = evaluate_strategy(
             declaration=declaration,
             inputs=TunnelInputs(),

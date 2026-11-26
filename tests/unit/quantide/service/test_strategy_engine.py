@@ -303,6 +303,29 @@ def test_offline_market_restores_the_shared_singletons(tmp_path):
     assert (calendar._path, calendar.day_frames, stock_list.data, daily_bars._initialized) == before
 
 
+def test_offline_market_isolates_the_index_weight_store(tmp_path):
+    """R-11: the replay reads a scratch copy of the index-weight store, then restores."""
+    import quantide.data as data_package
+    from quantide.service.strategy_market import (
+        offline_market,
+        prepare_request_market,
+        sample_root,
+    )
+
+    before = data_package._index_weight_store
+    start, end = dt.date(2024, 1, 2), dt.date(2024, 1, 10)
+    daily, minutes, calendar_path, stock_path = prepare_request_market(
+        sample_root(), tmp_path, start, end, "30m"
+    )
+    with offline_market(daily, minutes, calendar_path, stock_path, tmp_path):
+        isolated = data_package._index_weight_store
+        # A private store is installed, never the production singleton.
+        assert isolated is not None
+        assert isolated is not before
+        assert str(tmp_path) in str(getattr(isolated, "_path", tmp_path))
+    assert data_package._index_weight_store is before
+
+
 def test_monthly_intent_evidence_survives_cutoff_before_next_open_fill(monkeypatch, tmp_path):
     from quantide.service import strategy_engine
 
