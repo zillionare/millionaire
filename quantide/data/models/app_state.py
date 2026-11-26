@@ -24,6 +24,27 @@ def _has_explicit_data_source(state: "AppState") -> bool:
     )
 
 
+def _coerce_int(value: Any, default: int, *, minimum: int | None = None) -> int:
+    """Return ``value`` as an int, clamped to ``minimum`` and falling back on error."""
+    try:
+        parsed = int(value)
+    except Exception:
+        return default
+    return max(minimum, parsed) if minimum is not None else parsed
+
+
+def _normalize_state_ints(state: "AppState") -> None:
+    """Coerce the persisted integer fields, keeping the historical defaults."""
+    if not isinstance(state.app_port, int):
+        state.app_port = _coerce_int(state.app_port, 8130)
+    if not isinstance(state.gateway_port, int):
+        state.gateway_port = _coerce_int(state.gateway_port, 8000)
+    if not isinstance(state.gateway_timeout, int):
+        state.gateway_timeout = _coerce_int(state.gateway_timeout, 10, minimum=1)
+    if not isinstance(state.history_years, int):
+        state.history_years = _coerce_int(state.history_years, 3, minimum=1)
+
+
 def _normalize_state_dates(self: "AppState") -> None:
     """Restore persisted dates and initialization timestamps."""
     if isinstance(self.init_started_at, str):
@@ -178,8 +199,8 @@ class AppState(Entity):
     data_source_selected: bool = False
     """向导中是否已显式选择过数据源"""
 
-    cheat_on_close_time: str = "14:57"
-    """cheat_on_close 模式下 bar_tm 的撮合时间（HH:MM 格式，09:00-15:00 范围内）"""
+    cheat_on_close_lead_minutes: int = 3
+    """cheat_on_close 决策时点距收盘的分钟数（收盘前 n 分钟，默认 3，即 14:57）"""
 
     tushare_token: str = ""
     """Tushare API Token"""
@@ -203,28 +224,14 @@ class AppState(Entity):
 
     def __post_init__(self) -> None:
         _normalize_state_dates(self)
-        if not isinstance(self.app_port, int):
-            try:
-                self.app_port = int(self.app_port)
-            except Exception:
-                self.app_port = 8130
-        if not isinstance(self.gateway_port, int):
-            try:
-                self.gateway_port = int(self.gateway_port)
-            except Exception:
-                self.gateway_port = 8000
-        if not isinstance(self.gateway_timeout, int):
-            try:
-                self.gateway_timeout = max(1, int(self.gateway_timeout))
-            except Exception:
-                self.gateway_timeout = 10
-        if not isinstance(self.history_years, int):
-            try:
-                self.history_years = max(1, int(self.history_years))
-            except Exception:
-                self.history_years = 3
+        _normalize_state_ints(self)
         if self.minute30_mode not in {"example_pool", "all_shsz", "none"}:
             self.minute30_mode = "example_pool"
+        if isinstance(self.cheat_on_close_lead_minutes, bool) or not isinstance(
+            self.cheat_on_close_lead_minutes, int
+        ):
+            # A legacy ``cheat_on_close_time`` string is not migrated (D-47).
+            self.cheat_on_close_lead_minutes = 3
         if not self.data_source_selected and _has_explicit_data_source(self):
             # Persisted states created before this flag existed already have an
             # explicit source; only a pristine wizard state should use the default.

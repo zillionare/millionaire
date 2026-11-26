@@ -30,15 +30,19 @@ pytestmark = [pytest.mark.e2e, pytest.mark.release_gate]
 _PROVIDER_TOKEN = "sk-provider-e2e-secret-7777"
 
 #: A provider that backfills historical ST from today's snapshot: every row is
-#: marked ST, which the wind tunnel must reject with the ST hint.
+#: marked ST, which the wind tunnel must reject with the ST hint.  It reads a
+#: parquet seeded beside it (R-03 forbids importing the sample API).
 _BAD_UNITS = """
+import pathlib
+
 import polars as pl
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
-from quantide.data.datasets.samples import read_sample
+
+_HERE = pathlib.Path(__file__).resolve().parent
 
 
 def read(request: DatasetRequest) -> pl.DataFrame:
-    frame = read_sample("st_status")
+    frame = pl.read_parquet(_HERE / "st_status.parquet")
     return frame.with_columns(pl.lit(True).alias("is_st"))
 
 
@@ -55,6 +59,14 @@ _GOOD = _BAD_UNITS.replace(
     '    return frame.with_columns(pl.lit(True).alias("is_st"))',
     "    return frame",
 )
+
+
+def _seed_st_parquet(directory: Path) -> None:
+    """Write the sample st_status frame beside the provider (legitimate data)."""
+    from quantide.data.datasets.samples import read_sample
+
+    directory.mkdir(parents=True, exist_ok=True)
+    read_sample("st_status").write_parquet(directory / "st_status.parquet")
 
 
 def _runner(tmp_path: Path) -> Path:
@@ -109,6 +121,7 @@ def test_skill_closed_loop_init_check_fix_register_sync(tmp_path: Path) -> None:
     path = Path(str((created["data"] or {})["path"]))
     assert path.parent.resolve() == provider_dir.resolve()
 
+    _seed_st_parquet(provider_dir)
     path.write_text(_BAD_UNITS, encoding="utf-8")
     rc, bad = _run(env, "provider", "check", "skill_st", "--json")
     assert rc == 3 and bad["status"] == "FAIL"
@@ -220,6 +233,8 @@ def test_web_provider_studio_closed_loop_with_mock_model() -> None:
     ]
     with OpenAIStub(responses) as server, system_settings_e2e_session() as session:
         _save_ai_config(session, server.base_url, server.api_key)
+        # R-03: the "good" provider reads a parquet beside itself, not the API.
+        _seed_st_parquet(session.app_config_dir / "providers")
         created = session.client.get("/factors/studio/?kind=data_provider")
         assert created.status_code == 200
         session_id = str(

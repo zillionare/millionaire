@@ -192,10 +192,17 @@ def _fill_mode(config: dict[str, Any]) -> str:
 
 
 def _fill_variant(config: dict[str, Any]) -> str:
-    """Record the precise variant so ``auction_close`` and ``close`` differ."""
+    """Record the resolved variant; ``auction_close``/``close`` share one (D-47)."""
     from quantide.service.backtest_options import resolve_execution
 
     return resolve_execution(config).variant
+
+
+def _decision_lead_minutes(config: dict[str, Any]) -> int:
+    """Record ``n`` so changing it turns an old ablation contract stale (D-47)."""
+    from quantide.service.backtest_options import resolve_execution
+
+    return resolve_execution(config).lead_minutes
 
 
 def _slippage(config: dict[str, Any]) -> float:
@@ -226,6 +233,7 @@ def _effective_contract(config: dict[str, Any]) -> dict[str, Any]:
             "universe_rebalance_days": max(1, _integer(config.get("universe_rebalance_days"), 20)),
             "fill_mode": _fill_mode(config),
             "fill_variant": _fill_variant(config),
+            "decision_lead_minutes": _decision_lead_minutes(config),
             "slippage": _slippage(config),
             "commission": _number(config.get("commission"), 0.0),
             "stamp_duty": _number(config.get("stamp_duty", config.get("stamp_tax")), 0.0),

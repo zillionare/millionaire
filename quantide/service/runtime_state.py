@@ -73,6 +73,11 @@ class RuntimeStatePersistence:
         _blocked_strategies: dict[str, dict[str, Any]]
         _risk_events: list[dict[str, Any]]
         _data_missing_alarms: set[str]
+        _deploy_locks: dict[tuple[str, str], Any]
+
+        def get_backtest_run_or_resolve(self, portfolio_id: str) -> Any: ...
+
+        def _require_simulation_gate(self, run: Any, config: dict[str, Any] | None) -> None: ...
 
         def record_system_event(
             self,
@@ -350,3 +355,44 @@ class RuntimeStatePersistence:
             strategy_id=str(spec.get("strategy_id") or ""),
             persist=False,
         )
+
+    def _deploy_lock(self, mode: str, portfolio_id: str) -> Any:
+        """Return the deployment lock for one (mode, portfolio) pair (R-06)."""
+        import threading
+
+        with self._lock:
+            return self._deploy_locks.setdefault((mode, portfolio_id), threading.Lock())
+
+    def _require_restart_gate(
+        self, mode: str, source_backtest_portfolio_id: str, config: dict[str, Any]
+    ) -> None:
+        """Re-check the simulation gate when a paper runtime starts or resumes (R-05).
+
+        ``start_strategy_runtime`` and the restart-resume path used to launch a
+        persisted paper spec without re-verifying its fingerprint, so a strategy
+        edited after it passed could run straight into simulation.  The source
+        backtest's identity is re-gated here; a mismatch records a risk event and
+        refuses to start.  Live restart is out of scope for CE
+        (``require_live_trading`` refuses it earlier), so only ``paper`` is re-gated.
+        """
+        if mode != "paper" or not source_backtest_portfolio_id:
+            return
+        from quantide.service.strategy_wind_tunnel import SimulationGateError
+
+        run = self.get_backtest_run_or_resolve(source_backtest_portfolio_id)
+        if run is None:
+            raise SimulationGateError(
+                f"无法核对仿真门禁：找不到源回测 {source_backtest_portfolio_id}，请重新检验后再启动"
+            )
+        try:
+            self._require_simulation_gate(run, config)
+        except SimulationGateError as exc:
+            self._record_risk_event(
+                scope="strategy",
+                target_id=f"paper:{source_backtest_portfolio_id}",
+                title="仿真启动被门禁阻止",
+                message=str(exc),
+                severity="critical",
+                blocked=False,
+            )
+            raise

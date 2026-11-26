@@ -8,7 +8,6 @@ from loguru import logger
 
 from quantide.config.features import require_live_trading
 from quantide.config.paths import get_backtest_log_path
-from quantide.config.settings import get_cheat_on_close_time
 from quantide.core.enums import BrokerKind, FrameType
 from quantide.core.intervals import normalize_interval
 from quantide.core.market_time import market_now
@@ -140,6 +139,9 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         self._blocked_accounts: dict[str, dict[str, Any]] = {}
         self._blocked_strategies: dict[str, dict[str, Any]] = {}
         self._risk_events: list[dict[str, Any]] = []
+        #: R-06: one deployment at a time per (mode, portfolio); the gate is slow
+        #: enough that a double-click or retry could otherwise create two accounts.
+        self._deploy_locks: dict[tuple[str, str], threading.Lock] = {}
         #: 已发出“策略行情缺失”告警的 runtime，用于恢复时消警
         self._data_missing_alarms: set[str] = set()
         self._runtime: RuntimeContext | None = None
@@ -318,6 +320,21 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         registry: BrokerRegistry,
         market_data: Any,
         config: dict[str, Any] | None = None,
+    ) -> StrategyRuntime:
+        # R-06: hold the lock across check → gate → start so a double click or retry
+        # cannot race two paper accounts into existence.
+        with self._deploy_lock("paper", portfolio_id):
+            return self._deploy_to_paper_locked(
+                portfolio_id, principal, registry, market_data, config
+            )
+
+    def _deploy_to_paper_locked(
+        self,
+        portfolio_id: str,
+        principal: float,
+        registry: BrokerRegistry,
+        market_data: Any,
+        config: dict[str, Any] | None,
     ) -> StrategyRuntime:
         run = self._resolve_backtest_run(portfolio_id)
         if run.status == "failed":
@@ -588,12 +605,11 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             raise RuntimeError("无法识别回测策略名")
         runtime_id = f"backtest:{portfolio_id}"
         spec = self._load_persisted_spec(runtime_id)
-        config, cheat, cheat_tm, strategy_cls = restored_backtest_config(
+        config, cheat, cheat_tm, strategy_cls, cheat_lead = restored_backtest_config(
             spec,
             strategy_name,
             portfolio_info=getattr(portfolio, "info", ""),
             loader=strategy_loader,
-            close_time_fn=get_cheat_on_close_time,
         )
         resolved_interval = persisted_backtest_interval(strategy_name, spec, strategy_cls)
         return BacktestRun(
@@ -611,6 +627,7 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             log_path=str(get_backtest_log_path(portfolio_id)),
             cheat_on_close=cheat,
             cheat_on_close_time=cheat_tm,
+            cheat_on_close_lead_minutes=cheat_lead,
             benchmark=str((spec or {}).get("benchmark") or ""),
             preset_id=str((spec or {}).get("preset_id") or ""),
         )
@@ -678,6 +695,10 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
     ) -> StrategyRuntime:
         if mode == "live":
             require_live_trading()
+        # R-05: a paper runtime that starts or resumes from a persisted spec must
+        # still hold a current PASS (deploy_to_paper already gated, but a manual
+        # start or restart-resume did not re-verify).
+        self._require_restart_gate(mode, source_backtest_portfolio_id, config)
         strategy_id = strategy_id or f"{strategy_name}-{uuid.uuid4().hex[:8]}"
         runtime_id = runtime_id or f"{mode}:{portfolio_id}:{strategy_id}"
         _validate_runtime_start(

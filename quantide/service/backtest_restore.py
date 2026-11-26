@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from quantide.config.paths import get_backtest_log_path
@@ -26,19 +25,22 @@ def portfolio_info_config(portfolio_info: str) -> dict[str, Any] | None:
     return dict(raw) if isinstance(raw, dict) else None
 
 
-def close_variant_time(plan: Any, close_time_fn: Callable[[], str]) -> str:
-    """Format the close-mode decision time using ``close_time_fn`` for plain close."""
-    if getattr(plan, "variant", "") == "auction_close":
-        return "14:57"
-    return close_time_fn()
+def close_variant_time(plan: Any) -> str:
+    """Format a close-mode plan's resolved decision instant (D-47).
+
+    ``auction_close`` and ``close`` now resolve to the same plan, whose
+    ``decision_time`` already accounts for the ``n``-minute lead, so no separate
+    settings read is needed.
+    """
+    hour, minute = plan.decision_time
+    return f"{int(hour):02d}:{int(minute):02d}"
 
 
 def _restore_legacy_config(
     strategy_name: str,
     portfolio_info: str,
     loader: Any,
-    close_time_fn: Callable[[], str],
-) -> tuple[dict[str, Any], bool, str, type[Strategy] | None]:
+) -> tuple[dict[str, Any], bool, str, type[Strategy] | None, int]:
     from quantide.service.backtest_options import resolve_execution
 
     strategy_cls = loader.load_from_cache().get(strategy_name)
@@ -50,8 +52,8 @@ def _restore_legacy_config(
     )
     plan = resolve_execution(config, strategy_cls)
     cheat = plan.mode == "cheat_on_close"
-    cheat_tm = close_variant_time(plan, close_time_fn) if cheat else ""
-    return config, cheat, cheat_tm, strategy_cls
+    cheat_tm = close_variant_time(plan) if cheat else ""
+    return config, cheat, cheat_tm, strategy_cls, plan.lead_minutes if cheat else 0
 
 
 def restored_backtest_config(
@@ -60,10 +62,13 @@ def restored_backtest_config(
     *,
     portfolio_info: str = "",
     loader: Any | None = None,
-    close_time_fn: Callable[[], str] | None = None,
-) -> tuple[dict[str, Any], bool, str, type[Strategy] | None]:
-    """Restore persisted parameters or the strategy defaults for a legacy record."""
-    from quantide.config.settings import get_cheat_on_close_time
+) -> tuple[dict[str, Any], bool, str, type[Strategy] | None, int]:
+    """Restore persisted parameters or the strategy defaults for a legacy record.
+
+    Returns ``(config, cheat, decision_time, strategy_cls, lead_minutes)``; the
+    lead ``n`` (D-47) is what the record resolved to, so a restart can show the
+    same decision instant.
+    """
     from quantide.service.backtest_options import resolve_execution
     from quantide.service.discovery import strategy_loader
 
@@ -72,11 +77,18 @@ def restored_backtest_config(
             strategy_name,
             portfolio_info,
             loader or strategy_loader,
-            close_time_fn or get_cheat_on_close_time,
         )
     config = dict(spec.get("config") or {})
+    # D-47: round-trip the persisted lead time into the config when the config
+    # does not carry one, so a restart reproduces the run's exact instant.
+    if "cheat_on_close_lead_minutes" not in config:
+        persisted_lead = spec.get("cheat_on_close_lead_minutes")
+        if persisted_lead is not None:
+            config["cheat_on_close_lead_minutes"] = persisted_lead
     plan = resolve_execution(config, None)
-    return config, plan.mode == "cheat_on_close", str(spec.get("cheat_on_close_time") or ""), None
+    cheat = plan.mode == "cheat_on_close"
+    cheat_tm = close_variant_time(plan) if cheat else ""
+    return config, cheat, cheat_tm, None, plan.lead_minutes if cheat else 0
 
 
 def persisted_backtest_interval(
@@ -101,8 +113,12 @@ def persisted_backtest_interval(
     return resolved_interval
 
 
-def backtest_execution(config: dict[str, Any], strategy_name: str) -> tuple[bool, str]:
-    """Resolve the cheat-on-close metadata for a new backtest run."""
+def backtest_execution(config: dict[str, Any], strategy_name: str) -> tuple[bool, str, int]:
+    """Resolve the cheat-on-close metadata for a new backtest run (D-47).
+
+    Returns ``(cheat, decision_time, lead_minutes)`` so the persisted record
+    carries both ``n`` and the instant it resolved to.
+    """
     from quantide.service.backtest_options import resolve_execution
     from quantide.service.discovery import strategy_loader
 
@@ -113,8 +129,8 @@ def backtest_execution(config: dict[str, Any], strategy_name: str) -> tuple[bool
         strategy_cls = None
     plan = resolve_execution(config, strategy_cls)
     if plan.mode != "cheat_on_close":
-        return False, ""
-    return True, f"{plan.decision_time[0]:02d}:{plan.decision_time[1]:02d}"
+        return False, "", 0
+    return True, f"{plan.decision_time[0]:02d}:{plan.decision_time[1]:02d}", plan.lead_minutes
 
 
 def new_backtest_run(
@@ -134,7 +150,7 @@ def new_backtest_run(
     from quantide.service.benchmarks import normalize_benchmark
     from quantide.service.runtime_models import BacktestRun
 
-    cheat, cheat_tm = backtest_execution(config, strategy_name)
+    cheat, cheat_tm, cheat_lead = backtest_execution(config, strategy_name)
     return BacktestRun(
         runtime_id=f"backtest:{portfolio_id}",
         portfolio_id=portfolio_id,
@@ -149,6 +165,7 @@ def new_backtest_run(
         log_path=str(get_backtest_log_path(portfolio_id)),
         cheat_on_close=cheat,
         cheat_on_close_time=cheat_tm,
+        cheat_on_close_lead_minutes=cheat_lead,
         benchmark=normalize_benchmark(benchmark),
         preset_id=str(preset_id or ""),
     )

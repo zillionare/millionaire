@@ -345,6 +345,8 @@ def test_create_backtest_runtime_persists_cheat_metadata(tmp_path: Path):
     assert spec is not None, "runtime_specs 应持久化 backtest:p1"
     assert spec.get("cheat_on_close") is True
     assert spec.get("cheat_on_close_time") == "14:57"
+    # D-47: the persisted record carries n alongside the resolved instant.
+    assert spec.get("cheat_on_close_lead_minutes") == 3
 
 
 def test_create_backtest_runtime_persists_preset_id(tmp_path: Path):
@@ -387,6 +389,7 @@ def test_resolve_backtest_run_restores_cheat_from_persisted_specs(tmp_path: Path
             "config": {"symbol": "000001.SZ", "cheat_on_close": True},
             "cheat_on_close": True,
             "cheat_on_close_time": "14:30",
+            "cheat_on_close_lead_minutes": 30,
             "interval": "1d",
         }
     }

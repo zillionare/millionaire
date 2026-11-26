@@ -71,10 +71,13 @@ class ShadowBroker:
         self._bar_time = bar_time
         self._bar_rows = _frame_rows(bar_frame)
         self._bar_view = HistBarView(daily_bars, minute_model)
-        self._commission = _config_float(config, "commission", 1e-4)
-        self._stamp_tax = _config_float(config, "stamp_duty", 5e-4)
-        self._transfer_fee = _config_float(config, "transfer_fee", 1e-5)
-        self._min_commission = _config_float(config, "min_commission", 5.0)
+        from quantide.service.backtest_params import normalize_fee_keys
+
+        fee_config = normalize_fee_keys(dict(config or {}))
+        self._commission = _config_float(fee_config, "commission", 1e-4)
+        self._stamp_tax = _config_float(fee_config, "stamp_duty", 5e-4)
+        self._transfer_fee = _config_float(fee_config, "transfer_fee", 1e-5)
+        self._min_commission = _config_float(fee_config, "min_commission", 5.0)
         self._slippage = resolve_slippage(config)
         self._auction_epsilon = _config_float(config, "auction_epsilon", 0.001)
         self.trades: list[dict[str, Any]] = []

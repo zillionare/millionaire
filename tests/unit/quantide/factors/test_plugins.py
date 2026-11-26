@@ -107,7 +107,10 @@ def test_source_checkout_directory_is_rejected() -> None:
     assert result.skipped[0].reason is plugins.SkippedFactorReason.SOURCE_CHECKOUT_REJECTED
 
 
-def test_interval_filtering_rejects_cross_period_factor(tmp_path: Path, monkeypatch) -> None:
+def test_interval_filtering_allows_coarse_to_fine_but_rejects_fine_to_coarse(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """D-40: 30m may use 1d factors; 1d may not use 30m factors."""
     _write(
         tmp_path,
         "ai_intraday.py",
@@ -131,8 +134,11 @@ def test_interval_filtering_rejects_cross_period_factor(tmp_path: Path, monkeypa
     intraday_ids = [name for names in feature_groups("30m").values() for name in names]
     assert "ma20_slope" not in intraday_ids
     assert resolve_feature_selection(["ai_intraday"], "30m") == ["ai_intraday"]
+    # Coarse -> fine is allowed: a 30m strategy may use the daily factor (D-40).
+    assert resolve_feature_selection(["ma20_slope"], "30m") == ["ma20_slope"]
+    # Fine -> coarse is still rejected: a 1d strategy may not use a 30m factor.
     with pytest.raises(ValueError, match="周期"):
-        resolve_feature_selection(["ma20_slope"], "30m")
+        resolve_feature_selection(["ai_intraday"], "1d")
     assert discovery.plugins[0].bar_interval == "30m"
 
 
@@ -141,9 +147,12 @@ class _IntradayStrategy:
 
 
 def test_default_backtest_params_follow_strategy_interval() -> None:
+    """D-40: a 30m strategy's default factor set is the built-in 30m factors."""
+    from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
+
     defaults = default_backtest_params(_IntradayStrategy)
 
-    assert defaults["features"] == []
+    assert defaults["features"] == list(MINUTE_FACTOR_IDS)
 
 
 def test_hfq_plugin_cannot_request_reserved_adjust_column(tmp_path: Path) -> None:
@@ -646,3 +655,14 @@ def test_streamed_warm_matches_cold_and_applies_hfq_once(tmp_path: Path) -> None
     assert warm.schema == cold.schema
     assert warm.equals(cold)
     assert warm["ai_hfq_close"].to_list() == pytest.approx([20.0, 21.0])
+
+
+def test_thirty_minute_strategy_may_select_daily_factors() -> None:
+    """D-40: 30m can use 1d (coarse→fine), 1M can use 1d, 1d cannot use 30m."""
+    from quantide.factors.registry import allowed_factor_intervals
+
+    assert allowed_factor_intervals("30m") == {"30m", "1d"}
+    assert allowed_factor_intervals("1M") == {"1M", "1d"}
+    assert allowed_factor_intervals("1d") == {"1d"}
+    assert "ma20_slope" in resolve_feature_selection(None, "30m")
+    assert "ma20_slope" in resolve_feature_selection(["ma20_slope"], "1M")

@@ -45,6 +45,7 @@ class BacktestRun:
     log_path: str = ""
     cheat_on_close: bool = False
     cheat_on_close_time: str = ""
+    cheat_on_close_lead_minutes: int = 0
     benchmark: str = ""
     created_at: datetime.datetime = field(default_factory=datetime.datetime.now)
     updated_at: datetime.datetime = field(default_factory=datetime.datetime.now)
@@ -70,6 +71,7 @@ def build_backtest_spec(run: BacktestRun, feature_audit: dict[str, Any]) -> dict
         "interval": run.interval,
         "cheat_on_close": run.cheat_on_close,
         "cheat_on_close_time": run.cheat_on_close_time,
+        "cheat_on_close_lead_minutes": run.cheat_on_close_lead_minutes,
         "benchmark": run.benchmark,
         "feature_audit": feature_audit,
     }

@@ -333,6 +333,39 @@ def test_strategy_params_keeps_extra_decision_keys():
     assert params["invest"] == 50_000
 
 
+def test_strategy_params_signs_a_non_allowlisted_decision_key():
+    """R-04: a key outside PARAMS and the old allow-list still changes the fingerprint."""
+    from quantide.service.strategy_gate import strategy_params
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
+
+    base = strategy_params(LightGBM1DStrategy, {"top_k": 5})
+    changed = strategy_params(LightGBM1DStrategy, {"top_k": 5, "max_universe_size": 100})
+    assert "max_universe_size" not in base
+    assert changed["max_universe_size"] == 100
+
+
+def test_strategy_params_excludes_presentation_keys():
+    """R-04: benchmark/logging never changes the strategy identity."""
+    from quantide.service.strategy_gate import strategy_params
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
+
+    params = strategy_params(
+        LightGBM1DStrategy, {"benchmark": "000300.SH", "save_logs": True, "top_k": 5}
+    )
+    assert "benchmark" not in params
+    assert "save_logs" not in params
+
+
+def test_stamp_tax_alias_is_folded_into_stamp_duty():
+    """R-04: one canonical fee key is signed; the legacy alias is normalised."""
+    from quantide.service.strategy_gate import canonical_config
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
+
+    merged = canonical_config(LightGBM1DStrategy, {"stamp_tax": 0.001})
+    assert merged["stamp_duty"] == 0.001
+    assert "stamp_tax" not in merged
+
+
 def test_execution_and_fee_changes_turn_a_local_pass_stale(market):
     from quantide.service.risk_programs import RISK_PROGRAMS_KEY
 

@@ -347,11 +347,11 @@ def test_runner_resolve_cheat_on_close_from_config():
 
 
 def test_runner_resolve_cheat_on_close_time_default_is_9_30(monkeypatch):
-    """#46: cheat=False → (9, 30), cheat=True → settings."""
+    """D-47: cheat=False → (9, 30); cheat=True → close − n (default n=3 → 14:57)."""
     import quantide.service.runner as runner_module
 
     assert BacktestRunner._resolve_cheat_on_close_time(False) == (9, 30)
-    monkeypatch.setattr(runner_module, "get_cheat_on_close_time", lambda: "14:57")
+    monkeypatch.setattr(runner_module, "get_cheat_on_close_lead_minutes", lambda: 3)
     assert BacktestRunner._resolve_cheat_on_close_time(True) == (14, 57)
-    monkeypatch.setattr(runner_module, "get_cheat_on_close_time", lambda: "14:50")
+    monkeypatch.setattr(runner_module, "get_cheat_on_close_lead_minutes", lambda: 10)
     assert BacktestRunner._resolve_cheat_on_close_time(True) == (14, 50)

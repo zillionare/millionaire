@@ -10,7 +10,7 @@ import pytest
 
 from quantide.config.paths import set_app_config_dir_override
 from quantide.data.datasets import discovery as discovery_module
-from quantide.data.datasets.samples import SAMPLE_VERSION, load_manifest
+from quantide.data.datasets.samples import SAMPLE_VERSION, load_manifest, read_sample
 from quantide.data.datasets.registry import (
     ProviderRegistryError,
     enable_provider,
@@ -19,15 +19,19 @@ from quantide.data.datasets.registry import (
 )
 from quantide.data.datasets.store import read_aux
 from quantide.service.provider_sync import SyncRefused, sync_provider
+from tests.support.provider_fixture import write_dataset_parquet
 
 _GOOD = """
+import pathlib
+
 import polars as pl
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
-from quantide.data.datasets.samples import read_sample
+
+_HERE = pathlib.Path(__file__).resolve().parent
 
 
 def read(request: DatasetRequest) -> pl.DataFrame:
-    frame = read_sample("st_status")
+    frame = pl.read_parquet(_HERE / "st_status.parquet")
     if request.markets:
         frame = frame.filter(
             pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
@@ -43,13 +47,16 @@ PROVIDER_PLUGIN = ProviderPlugin(
 """
 
 _OTHER = """
+import pathlib
+
 import polars as pl
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
-from quantide.data.datasets.samples import read_sample
+
+_HERE = pathlib.Path(__file__).resolve().parent
 
 
 def read(request: DatasetRequest) -> pl.DataFrame:
-    frame = read_sample("st_status")
+    frame = pl.read_parquet(_HERE / "st_status.parquet")
     return frame.filter(pl.col("asset").str.starts_with("6"))
 
 
@@ -69,6 +76,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("QUANTIDE_DATA_HOME", str(market))
     directory = config / "providers"
     directory.mkdir(parents=True)
+    write_dataset_parquet(directory, "st_status", read_sample("st_status"))
+    write_dataset_parquet(directory, "calendar", read_sample("calendar"))
     yield directory, market
     set_app_config_dir_override(previous)
 
@@ -221,13 +230,16 @@ def test_unknown_provider_raises(env):
 
 
 _CALENDAR = """
+import pathlib
+
 import polars as pl
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
-from quantide.data.datasets.samples import read_sample
+
+_HERE = pathlib.Path(__file__).resolve().parent
 
 
 def read(request: DatasetRequest) -> pl.DataFrame:
-    return read_sample("calendar")
+    return pl.read_parquet(_HERE / "calendar.parquet")
 
 
 PROVIDER_PLUGIN = ProviderPlugin(

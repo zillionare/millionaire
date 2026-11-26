@@ -30,6 +30,22 @@ from quantide.factors.plugins import (
 
 EXTERNAL_GROUP = "自定义因子"
 
+#: Cross-interval factor availability (D-40 / FR-5310).  A strategy of interval
+#: ``I`` may use factors of ``J`` when ``J`` is listed; the daily factors align by
+#: D-39's rule.  Fine-period factors for a coarse-period strategy stay rejected.
+CROSS_INTERVAL_SAMPLING: dict[str, dict[str, str]] = {
+    "1d": {"1d": "same_bar"},
+    "30m": {"30m": "same_bar", "1d": "previous_day_close"},
+    "1M": {"1M": "same_bar", "1d": "month_end_close"},
+}
+
+
+def allowed_factor_intervals(interval: str | None) -> set[str]:
+    """Return the factor source intervals a strategy of ``interval`` may use."""
+    if interval is None:
+        return {"1d", "30m", "1M"}
+    return set(CROSS_INTERVAL_SAMPLING.get(interval, {interval}))
+
 
 def _tracking_defaults(plugin: FactorPlugin) -> TrackingDefaults:
     return TrackingDefaults(
@@ -78,16 +94,28 @@ def factor_plugin(factor_id: str) -> FactorPlugin | None:
 
 
 def all_factor_ids(interval: str | None = None) -> list[str]:
-    """Return builtins and external factor IDs, optionally for one interval."""
+    """Return builtins and external factor IDs, optionally for one interval.
+
+    Built-in 30m factors (D-40) are part of the catalog so a 30m preset can
+    reference them; they are listed for ``30m`` and the unfiltered catalog only.
+    """
     builtins = list(FEATURE_COLS) if interval in (None, "1d") else []
+    minute = list(_minute_factor_ids()) if interval in (None, "30m") else []
     return [
         *builtins,
+        *minute,
         *(
             plugin.factor_id
             for plugin in discovery().plugins
             if interval is None or plugin.bar_interval == interval
         ),
     ]
+
+
+def _minute_factor_ids() -> tuple[str, ...]:
+    from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
+
+    return tuple(MINUTE_FACTOR_IDS)
 
 
 def feature_groups(interval: str | None = None) -> OrderedDict[str, list[str]]:
@@ -155,8 +183,16 @@ def _failed_wind_tunnel_ids(candidates: Sequence[str]) -> set[str]:
 def resolve_feature_selection(
     requested: Sequence[str] | None, interval: str | None = None
 ) -> list[str]:
-    groups = feature_groups(interval)
-    ordered = [name for names in groups.values() for name in names]
+    """Resolve a strategy's factor selection under the cross-interval rule (D-40).
+
+    A strategy may use its own interval's factors plus any *coarser* interval
+    listed in :data:`CROSS_INTERVAL_SAMPLING` (``30m``→``1d``, ``1M``→``1d``); a
+    finer factor for a coarser strategy (``1d``→``30m``) is still rejected with
+    an explanation.  With no request, every factor the interval may use is
+    returned in catalog order, minus any FAIL wind-tunnel factor.
+    """
+    allowed = allowed_factor_intervals(interval)
+    ordered = _ordered_for_intervals(allowed)
     if not requested:
         failed = _failed_wind_tunnel_ids(ordered)
         return [name for name in ordered if name not in failed]
@@ -176,6 +212,21 @@ def resolve_feature_selection(
         raise ValueError(f"风洞 FAIL 因子已被阻断: {', '.join(sorted(failed))}")
     selected = set(requested)
     return [name for name in ordered if name in selected]
+
+
+def _ordered_for_intervals(intervals: set[str]) -> list[str]:
+    """Catalog-ordered factor IDs across a set of allowed source intervals."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for interval in ("1d", "30m", "1M"):
+        if interval not in intervals:
+            continue
+        for names in feature_groups(interval).values():
+            for name in names:
+                if name not in seen:
+                    seen.add(name)
+                    ordered.append(name)
+    return ordered
 
 
 def factor_source_hash(factor_id: str) -> str:
@@ -254,8 +305,10 @@ def compute_feature_panel(
 
 
 __all__ = [
+    "CROSS_INTERVAL_SAMPLING",
     "EXTERNAL_GROUP",
     "all_factor_ids",
+    "allowed_factor_intervals",
     "catalog_version",
     "compute_feature_panel",
     "discovery",

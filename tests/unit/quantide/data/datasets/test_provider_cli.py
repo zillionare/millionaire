@@ -13,16 +13,20 @@ import pytest
 import quantide.cli as cli
 from quantide.config.paths import set_app_config_dir_override
 from quantide.data.datasets.registry import load_registry
-from quantide.data.datasets.samples import SAMPLE_VERSION
+from quantide.data.datasets.samples import SAMPLE_VERSION, read_sample
+from tests.support.provider_fixture import write_dataset_parquet
 
 _GOOD = """
+import pathlib
+
 import polars as pl
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
-from quantide.data.datasets.samples import read_sample
+
+_HERE = pathlib.Path(__file__).resolve().parent
 
 
 def read(request: DatasetRequest) -> pl.DataFrame:
-    frame = read_sample("st_status")
+    frame = pl.read_parquet(_HERE / "st_status.parquet")
     if request.markets:
         frame = frame.filter(
             pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
@@ -32,7 +36,7 @@ def read(request: DatasetRequest) -> pl.DataFrame:
 
 PROVIDER_PLUGIN = ProviderPlugin(
     provider_id="good_st",
-    display_name="sample st_status",
+    display_name="parquet st_status",
     version="1.0.0",
     capabilities=(DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
     read=read,
@@ -57,13 +61,16 @@ PROVIDER_PLUGIN = ProviderPlugin(
 """
 
 _BROKEN_UNITS = """
+import pathlib
+
 import polars as pl
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
-from quantide.data.datasets.samples import read_sample
+
+_HERE = pathlib.Path(__file__).resolve().parent
 
 
 def read(request: DatasetRequest) -> pl.DataFrame:
-    frame = read_sample("bars:1d")
+    frame = pl.read_parquet(_HERE / "bars_1d.parquet")
     return frame.with_columns((pl.col("volume") * 100).alias("volume"))
 
 
@@ -86,6 +93,10 @@ def provider_dir(tmp_path, monkeypatch):
     previous = set_app_config_dir_override(config)
     directory = config / "providers"
     directory.mkdir(parents=True)
+    # R-03: a "good" provider may not import the sample API, so it reads a
+    # legitimate parquet seeded beside it.
+    write_dataset_parquet(directory, "st_status", read_sample("st_status"))
+    write_dataset_parquet(directory, "bars:1d", read_sample("bars:1d"))
     yield directory
     set_app_config_dir_override(previous)
 
@@ -466,13 +477,13 @@ from pathlib import Path
 import polars as pl
 
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
-from quantide.data.datasets.samples import read_sample
 
+_HERE = Path(__file__).resolve().parent
 Path({marker!r}).write_text(str(os.getpid()))
 
 
 def read(request: DatasetRequest) -> pl.DataFrame:
-    frame = read_sample("st_status")
+    frame = pl.read_parquet(_HERE / "st_status.parquet")
     if request.markets:
         frame = frame.filter(
             pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
@@ -652,6 +663,7 @@ def sync_env(tmp_path, monkeypatch):
     monkeypatch.setenv("QUANTIDE_DATA_HOME", str(market))
     directory = config / "providers"
     directory.mkdir(parents=True)
+    write_dataset_parquet(directory, "st_status", read_sample("st_status"))
     yield directory, market
     set_app_config_dir_override(previous)
 

@@ -369,6 +369,7 @@ def _connect_market(
         intents=_isolate_intents(scratch),
         daily=_daily_dates_snapshot(daily_bars),
         minute_store=data_package._minute_bars_store,
+        index_weight=data_package._index_weight_store,
     )
     calendar.load(calendar_path, fetch_missing=False)
     daily_bars.connect(daily_path, calendar_path, fetch_missing=False)
@@ -376,6 +377,7 @@ def _connect_market(
     basic_path = scratch / "daily_basic.parquet"
     daily_basic.load(basic_path if basic_path.exists() else scratch / "absent-daily-basic.parquet")
     state.minute_store = _connect_minutes(minutes, scratch)
+    data_package._index_weight_store = _isolate_index_weight(scratch, calendar)
 
     def restore() -> None:
         _restore_market(state)
@@ -395,6 +397,8 @@ class _MarketState:
     daily: tuple[Any, Any]
     #: The package-level minute store the coverage preflight reads.
     minute_store: Any = None
+    #: R-11: the package-level index-weight store the ``index_pit`` universe reads.
+    index_weight: Any = None
 
 
 def _restore_market(state: _MarketState) -> None:
@@ -409,6 +413,7 @@ def _restore_market(state: _MarketState) -> None:
     daily_bars._initialized = False
     minute_bars._store = state.minutes
     data_package._minute_bars_store = state.minute_store
+    data_package._index_weight_store = state.index_weight
     for module, store in state.intents:
         module.monthly_intent_store = store
     _calendar_restore(calendar, state.calendar)
@@ -496,6 +501,33 @@ def _connect_minutes(minutes: pl.DataFrame | None, scratch: Path) -> Any:
     return store
 
 
+def _isolate_index_weight(scratch: Path, calendar: Any) -> Any:
+    """Copy the real index-weight snapshots into the scratch store (R-11).
+
+    The ``index_pit`` universe reads ``get_index_weight_store()``, which the
+    tunnel otherwise leaves pointing at the real, unsigned global store.  The
+    replay must read exactly the bytes the gate could sign, so the store is
+    rebuilt from the real rows inside the scratch directory; the caller restores
+    the original reference afterwards.  When the real store is absent or empty a
+    fresh empty store is installed, so a strategy that needs constituents fails
+    loudly instead of silently reading production data.
+    """
+    import quantide.data as data_package
+    from quantide.data.stores.index_weight import IndexWeightStore
+
+    isolated = IndexWeightStore(scratch / "index_weight", calendar)
+    real = data_package._index_weight_store
+    if real is not None:
+        try:
+            scan = real._scan_store(keep_partition_col=False)
+            rows = scan.collect() if scan is not None else None
+        except Exception:
+            rows = None
+        if rows is not None and not rows.is_empty():
+            isolated.append_data(rows)
+    return isolated
+
+
 def _isolate_intents(scratch: Path) -> list[tuple[Any, Any]]:
     """Give the run a private monthly intent ledger; return what to restore.
 
@@ -560,6 +592,8 @@ def prepare_request_market(
     end: dt.date,
     interval: str,
     cutoff: str = "",
+    *,
+    cheat_on_close: bool = False,
 ) -> tuple[pl.DataFrame, pl.DataFrame | None, Path, Path]:
     """Build one run's offline market frames and the calendar/stock files."""
     calendar_path = scratch / "calendar.parquet"
@@ -569,7 +603,9 @@ def prepare_request_market(
     minutes = minute_window(root, start, end) if interval == "30m" else None
     daily, minutes = restrict_market(daily, minutes, start, end, interval)
     if cutoff:
-        daily, minutes = perturb_market(daily, minutes, parse_cutoff(cutoff))
+        daily, minutes = perturb_market(
+            daily, minutes, parse_cutoff(cutoff), cheat_on_close=cheat_on_close
+        )
     sessions = set(daily["date"].to_list())
     if minutes is not None:
         sessions.update(minutes["date"].dt.date().unique().to_list())
@@ -584,6 +620,8 @@ def prepare_local_market(
     end: dt.date,
     interval: str,
     cutoff: str = "",
+    *,
+    cheat_on_close: bool = False,
 ) -> tuple[pl.DataFrame, pl.DataFrame | None, Path, Path]:
     """Build one run's market from the *signed* local frames, byte for byte.
 
@@ -618,7 +656,9 @@ def prepare_local_market(
     if interval == "30m" and minutes is None:
         raise TunnelEnvironmentError("签名行情缺少已收盘 30 分钟 bar，不能重放")
     if cutoff:
-        daily, minutes = perturb_market(daily, minutes, parse_cutoff(cutoff))
+        daily, minutes = perturb_market(
+            daily, minutes, parse_cutoff(cutoff), cheat_on_close=cheat_on_close
+        )
     return daily, minutes, calendar_path, stock_path
 
 
@@ -637,19 +677,22 @@ def perturb_market(
     daily: pl.DataFrame,
     minutes: pl.DataFrame | None,
     cutoff: dt.date | dt.datetime,
+    *,
+    cheat_on_close: bool = False,
 ) -> tuple[pl.DataFrame, pl.DataFrame | None]:
     """Shock every bar strictly after ``cutoff``; the past stays bit-identical.
 
-    An intraday (30m) cutoff also shocks the daily *decision* fields of the
-    cutoff day: that day's close is not known at, say, 10:00, so a strategy
-    reading it intraday must be caught.  At the 15:00 close the daily bar is
-    complete, so that day's decision fields stay and only later sessions are
-    shocked.  The execution fields of the cutoff day (limits, adjustment and ST)
-    always stay intact because they are known before the session opens and a
-    correct fill must not change.
+    An intraday (30m) cutoff shocks the daily *decision* fields of the cutoff
+    day because that day's close is not known while the session is open.  Per
+    D-39/R-10, the cutoff day's daily bar is visible **only** when the plan is
+    ``cheat_on_close`` and the cutoff is the last 30m slot (15:00): then the
+    forming daily bar is legitimately readable.  Every other slot leaves the
+    day's daily bar invisible (shocked), so a strategy peeking at it is caught.
+    The execution fields of the cutoff day (limits, adjustment and ST) always
+    stay intact because they are known before the session opens.
     """
     if isinstance(cutoff, dt.datetime):
-        shocked_daily = _perturb_intraday_daily(daily, cutoff)
+        shocked_daily = _perturb_intraday_daily(daily, cutoff, cheat_on_close=cheat_on_close)
         shocked_minutes = None if minutes is None else perturb_frame(minutes, cutoff)
         return shocked_daily, shocked_minutes
     shocked_daily = perturb_frame(daily, cutoff) if not daily.is_empty() else daily
@@ -657,7 +700,14 @@ def perturb_market(
     return shocked_daily, shocked_minutes
 
 
-def _perturb_intraday_daily(frame: pl.DataFrame, cutoff: dt.datetime) -> pl.DataFrame:
+def _daily_bar_visible(cutoff: dt.datetime, *, cheat_on_close: bool) -> bool:
+    """Whether the cutoff day's daily bar is visible at this decision instant (D-39/R-10)."""
+    return cheat_on_close and cutoff.time() >= CLOSE_SLOT
+
+
+def _perturb_intraday_daily(
+    frame: pl.DataFrame, cutoff: dt.datetime, *, cheat_on_close: bool = False
+) -> pl.DataFrame:
     """Shock the daily factor inputs but keep that day's execution metadata.
 
     The close side and the open side move in opposite directions, so a daily
@@ -668,7 +718,7 @@ def _perturb_intraday_daily(frame: pl.DataFrame, cutoff: dt.datetime) -> pl.Data
     if frame.is_empty():
         return frame
     day = cutoff.date()
-    if cutoff.time() >= CLOSE_SLOT:
+    if _daily_bar_visible(cutoff, cheat_on_close=cheat_on_close):
         decision_future = pl.col("date") > pl.lit(day)
     else:
         decision_future = pl.col("date") >= pl.lit(day)

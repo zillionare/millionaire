@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import multiprocessing
 import os
-import pickle
 import signal
 import subprocess
 import sys
@@ -213,13 +213,129 @@ def _rss_bytes(pid: int) -> int | None:
         return None
 
 
+#: Worker results are UTF-8 JSON, never pickle (R-02).  A payload that is a
+#: Polars DataFrame or raw bytes is written to a sidecar file and the JSON
+#: envelope only names it, so unpickling untrusted data is impossible.
+_RESULT_ENCODING = "json"
+#: Refuse to load a result larger than this; a runaway worker is a failure, not
+#: a parent-side memory spike.
+_MAX_RESULT_BYTES = 64 * 1024 * 1024
+
+
+class ResultTooLarge(RuntimeError):
+    """A worker wrote a result beyond the size budget."""
+
+
+class ResultNotReadable(RuntimeError):
+    """A worker result is malformed, non-JSON or otherwise unusable."""
+
+
 def _write_result(path: str, ok: bool, payload: Any) -> None:
+    """Write ``(ok, payload)`` as JSON plus an optional binary sidecar.
+
+    Only plain data (dict/list/str/int/float/bool/None) is accepted inline; a
+    ``pl.DataFrame`` or ``bytes`` is spooled to ``<path>.data`` (IPC / raw).  A
+    value that is none of these is rejected before it can reach the parent, so a
+    Provider returning an object with ``__reduce__`` cannot execute in the parent.
+    """
+    envelope, sidecar = _encode_payload(path, ok, payload)
+    del sidecar
     temporary = f"{path}.tmp"
-    with open(temporary, "wb") as handle:
-        pickle.dump((ok, payload), handle, protocol=pickle.HIGHEST_PROTOCOL)
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(envelope, handle, allow_nan=False, default=_json_default)
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temporary, path)
+
+
+def _encode_payload(path: str, ok: bool, payload: Any) -> tuple[dict[str, Any], bool]:
+    """Return the JSON envelope and whether a binary sidecar was written."""
+    import polars as pl
+
+    if not ok:
+        return {"ok": False, "error": str(payload)}, False
+    if isinstance(payload, pl.DataFrame):
+        payload.write_ipc(f"{path}.data")
+        return {"ok": True, "kind": "frame", "data": f"{path}.data"}, True
+    if isinstance(payload, (bytes, bytearray)):
+        with open(f"{path}.data", "wb") as handle:
+            handle.write(bytes(payload))
+        return {"ok": True, "kind": "bytes", "data": f"{path}.data"}, True
+    if not _is_plain_json(payload):
+        # Refuse rather than fall back to pickle: a non-plain object is exactly
+        # the arbitrary-code vector this transport exists to close (R-02).
+        return {
+            "ok": False,
+            "error": f"worker returned a non-JSON type: {type(payload).__name__}",
+        }, False
+    return {"ok": True, "kind": "json", "value": payload}, False
+
+
+def _is_plain_json(value: Any) -> bool:
+    """Whether ``value`` round-trips through strict JSON (no NaN/Inf, no objects).
+
+    ``date``/``datetime``/``Enum`` are framework-produced scalars with an
+    unambiguous text form; they are coerced to strings rather than rejected.
+    Any other object is refused, so a user object with ``__reduce__`` can never
+    be reconstructed in the parent.
+    """
+    import datetime as dt
+    from enum import Enum
+
+    def _reject(obj: Any) -> Any:
+        if isinstance(obj, (dt.date, dt.datetime)):
+            return obj.isoformat()
+        if isinstance(obj, Enum):
+            return obj.value
+        raise TypeError(f"non-JSON type: {type(obj).__name__}")
+
+    try:
+        json.dumps(value, allow_nan=False, default=_reject)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _json_default(obj: Any) -> Any:
+    """Serialise the framework scalars that legitimately appear in worker output."""
+    import datetime as dt
+    from enum import Enum
+
+    if isinstance(obj, (dt.date, dt.datetime)):
+        return obj.isoformat()
+    if isinstance(obj, Enum):
+        return obj.value
+    raise TypeError(f"non-JSON type: {type(obj).__name__}")
+
+
+def _read_result(path: str) -> tuple[bool, Any]:
+    """Read a worker result from JSON (and its sidecar), never unpickling."""
+    size = os.path.getsize(path)
+    if size > _MAX_RESULT_BYTES:
+        raise ResultTooLarge(f"worker result is {size} bytes (limit {_MAX_RESULT_BYTES})")
+    with open(path, encoding="utf-8") as handle:
+        envelope = json.load(handle)
+    if not isinstance(envelope, dict) or "ok" not in envelope:
+        raise ResultNotReadable("worker result is not a JSON envelope")
+    if not envelope["ok"]:
+        return False, str(envelope.get("error") or "")
+    kind = envelope.get("kind")
+    if kind == "json":
+        return True, envelope.get("value")
+    if kind == "frame":
+        return True, _read_frame_sidecar(str(envelope.get("data") or ""))
+    if kind == "bytes":
+        with open(str(envelope.get("data") or ""), "rb") as handle:
+            return True, handle.read()
+    raise ResultNotReadable(f"unknown worker result kind: {kind!r}")
+
+
+def _read_frame_sidecar(path: str) -> Any:
+    import polars as pl
+
+    if not path or not os.path.exists(path):
+        raise ResultNotReadable("worker frame sidecar is missing")
+    return pl.read_ipc(path)
 
 
 def _child(
@@ -367,18 +483,12 @@ def _memory_outcome(
     return None, 0
 
 
-def _read_result(path: str) -> tuple[bool, Any]:
-    with open(path, "rb") as handle:
-        ok, payload = pickle.load(handle)
-    return bool(ok), payload
-
-
 def _ready_result(process: BaseProcess, result_path: str) -> ProcessOutcome | None:
     if not os.path.exists(result_path):
         return None
     try:
         ok, payload = _read_result(result_path)
-    except (EOFError, OSError, pickle.UnpicklingError):
+    except (EOFError, OSError, ValueError, ResultTooLarge, ResultNotReadable):
         if process.is_alive():
             return None
         return ProcessOutcome(FAILED, error="worker result was not readable")
@@ -439,7 +549,7 @@ def run_isolated(
     finally:
         _terminate(process, owned_group_hint)
         _close_windows_job(job)
-        for path in (result_path, f"{result_path}.tmp"):
+        for path in (result_path, f"{result_path}.tmp", f"{result_path}.data"):
             try:
                 os.unlink(path)
             except FileNotFoundError:

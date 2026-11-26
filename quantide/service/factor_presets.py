@@ -120,19 +120,32 @@ def strategy_interval(strategy_id: str) -> str:
 
 
 def _feature_interval(factor_id: str) -> str:
+    """Return a factor's source interval: plugin, built-in 30m, else 1d (D-40)."""
+    from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
+
+    if factor_id in MINUTE_FACTOR_IDS:
+        return "30m"
     plugin = discover_factor_plugins().by_id(factor_id)
     return plugin.bar_interval if plugin is not None else "1d"
 
 
 def _validate_features(features: list[str], bar_interval: str) -> tuple[str, ...]:
+    """Validate a preset's factors under the cross-interval rule (D-40).
+
+    A preset for a ``30m``/``1M`` strategy may include ``1d`` factors (aligned by
+    D-39); a finer factor for a coarser strategy is rejected.
+    """
+    from quantide.factors.registry import allowed_factor_intervals
+
     if not features:
         raise ValueError("因子组合必须至少包含一个因子")
+    allowed = allowed_factor_intervals(bar_interval)
     known = set(all_factor_ids())
     for factor_id in features:
         if factor_id not in known:
             raise ValueError(f"组合引用缺失因子: {factor_id}")
         interval = _feature_interval(factor_id)
-        if interval != bar_interval:
+        if interval not in allowed:
             raise ValueError(f"因子 {factor_id} 周期 {interval} 与组合周期 {bar_interval} 不匹配")
         badge = factor_wind_tunnel_badge(factor_id)
         if badge.badge_status == "FAIL":
@@ -152,6 +165,9 @@ class FactorPreset:
     features: tuple[str, ...]
     label_kind: str | None = "raw_return"
     strategy_params: dict[str, Any] = field(default_factory=dict)
+    #: D-40: each factor's source interval, recorded so the preset carries the
+    #: cross-interval sampling and a source-period change moves the hash.
+    feature_intervals: dict[str, str] = field(default_factory=dict)
     updated_at: str = ""
     preset_hash: str = ""
 
@@ -166,6 +182,8 @@ class FactorPreset:
             "strategy_params": self.strategy_params,
             "updated_at": self.updated_at,
         }
+        if self.feature_intervals:
+            payload["feature_intervals"] = dict(sorted(self.feature_intervals.items()))
         if self.label_kind is not None:
             payload["label_kind"] = self.label_kind
         else:
@@ -204,6 +222,10 @@ class FactorPreset:
             if payload.get("factor_only")
             else str(payload.get("label_kind") or "raw_return"),
             strategy_params=dict(payload.get("strategy_params") or {}),
+            feature_intervals={
+                str(key): str(value)
+                for key, value in (payload.get("feature_intervals") or {}).items()
+            },
             updated_at=str(payload.get("updated_at") or ""),
             preset_hash=str(payload.get("preset_hash") or ""),
         )
@@ -211,6 +233,11 @@ class FactorPreset:
         if preset.preset_hash and preset.preset_hash != expected:
             raise ValueError(f"组合指纹不匹配: {preset.preset_id}")
         return preset
+
+
+def _feature_intervals(features: tuple[str, ...]) -> dict[str, str]:
+    """Record each factor's source interval for the preset and its hash (D-40)."""
+    return {factor: _feature_interval(factor) for factor in features}
 
 
 def validate_preset(preset: FactorPreset) -> FactorPreset:
@@ -225,7 +252,11 @@ def validate_preset(preset: FactorPreset) -> FactorPreset:
                 f"组合周期 {preset.bar_interval} 与策略周期 {expected_interval} 不匹配"
             )
     features = _validate_features(list(preset.features), preset.bar_interval)
-    return replace(preset, features=features, preset_hash=preset.compute_hash())
+    intervals = _feature_intervals(features)
+    # Compute the hash on the *validated* preset (with features + intervals) so a
+    # later ``from_dict`` reproduces it exactly.
+    validated = replace(preset, features=features, feature_intervals=intervals)
+    return replace(validated, preset_hash=validated.compute_hash())
 
 
 def save_preset(

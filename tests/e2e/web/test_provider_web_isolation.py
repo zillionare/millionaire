@@ -29,13 +29,13 @@ from pathlib import Path
 import polars as pl
 
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
-from quantide.data.datasets.samples import read_sample
 
+_HERE = Path(__file__).resolve().parent
 Path({marker!r}).write_text(str(os.getpid()))
 
 
 def read(request: DatasetRequest) -> pl.DataFrame:
-    frame = read_sample("st_status")
+    frame = pl.read_parquet(_HERE / "st_status.parquet")
     if request.markets:
         frame = frame.filter(
             pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
@@ -59,7 +59,16 @@ def _write_provider(directory: Path, provider_id: str) -> tuple[Path, Path]:
     path.write_text(
         _PROVIDER.format(marker=str(marker), provider_id=provider_id), encoding="utf-8"
     )
+    _seed_st_parquet(directory)
     return path, marker
+
+
+def _seed_st_parquet(directory: Path) -> None:
+    """Seed the st_status frame beside the provider (R-03 forbids the sample API)."""
+    from quantide.data.datasets.samples import read_sample
+
+    directory.mkdir(parents=True, exist_ok=True)
+    read_sample("st_status").write_parquet(directory / "st_status.parquet")
 
 
 def _record_pass(provider_id: str, path: Path, *, sample_digest: str | None = None) -> None:

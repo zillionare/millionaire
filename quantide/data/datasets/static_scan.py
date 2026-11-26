@@ -18,7 +18,19 @@ SAMPLE_PATH_MARKERS: tuple[str, ...] = ("samples/v", "assets/samples")
 #: A literal with more elements than this is a hard-coded answer table, not a
 #: field mapping; the contract asks for tables split per dataset instead.
 MAX_LITERAL_ELEMENTS = 50
-SCAN_VERSION = "1.0.0"
+#: R-03: modules that hold the answer key or the comparison logic.  A provider
+#: that imports them can return the expected values directly and pass without
+#: doing any work, so importing them is refused.
+BANNED_IMPORTS: tuple[str, ...] = (
+    "quantide.data.datasets.samples",
+    "quantide.data.datasets.wind_tunnel",
+    "quantide.data.datasets.compare",
+    "quantide.data.datasets.registry",
+    "quantide.data.datasets.static_scan",
+)
+#: Names that turn a string into arbitrary code at import time (R-03).
+BANNED_NAMES: tuple[str, ...] = ("importlib", "__import__", "exec", "eval")
+SCAN_VERSION = "1.1.0"
 _LITERAL_NODES = (ast.Set, ast.Dict, ast.Tuple, ast.List)
 
 
@@ -59,6 +71,72 @@ def _string_findings(node: ast.AST) -> list[ScanFinding]:
     return findings
 
 
+def _import_findings(node: ast.AST) -> list[ScanFinding]:
+    """Reject imports of the answer key and dynamic-import builtins (R-03)."""
+    findings: list[ScanFinding] = []
+    for child in ast.walk(node):
+        finding = _node_import_finding(child)
+        if finding is not None:
+            findings.append(finding)
+    return findings
+
+
+def _node_import_finding(child: ast.AST) -> ScanFinding | None:
+    """Return the refusal for one AST node, or ``None`` when it is clean."""
+    if isinstance(child, ast.Import):
+        return _import_alias_finding(child)
+    if isinstance(child, ast.ImportFrom):
+        return _import_from_finding(child)
+    if isinstance(child, ast.Name) and child.id in BANNED_NAMES:
+        return ScanFinding("dynamic_exec", child.lineno, f"Provider 不得使用动态执行：{child.id}")
+    if (
+        isinstance(child, ast.Attribute)
+        and isinstance(child.value, ast.Name)
+        and child.value.id in {"importlib", "builtins"}
+    ):
+        return ScanFinding(
+            "dynamic_exec",
+            child.lineno,
+            f"Provider 不得使用动态执行：{child.value.id}.{child.attr}",
+        )
+    return None
+
+
+def _import_alias_finding(node: ast.Import) -> ScanFinding | None:
+    for alias in node.names:
+        if _banned_module(alias.name) or alias.name.split(".")[-1] in BANNED_NAMES:
+            return ScanFinding(
+                "answer_key_import",
+                node.lineno,
+                f"Provider 不得导入比对/样本模块：{alias.name}",
+            )
+    return None
+
+
+def _import_from_finding(node: ast.ImportFrom) -> ScanFinding | None:
+    module = node.module or ""
+    # ``from quantide.data.datasets import samples`` names the module in the
+    # imported alias, not in ``module``.
+    targets = [module, *(f"{module}.{alias.name}" for alias in node.names)]
+    banned = (
+        any(_banned_module(target) for target in targets)
+        or module.split(".")[-1] in BANNED_NAMES
+        or any(alias.name in BANNED_NAMES for alias in node.names)
+    )
+    if not banned:
+        return None
+    return ScanFinding(
+        "answer_key_import",
+        node.lineno,
+        f"Provider 不得导入比对/样本模块：{module}",
+    )
+
+
+def _banned_module(module: str) -> bool:
+    """Whether ``module`` is, or is a submodule of, a banned answer-key module."""
+    return any(module == banned or module.startswith(banned + ".") for banned in BANNED_IMPORTS)
+
+
 def _collection_size(node: ast.AST) -> int:
     if isinstance(node, ast.Dict):
         return len(node.keys)
@@ -93,7 +171,11 @@ def scan_source(source: str, *, filename: str = "<provider>") -> ScanResult:
         return ScanResult(
             (ScanFinding("syntax_error", int(exc.lineno or 0), f"语法错误：{exc.msg}"),)
         )
-    findings = [*_string_findings(tree), *_literal_findings(tree)]
+    findings = [
+        *_string_findings(tree),
+        *_import_findings(tree),
+        *_literal_findings(tree),
+    ]
     return ScanResult(tuple(sorted(findings, key=lambda item: (item.line, item.code))))
 
 
@@ -108,6 +190,8 @@ def scan_file(path: str | Path) -> ScanResult:
 
 
 __all__ = [
+    "BANNED_IMPORTS",
+    "BANNED_NAMES",
     "MAX_LITERAL_ELEMENTS",
     "SAMPLE_PATH_MARKERS",
     "SCAN_VERSION",

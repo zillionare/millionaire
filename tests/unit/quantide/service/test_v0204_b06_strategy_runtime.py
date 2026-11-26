@@ -762,6 +762,10 @@ def test_start_strategy_runtime_direct_success_path(monkeypatch):
             started.append(self.name)
 
     monkeypatch.setattr(_threading, "Thread", _FakeThread)
+    # R-05: a paper start re-checks the gate; this test exercises the launcher.
+    monkeypatch.setattr(
+        strategy_runtime_manager, "_require_restart_gate", lambda *args, **kwargs: None
+    )
     fake_broker = SimpleNamespace()
     runtime = strategy_runtime_manager._start_strategy_runtime(
         mode="paper",

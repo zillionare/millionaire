@@ -3,12 +3,12 @@
 Targets specific missing lines reported by /tmp/gg.json:
   - _as_date string parse success/failure (lines 32-37)
   - _as_int fallback (lines 43-44)
-  - parse_cheat_on_close_time non-string rejection (line 53)
+  - parse_cheat_on_close_lead_minutes non-int rejection (D-47)
   - _normalize_path_prefix default + prepend slash (lines 84, 86)
   - _load_app_state missing row (line 119)
   - _build_gateway_base_url full URL + server-with-scheme (lines 127, 138)
   - _apply_dev_stub_overrides no-op when runtime None (line 154)
-  - get_cheat_on_close_time ValueError fallback (lines 290-291)
+  - get_cheat_on_close_lead_minutes fallback (D-47)
   - get_tushare_token dev stub path (line 311)
   - _normalize_receivers list input (line 336)
 """
@@ -27,10 +27,10 @@ from quantide.config.settings import (
     _build_gateway_base_url,
     _normalize_path_prefix,
     _normalize_receivers,
-    get_cheat_on_close_time,
+    get_cheat_on_close_lead_minutes,
     get_mail_receivers,
     get_tushare_token,
-    parse_cheat_on_close_time,
+    parse_cheat_on_close_lead_minutes,
 )
 from quantide.data.models.app_state import AppState
 
@@ -88,13 +88,13 @@ def test_as_int_falls_back_on_none():
     assert _as_int(None, 7) == 7
 
 
-# --- parse_cheat_on_close_time ----------------------------------------------
+# --- parse_cheat_on_close_lead_minutes --------------------------------------
 
 
-def test_parse_cheat_on_close_time_rejects_non_string():
-    """Line 53: non-string input raises ValueError mentioning type."""
-    with pytest.raises(ValueError, match="must be string"):
-        parse_cheat_on_close_time(123)
+def test_parse_cheat_on_close_lead_minutes_rejects_non_int():
+    """D-47: non-int input raises ValueError mentioning the type."""
+    with pytest.raises(ValueError, match="must be int"):
+        parse_cheat_on_close_lead_minutes("3")
 
 
 # --- _normalize_path_prefix -------------------------------------------------
@@ -157,14 +157,14 @@ def test_apply_dev_stub_overrides_returns_settings_unchanged_when_runtime_none(m
     assert settings_module._apply_dev_stub_overrides(sentinel) is sentinel
 
 
-# --- get_cheat_on_close_time ------------------------------------------------
+# --- get_cheat_on_close_lead_minutes ----------------------------------------
 
 
-def test_get_cheat_on_close_time_falls_back_when_settings_value_invalid(monkeypatch):
-    """Lines 290-291: parse raises ValueError -> fallback to '14:57'."""
-    bad_settings = SimpleNamespace(cheat_on_close_time="99:99")
+def test_get_cheat_on_close_lead_minutes_falls_back_when_settings_value_invalid(monkeypatch):
+    """D-47: an invalid persisted n falls back to 3."""
+    bad_settings = SimpleNamespace(cheat_on_close_lead_minutes=0)
     monkeypatch.setattr(settings_module, "get_settings", lambda: bad_settings)
-    assert get_cheat_on_close_time() == "14:57"
+    assert get_cheat_on_close_lead_minutes() == 3
 
 
 # --- get_tushare_token ------------------------------------------------------

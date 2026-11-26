@@ -137,6 +137,10 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
     ATTRIBUTION = "shap"
     #: 声明回测向导应展示“选择因子”步骤。
     SUPPORTS_FEATURE_SELECTION = True
+    #: History sessions the local replay must sign before the window (R-09):
+    #: the default ``train_window`` (45) plus the ~35-session factor warm-up.
+    #: The replay refuses a shorter store instead of silently truncating it.
+    WARMUP_SESSIONS = 80
     PARAMS: dict[str, Any] = {
         "top_k": 5,
         "universe_size": 2000,
@@ -425,7 +429,7 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         self._model_engine = engine
         self._save_model_artifact(model, engine, train_df, effective_from=day)
         self._model_pending = False
-        # 启动阶段构建的面板只用于训练；14:57 必须用最新 forming bar 重建。
+        # 启动阶段构建的面板只用于训练；收盘前 n 分钟的决策必须用最新 forming bar 重建。
         self._cached_norm_panel = None
         self._panel_start = None
         self._panel_end = None
@@ -583,7 +587,7 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         return self._model is None or self._days_since_train >= self.retrain_days
 
     def _in_decision_window(self, tm: datetime.datetime) -> bool:
-        """实盘/模拟盘的决策窗口：交易日 14:57 之后（含盘后补算）。
+        """实盘/模拟盘的决策窗口：交易日收盘前 n 分钟之后（含盘后补算，D-47）。
 
         回测由 runner 决定触发时刻，不做限制。
         """
@@ -596,15 +600,12 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
                 return execution_clock.phase(tm).name == "post_close"
             except Exception:
                 return tm.time() >= datetime.time(15, 0)
-        try:
-            from quantide.service.execution_clock import execution_clock
+        from quantide.service.execution_clock import SESSION_CLOSE
 
-            phase = execution_clock.phase(tm)
-        except Exception:
-            return True
-        # 只允许在集合竞价窗口内“启动”新决策；14:57 已开始的计算可以
+        # 只允许在"收盘前 n 分钟"之后、收盘之前"启动"新决策；已开始的计算可以
         # 自然跑过 15:00，但收盘后重启/新进入的 on_bar 不再补交易。
-        return phase.name == "auction"
+        hour, minute = self.execution.decision_time
+        return datetime.time(hour, minute) <= tm.time() < SESSION_CLOSE
 
     def _mark_retrained(self) -> None:
         """记录一次重训完成，重置交易日计数。"""
@@ -783,8 +784,8 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         """Rebalance to today's top-K selection.
 
         实盘/模拟盘每个交易日只决策一次：策略按**信号日**去重，
-        避免运行时高频轮询导致重复下单。实盘在 14:57 之后才决策
-        （收盘集合竞价）；若 15:00 后仍在运行则继续算（不回退 T+1）。
+        避免运行时高频轮询导致重复下单。实盘在收盘前 n 分钟之后才决策
+        （默认 n=3，即 14:57）；若 15:00 后仍在运行则继续算（不回退 T+1）。
 
         Today's top-K is the complete portfolio target: selected holdings are
         kept, every other available holding is fully sold, and every selected

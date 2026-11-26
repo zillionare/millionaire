@@ -124,7 +124,7 @@ class _PoolStrategy(LightGBM30mStrategy):
     def load_pool_bars(self, tm):
         return self._minutes.filter(pl.col("date") <= tm.replace(tzinfo=None))
 
-    def load_daily_bars(self, tm):
+    def load_daily_bars(self, tm, *, include_forming_bar: bool = False):
         return self._daily
 
 

@@ -9,7 +9,7 @@ from typing import Any
 import polars as pl
 from loguru import logger
 
-from quantide.config.settings import get_cheat_on_close_time
+from quantide.config.settings import get_cheat_on_close_lead_minutes
 from quantide.core.enums import FrameType
 from quantide.core.errors import RiskStrategyNotBacktestable
 from quantide.core.intervals import normalize_interval
@@ -162,12 +162,13 @@ class BacktestRunner:
 
     @staticmethod
     def _resolve_cheat_on_close_time(cheat: bool) -> tuple[int, int]:
-        """返回 (hour, minute) 触发时刻. cheat=True 走 settings.cheat_on_close_time, 否则 9:30."""
+        """Return the decision instant: ``close - n`` when cheating, else 09:30 (D-47)."""
         if not cheat:
             return (9, 30)
-        time_str = get_cheat_on_close_time()
-        h, m = map(int, time_str.split(":"))
-        return (h, m)
+        from quantide.service.execution_clock import cheat_on_close_decision_time
+
+        moment = cheat_on_close_decision_time(get_cheat_on_close_lead_minutes())
+        return (moment.hour, moment.minute)
 
     @classmethod
     def _resolve_fill_timing(
@@ -178,17 +179,16 @@ class BacktestRunner:
         """解析成交时点（与仿真/实盘/影子共用同一份解析结果）。
 
         返回值分别为旧接口的成交标签、是否收盘撮合、以及策略 bar 的时刻。
-        ``auction_close``（14:57）与 ``close``（``cheat_on_close_time``）不再被
-        合并，旧配置的 ``fill_timing``、``cheat_on_close`` 及策略类属性仍可读取。
+        ``auction_close``/``close`` 已合并为同一个 ``cheat_on_close`` 计划
+        （D-47）：决策时点 = 收盘前 n 分钟。旧配置的 ``fill_timing``、
+        ``cheat_on_close`` 及策略类属性仍可读取。
         """
         from quantide.service.backtest_options import resolve_execution
 
         plan = resolve_execution(config, strategy_cls)
         if plan.mode == "next_open":
             return "next_open", False, (9, 30)
-        if plan.variant == "auction_close":
-            return "auction_close", True, (14, 57)
-        return "close", True, plan.decision_time
+        return "cheat_on_close", True, plan.decision_time
 
     def _align_backtest_dates(
         self,
@@ -456,13 +456,14 @@ class BacktestRunner:
         frame_type: FrameType,
         benchmark: str | None,
     ) -> tuple[dict[str, Any], datetime.date, datetime.date, str]:
+        from quantide.service.backtest_params import normalize_fee_keys
         from quantide.service.benchmarks import normalize_benchmark
         from quantide.service.data_coverage import (
             validate_backtest_coverage,
             validate_minute_backtest_coverage,
         )
 
-        raw_config = dict(config or {})
+        raw_config = normalize_fee_keys(dict(config or {}))
         resolved = normalize_benchmark(
             raw_config.pop("benchmark", "") if benchmark is None else benchmark
         )

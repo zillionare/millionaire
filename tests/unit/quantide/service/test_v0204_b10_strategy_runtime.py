@@ -73,17 +73,20 @@ def test_resolve_backtest_run_uses_strategy_loader_when_no_spec():
 
     strategy_cls = MagicMock()
     strategy_cls.PARAMS = {"cheat_on_close": True}
+    strategy_cls.cheat_on_close_lead_minutes = None
 
     with patch.object(sr_mod.db, "get_portfolio", return_value=portfolio), \
          patch.object(sr_mod.strategy_loader, "load_from_cache", return_value={"MyStrategy": strategy_cls}), \
-         patch.object(sr_mod, "get_cheat_on_close_time", return_value="14:55"), \
+         patch("quantide.service.backtest_options.get_cheat_on_close_lead_minutes", return_value=5), \
          patch.object(sr_mod, "get_backtest_log_path") as mock_log_path:
         mock_log_path.return_value.exists.return_value = False
         mock_log_path.return_value.__str__ = lambda self: "/tmp/log"
         run = mgr._resolve_backtest_run("pf-x")
     assert run.strategy_name == "MyStrategy"
     assert run.cheat_on_close is True
+    # D-47: close 15:00 − 5 min = 14:55.
     assert run.cheat_on_close_time == "14:55"
+    assert run.cheat_on_close_lead_minutes == 5
     assert run.config == {"cheat_on_close": True}
 
 

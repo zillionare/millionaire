@@ -1,10 +1,10 @@
-"""One slippage resolver feeds every execution path, and variants are distinct.
+"""One slippage resolver feeds every execution path, and the contract records n.
 
 Slippage used to be read by six independent helpers with different defaults
 (0.0 vs 0.001) and legacy-key handling.  The runner, the ablation contract, the
 shadow broker, paper creation and paper restart must all agree on one value, and
-the contract must record whether ``auction_close`` (14:57) or ``close``
-(``cheat_on_close_time``) was requested.
+the contract must record the resolved decision lead ``n`` (D-47), where
+``auction_close`` and ``close`` are now the same plan.
 """
 
 from __future__ import annotations
@@ -63,15 +63,26 @@ def test_contract_records_the_fill_variant_not_just_the_coarse_mode() -> None:
     next_open = _effective_contract({"fill_mode": "next_open"})
 
     assert auction["fill_mode"] == close["fill_mode"] == "cheat_on_close"
-    assert auction["fill_variant"] == "auction_close"
-    assert close["fill_variant"] == "close"
+    # D-47: auction_close and close are the same plan.
+    assert auction["fill_variant"] == close["fill_variant"] == "cheat_on_close"
+    assert auction["decision_lead_minutes"] == close["decision_lead_minutes"] == 3
     assert next_open["fill_variant"] == "next_open"
 
 
-def test_auction_close_and_close_are_a_contract_conflict() -> None:
+def test_changing_the_lead_minutes_changes_the_contract() -> None:
+    """D-47: n is part of the ablation contract, so a change is a conflict."""
+    base = _effective_contract({"fill_mode": "cheat_on_close"})
+    moved = _effective_contract(
+        {"fill_mode": "cheat_on_close", "cheat_on_close_lead_minutes": 5}
+    )
+
+    assert base["decision_lead_minutes"] == 3
+    assert moved["decision_lead_minutes"] == 5
+    assert "decision_lead_minutes" in _contract_conflicts(base, moved)
+
+
+def test_auction_close_and_close_are_no_longer_a_contract_conflict() -> None:
     auction = _effective_contract({"fill_timing": "auction_close"})
     close = _effective_contract({"fill_timing": "close"})
 
-    conflicts = _contract_conflicts(auction, close)
-
-    assert "fill_variant" in conflicts
+    assert _contract_conflicts(auction, close) == []

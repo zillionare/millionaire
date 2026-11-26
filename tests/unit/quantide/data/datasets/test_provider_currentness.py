@@ -23,25 +23,27 @@ from quantide.data.datasets.registry import (
     record_check,
     source_hash_for,
 )
-from quantide.data.datasets.samples import SAMPLE_VERSION, load_manifest
+from quantide.data.datasets.samples import SAMPLE_VERSION, load_manifest, read_sample
 from quantide.data.datasets.store import read_aux
 from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 from quantide.service import provider_service
 from quantide.service.provider_sync import SyncRefused, sync_provider
+from tests.support.provider_fixture import write_dataset_parquet
 
 _PROVIDER = """
 import os
+import pathlib
 
 import polars as pl
 
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
-from quantide.data.datasets.samples import read_sample
 
+_HERE = pathlib.Path(__file__).resolve().parent
 MARKETS = tuple(os.environ.get("TEST_PROVIDER_MARKETS", "SH,SZ").split(","))
 
 
 def read(request: DatasetRequest) -> pl.DataFrame:
-    frame = read_sample("st_status")
+    frame = pl.read_parquet(_HERE / "st_status.parquet")
     if request.markets:
         frame = frame.filter(
             pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
@@ -66,6 +68,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.delenv("TEST_PROVIDER_MARKETS", raising=False)
     directory = config / "providers"
     directory.mkdir(parents=True)
+    write_dataset_parquet(directory, "st_status", read_sample("st_status"))
     (directory / "good_st.py").write_text(textwrap.dedent(_PROVIDER), encoding="utf-8")
     yield directory, market
     set_app_config_dir_override(previous)

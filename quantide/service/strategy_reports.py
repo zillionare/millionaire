@@ -13,6 +13,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from filelock import FileLock
+
 from quantide.config.paths import ensure_app_config_dir
 from quantide.core.atomic_files import read_json_dict, write_json
 from quantide.service.strategy_wind_tunnel import (
@@ -23,6 +25,8 @@ from quantide.service.strategy_wind_tunnel import (
 
 REPORT_SCHEMA_VERSION = "1.0"
 REPORT_NAME = "strategy_reports.json"
+#: Keep only this many recent fingerprints per strategy in ``by_fingerprint`` (R-07).
+MAX_FINGERPRINTS_PER_STRATEGY = 32
 
 
 def _store_path() -> Path:
@@ -69,17 +73,47 @@ def _quarantine_corrupt(target: Path) -> None:
 
 
 def record_report(report: StrategyWindTunnelReport, *, path: Path | None = None) -> dict[str, Any]:
-    """Persist one verdict under both its scope key and exact fingerprint."""
+    """Persist one verdict under both its scope key and exact fingerprint.
+
+    R-07: the whole read-modify-write runs under one ``FileLock`` so two
+    concurrent writers cannot each load the same base and drop the other's
+    verdict.  ``by_fingerprint`` keeps only the newest
+    ``MAX_FINGERPRINTS_PER_STRATEGY`` entries per strategy so it does not grow
+    without bound.
+    """
     target = path or _store_path()
-    payload = _load(target)
     key = _scope_key(report.strategy_id, report.preset_id, report.start, report.end)
     entry = report.as_dict()
-    payload["reports"][key] = entry
-    if report.fingerprint:
-        payload["by_fingerprint"][report.fingerprint] = entry
-    _quarantine_corrupt(target)
-    write_json(target, payload)
+    # A distinct lock file wraps the read-modify-write; ``write_json`` takes its
+    # own ``<path>.lock`` for the atomic publish, so using the same name here
+    # would self-deadlock (filelock is not reentrant across instances).
+    with FileLock(str(target) + ".rmw.lock", timeout=30):
+        payload = _load(target)
+        payload["reports"][key] = entry
+        if report.fingerprint:
+            payload["by_fingerprint"][report.fingerprint] = entry
+            payload["by_fingerprint"] = _trim_fingerprints(payload["by_fingerprint"])
+        _quarantine_corrupt(target)
+        write_json(target, payload)
     return entry
+
+
+def _trim_fingerprints(by_fingerprint: dict[str, Any]) -> dict[str, Any]:
+    """Keep the most recent ``MAX_FINGERPRINTS_PER_STRATEGY`` per strategy (R-07)."""
+    grouped: dict[str, list[tuple[str, str]]] = {}
+    for fingerprint, item in by_fingerprint.items():
+        if not isinstance(item, dict):
+            continue
+        strategy = str(item.get("strategy_id") or "")
+        generated = str(item.get("generated_at") or "")
+        grouped.setdefault(strategy, []).append((generated, fingerprint))
+    keep: set[str] = set()
+    for entries in grouped.values():
+        entries.sort(reverse=True)
+        keep.update(fingerprint for _, fingerprint in entries[:MAX_FINGERPRINTS_PER_STRATEGY])
+    return {
+        fingerprint: item for fingerprint, item in by_fingerprint.items() if fingerprint in keep
+    }
 
 
 def load_report(

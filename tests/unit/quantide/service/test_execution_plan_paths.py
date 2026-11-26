@@ -8,6 +8,7 @@ legacy-key priority that keeps old saved configs working.
 
 from __future__ import annotations
 
+import datetime as dt
 import threading
 from types import SimpleNamespace
 
@@ -40,11 +41,11 @@ def _plan(config, cls=_Strategy):
     ("config", "cls", "variant", "queued"),
     [
         ({"fill_mode": "next_open"}, _Strategy, "next_open", True),
-        ({"fill_mode": "cheat_on_close"}, _Strategy, "close", False),
-        ({"fill_timing": "auction_close"}, _Strategy, "auction_close", False),
-        ({"cheat_on_close": True}, _Strategy, "close", False),
+        ({"fill_mode": "cheat_on_close"}, _Strategy, "cheat_on_close", False),
+        ({"fill_timing": "auction_close"}, _Strategy, "cheat_on_close", False),
+        ({"cheat_on_close": True}, _Strategy, "cheat_on_close", False),
         ({"cheat_on_close": False}, _Strategy, "next_open", True),
-        ({}, _AuctionStrategy, "auction_close", False),
+        ({}, _AuctionStrategy, "cheat_on_close", False),
         ({}, _DefaultNextOpenStrategy, "next_open", True),
     ],
 )
@@ -58,13 +59,16 @@ def test_execution_plan_is_shared_by_the_session(config, cls, variant, queued) -
 
 def test_fill_mode_beats_a_strategy_default_and_a_legacy_key() -> None:
     # The strategy's default must not override the user's explicit fill_mode.
-    assert _plan({"fill_mode": "cheat_on_close"}, _DefaultNextOpenStrategy).variant == "close"
+    assert (
+        _plan({"fill_mode": "cheat_on_close"}, _DefaultNextOpenStrategy).variant
+        == "cheat_on_close"
+    )
     # documented priority: fill_mode > fill_timing > cheat_on_close > class/default
     assert _plan({"fill_mode": "next_open", "fill_timing": "auction_close"}).variant == (
         "next_open"
     )
     assert _plan({"fill_timing": "auction_close", "cheat_on_close": False}).variant == (
-        "auction_close"
+        "cheat_on_close"
     )
 
 
@@ -90,3 +94,122 @@ def test_session_queues_only_for_next_open_variants() -> None:
     assert not _session(
         strategy_session.fill_timing(_Strategy, {"fill_timing": "auction_close"})
     ).queued
+
+
+def test_cheat_on_close_decides_n_minutes_before_the_close(monkeypatch) -> None:
+    """D-47: decision instant = close − n; n=3 → 14:57, n=5 → 14:55."""
+    import quantide.service.backtest_options as options
+    from quantide.service.execution_clock import cheat_on_close_decision_time
+
+    monkeypatch.setattr(options, "get_cheat_on_close_lead_minutes", lambda: 3)
+    default = _plan({"fill_mode": "cheat_on_close"})
+    assert default.decision_time == (14, 57)
+    assert default.lead_minutes == 3
+
+    config = {"fill_mode": "cheat_on_close", "cheat_on_close_lead_minutes": 5}
+    assert _plan(config).decision_time == (14, 55)
+    # An early-close session moves the instant automatically.
+    assert cheat_on_close_decision_time(3, day=None) == dt.time(14, 57)
+
+
+def test_invalid_lead_minutes_are_rejected(monkeypatch) -> None:
+    import quantide.service.backtest_options as options
+
+    monkeypatch.setattr(options, "get_cheat_on_close_lead_minutes", lambda: 3)
+    for bad in (0, -1, 361):
+        with pytest.raises(ValueError):
+            _plan({"fill_mode": "cheat_on_close", "cheat_on_close_lead_minutes": bad})
+
+
+class _ThirtyMinuteStrategy:
+    BAR_INTERVAL = "30m"
+
+
+def test_thirty_minute_lead_minutes_cap_is_29(monkeypatch) -> None:
+    import quantide.service.backtest_options as options
+
+    monkeypatch.setattr(options, "get_cheat_on_close_lead_minutes", lambda: 3)
+    ok = _plan(
+        {"fill_mode": "cheat_on_close", "cheat_on_close_lead_minutes": 29},
+        _ThirtyMinuteStrategy,
+    )
+    assert ok.decision_time == (14, 31)
+    with pytest.raises(ValueError, match="29"):
+        _plan(
+            {"fill_mode": "cheat_on_close", "cheat_on_close_lead_minutes": 30},
+            _ThirtyMinuteStrategy,
+        )
+
+
+def test_lead_minutes_precedence_config_over_class_over_defaults(monkeypatch) -> None:
+    import quantide.service.backtest_options as options
+
+    monkeypatch.setattr(options, "get_cheat_on_close_lead_minutes", lambda: 3)
+
+    class _ClassLead:
+        cheat_on_close_lead_minutes = 7
+
+        @staticmethod
+        def default_config() -> dict[str, object]:
+            return {"cheat_on_close_lead_minutes": 9}
+
+    # config wins over class and default_config
+    assert _plan(
+        {"cheat_on_close": True, "cheat_on_close_lead_minutes": 5}, _ClassLead
+    ).lead_minutes == 5
+    # class wins over default_config
+    assert _plan({"cheat_on_close": True}, _ClassLead).lead_minutes == 7
+
+
+#: The auction window constant's own definition is the one legitimate literal.
+_GREP_ALLOWED = {"quantide/service/execution_clock.py"}
+
+
+def test_no_decision_time_literal_remains_under_quantide() -> None:
+    """D-47 grep gate: no ``time(14, 57)`` used as a decision instant.
+
+    Parsed with ``ast`` so prose that explains the default ("即 14:57") is
+    ignored while a real ``datetime.time(14, 57)`` literal is caught.  The
+    closing-auction constant is an exchange rule; only ``execution_clock`` may
+    define it, and nothing may hardcode it as the resolved decision time.
+    """
+    import ast
+    import datetime as dt
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[4] / "quantide"
+    auction = dt.time(14, 57)
+    offenders: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root.parent).as_posix()
+        if rel in _GREP_ALLOWED:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            func = node.func
+            name = getattr(func, "attr", getattr(func, "id", ""))
+            if name != "time":
+                continue
+            try:
+                value = ast.literal_eval(node)
+            except (ValueError, TypeError):
+                continue
+            if value == auction:
+                offenders.append(f"{rel}:{node.lineno}")
+    assert not offenders, "D-47: decision-time literal still present:\n" + "\n".join(offenders)
+
+
+def test_no_cheat_on_close_time_string_remains() -> None:
+    """D-47: the retired ``cheat_on_close_time`` settings string is gone."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[4] / "quantide"
+    offenders = [
+        path.relative_to(root.parent).as_posix()
+        for path in sorted(root.rglob("*.py"))
+        if "get_cheat_on_close_time" in path.read_text(encoding="utf-8")
+        or "parse_cheat_on_close_time" in path.read_text(encoding="utf-8")
+    ]
+    assert not offenders, "retired cheat_on_close_time API still imported: " + ", ".join(offenders)

@@ -405,10 +405,11 @@ def _build_backtest_sidebar_menu(
 
 
 def _build_cheat_on_close_badge(portfolio_id: str) -> Any:
-    """回测报告 header 区 amber badge (#49).
+    """回测报告 header 区 amber badge (#49)。
 
-    当 cheat_on_close=True 时显示 amber badge + cheat_on_close_time, 提示用户
-    此回测使用了 14:57 forming bar 撮合, 与实盘有偏差.
+    当 cheat_on_close=True 时显示 amber badge + 实际决策时刻（收盘前 n 分钟，
+    D-47），提示用户此回测基于 forming bar 撮合，与实盘有偏差。决策时刻取自
+    持久化的解析结果，不写死 "14:57"。
 
     进程重启后 _backtest_history 为空, 必须回退到 _resolve_backtest_run 从持久化
     specs 恢复 cheat metadata, 否则历史报告永远走 hidden 分支.
@@ -417,11 +418,13 @@ def _build_cheat_on_close_badge(portfolio_id: str) -> Any:
     if run is None or not getattr(run, "cheat_on_close", False):
         return Div(id="cheat_badge", cls="hidden")
     cheat_tm = getattr(run, "cheat_on_close_time", "") or "?"
+    lead = int(getattr(run, "cheat_on_close_lead_minutes", 0) or 0)
+    moment = f"收盘前 {lead} 分钟 @ {cheat_tm}" if lead else f"@ {cheat_tm}"
     return Div(
         Span(
             "⚠ ",
             Span("cheat_on_close"),
-            Span(f" @ {cheat_tm}", cls="font-mono"),
+            Span(f" {moment}", cls="font-mono"),
             cls=(
                 "inline-flex items-center px-3 py-1 rounded-full "
                 "text-xs font-semibold bg-gray-100 text-gray-700 "

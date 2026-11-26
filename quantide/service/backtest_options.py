@@ -4,7 +4,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from typing import Any, Literal, Self
 
-from quantide.config.settings import get_cheat_on_close_time
+from quantide.config.settings import (
+    DEFAULT_CHEAT_ON_CLOSE_LEAD_MINUTES,
+    MAX_CHEAT_ON_CLOSE_LEAD_MINUTES,
+    get_cheat_on_close_lead_minutes,
+    parse_cheat_on_close_lead_minutes,
+)
+from quantide.service.execution_clock import cheat_on_close_decision_time
 
 
 @dataclass(frozen=True)
@@ -46,20 +52,26 @@ class BacktestOptions:
 
 
 FillMode = Literal["next_open", "cheat_on_close"]
-FillVariant = Literal["next_open", "auction_close", "close"]
+#: ``auction_close`` and ``close`` both resolve to ``cheat_on_close`` (D-47).
+FillVariant = Literal["next_open", "cheat_on_close"]
 
 #: Explicit execution keys understood by the unified resolver, in priority order.
 _FILL_KEYS = ("fill_mode", "fill_timing")
+#: Legacy input aliases that all mean "decide just before the close" (D-47).
+_CLOSE_ALIASES = frozenset({"auction_close", "auction", "close", "cheat", "cheat_on_close"})
+#: The 30m interval's last closed slot spans 30 minutes; the decision must land inside it.
+_MAX_LEAD_MINUTES_30M = 29
 
 
 @dataclass(frozen=True)
 class ExecutionPlan:
     """One resolved execution contract shared by backtest, paper, live and shadow.
 
-    ``variant`` keeps the legacy ``auction_close`` (14:57) and ``close``
-    (``cheat_on_close_time``) distinction that the coarse ``mode`` intentionally
-    drops.  ``queued`` means the order waits for the next executable bar/open
-    instead of being submitted immediately.
+    ``auction_close`` and ``close`` are the same plan (D-47): both decide at
+    "session close − ``lead_minutes``".  ``decision_time`` is the resolved
+    wall-clock instant; ``lead_minutes`` records the ``n`` that produced it.
+    ``queued`` means the order waits for the next executable bar/open instead of
+    being submitted immediately.
     """
 
     mode: FillMode
@@ -67,16 +79,15 @@ class ExecutionPlan:
     queued: bool
     decision_time: tuple[int, int]
     explicit: bool
+    lead_minutes: int = DEFAULT_CHEAT_ON_CLOSE_LEAD_MINUTES
 
 
 def _normalize_variant(raw: Any) -> FillVariant | None:
     if raw is None:
         return None
     value = str(raw).strip().lower()
-    if value in {"auction_close", "auction"}:
-        return "auction_close"
-    if value in {"close", "cheat_on_close", "cheat"}:
-        return "close"
+    if value in _CLOSE_ALIASES:
+        return "cheat_on_close"
     if value in {"next_open", "open", "next"}:
         return "next_open"
     return None
@@ -112,7 +123,7 @@ def _variant_from_class(strategy_cls: type[Any] | None) -> FillVariant | None:
             return variant
     cheat = getattr(strategy_cls, "cheat_on_close", None)
     if cheat is not None:
-        return "close" if bool(cheat) else "next_open"
+        return "cheat_on_close" if bool(cheat) else "next_open"
     return None
 
 
@@ -124,14 +135,15 @@ def resolve_fill_variant(
     Priority matches ``docs/execution.md``: explicit ``fill_mode`` >
     ``fill_timing`` > ``cheat_on_close`` > strategy class attributes >
     ``default_config()``.  A strategy's *default* ``fill_mode`` must never
-    override a user's explicit legacy key.
+    override a user's explicit legacy key.  ``auction_close`` and ``close`` are
+    the same variant (D-47).
     """
     values = config or {}
     explicit = _variant_from_values(values)
     if explicit is not None:
         return explicit
     if "cheat_on_close" in values:
-        return "close" if bool(values["cheat_on_close"]) else "next_open"
+        return "cheat_on_close" if bool(values["cheat_on_close"]) else "next_open"
     declared = _variant_from_class(strategy_cls)
     if declared is not None:
         return declared
@@ -140,7 +152,7 @@ def resolve_fill_variant(
     if default_variant is not None:
         return default_variant
     if "cheat_on_close" in defaults:
-        return "close" if bool(defaults["cheat_on_close"]) else "next_open"
+        return "cheat_on_close" if bool(defaults["cheat_on_close"]) else "next_open"
     return "next_open"
 
 
@@ -156,27 +168,90 @@ def _has_explicit_declaration(
     return any(defaults.get(key) is not None for key in _FILL_KEYS) or "cheat_on_close" in defaults
 
 
+def _lead_minutes_from(values: Mapping[str, Any]) -> int | None:
+    raw = values.get("cheat_on_close_lead_minutes")
+    return None if raw is None else parse_cheat_on_close_lead_minutes(raw)
+
+
+def resolve_lead_minutes(
+    config: Mapping[str, Any] | None, strategy_cls: type[Any] | None = None
+) -> int:
+    """Resolve ``n`` (decision = close − n minutes) at the documented priority.
+
+    ``config["cheat_on_close_lead_minutes"]`` > strategy class attribute >
+    ``default_config()`` > the global setting.  Every value is validated; an
+    invalid persisted global falls back to the default (D-47).  The interval
+    bound (``1 ≤ n ≤ 29`` for 30m) is checked in :func:`resolve_execution`,
+    where the strategy's interval is known.
+    """
+    values = config or {}
+    from_config = _lead_minutes_from(values)
+    if from_config is not None:
+        return from_config
+    declared = getattr(strategy_cls, "cheat_on_close_lead_minutes", None)
+    if declared is not None:
+        try:
+            return parse_cheat_on_close_lead_minutes(declared)
+        except ValueError:
+            # A non-int class attribute (e.g. a descriptor placeholder) is not a
+            # declaration; fall through to ``default_config``/global.
+            pass
+    from_defaults = _lead_minutes_from(_defaults(strategy_cls))
+    if from_defaults is not None:
+        return from_defaults
+    return get_cheat_on_close_lead_minutes()
+
+
+def _interval_of(strategy_cls: type[Any] | None) -> str:
+    if strategy_cls is None:
+        return ""
+    raw = getattr(strategy_cls, "BAR_INTERVAL", None) or getattr(strategy_cls, "bar_interval", None)
+    return str(raw or "").strip()
+
+
+def _validate_lead_minutes(lead: int, strategy_cls: type[Any] | None) -> int:
+    """Reject a lead time that would place the decision outside the trading day.
+
+    ``1d``/``1M`` keep the documented 09:00–15:00 bound; ``30m`` additionally
+    requires ``1 ≤ n ≤ 29`` so the decision lands inside the last 30-minute slot.
+    """
+    if not 1 <= lead <= MAX_CHEAT_ON_CLOSE_LEAD_MINUTES:
+        raise ValueError(
+            f"cheat_on_close_lead_minutes 必须在 1..{MAX_CHEAT_ON_CLOSE_LEAD_MINUTES} 之间，"
+            f"当前 {lead}"
+        )
+    if _interval_of(strategy_cls) == "30m" and lead > _MAX_LEAD_MINUTES_30M:
+        raise ValueError(
+            "30 分钟策略的 cheat_on_close_lead_minutes 必须在 1..29 之间，"
+            f"否则决策时点会落在最后一个 30 分钟槽位之外，当前 {lead}"
+        )
+    return lead
+
+
+def _decision_tuple(lead: int) -> tuple[int, int]:
+    moment = cheat_on_close_decision_time(lead)
+    return (moment.hour, moment.minute)
+
+
 def resolve_execution(
     config: Mapping[str, Any] | None, strategy_cls: type[Any] | None = None
 ) -> ExecutionPlan:
-    """Return the single execution plan consumed by every trading path."""
+    """Return the single execution plan consumed by every trading path.
+
+    ``auction_close``, ``close`` and ``cheat_on_close`` all resolve to one
+    ``cheat_on_close`` plan whose decision instant is ``close − n`` minutes
+    (D-47); ``n`` is resolved and validated here so every caller reads one value.
+    """
     variant = resolve_fill_variant(config, strategy_cls)
-    if variant == "auction_close":
+    if variant == "cheat_on_close":
+        lead = _validate_lead_minutes(resolve_lead_minutes(config, strategy_cls), strategy_cls)
         return ExecutionPlan(
             mode="cheat_on_close",
             variant=variant,
             queued=False,
-            decision_time=(14, 57),
+            decision_time=_decision_tuple(lead),
             explicit=True,
-        )
-    if variant == "close":
-        hour, minute = (int(part) for part in get_cheat_on_close_time().split(":"))
-        return ExecutionPlan(
-            mode="cheat_on_close",
-            variant=variant,
-            queued=False,
-            decision_time=(hour, minute),
-            explicit=True,
+            lead_minutes=lead,
         )
     return ExecutionPlan(
         mode="next_open",

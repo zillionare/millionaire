@@ -32,10 +32,12 @@ from quantide.data.datasets.example_pool import EXAMPLE_POOL_30M
 from quantide.data.datasets.schema import DatasetId
 from quantide.strategies.example._ml_intraday import (
     DEFAULT_DAILY_FEATURES,
+    LAST_SLOT,
     MINUTE_LABEL_SPEC,
     InsufficientMinuteTrainingData,
     MinuteRankModel,
     build_minute_panel,
+    cross_interval_missing,
     feature_columns,
     rank_slot,
     standardize_panel,
@@ -56,6 +58,9 @@ REQUIRED_DATASETS_30M: tuple[DatasetId, ...] = (
 #: Pool-size bounds from FR-5302.2; out-of-range is rejected, never truncated.
 POOL_MIN = 20
 POOL_MAX = 50
+#: Sessions of history the replay must sign before the window (R-09): the 480-bar
+#: training window is ~60 sessions, plus a factor warm-up, plus margin.
+WARMUP_SESSIONS = 80
 
 
 class LightGBM30mStrategy(BaseStrategy):
@@ -67,6 +72,10 @@ class LightGBM30mStrategy(BaseStrategy):
     DISPLAY_NAME = "30 分钟机器学习选股"
     fill_mode = "next_open"
     REQUIRED_DATASETS: tuple[DatasetId, ...] = REQUIRED_DATASETS_30M
+    #: History sessions the local replay must sign before the window (R-09).
+    WARMUP_SESSIONS = WARMUP_SESSIONS
+    #: D-40: accept preset-selected factors (30m + daily), like the 1d strategy.
+    SUPPORTS_FEATURE_SELECTION = True
     PARAMS: dict[str, Any] = {
         "pool": list(EXAMPLE_POOL_30M),
         "top_k": 3,
@@ -104,7 +113,7 @@ class LightGBM30mStrategy(BaseStrategy):
         self.train_window_bars = max(1, int(merged["train_window_bars"]))
         self.retrain_bars = max(1, int(merged["retrain_bars"]))
         self.min_history_bars = max(2, int(merged["min_history_bars"]))
-        self.feature_ids = feature_columns()
+        self.feature_ids = self._resolve_feature_ids(merged)
         self._model = model
         self._panel: pl.DataFrame | None = None
         self._last_retrain_slot: datetime.datetime | None = None
@@ -118,6 +127,26 @@ class LightGBM30mStrategy(BaseStrategy):
             f"LightGBM30mStrategy initialized: pool={len(self.pool)} top_k={self.top_k} "
             f"train_window_bars={self.train_window_bars}"
         )
+
+    @staticmethod
+    def _resolve_feature_ids(config: dict[str, Any]) -> tuple[str, ...]:
+        """Resolve the factor set from config/preset, allowing 30m + 1d (D-40).
+
+        With no explicit selection the default stays the five 30m factors plus the
+        five daily factors, so the existing golden standard is unchanged.  A preset
+        may add daily factors (coarse→fine) or restrict the set; a 30m factor set
+        is validated by the registry, which rejects a fine factor for a coarse
+        strategy only (so this path cannot silently accept a mismatched set).
+        """
+        requested = config.get("features")
+        if not requested:
+            return feature_columns()
+        from quantide.factors.registry import resolve_feature_selection
+
+        selected = resolve_feature_selection(list(requested), "30m")
+        minute = tuple(name for name in selected if name in _minute_factor_ids())
+        daily = tuple(name for name in selected if name not in minute)
+        return (*minute, *(f"{name}_d1" for name in daily))
 
     # --------------------------------------------------------------- data
     def _session_start(self, tm: datetime.datetime) -> datetime.datetime:
@@ -156,14 +185,25 @@ class LightGBM30mStrategy(BaseStrategy):
             frame = frame.with_columns(pl.col("date").cast(pl.Datetime("ms")))
         return frame.filter(pl.col("date") <= _naive(tm)).sort(["date", "asset"])
 
-    def load_daily_bars(self, tm: datetime.datetime) -> pl.DataFrame:
-        """Read the daily factors' source bars (previous sessions only)."""
+    def load_daily_bars(
+        self, tm: datetime.datetime, *, include_forming_bar: bool = False
+    ) -> pl.DataFrame:
+        """Read the daily factors' source bars.
+
+        ``include_forming_bar`` is ``True`` only for the ``cheat_on_close`` last
+        slot (D-39), where the alignment may read ``d``'s own forming bar; every
+        other slot reads closed bars only.
+        """
         start = self._history_window(tm).date() - datetime.timedelta(days=60)
         broker = self.broker
         getter = getattr(broker, "get_bars_range", None)
         if getter is not None:
             frame = getter(
-                list(self.pool), start, tm.date(), adjust=None, include_forming_bar=False
+                list(self.pool),
+                start,
+                tm.date(),
+                adjust=None,
+                include_forming_bar=include_forming_bar,
             )
             return pl.DataFrame() if frame is None else frame
         return pl.DataFrame()
@@ -175,8 +215,16 @@ class LightGBM30mStrategy(BaseStrategy):
         if minutes.is_empty():
             self._data_missing = True
             return pl.DataFrame()
-        daily = self.load_daily_bars(tm)
-        panel = build_minute_panel(minutes, daily)
+        plan = _resolve_execution(self.config, type(self))
+        # D-39: only the cheat_on_close last slot may read d's forming daily bar.
+        forming_daily = plan.mode == "cheat_on_close" and _naive(tm).time() >= LAST_SLOT
+        daily = self.load_daily_bars(tm, include_forming_bar=forming_daily)
+        panel = build_minute_panel(
+            minutes,
+            daily,
+            execution_mode=plan.mode,
+            calendar=_calendar(),
+        )
         self._panel = standardize_panel(panel, feature_ids=self.feature_ids[:5])
         return self._panel
 
@@ -213,6 +261,12 @@ class LightGBM30mStrategy(BaseStrategy):
         if slot.is_empty():
             # The feed handed us a bar that is not a closed slot; do not trade.
             self._publish(tm, "awaiting_data", [], reason="该时点不是已闭合槽位")
+            return
+        if cross_interval_missing(slot, DEFAULT_DAILY_FEATURES):
+            # D-39: all daily factors null is a data gap, never a zero score.
+            self._data_missing = True
+            self.log("跨周期日线因子缺失，本槽位不决策", level="WARNING")
+            self._publish(tm, "awaiting_data", [], reason="跨周期日线因子缺失")
             return
         if self._model is None or self._retrain_due(tm):
             self.maybe_retrain(tm, 0)
@@ -328,6 +382,27 @@ def _naive(tm: datetime.datetime) -> datetime.datetime:
     if tm.tzinfo is None:
         return tm
     return tm.astimezone(datetime.timezone(datetime.timedelta(hours=8))).replace(tzinfo=None)
+
+
+def _minute_factor_ids() -> frozenset[str]:
+    """Return the built-in 30m factor IDs, to split a preset into minute vs daily."""
+    from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
+
+    return frozenset(MINUTE_FACTOR_IDS)
+
+
+def _resolve_execution(config: dict[str, Any], strategy_cls: type[Any]) -> Any:
+    """Resolve the shared execution plan (D-39 needs ``mode`` for alignment)."""
+    from quantide.service.backtest_options import resolve_execution
+
+    return resolve_execution(config, strategy_cls)
+
+
+def _calendar() -> Any:
+    """Return the exchange calendar used to decide the daily factor source day."""
+    from quantide.data.models.calendar import calendar
+
+    return calendar
 
 
 __all__ = [

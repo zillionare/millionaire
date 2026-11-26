@@ -133,11 +133,15 @@ def _resolved_initial_cash(config: dict[str, Any], initial_cash: float | None = 
 
 def canonical_config(strategy_cls: Any, config: dict[str, Any] | None) -> dict[str, Any]:
     """Merge engine defaults under ``config``, pin the interval and normalise JSON types."""
+    from quantide.service.backtest_params import normalize_fee_keys
+
     default_fn = getattr(strategy_cls, "default_config", None)
     defaults = default_fn() if callable(default_fn) else getattr(strategy_cls, "PARAMS", {})
     merged = dict(defaults or {})
     merged.update(config or {})
     merged["bar_interval"] = class_interval(strategy_cls)
+    # R-04: one canonical fee key (``stamp_duty``) is signed and used.
+    merged = normalize_fee_keys(merged)
     normalised: dict[str, Any] = json.loads(json.dumps(merged, sort_keys=True, default=str))
     return normalised
 
@@ -155,6 +159,7 @@ def canonical_backtest_config(
 
 
 #: Decision/universe/sizing keys a strategy may read even when omitted from ``PARAMS``.
+#: Kept for documentation; :func:`strategy_params` now signs the whole config.
 _STRATEGY_EXTRA_KEYS: tuple[str, ...] = (
     "features",
     "label_kind",
@@ -172,18 +177,20 @@ _STRATEGY_EXTRA_KEYS: tuple[str, ...] = (
     "seed",
 )
 
+#: Keys that only affect presentation/persistence, never a decision (R-04).
+_PRESENTATION_KEYS: frozenset[str] = frozenset({"benchmark", "save_logs", "desc", "portfolio_name"})
+
 
 def strategy_params(strategy_cls: Any, config: dict[str, Any] | None) -> dict[str, Any]:
-    """Return the config keys that define this strategy's decisions.
+    """Return the config that defines this strategy's decisions.
 
-    Includes declared strategy defaults plus decision/factor/universe keys
-    present in ``config``; execution, fee, capital and risk settings are signed
-    in :func:`execution_spec_for`.
+    R-04: the whole canonical config is signed, minus explicit presentation-only
+    keys.  A decision key a strategy reads but that is neither in ``PARAMS`` nor
+    in the old allow-list (for example ``max_universe_size``) now changes the
+    fingerprint.  ``bar_interval`` is signed separately in the fingerprint.
     """
     merged = canonical_config(strategy_cls, config)
-    default_fn = getattr(strategy_cls, "default_config", None)
-    defaults = default_fn() if callable(default_fn) else getattr(strategy_cls, "PARAMS", {})
-    keys = (set(defaults or {}) | (set(_STRATEGY_EXTRA_KEYS) & set(merged))) - {"bar_interval"}
+    keys = set(merged) - _PRESENTATION_KEYS - {"bar_interval"}
     return {key: merged[key] for key in sorted(keys) if key in merged}
 
 
@@ -211,6 +218,7 @@ def execution_spec_for(
         "fill_queued": bool(plan.queued),
         "fill_explicit": bool(plan.explicit),
         "decision_time": f"{plan.decision_time[0]:02d}:{plan.decision_time[1]:02d}",
+        "decision_lead_minutes": plan.lead_minutes,
         "slippage": round(float(resolve_slippage(merged)), 12),
         "auction_epsilon": round(_float_or(merged.get("auction_epsilon"), 0.001), 12),
         "commission": round(_float_or(merged.get("commission"), 1e-4), 12),
@@ -305,14 +313,38 @@ def selected_features(strategy_cls: Any, config: dict[str, Any]) -> tuple[str, .
 
 def feature_intervals(feature_ids: tuple[str, ...]) -> dict[str, str]:
     """Map each factor to its source interval, as the fingerprint contract requires."""
+    from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
     from quantide.factors.plugins import discover_factor_plugins
 
     by_id = discover_factor_plugins().by_id
     intervals: dict[str, str] = {}
     for factor in feature_ids:
         plugin = by_id(factor)
-        intervals[factor] = plugin.bar_interval if plugin is not None else "1d"
+        if plugin is not None:
+            intervals[factor] = plugin.bar_interval
+        elif factor in MINUTE_FACTOR_IDS:
+            intervals[factor] = "30m"
+        else:
+            intervals[factor] = "1d"
     return intervals
+
+
+def feature_source_hashes(feature_ids: tuple[str, ...]) -> dict[str, str]:
+    """Map each *external* factor to its source hash (R-01/D-48).
+
+    A strategy that uses a user-authored factor plugin must go ``STALE`` when
+    that plugin's body changes.  Built-in factors have no plugin, so they are
+    excluded: they are framework code and the fingerprint does not hash them.
+    """
+    from quantide.factors.plugins import discover_factor_plugins
+
+    by_id = discover_factor_plugins().by_id
+    hashes: dict[str, str] = {}
+    for factor in feature_ids:
+        plugin = by_id(factor)
+        if plugin is not None and plugin.source_hash:
+            hashes[factor] = plugin.source_hash
+    return hashes
 
 
 def label_spec_for(strategy_cls: Any, config: dict[str, Any]) -> dict[str, Any]:
@@ -388,6 +420,27 @@ def local_universe(
     return None
 
 
+def declared_warmup_sessions(strategy_cls: Any, interval: str) -> int:
+    """Return the warm-up sessions the strategy/preset declares (R-09).
+
+    A strategy declares ``WARMUP_SESSIONS``; a larger ``train_window`` (1d) or
+    ``train_window_bars`` (30m) raises the requirement so the replay never runs
+    on less history than the model needs.  ``1M`` keeps its 800-session
+    ``HISTORY_TRADING_DAYS`` floor.  The fixed module default is the fallback for
+    a strategy that declares nothing.
+    """
+    declared = int(getattr(strategy_cls, "WARMUP_SESSIONS", 0) or 0)
+    if interval == "30m":
+        bars = int(getattr(strategy_cls, "PARAMS", {}).get("train_window_bars", 0) or 0)
+        declared = max(declared, bars // 8 + 20)
+    elif interval == "1d":
+        window = int(getattr(strategy_cls, "PARAMS", {}).get("train_window", 0) or 0)
+        declared = max(declared, window + 35)
+    elif interval == "1M":
+        declared = max(declared, int(getattr(strategy_cls, "HISTORY_TRADING_DAYS", 0) or 0))
+    return max(declared, WARMUP_SESSIONS)
+
+
 def read_market_for(
     strategy_cls: Any,
     config: dict[str, Any],
@@ -402,11 +455,7 @@ def read_market_for(
     home = data_home or get_data_home()
     assets = local_universe(strategy_cls, config)
     interval = class_interval(strategy_cls)
-    warmup_sessions = WARMUP_SESSIONS
-    if interval == "1M":
-        warmup_sessions = max(
-            warmup_sessions, int(getattr(strategy_cls, "HISTORY_TRADING_DAYS", 0) or 0)
-        )
+    warmup_sessions = declared_warmup_sessions(strategy_cls, interval)
     if interval == "30m":
         from quantide.service.local_minute_snapshot import (
             read_local_store_minute_market,
@@ -483,6 +532,7 @@ def scope_for_local(
         data_hash=frames.snapshot.digest,
         feature_ids=features,
         feature_intervals=feature_intervals(features),
+        feature_source_hashes=feature_source_hashes(features),
         label_spec=label_spec_for(strategy_cls, config),
         alignment_rules=alignment_rules_for(strategy_cls, cutoffs),
         execution_spec=execution_spec_for(strategy_cls, config),
@@ -885,6 +935,7 @@ __all__ = [
     "declaration_for_config",
     "execution_spec_for",
     "feature_intervals",
+    "feature_source_hashes",
     "label_spec_for",
     "local_universe",
     "paper_execution_gap",

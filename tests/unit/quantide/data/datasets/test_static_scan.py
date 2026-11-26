@@ -74,4 +74,55 @@ def test_scan_file_reports_an_unreadable_target(tmp_path):
 
 
 def test_scan_version_is_stable_and_recorded():
-    assert SCAN_VERSION == "1.0.0"
+    # R-03 bumped the scan: imports of the answer key and dynamic exec now fail.
+    assert SCAN_VERSION == "1.1.0"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from quantide.data.datasets.samples import read_sample\n",
+        "from quantide.data.datasets.wind_tunnel import compare\n",
+        "from quantide.data.datasets import samples\n",
+        "from quantide.data.datasets.registry import load_registry\n",
+        "import quantide.data.datasets.compare\n",
+        "import importlib\n",
+    ],
+)
+def test_answer_key_imports_are_rejected(source):
+    """R-03: a provider cannot import the sample/comparison modules."""
+    result = scan_source(source)
+    assert not result.ok
+    assert result.findings[0].code == "answer_key_import"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "value = __import__('quantide.data.datasets.samples')\n",
+        "exec(compile('x = 1', '<s>', 'exec'))\n",
+        "result = eval('1 + 1')\n",
+        "import builtins\nresult = builtins.__import__('os')\n",
+    ],
+)
+def test_dynamic_execution_is_rejected(source):
+    """R-03: a provider cannot turn a string into code to dodge the import ban."""
+    result = scan_source(source)
+    assert not result.ok
+    assert result.findings[0].code == "dynamic_exec"
+
+
+def test_a_provider_that_copies_the_answer_is_fail() -> None:
+    """R-03 acceptance: a provider that reads the sample API is a static FAIL."""
+    source = textwrap.dedent(
+        """
+        from quantide.data.datasets.samples import read_sample
+
+
+        def read(request):
+            return read_sample(request.dataset)
+        """
+    )
+    result = scan_source(source)
+    assert not result.ok
+    assert result.findings[0].code == "answer_key_import"

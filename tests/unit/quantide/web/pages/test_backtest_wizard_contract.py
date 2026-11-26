@@ -287,8 +287,11 @@ def test_backtest_run_badge_metadata_comes_from_the_resolved_plan(monkeypatch) -
     assert next_open.cheat_on_close_time == ""
     assert auction is not None and auction.cheat_on_close is True
     assert auction.cheat_on_close_time == "14:57"
+    assert auction.cheat_on_close_lead_minutes == 3
 
     hidden = strategy_report_views._build_cheat_on_close_badge("bt-next-open")
     shown = strategy_report_views._build_cheat_on_close_badge("bt-auction")
     assert "hidden" in (hidden.attrs.get("class") or "")
-    assert "14:57" in to_xml(shown)
+    shown_html = to_xml(shown)
+    assert "14:57" in shown_html
+    assert "收盘前 3 分钟" in shown_html

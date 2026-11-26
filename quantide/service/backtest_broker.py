@@ -128,8 +128,14 @@ class BacktestBroker(BacktestSnapshots, BacktestOrders, AbstractBroker):
 
     @staticmethod
     def is_auction_time(tm: datetime.datetime) -> bool:
-        """是否处于集合竞价窗口（14:57-15:00）。"""
-        return datetime.time(14, 57) <= tm.time() <= datetime.time(15, 0)
+        """Whether ``tm`` is inside the closing call auction (exchange rule, D-47).
+
+        The window is derived from the session close and the auction duration
+        (15:00 − 3 min = 14:57), never from the ``n`` decision lead.
+        """
+        from quantide.service.execution_clock import AUCTION_END, AUCTION_START
+
+        return AUCTION_START <= tm.time() <= AUCTION_END
 
     def _apply_slippage(self, price: float, side: OrderSide) -> float:
         """Apply the configured proportional slippage to one matched price."""

@@ -18,13 +18,16 @@ from quantide.service.ai_provider_tools import (
 from quantide.service.ai_tool_support import AIToolError
 
 _GOOD = """
+import pathlib
+
 import polars as pl
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
-from quantide.data.datasets.samples import read_sample
+
+_HERE = pathlib.Path(__file__).resolve().parent
 
 
 def read(request: DatasetRequest) -> pl.DataFrame:
-    frame = read_sample("st_status")
+    frame = pl.read_parquet(_HERE / "st_status.parquet")
     if request.markets:
         frame = frame.filter(
             pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
@@ -42,13 +45,16 @@ PROVIDER_PLUGIN = ProviderPlugin(
 """
 
 _BAD_UNITS = """
+import pathlib
+
 import polars as pl
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
-from quantide.data.datasets.samples import read_sample
+
+_HERE = pathlib.Path(__file__).resolve().parent
 
 
 def read(request: DatasetRequest) -> pl.DataFrame:
-    frame = read_sample("bars:1d")
+    frame = pl.read_parquet(_HERE / "bars_1d.parquet")
     return frame.with_columns((pl.col("volume") * 100).alias("volume"))
 
 
@@ -80,12 +86,17 @@ PROVIDER_PLUGIN = ProviderPlugin(
 
 @pytest.fixture
 def workbench(tmp_path, monkeypatch):
+    from quantide.data.datasets.samples import read_sample
+    from tests.support.provider_fixture import write_dataset_parquet
+
     config = tmp_path / "config"
     market = tmp_path / "market"
     previous = set_app_config_dir_override(config)
     monkeypatch.setenv("QUANTIDE_DATA_HOME", str(market))
     directory = config / "providers"
     directory.mkdir(parents=True)
+    write_dataset_parquet(directory, "st_status", read_sample("st_status"))
+    write_dataset_parquet(directory, "bars:1d", read_sample("bars:1d"))
     yield directory, market
     set_app_config_dir_override(previous)
 

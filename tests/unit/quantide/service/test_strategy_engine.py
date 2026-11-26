@@ -190,6 +190,49 @@ def test_perturbation_shocks_minute_bars_by_session():
     assert shocked["close"].to_list() == [10.0, 10.0 * FUTURE_PRICE_FACTOR]
 
 
+def _intraday_daily() -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "date": [dt.date(2024, 1, 3)],
+            "asset": ["A"],
+            "open": [10.0],
+            "high": [10.0],
+            "low": [10.0],
+            "close": [10.0],
+            "volume": [1.0],
+            "amount": [1.0],
+            "up_limit": [11.0],
+            "down_limit": [9.0],
+            "adjust": [1.0],
+        }
+    )
+
+
+def test_the_last_slot_daily_bar_is_invisible_by_default():
+    """R-10: at 15:00 the cutoff day's daily bar is shocked unless cheat_on_close."""
+    daily = _intraday_daily()
+    shocked, _ = perturb_market(daily, None, dt.datetime(2024, 1, 3, 15, 0))
+    assert shocked["close"].to_list() == [10.0 * FUTURE_PRICE_FACTOR]
+
+
+def test_the_last_slot_daily_bar_is_visible_under_cheat_on_close():
+    """R-10/D-39: cheat_on_close + last slot may read the forming daily bar."""
+    daily = _intraday_daily()
+    shocked, _ = perturb_market(
+        daily, None, dt.datetime(2024, 1, 3, 15, 0), cheat_on_close=True
+    )
+    assert shocked["close"].to_list() == [10.0]
+
+
+def test_a_mid_session_daily_bar_stays_invisible_even_under_cheat_on_close():
+    """R-10: cheat_on_close only opens the *last* slot, not intraday slots."""
+    daily = _intraday_daily()
+    shocked, _ = perturb_market(
+        daily, None, dt.datetime(2024, 1, 3, 13, 30), cheat_on_close=True
+    )
+    assert shocked["close"].to_list() == [10.0 * FUTURE_PRICE_FACTOR]
+
+
 def _request(interval: str, start: dt.date, end: dt.date, root) -> EngineRequest:
     return EngineRequest(
         strategy_class="quantide.strategies.templates.rule_30m.Rule30mStrategy",

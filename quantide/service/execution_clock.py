@@ -19,14 +19,60 @@ import datetime
 from dataclasses import dataclass
 from typing import Any
 
-#: 收盘集合竞价开始时间
+#: 收盘时间（交易所规则，不是用户参数）。提前收盘的会话可按此推导决策时点。
+SESSION_CLOSE = datetime.time(15, 0)
+#: 开盘时间（交易所规则）。
+SESSION_OPEN = datetime.time(9, 30)
+#: 收盘集合竞价时长（沪深收盘集合竞价 14:57-15:00，3 分钟）
+AUCTION_DURATION_MINUTES = 3
+#: 收盘集合竞价开始时间 = 收盘时间 − 竞价时长（D-47，不与 n 绑定）
 AUCTION_START = datetime.time(14, 57)
 #: 收盘集合竞价结束时间
-AUCTION_END = datetime.time(15, 0)
+AUCTION_END = SESSION_CLOSE
 #: 集合竞价下单的截止时间（留 1 分钟下单窗口）
 AUCTION_ORDER_DEADLINE = datetime.time(14, 59)
 #: 连续竞价结束时间
-CONTINUOUS_END = datetime.time(15, 0)
+CONTINUOUS_END = SESSION_CLOSE
+
+
+def _minutes_before(close: datetime.time, minutes: int) -> datetime.time:
+    """Return ``close - minutes`` as a wall-clock time on the same trading day."""
+    anchor = datetime.datetime.combine(datetime.date(2000, 1, 1), close)
+    return (anchor - datetime.timedelta(minutes=int(minutes))).time()
+
+
+def session_close_time(calendar: Any = None, day: datetime.date | None = None) -> datetime.time:
+    """Return the session close for ``day`` (exchange rule, D-47).
+
+    A-share sessions close at 15:00.  Kept as a function so a future
+    early-close calendar can answer without touching every caller; ``calendar``
+    and ``day`` are accepted now so the signature does not change when it does.
+    """
+    del calendar, day
+    return SESSION_CLOSE
+
+
+def cheat_on_close_decision_time(
+    lead_minutes: int,
+    *,
+    calendar: Any = None,
+    day: datetime.date | None = None,
+) -> datetime.time:
+    """Decision instant for ``cheat_on_close``: session close − ``lead_minutes``.
+
+    This is the single function every caller uses to turn the ``n`` parameter
+    (D-47) into a wall-clock decision time.  With the default ``n = 3`` the
+    result is 14:57; an early-close session closes earlier and the instant
+    follows automatically.
+    """
+    return _minutes_before(session_close_time(calendar, day), lead_minutes)
+
+
+def cheat_on_close_decision_span_minutes(close: datetime.time = SESSION_CLOSE) -> int:
+    """Minutes from the open to ``close``; the documented 09:00–15:00 bound."""
+    opened = datetime.datetime.combine(datetime.date(2000, 1, 1), SESSION_OPEN)
+    closed = datetime.datetime.combine(datetime.date(2000, 1, 1), close)
+    return int((closed - opened).total_seconds() // 60)
 
 
 @dataclass

@@ -421,6 +421,7 @@ def read_local_store_market(
     if interval != "1d":
         raise LocalMarketIncomplete(f"日线快照不支持 {interval} 周期")
     source = read_local_store_source(data_home, start, end, warmup_sessions)
+    _require_declared_warmup(source.context.history, warmup_sessions)
     return sign_local_daily(
         source.daily,
         assets=assets,
@@ -432,6 +433,23 @@ def read_local_store_market(
         security_list=source.security_list,
         daily_basic=source.daily_basic,
     )
+
+
+def _require_declared_warmup(history: Sequence[dt.date], declared: int) -> None:
+    """Refuse a store whose warm-up is partial instead of silently truncating (R-09).
+
+    A store with *some* history before the window but fewer sessions than the
+    strategy declares would replay a shorter warm-up than the backtest the
+    verdict claims to cover, so it is reported as a gap.  A store with **no**
+    history before the window (a fresh install) is a genuine fresh start and is
+    signed as-is: the signed header records the warm-up it actually had.
+    """
+    available = len(history)
+    if declared and 0 < available < declared:
+        raise LocalMarketIncomplete(
+            f"本地预热历史不足：策略声明 {declared} 个交易日，本地仅有 {available} 个；"
+            "请补齐预热区间后重新检验"
+        )
 
 
 # ------------------------------------------------------------- materialisation

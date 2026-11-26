@@ -196,6 +196,11 @@ class BacktestEvidence:
 
 def market_for(request: EngineRequest, scratch: Path) -> tuple[Any, Any, Path, Path]:
     """Build one request's market frames and their calendar/stock files."""
+    # R-10: the perturbation must know whether the cutoff day's daily bar is
+    # visible, which depends on the execution mode (D-39).
+    from quantide.service.backtest_options import resolve_execution
+
+    cheat_on_close = resolve_execution(request.config()).mode == "cheat_on_close"
     if request.market_source == "local":
         return prepare_local_market(
             Path(request.fixtures_root),
@@ -204,6 +209,7 @@ def market_for(request: EngineRequest, scratch: Path) -> tuple[Any, Any, Path, P
             request.end_date,
             request.interval,
             request.cutoff,
+            cheat_on_close=cheat_on_close,
         )
     return prepare_request_market(
         Path(request.fixtures_root),
@@ -212,6 +218,7 @@ def market_for(request: EngineRequest, scratch: Path) -> tuple[Any, Any, Path, P
         request.end_date,
         request.interval,
         request.cutoff,
+        cheat_on_close=cheat_on_close,
     )
 
 

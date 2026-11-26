@@ -316,3 +316,29 @@ def test_signing_the_same_frames_twice_is_deterministic(tmp_path):
 
     assert first.snapshot.digest == second.snapshot.digest
     assert first.daily.equals(second.daily)
+
+
+def test_a_partial_warmup_is_refused_not_silently_shortened(tmp_path):
+    """R-09: some-but-too-little pre-window history is a gap, not a silent clamp."""
+    root = _seed_store(tmp_path)
+    with pytest.raises(LocalMarketIncomplete, match="预热历史不足"):
+        read_local_store_market(
+            root,
+            assets=list(ASSETS),
+            start=WINDOW[0],
+            end=WINDOW[-1],
+            warmup_sessions=WARMUP + 5,
+        )
+
+
+def test_a_fresh_store_with_no_history_is_signed_as_is(tmp_path):
+    """R-09: a store with no pre-window history is a genuine fresh start."""
+    root = _seed_store(tmp_path)
+    frames = read_local_store_market(
+        root,
+        assets=list(ASSETS),
+        start=SESSIONS[0],
+        end=SESSIONS[-1],
+        warmup_sessions=WARMUP + 5,
+    )
+    assert frames.snapshot.warmup_sessions == 0

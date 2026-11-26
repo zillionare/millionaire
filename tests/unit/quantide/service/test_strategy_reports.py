@@ -89,3 +89,51 @@ def test_a_corrupt_store_is_tolerated(store):
     assert latest_report("LightGBM30mStrategy") is None
     record_report(_report())
     assert latest_report("LightGBM30mStrategy") is not None
+
+
+def test_concurrent_writers_do_not_drop_a_verdict(store):
+    """R-07: two interleaved record_report calls keep both verdicts.
+
+    Before the fix each writer loaded the same base outside the lock, so the
+    later write silently dropped the earlier writer's PASS.
+    """
+    import threading
+
+    from quantide.service.strategy_reports import REPORT_NAME
+
+    path = store / "strategies" / REPORT_NAME
+    barrier = threading.Barrier(8)
+
+    def _write(index: int) -> None:
+        barrier.wait()
+        record_report(_report(fingerprint=f"fp-{index}", preset_id=f"p{index}"))
+
+    threads = [threading.Thread(target=_write, args=(index,)) for index in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    import json
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert len(payload["reports"]) == 8
+    assert len(payload["by_fingerprint"]) == 8
+
+
+def test_by_fingerprint_is_bounded_per_strategy(store):
+    """R-07: ``by_fingerprint`` keeps only the most recent entries per strategy."""
+    import json
+
+    from quantide.service import strategy_reports
+    from quantide.service.strategy_reports import REPORT_NAME
+
+    limit = strategy_reports.MAX_FINGERPRINTS_PER_STRATEGY
+    for index in range(limit + 5):
+        record_report(_report(fingerprint=f"fp-{index}", generated_at=f"2026-01-{index:02d}T00:00:00+00:00"))
+
+    path = store / "strategies" / REPORT_NAME
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert len(payload["by_fingerprint"]) == limit
+    # The newest fingerprint survives.
+    assert f"fp-{limit + 4}" in payload["by_fingerprint"]

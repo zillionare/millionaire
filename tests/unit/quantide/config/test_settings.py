@@ -287,52 +287,47 @@ def test_get_settings_applies_dev_stub_overrides(monkeypatch, tmp_path: Path):
     assert settings.data_source == "tushare"
 
 
-def test_cheat_on_close_time_default_is_14_57(monkeypatch):
+def test_cheat_on_close_lead_minutes_default_is_3(monkeypatch):
     monkeypatch.setattr(settings_module, "_load_app_state", lambda: None)
-    assert settings_module.get_cheat_on_close_time() == "14:57"
-    assert settings_module.parse_cheat_on_close_time("14:57") == (
-        datetime.time(14, 57)
-    )
+    assert settings_module.get_cheat_on_close_lead_minutes() == 3
+    assert settings_module.parse_cheat_on_close_lead_minutes(3) == 3
+    # n=3 with a 15:00 close is the documented 14:57 instant.
+    from quantide.service.execution_clock import cheat_on_close_decision_time
+
+    assert cheat_on_close_decision_time(3) == datetime.time(14, 57)
 
 
-def test_cheat_on_close_time_rejects_out_of_range(monkeypatch):
+def test_cheat_on_close_lead_minutes_rejects_out_of_range(monkeypatch):
     monkeypatch.setattr(settings_module, "_load_app_state", lambda: None)
-    for bad in ("08:59", "15:01", "23:00", "00:00", "ab:cd", ""):
+    for bad in (0, -1, 361, "3", 3.5, True, None):
         with pytest.raises(ValueError):
-            settings_module.parse_cheat_on_close_time(bad)
-    for good in ("09:00", "09:05", "09:30", "14:57", "15:00", "14:50"):
-        h, m = map(int, good.split(":"))
-        assert settings_module.parse_cheat_on_close_time(good) == datetime.time(h, m)
+            settings_module.parse_cheat_on_close_lead_minutes(bad)
+    for good in (1, 3, 5, 29, 360):
+        assert settings_module.parse_cheat_on_close_lead_minutes(good) == good
 
 
-def test_cheat_on_close_time_loaded_from_app_state(db, tmp_path: Path):
+def test_cheat_on_close_lead_minutes_loaded_from_app_state(db, tmp_path: Path):
     db["app_state"].upsert(
-        AppState(app_home=str(tmp_path), cheat_on_close_time="14:50").to_dict(),
+        AppState(app_home=str(tmp_path), cheat_on_close_lead_minutes=5).to_dict(),
         pk="id",
     )
-    assert settings_module.get_cheat_on_close_time() == "14:50"
+    assert settings_module.get_cheat_on_close_lead_minutes() == 5
 
 
-def test_cheat_on_close_time_invalid_persisted_value_falls_back(monkeypatch, db, tmp_path: Path):
+def test_cheat_on_close_lead_minutes_invalid_persisted_value_falls_back(
+    monkeypatch, db, tmp_path: Path
+):
     db["app_state"].upsert(
-        AppState(app_home=str(tmp_path), cheat_on_close_time="99:99").to_dict(),
+        AppState(app_home=str(tmp_path), cheat_on_close_lead_minutes=0).to_dict(),
         pk="id",
     )
-    assert settings_module.get_cheat_on_close_time() == "14:57"
+    assert settings_module.get_cheat_on_close_lead_minutes() == 3
 
 
-def test_settings_from_state_normalizes_invalid_cheat_on_close_time(db, tmp_path: Path):
-    """#44 fix: 非法持久化值在 Settings.from_state 边界 normalize, 不需要每个调方都 try/except."""
-    db["app_state"].upsert(
-        AppState(app_home=str(tmp_path), cheat_on_close_time="99:99").to_dict(),
-        pk="id",
-    )
+def test_legacy_cheat_on_close_time_is_ignored_not_migrated(db, tmp_path: Path):
+    """D-47: the retired ``cheat_on_close_time`` string is ignored, default n=3 applies."""
+    db["app_state"].upsert(AppState(app_home=str(tmp_path)).to_dict(), pk="id")
     settings = settings_module.get_settings()
-    assert settings.cheat_on_close_time == "14:57"
-
-    db["app_state"].upsert(
-        AppState(app_home=str(tmp_path), cheat_on_close_time="14:50").to_dict(),
-        pk="id",
-    )
-    settings = settings_module.get_settings()
-    assert settings.cheat_on_close_time == "14:50"
+    assert settings.cheat_on_close_lead_minutes == 3
+    assert not hasattr(settings, "cheat_on_close_time")
+    assert not hasattr(AppState(app_home=str(tmp_path)), "cheat_on_close_time")

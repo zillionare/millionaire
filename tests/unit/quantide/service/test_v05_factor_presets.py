@@ -358,3 +358,35 @@ def test_effective_contract_matches_uncapped_universe_modes():
     assert index_contract["max_universe_size"] is None
     assert sample_contract["max_universe_size"] is None
     assert trim_contract["max_universe_size"] == 3
+
+
+def test_preset_records_source_intervals_and_binds_them_in_the_hash(
+    preset_home: Path,
+) -> None:
+    """D-40: a preset records each factor's source interval; changing it moves the hash."""
+    from dataclasses import replace
+
+    preset = save_preset("daily_mix", "Daily mix", ["ma20_slope", "bias_5"])
+    assert preset.feature_intervals == {"ma20_slope": "1d", "bias_5": "1d"}
+
+    # A different source interval for one factor changes the preset hash.
+    shifted = replace(
+        preset, feature_intervals={**preset.feature_intervals, "ma20_slope": "30m"}
+    )
+    assert shifted.compute_hash() != preset.compute_hash()
+
+
+def test_a_thirty_minute_preset_may_mix_daily_factors(preset_home: Path) -> None:
+    """D-40: a 30m preset may include 1d factors (aligned by D-39)."""
+    preset = factor_presets.FactorPreset(
+        preset_id="m30_mix",
+        name="30m mix",
+        description="",
+        strategy_id="LightGBM30mStrategy",
+        bar_interval="30m",
+        features=("m30_vwap_dev", "ma20_slope"),
+        label_kind="raw_return",
+    )
+    validated = validate_preset(preset)
+    assert validated.feature_intervals["ma20_slope"] == "1d"
+    assert validated.feature_intervals["m30_vwap_dev"] == "30m"

@@ -21,6 +21,22 @@ FEE_PARAM_KEYS = tuple(DEFAULT_FEE_PARAMS)
 #: 因子选择参数名。
 FEATURE_PARAM_KEY = "features"
 
+#: R-04: the legacy fee key accepted on input; ``stamp_duty`` is the canonical name.
+_STAMP_DUTY_ALIAS = "stamp_tax"
+
+
+def normalize_fee_keys(config: dict[str, Any]) -> dict[str, Any]:
+    """Fold the legacy ``stamp_tax`` alias into the canonical ``stamp_duty`` (R-04).
+
+    Runner and ``PaperBroker`` only read ``stamp_duty``; a config that carries
+    only ``stamp_tax`` used to fall back to the default silently.  Every fee
+    read goes through this normaliser so one canonical name is signed and used.
+    """
+    if _STAMP_DUTY_ALIAS in config and "stamp_duty" not in config:
+        config = {**config, "stamp_duty": config[_STAMP_DUTY_ALIAS]}
+    config.pop(_STAMP_DUTY_ALIAS, None)
+    return config
+
 
 def default_backtest_params(strategy_cls: Any = None) -> dict[str, Any]:
     """回测的默认参数。

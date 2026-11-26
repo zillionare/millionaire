@@ -42,7 +42,15 @@ FORBIDDEN_PATTERNS: tuple[tuple[str, str], ...] = (
 
 @dataclass(frozen=True)
 class StrategyDeclaration:
-    """What S1 reads from a strategy class or a static description of one."""
+    """What S1 reads from a strategy class or a static description of one.
+
+    ``source`` is the text S1 scans for forbidden patterns.  ``source_hash`` is
+    the identity the fingerprint signs (R-01/D-48): the hash of the whole user
+    strategy source file plus any user-directory modules it imports, or the
+    framework version for a built-in module.  ``source_resolved`` records that
+    the source could be read; when it is ``False`` the gate is ``INCONCLUSIVE``
+    rather than silently hashing an empty string.
+    """
 
     strategy_id: str
     version: str
@@ -51,6 +59,8 @@ class StrategyDeclaration:
     params: dict[str, Any] = field(default_factory=dict)
     required_datasets: tuple[DatasetId, ...] = ()
     source: str = ""
+    source_hash: str = ""
+    source_resolved: bool = True
 
 
 @dataclass(frozen=True)
@@ -132,6 +142,14 @@ def check_declaration(declaration: StrategyDeclaration) -> StrategyCheck:
             status=Status.FAIL,
             message="；".join(problems),
             details={"problems": problems},
+        )
+    if not declaration.source_resolved:
+        # R-01: a class we cannot read is unverifiable, never a silent PASS.
+        return StrategyCheck(
+            check_id="S1.contract",
+            required=True,
+            status=Status.INCONCLUSIVE,
+            message="无法读取策略源码，指纹不可确定，需确认策略文件可读后重新检验",
         )
     return StrategyCheck(
         check_id="S1.contract",
@@ -258,19 +276,23 @@ def strategy_fingerprint(
     data_hash: str,
     feature_ids: Iterable[str] = (),
     feature_intervals: dict[str, str] | None = None,
+    feature_source_hashes: dict[str, str] | None = None,
     label_spec: dict[str, Any] | None = None,
     alignment_rules: dict[str, str] | None = None,
     execution_spec: dict[str, Any] | None = None,
 ) -> str:
     """Fingerprint everything a verdict depends on."""
     payload = {
-        "source_hash": hashlib.sha256(declaration.source.encode("utf-8")).hexdigest(),
+        # R-01: the identity is the whole user source file (or the framework
+        # version for a built-in), not just the class body.
+        "source_hash": declaration.source_hash,
         "params": declaration.params,
         "version": declaration.version,
         "bar_interval": declaration.bar_interval,
         "required_datasets": list(declaration.required_datasets),
         "feature_ids": sorted(feature_ids),
         "feature_intervals": dict(sorted((feature_intervals or {}).items())),
+        "feature_source_hashes": dict(sorted((feature_source_hashes or {}).items())),
         "label_spec": label_spec or {},
         "alignment_rules": dict(sorted((alignment_rules or {}).items())),
         "execution_spec": execution_spec or {},
@@ -279,6 +301,8 @@ def strategy_fingerprint(
         "end": end,
         "data_hash": data_hash,
         "checker_version": CHECKER_VERSION,
+        # R-01: a framework upgrade invalidates an old PASS even for user code.
+        "framework_version": _framework_version(),
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -297,6 +321,10 @@ class TunnelScope:
     data_hash: str = ""
     feature_ids: tuple[str, ...] = ()
     feature_intervals: dict[str, str] = field(default_factory=dict)
+    #: R-01: source hash of each external (user-authored) factor plugin, so
+    #: editing a plugin body invalidates an old PASS.  Built-in factors are
+    #: excluded (they are framework code, D-48).
+    feature_source_hashes: dict[str, str] = field(default_factory=dict)
     label_spec: dict[str, Any] = field(default_factory=dict)
     alignment_rules: dict[str, str] = field(default_factory=dict)
     execution_spec: dict[str, Any] = field(default_factory=dict)
@@ -312,6 +340,7 @@ def scope_fingerprint(declaration: StrategyDeclaration, scope: TunnelScope) -> s
         data_hash=scope.data_hash,
         feature_ids=scope.feature_ids,
         feature_intervals=scope.feature_intervals,
+        feature_source_hashes=scope.feature_source_hashes,
         label_spec=scope.label_spec,
         alignment_rules=scope.alignment_rules,
         execution_spec=scope.execution_spec,
@@ -402,14 +431,21 @@ def require_paper_eligible(strategy_id: str, badge: Status, *, hint: str = "") -
 
 
 def declaration_from_class(strategy_class: type) -> StrategyDeclaration:
-    """Read a live strategy class into the static declaration S1 checks."""
-    import inspect
+    """Read a live strategy class into the static declaration S1 checks.
 
-    source = ""
-    try:
-        source = inspect.getsource(strategy_class)
-    except (OSError, TypeError):
-        source = ""
+    ``source`` is the class body for the forbidden-pattern scan.  ``source_hash``
+    is the framework version for a ``quantide/`` module (R-01/D-48: the framework
+    is trusted and not fingerprinted), or the hash of the whole user source file
+    plus the user-directory modules it imports.  When the source cannot be read,
+    ``source_resolved`` is ``False`` so S1 turns ``INCONCLUSIVE`` instead of
+    hashing an empty string.
+    """
+    module_name = str(getattr(strategy_class, "__module__", "") or "")
+    source, resolved = _read_source_text(strategy_class)
+    if _is_framework_module(module_name):
+        source_hash = _framework_version()
+    else:
+        source_hash = _user_source_hash(strategy_class, resolved)
     return StrategyDeclaration(
         strategy_id=str(getattr(strategy_class, "STRATEGY_ID", "")),
         version=str(getattr(strategy_class, "VERSION", "")),
@@ -418,7 +454,95 @@ def declaration_from_class(strategy_class: type) -> StrategyDeclaration:
         params=dict(getattr(strategy_class, "PARAMS", {}) or {}),
         required_datasets=tuple(getattr(strategy_class, "REQUIRED_DATASETS", ()) or ()),
         source=source,
+        source_hash=source_hash,
+        source_resolved=resolved,
     )
+
+
+def _is_framework_module(module_name: str) -> bool:
+    """Return whether ``module_name`` lives inside the ``quantide`` framework."""
+    return module_name == "quantide" or module_name.startswith("quantide.")
+
+
+def _framework_version() -> str:
+    """Return a stable identity for framework code: the package version (R-01)."""
+    from quantide import __version__
+
+    return f"framework:{__version__}"
+
+
+def _read_source_text(strategy_class: type) -> tuple[str, bool]:
+    """Return ``(class_source, resolved)``; ``resolved`` is False when unreadable."""
+    import inspect
+
+    try:
+        return inspect.getsource(strategy_class), True
+    except (OSError, TypeError):
+        return "", False
+
+
+def _user_source_hash(strategy_class: type, resolved: bool) -> str:
+    """Hash the user strategy file plus the user-directory modules it imports.
+
+    A class whose source cannot be read yields ``""`` so the fingerprint never
+    silently collapses to a constant (R-01).  Only user code is hashed; anything
+    under ``quantide/`` is framework and excluded (D-48).
+    """
+    import inspect
+
+    if not resolved:
+        return ""
+    try:
+        path = Path(inspect.getfile(strategy_class))
+    except (OSError, TypeError):
+        return ""
+    digests: list[str] = []
+    for source_path in _user_source_files(path):
+        try:
+            digests.append(hashlib.sha256(source_path.read_bytes()).hexdigest())
+        except OSError:
+            return ""
+    return "user:" + hashlib.sha256("\n".join(sorted(digests)).encode("utf-8")).hexdigest()
+
+
+def _user_source_files(entry: Path) -> list[Path]:
+    """List the entry file plus sibling user modules it imports, framework excluded.
+
+    Imports are resolved textually (no execution) against the file's directory,
+    so a helper module the strategy imports is fingerprinted while any
+    ``quantide`` import is ignored.
+    """
+    entry = entry.resolve()
+    seen: set[Path] = set()
+    queue = [entry]
+    while queue:
+        current = queue.pop()
+        if current in seen or not current.is_file():
+            continue
+        seen.add(current)
+        for name in _local_import_names(current):
+            candidate = current.parent / f"{name}.py"
+            if candidate.is_file() and candidate.resolve() not in seen:
+                queue.append(candidate)
+    return sorted(seen)
+
+
+_IMPORT_LINE = re.compile(r"^\s*(?:from\s+([.\w]+)\s+import|import\s+([.\w]+))", re.MULTILINE)
+
+
+def _local_import_names(path: Path) -> list[str]:
+    """Top-level module stems imported by ``path`` that could be local files."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    names: list[str] = []
+    for match in _IMPORT_LINE.finditer(text):
+        module = match.group(1) or match.group(2) or ""
+        if not module or module.startswith("quantide"):
+            continue
+        names.append(module.split(".", 1)[0])
+    return names
 
 
 def real_engine_inputs(

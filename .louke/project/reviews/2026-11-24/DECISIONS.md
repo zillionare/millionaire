@@ -229,3 +229,74 @@
 - 选择：保留 D-23 的类名约定，**修订验收文字**而不是改代码。修订 v0.5-003 `acceptance.md` 的 AC-5301/AC-5302、`spec.md` FR-5301 的命名表、`interfaces.md` §1/§6/§8 中把 snake_case 当作 `STRATEGY_ID` 的地方；**模板名**（`strategy init --template lightgbm_1d`）与**文件名**维持现状。已核对代码：`TEMPLATE_NAMES` 为 `lightgbm_1d`/`lightgbm_30m`/`lightgbm_1m`，`STRATEGY_ID` 为三个类名，`strategy list --json` 同时输出 `strategy_id`（类名）与 `bar_interval`，与 `test_list_reports_every_strategy_as_unverified` 一致。修订处注明"2026-11-25 维护者修订，见 D-23"。
 - 理由：D-23 的理由（`DEFAULT_STRATEGY_ID`、loader 缓存键、预设文件、Web 与测试都以类名为键）仍然成立，改代码会波及 80+ 处并改变已存预设解析；而 AC 文字只是描述性列举，修订文字的成本与风险都更低。模板名与文件名本来就是另一层命名（用户可见的 CLI 参数），无需与 `STRATEGY_ID` 一致。
 - 可逆性：高。若将来统一为 snake_case，仍需一次预设与发现键的迁移，届时同步改回验收文字即可。
+
+## D-39 跨周期因子可用性规则（30m/1M 使用日线因子）
+- 背景：`align_daily_to_slots` 从日线帧里出现过的日期推“前一交易日”。回测里 d 日日线已存在故正确；仿真/实盘 `include_forming_bar=False` 使 d 日日线不存在，`previous.get(d)` 为 `None`，d 日所有槽位日线因子变 null，`fit`/`score` 里 `fill_null(0.0)`，训练有因子、打分全 0 且无告警（2026-11-26 维护者裁决，见工单 P0/D-39）。
+- 选择：新增纯函数按 `slot_time`、`session`、`ExecutionPlan` 与交易日历决定“因子源日期”。默认只用 **d 的前一交易日（按交易所日历，用 `bar_access.previous_session`，不再从数据帧推断）及更早** 的日线 bar。唯一例外：t 是 d 日最后一个 30m 槽位且 `resolve_execution(...).mode == "cheat_on_close"` 时，允许用 d 日的 forming bar（30m 与 1d 的 forming bar 都可用），决策时点 = 收盘 − n 分钟（D-47）。训练与推理调用同一函数。跨周期因子整截面全 null 视为数据缺失（`_data_missing=True`，本槽位不决策、`WARNING`），不得 `fill_null(0.0)` 打分；训练时跨周期因子为 null 的行不进训练。
+- 理由：回测与仿真对同一规则必须逐位一致；从数据帧推断前一日在仿真形态下会静默失效，是 P0。
+- 可逆性：高。规则集中在一个纯函数，改规则只改该函数与指纹标识。
+- 规格修订：v0.5-003 `spec.md` FR-5304/5305/5306/5310、`interfaces.md` §3、`acceptance.md` AC-5303/AC-5311（2026-11-26 维护者修订，见 D-39）。
+
+## D-40 跨周期因子按 D-39 规则开放（AC-5315 按原文实现）
+- 背景：注册表 `resolve_feature_selection` 按周期严格过滤，拒绝 1d→30m，与 AC-5315/FR-5310 表格相反（B2）。
+- 选择：改为“同周期 + 粗→细”：`30m` 可用 `30m`、`1d`；`1M` 可用 `1M`、`1d`；`1d` 引用 `30m` 仍拒绝并说明。`FactorPreset` 增加每个因子的来源周期与对齐规则（`feature_intervals` + 规则标识）并纳入指纹，改规则即 `STALE`。`LightGBM30mStrategy`/`LightGBM1MStrategy` 设 `SUPPORTS_FEATURE_SELECTION = True` 并接受预设因子，去掉 `feature_columns()` 硬编码；未指定预设时默认集合与现状一致。1M 与 30m 共用 D-39 的同一规则函数。
+- 理由：AC-5315 原文要求允许，实现相反；维护者裁决按原文实现。
+- 可逆性：高。注册表规则与预设字段集中。
+- 规格修订：v0.5-003 `spec.md` FR-5310、`acceptance.md` AC-5315（2026-11-26 维护者修订，见 D-40）。
+
+## D-41 跨周期因子子集消融推迟到 v0.6
+- 背景：AC-5325 的“跨周期因子子集消融对比”“含跨周期因子的 SHAP 可复现”与“预设记录来源周期”混在一起（B1）。
+- 选择：消融对比与 SHAP 可复现记为 v0.6；“在预设中记录来源周期”由 D-40 在 v0.5 完成。AC-5325 加注拆分。
+- 理由：消融/SHAP 依赖预设驱动因子的完整接线，与 D-40 分阶段。
+- 可逆性：高。仅验收文字拆分。
+
+## D-42 30m 聚合与日线一致性：容差判定 + 明确报告
+- 背景：实测 high/low 25/35 天不等（30m 区间落在日线区间内，是快照合成分钟线漏瞬时极值的系统性差异），volume/amount 比值 0.988–1.012 且单位一致；真实错误仅 `000040.SZ 2024-07-10`（30m 全 null/suspended，同日日线正常）。
+- 选择：判定口径写入 v0.5-002 `spec.md` L3 第 3 条与 `interfaces.md` §3.4：首根 open / 末根 close 对日线 open/close 相等（容差 0.5 最小价位）；high/low 只要求包含关系；volume/amount 求和相对误差 ≤ 2%；一边停牌另一边有成交记差异。整项仍为 `WARN`。检查放同一服务层函数，数据风洞（同 Provider 两组输出）、本地跨源检查（初始化向导 + enable Provider 当场返回 + 持久化报告）三入口共用。样本集只原地修正 `000040.SZ 2024-07-10`，且必须先从 BaoStock 重新取数核实，不得手工伪造；其余样本不动。
+- 理由：系统性差异不是缺陷；判 FAIL 会让所有 Provider 永久不过。样本修正是唯一真实错误。
+- 可逆性：中。改判定口径会改变 WARN 分布。
+- 规格修订：v0.5-002 `spec.md` L3、`interfaces.md` §3.4、`acceptance.md` AC-5307（2026-11-26 维护者修订，见 D-42）。
+- **执行备注（2026-11-26）**：本机环境无法连接 BaoStock（`baostock.com:10030` 连接超时），无法“先从 BaoStock 重新取数核实”。按硬约束“不得手工伪造”，该样本修正**未执行**，记入“待维护者”（见 RELEASE-READINESS）。
+
+## D-43 AC-5323 改为金标准测试验收
+- 背景：五个 30m 内置因子是纯函数，未注册成 `FactorPlugin`，风洞 30m 路径不可达（B7）。
+- 选择：AC-5323 修订为“由 `ground_truth/datasets/test_minute_factors.py`（9 项）的函数级金标准断言覆盖”；“通过因子风洞 30m 路径”记为 v0.6。不得声称这些因子走过了因子风洞。
+- 理由：包装成插件会改变内置因子注册表与 ML 默认因子清单，影响面大于收益。
+- 可逆性：高。仅验收口径。
+
+## D-44 AC-5218 剩余预算降级
+- 背景：`minute30_plan` 只有进度与北交所提示，无 BaoStock 剩余额度展示（B5）。
+- 选择：AC-5218 修订为“`all_shsz` 为后台任务并展示进度与北交所提示”；BaoStock 剩余预算展示记为 v0.6（BaoStock 无公开额度接口，只能本地计数）。
+- 理由：无公开接口，v0.5 不臆造。
+- 可逆性：高。仅验收口径。
+
+## D-45 52xx/53xx 机器 AC 矩阵（发布前必须完成）
+- 背景：`quantide/audit/acceptance.py` 只收 AC-40xx/50xx，`run_v05_acceptance.py` scope 只有 `AC-50`（B4）。
+- 选择：扩展 `acceptance.py`（新增 `acceptance_v05_002.py`/`acceptance_v05_003.py`）为 AC-5201～5228、AC-5301～5327 逐项绑定测试节点；`run_v05_acceptance.py` scope 覆盖 `AC-52`、`AC-53`；相应修改 `tests/quality/test_acceptance_baseline.py` 的前缀假设。已撤销或推迟的 AC 在矩阵里显式标注状态与决定编号，不得静默缺席。RELEASE-READINESS 覆盖数字以矩阵运行结果为准。
+- 理由：否则“发布就绪”永远靠人工判断。
+- 可逆性：高。矩阵是数据表。
+
+## D-46 `DuplicateProviderId` 保持现状
+- 背景：发现阶段要求文件名==provider_id，重复 id 先被判 `FilenameMismatch`，`DUPLICATE_PROVIDER_ID` 永不触发（B6）。
+- 选择：保留防御分支，不改代码；RELEASE-READINESS 已有说明即可。
+- 理由：实质要求（同一 id 不产生两个 Provider）已由 `FilenameMismatch` 覆盖。
+- 可逆性：高。
+
+## D-47 收盘价成交的决策时点改为“收盘前 n 分钟”参数
+- 背景：`cheat_on_close` 的决策时点硬编码 14:57，散落在 `backtest_options`、`runner`、`backtest_restore`、`strategy_runtime`、`lightgbm_1d` 等处。
+- 选择：决策时点 = 当日收盘时间 − n 分钟，n 为参数默认 3（默认仍 14:57）。收盘时间取会话定义（`execution_clock.session_close_time`），不硬编码。新增全局设置 `cheat_on_close_lead_minutes: int = 3` 替代 `cheat_on_close_time: str`；解析优先级 config > 策略类属性 > `default_config()` > 全局设置，结果放进 `ExecutionPlan`。校验 n 为整数 ≥ 1，日线/月线上限沿用 09:00–15:00 含义，**30m 要求 1 ≤ n ≤ 29**，否则拒绝并说明；非法持久化值回退 3。**旧值不迁移**：持久化的 `cheat_on_close_time` 直接忽略，删除该字段及 `parse_cheat_on_close_time` 等。集合竞价窗口（14:57–15:00）是交易所规则，由“收盘 − 竞价时长（3 分钟）”导出，不与 n 绑定。**`auction_close` 与 `close` 合并**：两者都解析为同一个 `cheat_on_close` 计划，`FillVariant` 只剩 `next_open`/`cheat_on_close`；`fill_timing="auction_close"`/`"close"`、`cheat_on_close=True` 作为输入别名，解析结果相同。溯源：回测/仿真记录同时记录 n 与解析后的时刻；风洞指纹与预设纳入 n，改 n 即 `STALE`；报告徽章显示实际决策时刻。
+- 理由：参数化让提前收盘与自定义决策时点自然跟随；合并消除两条等价路径的分叉。
+- 可逆性：高。规则集中在 `resolve_execution` 与 `execution_clock`。
+- 规格修订：v0.5-003 `spec.md`/`interfaces.md` 执行时序、`docs/execution.md`（2026-11-26 维护者修订，见 D-47）。
+
+## D-48 策略指纹收窄为用户侧代码（R-01）
+- 背景：`declaration_from_class` 用 `inspect.getsource(strategy_class)` 只取类体，模块级函数/常量改了指纹不变；用户/AI 写的因子插件源码不进指纹；`getsource` 失败退回空串仍 PASS。
+- 选择：`quantide/` 包内模块（含内置策略、内置因子库）属于**框架**，由开发期测试与 review 保证，最终用户不得修改，**在文档中声明即可，不做运行时强制**，框架模块不进策略指纹（用 `framework:<__version__>` 作身份）。用户侧代码三处缺口补齐：(1) `source_hash` 改为哈希策略所在**整个源文件** + 用户策略目录下被 import 的模块；(2) 对来自插件的所选因子，把 `factor_source_hash` 写入指纹，内置因子不哈希；(3) 读不到源文件时 S1 判 `INCONCLUSIVE`，不用空串。指纹加入框架版本号，升级框架后旧 PASS 失效。文档：`docs/strategies.md` 与 Skill 写明“`quantide/` 是框架，不支持修改；自定义逻辑放在用户策略目录”。
+- 理由：框架正确性靠开发期保证，运行期强制既昂贵又无意义；真正的身份风险在用户代码。
+- 可逆性：高。哈希输入集中在 `declaration_from_class` 与 `scope_for_local`。
+
+## D-49 dev stub 模式 v0.6 移出生产代码
+- 背景：`quantide/config/dev_stubs.py` 反向 import `tests.e2e.support`，只能在源码仓库用；`quantide/` 内约 7 个文件为它写分支，`StockList.load` 在 stub 模式下强制刷新证券列表，是 e2e 偶发访问 Tushare 的根源。
+- 选择：**v0.5 不动 stub 相关代码**。v0.6 改为独立的开发启动脚本（放 `scripts/` 或 `tests/` 下），启动前打补丁，效果不变；`quantide/` 里不再出现 `dev_stubs_enabled()` 分支，`--stub` CLI 参数随之移除或改为调用该脚本。v0.5 只在 RELEASE-NOTES 的“已知限制/计划”里写明。
+- 理由：改动面横跨 7 个文件且与 v0.5 发布目标无关；v0.6 一次性移出更干净。
+- 可逆性：高。补丁脚本与原分支等价。

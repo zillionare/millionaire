@@ -74,38 +74,42 @@ def _as_int(value: Any, default: int) -> int:
         return default
 
 
-def parse_cheat_on_close_time(value: Any) -> datetime.time:
-    """校验并解析 cheat_on_close_time（HH:MM 格式，09:00-15:00 范围内）.
+#: Default lead time for the cheat-on-close decision instant (D-47).
+DEFAULT_CHEAT_ON_CLOSE_LEAD_MINUTES = 3
+#: A 09:00 open leaves 360 minutes before a 15:00 close (D-47's 09:00–15:00 bound).
+MAX_CHEAT_ON_CLOSE_LEAD_MINUTES = 360
 
-    失败抛 ValueError。调方在 AppState 持久化值非法时应当 fallback 到默认 14:57。
+
+def parse_cheat_on_close_lead_minutes(value: Any) -> int:
+    """Validate a cheat-on-close lead time: an integer number of minutes ``>= 1``.
+
+    The decision instant is ``session close - n minutes`` (D-47).  ``n = 0`` is
+    the close itself, when no order can be placed any more, so it is rejected.
+    The upper bound keeps the instant at or after a 09:00 open.  The 30-minute
+    interval's tighter upper bound is enforced by ``resolve_execution`` where the
+    strategy's interval is known.
     """
-    if not isinstance(value, str):
-        raise ValueError(f"cheat_on_close_time must be string, got {type(value).__name__}")
-    text = value.strip()
-    parts = text.split(":")
-    if len(parts) != 2:
-        raise ValueError(f"cheat_on_close_time must be HH:MM, got {value!r}")
-    try:
-        h, m = int(parts[0]), int(parts[1])
-    except ValueError as err:
-        raise ValueError(f"cheat_on_close_time parts must be integers, got {value!r}") from err
-    if not (0 <= h <= 23 and 0 <= m <= 59):
-        raise ValueError(f"cheat_on_close_time out of clock range: {value!r}")
-    if not (9 <= h <= 15) or (h == 15 and m > 0):
-        raise ValueError(f"cheat_on_close_time must be in 09:00-15:00, got {value!r}")
-    return datetime.time(h, m)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"cheat_on_close_lead_minutes must be int, got {type(value).__name__}")
+    if not 1 <= value <= MAX_CHEAT_ON_CLOSE_LEAD_MINUTES:
+        raise ValueError(
+            "cheat_on_close_lead_minutes must be in "
+            f"1..{MAX_CHEAT_ON_CLOSE_LEAD_MINUTES}, got {value!r}"
+        )
+    return int(value)
 
 
-def _normalize_cheat_on_close_time(value: Any) -> str:
-    """在 Settings.from_state 边界 normalize: 非法值 fallback 到默认 14:57.
+def _normalize_cheat_on_close_lead_minutes(value: Any) -> int:
+    """Normalise at the ``Settings.from_state`` boundary; an invalid value falls back.
 
-    失败不抛异常，固定返回合法 HH:MM 字符串。这样调用方无须每次 try/except。
+    Legacy ``cheat_on_close_time`` is deliberately ignored (D-47): v0.6 brings
+    no migration or compatibility conversion, so a persisted string simply does
+    not match this int field and the default applies.
     """
     try:
-        parse_cheat_on_close_time(value)
-        return str(value).strip()
-    except (ValueError, TypeError, AttributeError):
-        return "14:57"
+        return parse_cheat_on_close_lead_minutes(value)
+    except (ValueError, TypeError):
+        return DEFAULT_CHEAT_ON_CLOSE_LEAD_MINUTES
 
 
 def _normalize_path_prefix(value: str, default: str = "/") -> str:
@@ -226,7 +230,7 @@ class Settings:
     data_source: str
     epoch: datetime.date
     timezone: datetime.tzinfo
-    cheat_on_close_time: str
+    cheat_on_close_lead_minutes: int
 
     @classmethod
     def from_state(
@@ -270,8 +274,8 @@ class Settings:
             or "tushare",
             epoch=_as_date(getattr(state, "epoch", None), datetime.date(2005, 1, 1)),
             timezone=timezone,
-            cheat_on_close_time=_normalize_cheat_on_close_time(
-                getattr(state, "cheat_on_close_time", "")
+            cheat_on_close_lead_minutes=_normalize_cheat_on_close_lead_minutes(
+                getattr(state, "cheat_on_close_lead_minutes", None)
             ),
         )
 
@@ -304,17 +308,17 @@ def get_timezone() -> datetime.tzinfo:
     return get_settings().timezone
 
 
-def get_cheat_on_close_time() -> str:
-    """Return the effective cheat_on_close_time（HH:MM 格式，09:00-15:00 范围内）.
+def get_cheat_on_close_lead_minutes() -> int:
+    """Return the effective cheat-on-close lead time in minutes (D-47, default 3).
 
-    非法持久化值（如 99:99）fallback 到默认 14:57。
+    An invalid persisted value falls back to the default, matching the prior
+    fallback behaviour for the retired ``cheat_on_close_time`` string.
     """
-    raw = get_settings().cheat_on_close_time
+    raw = get_settings().cheat_on_close_lead_minutes
     try:
-        parse_cheat_on_close_time(raw)
-        return raw
+        return parse_cheat_on_close_lead_minutes(raw)
     except ValueError:
-        return "14:57"
+        return DEFAULT_CHEAT_ON_CLOSE_LEAD_MINUTES
 
 
 def get_epoch() -> datetime.date:

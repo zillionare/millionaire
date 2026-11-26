@@ -1014,6 +1014,7 @@ def test_build_cheat_on_close_badge_uses_resolve_after_restart(monkeypatch):
         status="finished",
         cheat_on_close=True,
         cheat_on_close_time="14:30",
+        cheat_on_close_lead_minutes=30,
     )
 
     monkeypatch.setattr(

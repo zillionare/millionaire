@@ -128,22 +128,67 @@ def daily_feature_frame(daily: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def align_daily_to_slots(slots: pl.DataFrame, daily_features: pl.DataFrame) -> pl.DataFrame:
-    """Attach each session's daily factors from the *previous* trading day.
+#: The final closed 30m slot of a session; only here may a cheat-on-close
+#: decision read the day's own (forming) daily bar (D-39).
+LAST_SLOT = dt.time(15, 0)
 
-    The rule is the contract (interfaces §3): a daily value computed at the
-    close of ``d`` first becomes usable on ``d+1``.  Joining on the previous
-    session — never the same day — is what keeps the alignment causal.
+
+def daily_source_day(
+    slot_time: dt.datetime,
+    *,
+    execution_mode: str,
+    calendar: Any = None,
+) -> dt.date:
+    """Return the session whose daily factors a 30m slot may read (D-39).
+
+    Default: the **previous trading day** (by the exchange calendar, never the
+    data frame), so a daily value computed at the close of ``d`` first appears on
+    ``d+1``.  The one exception: the last slot of ``d`` under
+    ``cheat_on_close`` may read ``d``'s own forming daily bar, matching the 1d
+    ``cheat_on_close`` semantics.  Training and inference call this same
+    function, so the panel is built by one rule.
+    """
+    from quantide.service.bar_access import previous_session
+
+    day = slot_time.date() if isinstance(slot_time, dt.datetime) else slot_time
+    if execution_mode == "cheat_on_close" and _slot_time(slot_time) >= LAST_SLOT:
+        return day
+    if calendar is None:
+        from quantide.data.models.calendar import calendar as exchange_calendar
+
+        calendar = exchange_calendar
+    return previous_session(calendar, day)
+
+
+def _slot_time(slot_time: dt.datetime) -> dt.time:
+    return slot_time.time() if isinstance(slot_time, dt.datetime) else LAST_SLOT
+
+
+def align_daily_to_slots(
+    slots: pl.DataFrame,
+    daily_features: pl.DataFrame,
+    *,
+    execution_mode: str = "next_open",
+    calendar: Any = None,
+) -> pl.DataFrame:
+    """Attach each slot's daily factors from its causal source day (D-39).
+
+    The source day is decided by :func:`daily_source_day` — the previous trading
+    day by default, or the same day for the last slot under ``cheat_on_close``.
+    The previous session comes from the exchange calendar, so the alignment is
+    identical whether or not the day's own daily bar happens to be in the frame
+    (the backtest/simulation divergence D-39 fixes).
     """
     if daily_features.is_empty() or slots.is_empty():
         return slots
-    sessions = sorted(set(daily_features["date"].to_list()))
-    previous = {day: sessions[index - 1] for index, day in enumerate(sessions) if index}
     slot_dates = slots["date"].unique(maintain_order=True)
     mapping = pl.DataFrame(
         {
             "date": slot_dates,
-            "_source_day": [previous.get(value.date()) for value in slot_dates.to_list()],
+            "_source_day": [
+                daily_source_day(value, execution_mode=execution_mode, calendar=calendar)
+                for value in slot_dates.to_list()
+            ],
         },
         schema={"date": slots.schema["date"], "_source_day": pl.Date},
     )
@@ -165,11 +210,15 @@ def build_minute_panel(
     *,
     feature_ids: tuple[str, ...] = MINUTE_FACTOR_IDS,
     daily_features: tuple[str, ...] = DEFAULT_DAILY_FEATURES,
+    execution_mode: str = "next_open",
+    calendar: Any = None,
 ) -> pl.DataFrame:
     """Assemble ``date, asset, <factors>, <daily factors>, label``.
 
     The panel is the single input both training and inference read, so a
-    mismatch between them is impossible by construction.
+    mismatch between them is impossible by construction.  ``execution_mode`` and
+    ``calendar`` decide the cross-interval source day (D-39), identically for
+    training and inference.
     """
     if minute_bars.is_empty():
         return pl.DataFrame({"date": [], "asset": []})
@@ -184,10 +233,29 @@ def build_minute_panel(
     panel = features.join(labels, on=["date", "asset"], how="left")
     if daily_bars is not None and not daily_bars.is_empty():
         aligned = align_daily_to_slots(
-            panel.select(["date", "asset"]), daily_feature_frame(daily_bars)
+            panel.select(["date", "asset"]),
+            daily_feature_frame(daily_bars),
+            execution_mode=execution_mode,
+            calendar=calendar,
         )
         panel = panel.join(aligned, on=["date", "asset"], how="left")
     return panel.sort(["date", "asset"])
+
+
+def cross_interval_missing(panel: pl.DataFrame, daily_features: tuple[str, ...]) -> bool:
+    """Whether a slot's cross-interval factors are entirely null (D-39).
+
+    A slot whose daily ``*_d1`` columns are all null for every candidate is a
+    data gap, not a zero: scoring it with ``fill_null(0.0)`` would silently
+    train and predict on different feature distributions.  Returns ``True`` when
+    every cross-interval column is null across the whole frame passed in.
+    """
+    if panel.is_empty() or not daily_features:
+        return False
+    columns = [f"{name}_d1" for name in daily_features if f"{name}_d1" in panel.columns]
+    if not columns:
+        return False
+    return all(panel[column].null_count() == panel.height for column in columns)
 
 
 def feature_columns(
@@ -260,7 +328,9 @@ __all__ = [
     "MinuteRankModel",
     "align_daily_to_slots",
     "build_minute_panel",
+    "cross_interval_missing",
     "daily_feature_frame",
+    "daily_source_day",
     "feature_columns",
     "rank_slot",
     "standardize_panel",
