@@ -180,17 +180,39 @@ _STRATEGY_EXTRA_KEYS: tuple[str, ...] = (
 #: Keys that only affect presentation/persistence, never a decision (R-04).
 _PRESENTATION_KEYS: frozenset[str] = frozenset({"benchmark", "save_logs", "desc", "portfolio_name"})
 
+#: Execution/fee/risk keys signed by :func:`execution_spec_for`, not here.  Signing
+#: them in both places would make a deploy-time fee default injected by the form
+#: look like a strategy change (R-04); the execution contract still signs them.
+_EXECUTION_KEYS: frozenset[str] = frozenset(
+    {
+        "fill_mode",
+        "fill_timing",
+        "slippage",
+        "slippage_pct",
+        "auction_epsilon",
+        "commission",
+        "stamp_duty",
+        "stamp_tax",
+        "transfer_fee",
+        "min_commission",
+        "initial_cash",
+        "risk_programs",
+        "allow_same_bar_repurchase",
+    }
+)
+
 
 def strategy_params(strategy_cls: Any, config: dict[str, Any] | None) -> dict[str, Any]:
     """Return the config that defines this strategy's decisions.
 
-    R-04: the whole canonical config is signed, minus explicit presentation-only
-    keys.  A decision key a strategy reads but that is neither in ``PARAMS`` nor
-    in the old allow-list (for example ``max_universe_size``) now changes the
-    fingerprint.  ``bar_interval`` is signed separately in the fingerprint.
+    R-04: the whole canonical config is signed, minus presentation-only keys and
+    the execution/fee/risk keys that :func:`execution_spec_for` already signs.  A
+    decision key a strategy reads but that is neither in ``PARAMS`` nor in the old
+    allow-list (for example ``max_universe_size``) now changes the fingerprint.
+    ``bar_interval`` is signed separately in the fingerprint.
     """
     merged = canonical_config(strategy_cls, config)
-    keys = set(merged) - _PRESENTATION_KEYS - {"bar_interval"}
+    keys = set(merged) - _PRESENTATION_KEYS - _EXECUTION_KEYS - {"bar_interval"}
     return {key: merged[key] for key in sorted(keys) if key in merged}
 
 

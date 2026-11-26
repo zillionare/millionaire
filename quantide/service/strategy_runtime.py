@@ -696,8 +696,9 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         if mode == "live":
             require_live_trading()
         # R-05: a paper runtime that starts or resumes from a persisted spec must
-        # still hold a current PASS (deploy_to_paper already gated, but a manual
-        # start or restart-resume did not re-verify).
+        # still hold a current PASS.  The gate verifies the strategy identity, so
+        # a deploy-time fee override that resolves to the same execution contract
+        # does not turn the verdict stale.
         self._require_restart_gate(mode, source_backtest_portfolio_id, config)
         strategy_id = strategy_id or f"{strategy_name}-{uuid.uuid4().hex[:8]}"
         runtime_id = runtime_id or f"{mode}:{portfolio_id}:{strategy_id}"

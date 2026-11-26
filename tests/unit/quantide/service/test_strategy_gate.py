@@ -366,6 +366,30 @@ def test_stamp_tax_alias_is_folded_into_stamp_duty():
     assert "stamp_tax" not in merged
 
 
+def test_deploy_form_default_fees_do_not_change_the_strategy_fingerprint():
+    """R-04: a deploy form that injects default fee keys is the same identity.
+
+    The paper deploy form fills broker fee defaults into the config; those equal
+    the execution contract's defaults, so they must not look like a strategy
+    change.  A genuine fee change is still caught (next test).
+    """
+    from quantide.service.strategy_gate import declaration_for_config
+    from quantide.strategies.example.dual_ma import DualMAStrategy
+
+    backtest = {"invest": 100000, "fill_mode": "next_open"}
+    deploy_form = {
+        **backtest,
+        "slippage": 0.001,
+        "commission": 0.0001,
+        "stamp_duty": 0.0005,
+        "transfer_fee": 1e-05,
+        "min_commission": 5.0,
+    }
+    assert declaration_for_config(DualMAStrategy, backtest).params == declaration_for_config(
+        DualMAStrategy, deploy_form
+    ).params
+
+
 def test_execution_and_fee_changes_turn_a_local_pass_stale(market):
     from quantide.service.risk_programs import RISK_PROGRAMS_KEY
 
