@@ -243,6 +243,7 @@
 - 理由：AC-5315 原文要求允许，实现相反；维护者裁决按原文实现。
 - 可逆性：高。注册表规则与预设字段集中。
 - 规格修订：v0.5-003 `spec.md` FR-5310、`acceptance.md` AC-5315（2026-11-26 维护者修订，见 D-40）。
+- **执行备注（2026-11-26）**：注册表层面已完成（`30m`/`1M` 可引用 `1d`，`1d` 拒绝 `30m`）；`FactorPreset` 已记录 `feature_intervals` 并纳入指纹。`LightGBM30mStrategy` 已设 `SUPPORTS_FEATURE_SELECTION = True` 并从 `config["features"]` 解析因子（30m + 日线）。`LightGBM1MStrategy` 的模型用月度特征（`MONTHLY_FEATURE_IDS` = momentum/volatility/last_return，由月线派生），把任意预设因子接入月度模型需要重做特征面板，且默认集必须保持 `MONTHLY_FEATURE_IDS` 不变；为避免“预设被静默忽略”，1M 暂不设 `SUPPORTS_FEATURE_SELECTION`（保持默认），1M 的预设驱动因子记入待维护者/ v0.6。注册表侧的 AC-5315 要求已满足并有测试。
 
 ## D-41 跨周期因子子集消融推迟到 v0.6
 - 背景：AC-5325 的“跨周期因子子集消融对比”“含跨周期因子的 SHAP 可复现”与“预设记录来源周期”混在一起（B1）。

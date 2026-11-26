@@ -244,3 +244,4 @@
 ### 9.4 未修的 P2（记入 v0.6）
 
 R-20（本地默认配置不禁网，维护者裁决保持现状）；清单 P2 项（快照摘要依赖 `polars.hash_rows`、`lightgbm_1d` 漏 `daily_basic`、AI 自报 `STRATEGY_ID` 越权写报告键、CLI `strategy check --backtest` 退出码只看报告状态、provider check 会 import 同目录 `.py` 等）全部保持现状并写入发布说明 v0.6 计划。
+| W-7 | D-40 1M 预设驱动因子 | 注册表已放开 1M→1d；但 `LightGBM1MStrategy` 的模型用月度特征（momentum/volatility/last_return），把任意预设因子接入月度特征面板是 v0.6 工作。1M 暂不设 `SUPPORTS_FEATURE_SELECTION`，避免预设被静默忽略。 |
