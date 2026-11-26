@@ -246,7 +246,7 @@
 - `tests/unit` + `tests/ground_truth` + `tests/quality`：**6480 passed, 3 skipped, 0 failed**（885s）。
 - `tests/e2e`：**299 passed, 19 skipped, 21 deselected, 3 xfailed, 0 failed, 0 error**（577s）。19 skipped + 3 xfailed = 原 22 skipped（R-19：3 个占位改 xfail）。
 - `check_quality` 四项 PASS；`mypy quantide` 481 文件无错；`--check-layout` 通过；`git diff --check` 干净。
-- `run_v05_acceptance.py`：覆盖 AC-50/52/53（80 项），输出 `/tmp/millionaire-v05/`（见 §9.5）。
+- `run_v05_acceptance.py`：**631 passed，80/80 covered**（AC-50: 26/26、AC-52: 27/27、AC-53: 27/27），scope=v05，pending=[]；输出 `/tmp/millionaire-v05/junit.xml` 与 `matrix.json`。
 
 ### 9.5 未修的 P2（记入 v0.6）
 
