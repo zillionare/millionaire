@@ -241,7 +241,14 @@
 | W-5 | R-11 指数成分入签名 | 已把成分存储复制进 scratch 重放市场，但窗口内成分快照尚未纳入 `LocalMarketSnapshot` 摘要（`write_local_market` 不写 index_weight）。纳入需扩展签名格式，需维护者裁决。 |
 | W-6 | R-01 收窄范围 | 按 D-48，`quantide/` 框架模块不进指纹，靠文档声明“不支持修改”。需在 `docs/strategies.md` 与策略 Skill 补充该声明（本轮已改文档，待复核措辞）。 |
 
-### 9.4 未修的 P2（记入 v0.6）
+### 9.4 最终验证数字（2026-11-26）
+
+- `tests/unit` + `tests/ground_truth` + `tests/quality`：**6480 passed, 3 skipped, 0 failed**（885s）。
+- `tests/e2e`：**299 passed, 19 skipped, 21 deselected, 3 xfailed, 0 failed, 0 error**（577s）。19 skipped + 3 xfailed = 原 22 skipped（R-19：3 个占位改 xfail）。
+- `check_quality` 四项 PASS；`mypy quantide` 481 文件无错；`--check-layout` 通过；`git diff --check` 干净。
+- `run_v05_acceptance.py`：覆盖 AC-50/52/53（80 项），输出 `/tmp/millionaire-v05/`（见 §9.5）。
+
+### 9.5 未修的 P2（记入 v0.6）
 
 R-20（本地默认配置不禁网，维护者裁决保持现状）；清单 P2 项（快照摘要依赖 `polars.hash_rows`、`lightgbm_1d` 漏 `daily_basic`、AI 自报 `STRATEGY_ID` 越权写报告键、CLI `strategy check --backtest` 退出码只看报告状态、provider check 会 import 同目录 `.py` 等）全部保持现状并写入发布说明 v0.6 计划。
 | W-7 | D-40 1M 预设驱动因子 | 注册表已放开 1M→1d；但 `LightGBM1MStrategy` 的模型用月度特征（momentum/volatility/last_return），把任意预设因子接入月度特征面板是 v0.6 工作。1M 暂不设 `SUPPORTS_FEATURE_SELECTION`，避免预设被静默忽略。 |
