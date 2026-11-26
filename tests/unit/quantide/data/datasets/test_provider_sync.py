@@ -78,6 +78,7 @@ def env(tmp_path, monkeypatch):
     directory.mkdir(parents=True)
     write_dataset_parquet(directory, "st_status", read_sample("st_status"))
     write_dataset_parquet(directory, "calendar", read_sample("calendar"))
+    write_dataset_parquet(directory, "bars:1d", read_sample("bars:1d"))
     yield directory, market
     set_app_config_dir_override(previous)
 
@@ -114,6 +115,63 @@ def _current_hash(directory: Path, provider_id: str) -> str:
     from quantide.data.datasets.registry import source_hash_for
 
     return source_hash_for(directory / f"{provider_id}.py")
+
+
+def _register_dataset(
+    directory: Path, provider_id: str, dataset: str, interval: str | None = None
+) -> None:
+    """Register a PASS for a provider whose capability is not st_status."""
+    from quantide.data.datasets.ports import DatasetCapability
+    from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
+
+    kwargs = {"interval": interval} if interval else {}
+    capabilities = (DatasetCapability(dataset=dataset, markets=("SH", "SZ"), **kwargs),)
+    source_hash = _current_hash(directory, provider_id)
+    record_check(
+        provider_id=provider_id,
+        version="1.0.0",
+        source_hash=source_hash,
+        sample_version=SAMPLE_VERSION,
+        sample_digest=load_manifest().sample_digest,
+        checker_version=CHECKER_VERSION,
+        fingerprint=provider_fingerprint(
+            source_hash=source_hash,
+            capabilities=capabilities,
+            sample_version=SAMPLE_VERSION,
+            sample_digest=load_manifest().sample_digest,
+            checker_version=CHECKER_VERSION,
+        ),
+        status="PASS",
+        capabilities=capabilities,
+    )
+
+
+def _register_markets(
+    directory: Path, provider_id: str, dataset: str, markets: tuple[str, ...]
+) -> None:
+    """Register a PASS matching the provider's declared markets exactly."""
+    from quantide.data.datasets.ports import DatasetCapability
+    from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
+
+    capabilities = (DatasetCapability(dataset=dataset, markets=markets),)
+    source_hash = _current_hash(directory, provider_id)
+    record_check(
+        provider_id=provider_id,
+        version="1.0.0",
+        source_hash=source_hash,
+        sample_version=SAMPLE_VERSION,
+        sample_digest=load_manifest().sample_digest,
+        checker_version=CHECKER_VERSION,
+        fingerprint=provider_fingerprint(
+            source_hash=source_hash,
+            capabilities=capabilities,
+            sample_version=SAMPLE_VERSION,
+            sample_digest=load_manifest().sample_digest,
+            checker_version=CHECKER_VERSION,
+        ),
+        status="PASS",
+        capabilities=capabilities,
+    )
 
 
 def _register_current(directory: Path, provider_id: str, status="PASS") -> None:
@@ -289,12 +347,83 @@ def test_calendar_window_filters_returned_rows_without_changing_the_snapshot(env
     windowed = sync_provider(
         "cal_st", start="2024-01-01", end="2024-12-31", directory=directory
     )
-    full_rows = sum(result.rows_written for result in full.results)
-    windowed_rows = sum(result.rows_written for result in windowed.results)
-    assert full_rows > windowed_rows > 0
-    assert windowed_rows < full_rows
+    # R-16: calendar is not written by provider sync, so rows_written is 0 and the
+    # result is marked not_writable (the old code reported the supplied height).
+    assert all(result.rows_written == 0 for result in full.results)
+    assert all("not_writable" in result.skipped for result in windowed.results)
     # The window is a view of the same snapshot, so re-running it is stable.
     again = sync_provider(
         "cal_st", start="2024-01-01", end="2024-12-31", directory=directory
     )
-    assert sum(result.rows_written for result in again.results) == windowed_rows
+    assert all(result.rows_written == 0 for result in again.results)
+
+
+def test_out_of_market_rows_are_refused_not_written(env):
+    """R-15: an SH-only provider returning SZ rows must not overwrite SZ data."""
+    directory, market = env
+    # A provider enabled for SH that returns both SH and SZ rows.
+    _write(
+        directory,
+        "leaky_st",
+        """
+import pathlib
+
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+
+_HERE = pathlib.Path(__file__).resolve().parent
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    return pl.read_parquet(_HERE / "st_status.parquet")
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="leaky_st",
+    capabilities=(DatasetCapability(dataset="st_status", markets=("SH",)),),
+    read=read,
+)
+""",
+    )
+    _register_markets(directory, "leaky_st", "st_status", ("SH",))
+    enable_provider("leaky_st", dataset="st_status", market="SH")
+    plan = sync_provider("leaky_st", start="2024-01-01", end="2024-12-31", directory=directory)
+    assert any("refused_market_rows" in item for result in plan.results for item in result.skipped)
+    frame = read_aux("st_status", market)
+    if not frame.is_empty():
+        assert frame.filter(pl.col("asset").str.ends_with(".SZ")).is_empty()
+
+
+def test_non_writable_dataset_reports_zero_rows(env):
+    """R-16: bars:1d is not written by provider sync → rows_written=0, not_writable."""
+    directory, _ = env
+    _write(
+        directory,
+        "bars_st",
+        """
+import pathlib
+
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+
+_HERE = pathlib.Path(__file__).resolve().parent
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    return pl.read_parquet(_HERE / "bars_1d.parquet")
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="bars_st",
+    capabilities=(
+        DatasetCapability(dataset="bars:1d", markets=("SH", "SZ"), interval="1d"),
+    ),
+    read=read,
+)
+""",
+    )
+    _register_dataset(directory, "bars_st", "bars:1d", "1d")
+    enable_provider("bars_st", dataset="bars:1d", market="SH", interval="1d")
+    plan = sync_provider("bars_st", start="2024-01-01", end="2024-12-31", directory=directory)
+    assert all(result.rows_written == 0 for result in plan.results)
+    assert any("not_writable" in result.skipped for result in plan.results)

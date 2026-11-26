@@ -272,11 +272,21 @@ def _record_frozen(source_hash: str):
     )
 
 
-def test_corrupt_registry_file_is_tolerated(tmp_path):
+def test_corrupt_registry_file_raises_not_silently_empty(tmp_path):
+    """R-13: a corrupt registry must not look like an empty one."""
+    from quantide.data.datasets.registry import ProviderRegistryError
+
     path = tmp_path / "registry.json"
     path.write_text("{ not json", encoding="utf-8")
-    state = load_registry(path)
+    with pytest.raises(ProviderRegistryError, match="损坏"):
+        load_registry(path)
+
+
+def test_missing_registry_file_is_an_empty_state(tmp_path):
+    """R-13: a missing file is a fresh install, not corruption."""
+    state = load_registry(tmp_path / "registry.json")
     assert state.providers == {}
+    assert state.enabled == {}
 
 
 def test_registry_round_trip_keeps_schema_version(tmp_path):

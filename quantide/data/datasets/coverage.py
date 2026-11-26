@@ -238,6 +238,21 @@ def _read_parquet(path: Path, columns: tuple[str, ...]) -> pl.DataFrame | None:
         return None
 
 
+def _unreadable_partitions(files: list[Path], columns: tuple[str, ...]) -> list[Path]:
+    """Partitions that exist but cannot be parsed (R-12: a gap, not silence)."""
+    broken: list[Path] = []
+    for path in files:
+        if not path.is_file():
+            continue
+        try:
+            names = set(pl.scan_parquet(str(path)).collect_schema().names())
+            selected = [name for name in columns if name in names]
+            pl.read_parquet(path, columns=selected)
+        except Exception:
+            broken.append(path)
+    return broken
+
+
 def _read_window(
     files: list[Path],
     columns: tuple[str, ...],
@@ -365,12 +380,25 @@ def _bars_gaps(request: CoverageRequest, dataset: DatasetId = "bars:1d") -> list
             )
         ]
     frame = _read_window(files, ("close",), "date", request)
-    return _missing_gaps(
+    gaps = _missing_gaps(
         request,
         frame,
         detail="日线" if dataset == "bars:1d" else "30 分钟",
         remedy=remedy,
     )
+    # R-12: a partition that exists but cannot be parsed is a gap, not silence.
+    for path in _unreadable_partitions(files, ("date", "asset", "close")):
+        gaps.append(
+            _gap(
+                "corrupt_partition",
+                dataset,
+                start=request.start,
+                end=request.end,
+                message=f"{dataset} 分区无法解析：{path.name}",
+                remedy=remedy,
+            )
+        )
+    return gaps
 
 
 def _minute_gaps(request: CoverageRequest) -> list[ReadinessGap]:
@@ -544,7 +572,10 @@ def _aux_gaps(request: CoverageRequest) -> list[ReadinessGap]:
 
 def _security_history_gaps(request: CoverageRequest) -> list[ReadinessGap]:
     root = request.home / LOCAL_PATHS["security_history"]
-    files = _window_files(root, request.start, request.end)
+    # R-17: do not prune by partition date.  A record with ``valid_from`` before
+    # the window and ``valid_to`` null is still valid, but its partition is named
+    # by ``valid_from`` and would be dropped before the row filter can keep it.
+    files = _all_parquet_files(root)
     frames = []
     for path in files:
         frame = _read_parquet(path, ("asset", "valid_from", "valid_to"))
@@ -568,6 +599,13 @@ def _security_history_gaps(request: CoverageRequest) -> list[ReadinessGap]:
     return _missing_gaps(
         request, frame, detail="历史证券", remedy=_sync_remedy("security_history", request)
     )
+
+
+def _all_parquet_files(root: Path) -> list[Path]:
+    """Every parquet under ``root`` regardless of its partition date (R-17)."""
+    if not root.exists():
+        return []
+    return sorted(root.rglob("*.parquet"))
 
 
 _HANDLERS: dict[DatasetId, Callable[[CoverageRequest], list[ReadinessGap]]] = {

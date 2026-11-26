@@ -175,11 +175,16 @@ def _render_page(
     *,
     success_message: str | None = None,
     error_message: str | None = None,
+    listing: dict[str, Any] | None = None,
 ) -> Any:
     layout = MainLayout(title="数据源")
     layout.set_sidebar_active("/system/datasource")
 
     flashes = flash_banners(success_message=success_message, error_message=error_message)
+    # R-18: discovery spawns a child process; the async handlers compute the
+    # listing off the event loop and pass it in here.
+    if listing is None:
+        listing = provider_listing()
 
     page_content = Div(
         Div(
@@ -199,7 +204,7 @@ def _render_page(
         ),
         *flashes,
         Div(_build_config_card(config), cls="mb-6"),
-        Div(provider_panel(provider_listing()), cls="mb-6", data_provider_section="1"),
+        Div(provider_panel(listing), cls="mb-6", data_provider_section="1"),
         cls="p-8",
     )
 
@@ -210,13 +215,18 @@ def _render_page(
 @rt("/")
 async def index(req: Request) -> Any:
     """数据源页面"""
+    from quantide.service.background import run_blocking
+
     config = _load_datasource_config()
-    return _render_page(req, config)
+    listing = await run_blocking(provider_listing)
+    return _render_page(req, config, listing=listing)
 
 
 @rt("/provider/enable", methods=["POST"])
 async def enable_provider(req: Request) -> Any:
     """Enable a checked provider for one dataset/market; shares the CLI service."""
+    from quantide.service.background import run_blocking
+
     form = await req.form()
     provider_id = str(form.get("provider_id", "")).strip()
     dataset = str(form.get("dataset", "")).strip()
@@ -224,15 +234,20 @@ async def enable_provider(req: Request) -> Any:
     interval = str(form.get("interval", "") or "").strip() or None
     if not provider_id or not dataset or not market:
         config = _load_datasource_config()
-        return _render_page(req, config, error_message="启用 Provider 缺少必要参数")
-    message = enable_from_form(provider_id, dataset, market, interval)
+        listing = await run_blocking(provider_listing)
+        return _render_page(
+            req, config, error_message="启用 Provider 缺少必要参数", listing=listing
+        )
+    message = await run_blocking(enable_from_form, provider_id, dataset, market, interval)
     config = _load_datasource_config()
+    listing = await run_blocking(provider_listing)
     failed = message.startswith("启用失败")
     return _render_page(
         req,
         config,
         success_message=None if failed else message,
         error_message=message if failed else None,
+        listing=listing,
     )
 
 

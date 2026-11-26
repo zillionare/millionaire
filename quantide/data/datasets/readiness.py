@@ -181,10 +181,13 @@ def _provider_stale_reason(provider_id: str, record: Any, sample: tuple[Any, ...
     version, digest, checker, problem = sample
     if problem is not None:
         return str(problem)
-    source_hash = record.source_hash
     path = provider_dir() / f"{provider_id}.py"
-    if path.is_file():
-        source_hash = source_hash_for(path)
+    if not path.is_file():
+        # R-14: a missing source cannot be re-fingerprinted, so it is STALE, not
+        # "current" by comparing the record against itself.  Matches
+        # ``_require_current_pass`` which refuses the same case.
+        return "Provider 源文件不存在，无法确认当前指纹（STALE）"
+    source_hash = source_hash_for(path)
     return stale_reason(
         record,
         source_hash=source_hash,

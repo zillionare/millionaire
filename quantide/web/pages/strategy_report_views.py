@@ -460,6 +460,7 @@ def _require_gate_operator(req: Request) -> JSONResponse | None:
 @rt("/backtest/{portfolio_id}/gate/check", methods=["POST"])
 async def run_backtest_gate_check(req: Request, portfolio_id: str) -> Any:
     """Trigger an isolated single-flight local re-check for this backtest."""
+    from quantide.service.background import run_blocking
     from quantide.service.strategy_gate import TunnelToolError
     from quantide.service.strategy_gate_jobs import start_backtest_gate_check
 
@@ -470,14 +471,16 @@ async def run_backtest_gate_check(req: Request, portfolio_id: str) -> Any:
         start_backtest_gate_check(portfolio_id)
     except TunnelToolError as exc:
         code = 404 if exc.code == "backtest_not_found" else 409
+        message = str(exc)
         if req.headers.get("HX-Request"):
-            return HTMLResponse(
-                to_xml(_report_strategy_gate(portfolio_id, error=str(exc))),
-                status_code=code,
+            # R-18: signing the whole market is blocking work; keep it off the loop.
+            rendered = await run_blocking(
+                lambda: _report_strategy_gate(portfolio_id, error=message)
             )
+            return HTMLResponse(to_xml(rendered), status_code=code)
         return JSONResponse({"error": str(exc), "code": exc.code}, status_code=code)
     if req.headers.get("HX-Request"):
-        return _report_strategy_gate(portfolio_id)
+        return await run_blocking(_report_strategy_gate, portfolio_id)
     return RedirectResponse(f"/strategy/backtest/{portfolio_id}", status_code=303)
 
 

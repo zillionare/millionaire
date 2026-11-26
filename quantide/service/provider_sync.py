@@ -182,13 +182,41 @@ def _write_dataset(
     if violations:
         first = violations[0]
         raise SyncRefused(f"{capability.dataset} 不符合标准契约：{first.field} {first.message}")
+    frame, refused = _restrict_market(frame, market)
     frame = _restrict(frame, capability.dataset, start, end)
     if capability.dataset in AUX_DATASETS:
         written = write_aux(capability.dataset, frame, home)
-        return SyncResult(capability.dataset, written, 0, written)
-    # bars/calendar/security_list are written by the existing standard sync path;
-    # here we only report what a provider supplied so the caller can hand it on.
-    return SyncResult(capability.dataset, frame.height, 0, 0)
+        return SyncResult(capability.dataset, written, 0, written, refused)
+    # R-16: bars/calendar/security_list are not written by the provider sync path,
+    # so report zero rows written (not the supplied height) and mark it clearly.
+    return SyncResult(capability.dataset, 0, 0, 0, (*refused, "not_writable"))
+
+
+def _restrict_market(frame: pl.DataFrame, market: str) -> tuple[pl.DataFrame, tuple[str, ...]]:
+    """Drop rows whose asset belongs to another market (R-15).
+
+    A provider enabled only for ``SH`` must not overwrite ``SZ`` rows another
+    owner wrote: a row whose ``market_for_asset`` is not this market is refused
+    and counted, not upserted.
+    """
+    from quantide.data.datasets.schema import market_for_asset
+
+    if "asset" not in frame.columns or not market:
+        return frame, ()
+
+    def _belongs(asset: str) -> bool:
+        try:
+            return market_for_asset(asset) == market
+        except ValueError:
+            return False
+
+    mask = [_belongs(str(asset)) for asset in frame["asset"].to_list()]
+    if all(mask):
+        return frame, ()
+    kept = frame.filter(pl.Series(mask))
+    refused = frame.filter(~pl.Series(mask))
+    markets = sorted({str(asset).rsplit(".", 1)[-1] for asset in refused["asset"].to_list()})
+    return kept, (f"refused_market_rows:{len(refused)}:{','.join(markets)}",)
 
 
 def _restrict(

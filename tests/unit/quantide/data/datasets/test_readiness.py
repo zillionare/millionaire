@@ -451,6 +451,10 @@ def test_require_strategy_ready_passes_a_fully_covered_strategy(tmp_path):
 
 def test_registered_current_provider_passes(tmp_path, monkeypatch):
     _seed_complete(tmp_path)
+    config_home = tmp_path / "config"
+    monkeypatch.setenv("QUANTIDE_CONFIG_HOME", str(config_home))
+    (config_home / "providers").mkdir(parents=True, exist_ok=True)
+    (config_home / "providers" / "ext.py").write_text("VALUE = 1\n", encoding="utf-8")
     state = RegistryState(providers={"ext": _record("ext", "bars:1d", ("SH",))})
     state.enabled["bars:1d|SH|1d"] = "ext"
     monkeypatch.setattr(
@@ -470,6 +474,27 @@ def test_registered_current_provider_passes(tmp_path, monkeypatch):
     )
     assert report.ready, report.as_dict()
     assert report.sources == ("provider:ext",)
+
+
+def test_registered_provider_without_source_is_stale_not_ready(tmp_path, monkeypatch):
+    """R-14: a missing provider source cannot be re-fingerprinted → STALE."""
+    _seed_complete(tmp_path)
+    monkeypatch.setenv("QUANTIDE_CONFIG_HOME", str(tmp_path / "config"))
+    state = RegistryState(providers={"ext": _record("ext", "bars:1d", ("SH",))})
+    state.enabled["bars:1d|SH|1d"] = "ext"
+    monkeypatch.setattr(
+        "quantide.data.datasets.readiness.sample_gate", lambda: ("v2", "d", "c", None)
+    )
+    report = check_readiness(
+        required=("bars:1d",),
+        markets=("SH",),
+        start=START,
+        end=END,
+        home=tmp_path,
+        state=state,
+        source="tushare",
+    )
+    assert report.ready is False
 
 
 def test_saved_registry_round_trips_for_readiness(tmp_path, monkeypatch):
@@ -504,3 +529,38 @@ def test_example_pool_has_thirty_shsz_names():
 
 def test_minute30_modes_are_the_three_documented_choices():
     assert MINUTE30_MODES == ("example_pool", "all_shsz", "none")
+
+
+def test_security_history_keeps_still_valid_rows_from_old_partitions(tmp_path):
+    """R-17: a record valid before the window and still open must not be pruned."""
+    root = tmp_path / "data" / "aux" / "security_history"
+    # Partition named by valid_from (2020) which is before the 2024 window.
+    partition = root / "partition_key_year=2020" / "partition_key_month=01"
+    partition.mkdir(parents=True)
+    pl.DataFrame(
+        {
+            "asset": ["600000.SH"],
+            "valid_from": [dt.date(2020, 1, 1)],
+            "valid_to": [None],
+        },
+        schema={"asset": pl.Utf8, "valid_from": pl.Date, "valid_to": pl.Date},
+    ).write_parquet(partition / "part-0.parquet")
+
+    gaps = local_coverage_gaps(
+        "security_history",
+        assets=("600000.SH",),
+        start=START,
+        end=END,
+        home=tmp_path,
+    )
+    # The still-valid record covers 600000.SH, so there is no missing_asset gap.
+    assert not any(gap.code == "missing_asset" for gap in gaps)
+
+
+def test_a_corrupt_partition_is_a_gap_not_silence(tmp_path):
+    """R-12: an unreadable partition is reported, never silently dropped."""
+    partition = tmp_path / "data" / "bars" / "daily" / "partition_key_year=2024"
+    partition.mkdir(parents=True)
+    (partition / "part-0.parquet").write_bytes(b"not a parquet file")
+    gaps = local_coverage_gaps("bars:1d", markets=("SH",), start=START, end=END, home=tmp_path)
+    assert any(gap.code == "corrupt_partition" for gap in gaps)

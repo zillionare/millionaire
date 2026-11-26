@@ -19,7 +19,7 @@ from filelock import FileLock
 
 from quantide.config.output_paths import external_runtime_path
 from quantide.config.paths import get_app_config_dir
-from quantide.core.atomic_files import read_json_dict, write_json
+from quantide.core.atomic_files import write_json
 from quantide.data.datasets.ports import (
     DatasetCapability,
     DatasetRequest,
@@ -174,8 +174,16 @@ def _parse_record(key: str, entry: dict[str, Any]) -> ProviderRecord:
 
 
 def load_registry(path: Path | None = None) -> RegistryState:
-    """Read the registry, tolerating a missing or partially corrupt file."""
-    payload = read_json_dict(path or registry_path())
+    """Read the registry, distinguishing a missing file from a corrupt one (R-13).
+
+    A missing file is a fresh install (empty state).  A file that exists but
+    cannot be parsed raises :class:`ProviderRegistryError` rather than silently
+    returning ``{}``: otherwise every enabled provider disappears and readiness
+    falls back to "the built-in source can serve it", which is exactly the wrong
+    conclusion for a corrupt registry.
+    """
+    target = path or registry_path()
+    payload = _read_registry_payload(target)
     state = RegistryState()
     providers = payload.get("providers")
     if isinstance(providers, dict):
@@ -189,6 +197,19 @@ def load_registry(path: Path | None = None) -> RegistryState:
     if isinstance(history, list):
         state.enable_history = [entry for entry in history if isinstance(entry, dict)]
     return state
+
+
+def _read_registry_payload(target: Path) -> dict[str, Any]:
+    """Return the parsed registry object, or raise on a corrupt existing file."""
+    if not target.exists():
+        return {}
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ProviderRegistryError(f"注册表文件损坏，无法解析：{target}（{exc}）") from exc
+    if not isinstance(payload, dict):
+        raise ProviderRegistryError(f"注册表文件不是 JSON 对象：{target}")
+    return payload
 
 
 def save_registry(state: RegistryState, path: Path | None = None) -> Path:
