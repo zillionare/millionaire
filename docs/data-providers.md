@@ -53,7 +53,7 @@ PROVIDER_PLUGIN = ProviderPlugin(
 
 ### 执行隔离与已知限制
 
-Provider 的所有生产入口（Web 列表/启用、CLI `list/check/register/sync`、AI 工坊工具）都在受控子进程里执行你的代码，子进程有超时与内存预算，工作目录切到临时目录。静态扫描会在比较之前拒绝以下源码并判 `FAIL`：引用样本集路径的字面量、超过 50 项的单个字面量、导入 `quantide.data.datasets` 的样本/比对模块（`samples`/`wind_tunnel`/`compare`/`registry`/`static_scan`），以及 `importlib`/`__import__`/`exec`/`eval` 等动态执行。
+Provider 的所有生产入口（Web 列表/启用、CLI `list/check/register/sync`、AI 工坊工具）都在受控子进程里执行你的代码，子进程有超时与内存预算，工作目录切到临时目录。静态扫描会在比较之前对 `quantide.*` 导入执行**严格白名单**，拒绝以下源码并判 `FAIL`：引用样本集路径的字面量、超过 50 项的单个字面量、相对导入、导入白名单（`quantide.data.datasets.ports` / `quantide.data.datasets.schema` / `quantide.data.datasets.errors`）之外的任何 `quantide` 或 `quantide.*` 模块（含通过包属性访问内部子模块）、访问 `sys.modules` 或 `builtins`/`__builtins__`、导入 `importlib`（含任意子模块与别名），以及 `__import__`/`exec`/`eval`/`compile` 等动态执行入口。
 
 **已知限制（v0.5）**：子进程目前只清理名字里带 `SAMPLE` 的环境变量；`TUSHARE_TOKEN`、`QUANTIDE_*` 等其它密钥/配置变量**仍会传给 Provider 子进程**。Provider 是你或 AI 自己写的代码，请只从可信来源获取 Provider，不要在其中把你未授权的凭据外发。是否清理全部密钥变量将在 v0.6 一并决定。子进程结果以 JSON 回传（`pl.DataFrame` 走 IPC 旁文件），父进程不再反序列化任意对象。
 

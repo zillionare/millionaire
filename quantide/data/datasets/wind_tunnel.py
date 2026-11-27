@@ -25,9 +25,11 @@ from quantide.data.datasets.schema import (
     normalize_market,
     schema_for,
 )
+from quantide.data.datasets.static_scan import SCAN_VERSION
 from quantide.data.datasets.validation import Violation, validate_frame
 
-CHECKER_VERSION = "1.0.0"
+#: Include ``SCAN_VERSION`` so tightening static-scan rules invalidates old PASS verdicts.
+CHECKER_VERSION = f"1.1.0+scan-{SCAN_VERSION}"
 
 #: Per-dataset minimum rows and distinct trading days for a PASS-eligible L2.
 L2_MINIMUMS: dict[DatasetId, tuple[int, int]] = {

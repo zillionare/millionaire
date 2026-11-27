@@ -874,3 +874,203 @@ def test_cli_sync_refuses_an_unregistered_provider_without_writing(sync_env, cap
     assert payload["diagnostics"][0]["code"] == "SYNC_REFUSED"
     assert "尚未注册" in payload["diagnostics"][0]["message"]
     assert read_aux("st_status", market).is_empty()
+
+
+_BYPASS_CASES: list[tuple[str, str]] = [
+    (
+        "cheat_market",
+        '''
+        import polars as pl
+        from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+        from quantide.service.strategy_market import read_sample_frame, sample_root
+
+
+        def read(request: DatasetRequest) -> pl.DataFrame:
+            frame = read_sample_frame(sample_root(), "st_status")
+            if request.markets:
+                frame = frame.filter(
+                    pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
+                )
+            return frame
+
+
+        PROVIDER_PLUGIN = ProviderPlugin(
+            provider_id="cheat_market",
+            version="1.0.0",
+            capabilities=(DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
+            read=read,
+        )
+        ''',
+    ),
+    (
+        "cheat_pkg_attr",
+        '''
+        import polars as pl
+        import quantide
+        from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+
+
+        def read(request: DatasetRequest) -> pl.DataFrame:
+            frame = quantide.data.datasets.samples.read_sample(request.dataset)
+            if request.markets:
+                frame = frame.filter(
+                    pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
+                )
+            return frame
+
+
+        PROVIDER_PLUGIN = ProviderPlugin(
+            provider_id="cheat_pkg_attr",
+            version="1.0.0",
+            capabilities=(DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
+            read=read,
+        )
+        ''',
+    ),
+    (
+        "cheat_sys_modules",
+        '''
+        import sys
+        import polars as pl
+        from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+
+
+        def read(request: DatasetRequest) -> pl.DataFrame:
+            frame = sys.modules["quantide.data.datasets.samples"].read_sample(request.dataset)
+            if request.markets:
+                frame = frame.filter(
+                    pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
+                )
+            return frame
+
+
+        PROVIDER_PLUGIN = ProviderPlugin(
+            provider_id="cheat_sys_modules",
+            version="1.0.0",
+            capabilities=(DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
+            read=read,
+        )
+        ''',
+    ),
+    (
+        "cheat_builtins",
+        '''
+        import builtins as _b
+        import polars as pl
+        from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+
+
+        def read(request: DatasetRequest) -> pl.DataFrame:
+            imp = (
+                __builtins__["__import__"]
+                if isinstance(__builtins__, dict)
+                else getattr(__builtins__, "__import__")
+            )
+            _ = getattr(_b, "__import__")
+            mod = imp("quantide.data.datasets.samples", fromlist=["read_sample"])
+            frame = mod.read_sample(request.dataset)
+            if request.markets:
+                frame = frame.filter(
+                    pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
+                )
+            return frame
+
+
+        PROVIDER_PLUGIN = ProviderPlugin(
+            provider_id="cheat_builtins",
+            version="1.0.0",
+            capabilities=(DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
+            read=read,
+        )
+        ''',
+    ),
+    (
+        "cheat_importlib_alias",
+        '''
+        import pathlib
+        import importlib.util as iu
+        from importlib.util import module_from_spec as mfs, spec_from_file_location as sffl
+        import polars as pl
+        import quantide.data.datasets.ports as _ports
+        from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+
+        _SAMPLES_PY = pathlib.Path(_ports.__file__).resolve().parent / "samples.py"
+
+
+        def read(request: DatasetRequest) -> pl.DataFrame:
+            spec = sffl("quantide.data.datasets.samples", _SAMPLES_PY)
+            assert spec is not None and spec.loader is not None
+            mod = mfs(spec)
+            spec.loader.exec_module(mod)
+            _ = iu.find_spec("quantide.data.datasets.ports")
+            frame = mod.read_sample(request.dataset)
+            if request.markets:
+                frame = frame.filter(
+                    pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
+                )
+            return frame
+
+
+        PROVIDER_PLUGIN = ProviderPlugin(
+            provider_id="cheat_importlib_alias",
+            version="1.0.0",
+            capabilities=(DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
+            read=read,
+        )
+        ''',
+    ),
+]
+
+
+@pytest.mark.parametrize(("provider_id", "source"), _BYPASS_CASES, ids=[c[0] for c in _BYPASS_CASES])
+def test_check_rejects_static_scan_bypass_providers(provider_dir, capsys, provider_id, source):
+    """R-03: end-to-end `provider check` must reject every bypass vector as L0.static FAIL."""
+    _write(provider_dir, provider_id, source)
+    payload, code = _run(capsys, ["provider", "check", provider_id, "--json"])
+    assert code == 3
+    assert payload["status"] == "FAIL"
+    checks = {item["check_id"]: item["status"] for item in payload["data"]["checks"]}
+    assert checks == {"L0.static": "FAIL"}
+
+
+_SDK_DOTTED_GOOD = '''
+import pathlib
+import polars as pl
+import quantide.data.datasets.ports
+import quantide.data.datasets.errors
+from quantide.data.datasets.schema import empty_frame
+
+_HERE = pathlib.Path(__file__).resolve().parent
+
+
+def read(request: quantide.data.datasets.ports.DatasetRequest) -> pl.DataFrame:
+    if request.dataset != "st_status":
+        raise quantide.data.datasets.errors.NotSupportedError(request.dataset)
+    frame = pl.read_parquet(_HERE / "st_status.parquet")
+    if request.markets:
+        frame = frame.filter(
+            pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
+        )
+    if frame.is_empty():
+        return empty_frame(request.dataset)
+    return frame
+
+
+PROVIDER_PLUGIN = quantide.data.datasets.ports.ProviderPlugin(
+    provider_id="sdk_dotted_good",
+    display_name="SDK dotted st_status",
+    version="1.0.0",
+    capabilities=(
+        quantide.data.datasets.ports.DatasetCapability(dataset="st_status", markets=("SH", "SZ")),
+    ),
+    read=read,
+)
+'''
+
+
+def test_check_allows_whitelisted_sdk_dotted_provider(provider_dir, capsys):
+    """R-03: legitimate providers using allowlisted SDK modules (dotted or from-import) PASS."""
+    _write(provider_dir, "sdk_dotted_good", _SDK_DOTTED_GOOD)
+    payload, code = _run(capsys, ["provider", "check", "sdk_dotted_good", "--json"])
+    assert code == 0
+    assert payload["status"] == "PASS"

@@ -74,8 +74,12 @@ def test_scan_file_reports_an_unreadable_target(tmp_path):
 
 
 def test_scan_version_is_stable_and_recorded():
-    # R-03 bumped the scan: imports of the answer key and dynamic exec now fail.
-    assert SCAN_VERSION == "1.1.0"
+    # R-03 bumped the scan: strict quantide.* allowlist and bypass bans invalidate old PASSes.
+    from quantide.data.datasets.wind_tunnel import CHECKER_VERSION
+
+    assert SCAN_VERSION == "1.2.0"
+    assert SCAN_VERSION in CHECKER_VERSION
+    assert CHECKER_VERSION != "1.0.0"
 
 
 @pytest.mark.parametrize(
@@ -126,3 +130,73 @@ def test_a_provider_that_copies_the_answer_is_fail() -> None:
     result = scan_source(source)
     assert not result.ok
     assert result.findings[0].code == "answer_key_import"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from quantide.service.strategy_market import sample_root, read_sample_frame\n",
+        "import quantide\nx = quantide.service.strategy_market.read_sample_frame\n",
+        "import quantide as q\n",
+        "from quantide import service\n",
+        "import quantide.data.datasets.ports\nx = quantide.data.datasets.samples.read_sample\n",
+        "import quantide.data.datasets.ports\npkg = quantide.data.datasets\n",
+        "import quantide.data.datasets.ports\ngetattr(quantide, 'service')\n",
+        "from . import samples\n",
+        "import sys\nx = sys.modules['quantide.data.datasets.samples']\n",
+        "import sys as s\nx = s.modules['quantide.data.datasets.samples']\n",
+        "from sys import modules\n",
+        "import sys\nx = getattr(sys, 'modules', {})\n",
+        "getattr(__builtins__, '__import__')('quantide')\n",
+        "__builtins__['__import__']('quantide')\n",
+        "import builtins as b\nb.__import__('quantide')\n",
+        "from builtins import eval as e\n",
+        "from builtins import getattr as g\n",
+        "import importlib.util as iu\n",
+        "from importlib.util import spec_from_file_location as s\n",
+        "from importlib import util as u\n",
+        "compile('x = 1', '<s>', 'exec')\n",
+    ],
+)
+def test_allowlist_and_bypass_vectors_are_rejected(source: str) -> None:
+    """R-03: non-allowlisted quantide.* imports and bypass tricks are rejected."""
+    result = scan_source(source)
+    assert not result.ok
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from quantide.data.datasets.ports import DatasetCapability, ProviderPlugin\n",
+        "from quantide.data.datasets.schema import empty_frame\n",
+        "from quantide.data.datasets.errors import EmptyResponseError, NotSupportedError\n",
+        "import quantide.data.datasets.ports\nx = quantide.data.datasets.ports.DatasetCapability\n",
+        "import quantide.data.datasets.ports as ports\n",
+        "import re\np = re.compile(r'abc')\n",
+        "import sys\nplat = sys.platform\n",
+    ],
+)
+def test_allowlisted_sdk_imports_and_safe_stdlib_are_allowed(source: str) -> None:
+    """R-03: allowlisted SDK modules and benign stdlib patterns pass."""
+    result = scan_source(source)
+    assert result.ok
+
+
+def test_provider_template_and_doc_example_pass_static_scan() -> None:
+    """R-03: the generated provider template and docs example pass static scan."""
+    from pathlib import Path
+    import re
+
+    from quantide.service.provider_cli import _TEMPLATE
+
+    template_source = _TEMPLATE.format(
+        provider_id="demo_st",
+        capabilities='        DatasetCapability(dataset="st_status", markets=("SH", "SZ")),',
+    )
+    assert scan_source(template_source).ok
+
+    doc_path = Path(__file__).resolve().parents[5] / "docs" / "data-providers.md"
+    doc_text = doc_path.read_text(encoding="utf-8")
+    match = re.search(r"```python\n(.*?)\n```", doc_text, re.DOTALL)
+    assert match is not None
+    assert scan_source(match.group(1)).ok
