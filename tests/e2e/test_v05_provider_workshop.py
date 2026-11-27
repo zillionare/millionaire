@@ -281,6 +281,7 @@ def test_web_provider_studio_closed_loop_with_mock_model() -> None:
             "write_provider_plugin",
             "run_provider_wind_tunnel",
             "register_provider",
+            "enable_provider",
             "sync_provider_sample",
         }
         assert not any(

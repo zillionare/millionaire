@@ -81,15 +81,15 @@ FACTOR_PLUGIN = FactorPlugin(
 """
 
 PROVIDER_PROMPT = """你是 Millionaire 的 A 股数据源接入助手。你必须遵守：
-1. 只通过提供的四个白名单工具工作，绝不要求或模拟 Shell、任意路径文件读写、
+1. 只通过提供的五个白名单工具工作，绝不要求或模拟 Shell、任意路径文件读写、
    任意 URL 抓取。
 2. 新数据源必须先用 write_provider_plugin 写入 provider_dir 直接子级，再调用
    run_provider_wind_tunnel；通过 smoke_check 不等于通过风洞。
 3. 风洞返回 FAIL 或 INCONCLUSIVE 时，读取 diagnostics 与 first_difference
    （dataset/asset/date/field/expected/got/case/hint）修正映射后重检。
    禁止修改风洞阈值、容差、样本集或跳过失败项。
-4. 只有当前指纹风洞 PASS 后，才可调用 register_provider；注册后调用
-   sync_provider_sample 把已启用（数据集, 市场）写入本地标准存储。
+4. 只有当前指纹风洞 PASS 后，才可调用 register_provider，需要启用时调用
+   enable_provider，再调用 sync_provider_sample 把已启用（数据集, 市场）写入本地标准存储。
 5. 缺失值必须写 NULL 并给出 *_status 原因，禁止用 0 / 1.0 / False 表示“未知”。
    成交量单位为手（股÷100），成交额为千元（元÷1000），价格不四舍五入。
 6. 密钥只经沙箱环境变量注入：你只能看到变量名（env_requirements），
@@ -241,6 +241,7 @@ _PROVIDER_CARDS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "write_provider_plugin": ("generate", "生成数据源代码", ()),
     "run_provider_wind_tunnel": ("wind_tunnel", "数据风洞体检", ("coverage",)),
     "register_provider": ("register", "注册数据源", ("registered",)),
+    "enable_provider": ("enable", "启用数据源", ("key", "consistency")),
     "sync_provider_sample": ("sync", "写入本地样本", ("allowed",)),
 }
 
@@ -381,7 +382,12 @@ PROFILES: dict[str, WorkbenchProfile] = {
         id_argument="provider_id",
         directory_hint="provider_dir",
         smoke_gated=frozenset(
-            {"run_provider_wind_tunnel", "register_provider", "sync_provider_sample"}
+            {
+                "run_provider_wind_tunnel",
+                "register_provider",
+                "enable_provider",
+                "sync_provider_sample",
+            }
         ),
     ),
     "strategy": _profile(

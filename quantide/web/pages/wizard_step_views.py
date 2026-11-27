@@ -600,6 +600,29 @@ def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
     return Div(*children, cls="w-full")
 
 
+def _consistency_wizard_notice() -> Any:
+    """Render D-42 30m-vs-1d consistency summary on wizard completion."""
+    from quantide.data.datasets.consistency import load_consistency_report
+    from quantide.web.pages import wizard_state
+
+    report = wizard_state._sync_status.get("consistency_report") or load_consistency_report()
+    if not isinstance(report, dict) or not report:
+        return None
+    status = str(report.get("status") or "OK")
+    summary = str(report.get("rule_summary") or "")
+    tone = (
+        "mt-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800"
+        if status == "WARN"
+        else "mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs "
+        "text-emerald-700"
+    )
+    return Div(
+        f"数据准备一致性检查 [{status}]：{summary}",
+        cls=tone,
+        id="wizard_consistency_notice",
+    )
+
+
 def Step6_Complete(state: dict[str, Any] | None = None) -> Any:
     """步骤6：完成页面"""
     state = state or {}
@@ -621,6 +644,7 @@ def Step6_Complete(state: dict[str, Any] | None = None) -> Any:
             cls="text-center mt-6",
             style=FONT_STYLES["description"],
         ),
+        _consistency_wizard_notice(),
         P(
             "已经运行的服务更换实时源后，请通过服务控件重启服务，使新配置生效。",
             cls="text-sm text-gray-500 mt-2",

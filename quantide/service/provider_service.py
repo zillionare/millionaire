@@ -139,6 +139,22 @@ def _sample_frames() -> dict[DatasetId, Any]:
     return {dataset: read_sample(dataset) for dataset in ALL_DATASETS}
 
 
+def _append_minute_daily_check(
+    checks: list[WindTunnelCheck],
+    provider: LoadedProvider,
+    captured: dict[str, list[Any]],
+) -> None:
+    import polars as pl
+
+    from quantide.data.datasets.wind_tunnel import evaluate_minute_daily_check
+
+    declared = {cap.dataset for cap in provider.capabilities}
+    if {"bars:1d", "bars:30m"} <= declared and captured["bars:1d"] and captured["bars:30m"]:
+        daily_df = pl.concat(captured["bars:1d"], how="diagonal_relaxed")
+        minute_df = pl.concat(captured["bars:30m"], how="diagonal_relaxed")
+        checks.append(evaluate_minute_daily_check(daily_df, minute_df))
+
+
 def _run_checks(
     provider: LoadedProvider, manifest: SampleManifest
 ) -> tuple[list[WindTunnelCheck], CoverageReport, Any]:
@@ -146,21 +162,30 @@ def _run_checks(
     frames = _sample_frames()
     checks: list[WindTunnelCheck] = []
     coverages: list[CoverageReport] = []
+    captured: dict[str, list[Any]] = {"bars:1d": [], "bars:30m": []}
     first = None
+
+    def _recording_read(request: DatasetRequest) -> Any:
+        frame = ports.read(request)
+        if request.dataset in captured and frame is not None and not frame.is_empty():
+            captured[request.dataset].append(frame)
+        return frame
+
     for capability in provider.capabilities:
         for request in _requests_for(capability):
-            capability_checks, coverage, difference = evaluate_provider(
+            cap_checks, coverage, difference = evaluate_provider(
                 provider_id=provider.provider_id,
                 capability=capability,
                 request=request,
-                read=ports.read,
+                read=_recording_read,
                 samples=manifest,
                 sample_frames=frames,
             )
-            checks.extend(capability_checks)
+            checks.extend(cap_checks)
             coverages.append(coverage)
             if difference is not None and first is None:
                 first = difference
+    _append_minute_daily_check(checks, provider, captured)
     return checks, _merge_coverage(coverages), first
 
 
@@ -440,6 +465,34 @@ def register_provider(
     return outcome
 
 
+def enable_with_consistency(
+    provider_id: str,
+    *,
+    dataset: DatasetId,
+    market: str,
+    interval: str | None,
+    directory: str | Path | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Enable a provider and run local 30m-vs-1d consistency check for bar datasets."""
+    _validate_interval(dataset, interval)
+    fingerprint = _require_current_pass(provider_id, directory)
+    key = enable_provider(
+        provider_id,
+        dataset=dataset,
+        market=market,
+        interval=interval,
+        expected_fingerprint=fingerprint,
+    )
+    consistency: dict[str, Any] | None = None
+    if dataset in {"bars:1d", "bars:30m"}:
+        from quantide.data.datasets.consistency import run_and_persist_local_consistency
+
+        report = run_and_persist_local_consistency(source="enable")
+        if report is not None:
+            consistency = report.as_dict()
+    return key, consistency
+
+
 def enable(
     provider_id: str,
     *,
@@ -449,15 +502,14 @@ def enable(
     directory: str | Path | None = None,
 ) -> str:
     """Enable a registered provider only while its current fingerprint is PASS."""
-    _validate_interval(dataset, interval)
-    fingerprint = _require_current_pass(provider_id, directory)
-    return enable_provider(
+    key, _ = enable_with_consistency(
         provider_id,
         dataset=dataset,
         market=market,
         interval=interval,
-        expected_fingerprint=fingerprint,
+        directory=directory,
     )
+    return key
 
 
 def _declared_metadata(

@@ -272,6 +272,56 @@ def sync_provider_sample(
     }
 
 
+def _parse_enable_args(
+    arguments: dict[str, Any] | None,
+) -> tuple[str, Path, Any, str, str | None]:
+    from quantide.data.datasets.schema import ALL_DATASETS
+
+    args = arguments or {}
+    provider_id = str(args.get("provider_id") or "").strip()
+    target = _target(provider_id)
+    if not target.is_file():
+        raise AIToolError("provider_missing", f"Provider 文件不存在: {provider_id}.py")
+    raw_dataset = str(args.get("dataset") or "").strip()
+    dataset = next((item for item in ALL_DATASETS if item == raw_dataset), None)
+    market = str(args.get("market") or "").strip()
+    raw_interval = args.get("interval")
+    interval = str(raw_interval).strip() if raw_interval not in (None, "") else None
+    if dataset is None or not market:
+        raise AIToolError("invalid_request", "enable_provider 需要合法的 dataset 与 market。")
+    return provider_id, target.parent, dataset, market, interval
+
+
+def enable_provider(
+    arguments: dict[str, Any] | None = None,
+    *,
+    cancel: threading.Event | None = None,
+    **_kwargs: Any,
+) -> dict[str, Any]:
+    """Enable one checked provider slice and report D-42 consistency when bar data exists."""
+    from quantide.data.datasets.errors import ProviderError
+    from quantide.service.provider_service import enable_with_consistency
+
+    _ = cancel
+    provider_id, directory, dataset, market, interval = _parse_enable_args(arguments)
+    try:
+        key, consistency = enable_with_consistency(
+            provider_id,
+            dataset=dataset,
+            market=market,
+            interval=interval,
+            directory=directory,
+        )
+    except (ProviderError, ValueError, KeyError) as exc:
+        raise AIToolError("enable_refused", str(exc)) from exc
+    return {
+        "ok": True,
+        "provider_id": provider_id,
+        "key": key,
+        "consistency": consistency,
+    }
+
+
 def _window(arguments: dict[str, Any]) -> tuple[dt.date, dt.date]:
     """Resolve the sync window, defaulting to the sample set's recent layer."""
     from quantide.data.datasets.samples import load_manifest
@@ -335,6 +385,25 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "enable_provider",
+            "description": (
+                "启用已通过当前风洞的 Provider 切片，并在存在 1d/30m 数据时返回一致性检查结果。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "provider_id": {"type": "string"},
+                    "dataset": {"type": "string"},
+                    "market": {"type": "string"},
+                    "interval": {"type": ["string", "null"]},
+                },
+                "required": ["provider_id", "dataset", "market"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "sync_provider_sample",
             "description": "把已启用（数据集, 市场）的样本窗口写入本地标准存储。",
             "parameters": {
@@ -354,10 +423,16 @@ TOOL_HANDLERS: dict[str, Any] = {
     "write_provider_plugin": write_provider_plugin,
     "run_provider_wind_tunnel": run_provider_wind_tunnel,
     "register_provider": register_provider,
+    "enable_provider": enable_provider,
     "sync_provider_sample": sync_provider_sample,
 }
 
-_CANCELLABLE = {"run_provider_wind_tunnel", "register_provider", "sync_provider_sample"}
+_CANCELLABLE = {
+    "run_provider_wind_tunnel",
+    "register_provider",
+    "enable_provider",
+    "sync_provider_sample",
+}
 
 
 def execute_tool(
@@ -373,6 +448,7 @@ def execute_tool(
 __all__ = [
     "TOOL_HANDLERS",
     "TOOL_SCHEMAS",
+    "enable_provider",
     "execute_tool",
     "register_provider",
     "run_provider_wind_tunnel",

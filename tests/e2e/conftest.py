@@ -171,3 +171,25 @@ def gateway_session() -> Iterator:
     with patched_tushare_fetcher():
         with system_settings_e2e_session() as session:
             yield session
+
+
+_SYNTHETIC_FILES = (
+    "synthetic_calendar.parquet",
+    "synthetic_daily_bars.parquet",
+    "synthetic_universe.parquet",
+    "synthetic_ticks.parquet",
+    "synthetic_30m_bars.parquet",
+)
+
+
+@pytest.fixture(scope="session")
+def synthetic_assets_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Provide synthetic e2e fixtures without polluting the repository checkout."""
+    repo_synth = Path(__file__).resolve().parents[1] / "assets" / "synthetic"
+    if all((repo_synth / name).is_file() for name in _SYNTHETIC_FILES):
+        return repo_synth
+    from tests.e2e.fixtures.generate_synthetic import generate_all
+
+    target = tmp_path_factory.mktemp("synthetic_assets")
+    generate_all(target)
+    return target

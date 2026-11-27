@@ -161,6 +161,7 @@ def _render_backtest_report(
                     back_link,
                     _report_error_panel(backtest_error),
                     _build_cheat_on_close_badge(portfolio_id),
+                    _build_consistency_warning_badge(portfolio_id),
                     active_panel,
                     gate,
                     evidence,
@@ -479,6 +480,47 @@ def _build_cheat_on_close_badge(portfolio_id: str) -> Any:
         cls="mb-4 flex items-center",
         id="cheat_badge",
     )
+
+
+def _consistency_badge_for_interval(interval: str) -> Any:
+    """Render non-blocking yellow D-42 warning badge for 30m runs when report warns."""
+    from quantide.core.intervals import normalize_interval
+    from quantide.data.datasets.consistency import load_consistency_report
+
+    if normalize_interval(interval or "1d") != "30m":
+        return Div(id="minute_daily_consistency_badge", cls="hidden")
+    report = load_consistency_report()
+    if not isinstance(report, dict) or str(report.get("status") or "") != "WARN":
+        return Div(id="minute_daily_consistency_badge", cls="hidden")
+    summary = str(report.get("rule_summary") or "检测到 30m 与日线一致性差异")
+    return Div(
+        Span(
+            f"⚠ 30m 与日线一致性 WARN · {summary}",
+            cls=(
+                "inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold "
+                "bg-amber-100 text-amber-800 border border-amber-300"
+            ),
+        ),
+        Span(
+            " 仅提醒，不阻断回测与仿真",
+            cls="ml-2 text-xs text-amber-700",
+        ),
+        cls="mb-4 flex items-center",
+        id="minute_daily_consistency_badge",
+    )
+
+
+def _build_consistency_warning_badge(portfolio_id: str) -> Any:
+    """Build non-blocking D-42 warning badge for a 30m backtest report."""
+    run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
+    interval = str(getattr(run, "interval", "1d") or "1d") if run is not None else "1d"
+    return _consistency_badge_for_interval(interval)
+
+
+def _build_strategy_consistency_badge(strategy_cls: Any) -> Any:
+    """Build non-blocking D-42 warning badge for a 30m strategy detail page."""
+    interval = str(getattr(strategy_cls, "BAR_INTERVAL", "1d") or "1d")
+    return _consistency_badge_for_interval(interval)
 
 
 def _require_gate_operator(req: Request) -> JSONResponse | None:

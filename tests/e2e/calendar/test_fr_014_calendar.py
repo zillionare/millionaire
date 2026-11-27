@@ -26,12 +26,13 @@ CAL_FIXTURE = REAL_CAL if REAL_CAL.exists() else SYNTH_CAL
 
 
 @pytest.fixture
-def cal():
-    """加载测试用交易日历(优先真实 tushare 数据)"""
-    if not CAL_FIXTURE.exists():
-        pytest.skip(f"calendar fixture missing: {CAL_FIXTURE}; tracker: .dev/memory/26-06-22.md#L2")
+def cal(synthetic_assets_dir: Path):
+    """加载测试用交易日历(优先真实 tushare 数据，缺失时回退自动生成的 synthetic 夹具)"""
+    cal_file = REAL_CAL if REAL_CAL.exists() else synthetic_assets_dir / "synthetic_calendar.parquet"
+    if not cal_file.exists():
+        pytest.fail(f"calendar fixture missing after generation: {cal_file}")
     c = Calendar()
-    c.load(CAL_FIXTURE)
+    c.load(cal_file)
     return c
 
 

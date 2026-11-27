@@ -84,11 +84,10 @@ class TestReadOnlyHostPositions:
 class TestTickData:
     """AC-013-04: get_ticks / get_prices 在 tick 级数据可用"""
 
-    def test_synthetic_ticks_fixture_exists(self):
+    def test_synthetic_ticks_fixture_exists(self, synthetic_assets_dir: Path):
         """Synthetic tick fixture 存在"""
-        path = Path(__file__).resolve().parents[2] / "assets" / "synthetic" / "synthetic_ticks.parquet"
-        if not path.exists():
-            pytest.skip("synthetic ticks fixture not generated; tracker: .dev/memory/26-06-22.md#L13")
+        path = synthetic_assets_dir / "synthetic_ticks.parquet"
+        assert path.is_file(), f"synthetic ticks fixture missing: {path}"
         df = pl.read_parquet(path)
         assert df.shape[0] > 0
         # tick 数据每行一个事件

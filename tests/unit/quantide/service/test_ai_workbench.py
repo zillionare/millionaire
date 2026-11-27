@@ -105,6 +105,7 @@ def test_every_profile_exposes_only_its_own_tool_set():
         "write_provider_plugin",
         "run_provider_wind_tunnel",
         "register_provider",
+        "enable_provider",
         "sync_provider_sample",
     }
     assert names["strategy"] == {

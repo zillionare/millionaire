@@ -70,7 +70,11 @@ def main(argv: list[str] | None = None) -> int:
     payload = matrix([args.junit], manifest, declared=manifest, scope="v05")
     args.matrix_json.parent.mkdir(parents=True, exist_ok=True)
     args.matrix_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"{payload['covered']}/{payload['total']} v0.5 acceptance criteria covered")
+    print(
+        f"{payload['covered']}/{payload['active_total']} active "
+        f"({payload['total']} total; deferred={payload['deferred_count']}, "
+        f"withdrawn={payload['withdrawn_count']}) v0.5 acceptance criteria covered"
+    )
     return 0 if payload["release_ready"] else 1
 
 

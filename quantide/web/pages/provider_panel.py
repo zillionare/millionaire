@@ -159,10 +159,33 @@ def provider_panel(listing: dict[str, Any]) -> Any:
             "只有当前风洞通过（PASS）的 Provider 可启用。",
             cls="text-sm text-gray-500 mb-3",
         ),
+        _consistency_banner(),
         Div(body, cls="overflow-x-auto"),
         diagnostics,
         cls="p-6 bg-white rounded-lg shadow",
         data_provider_panel="1",
+    )
+
+
+def _consistency_banner() -> Any:
+    """Render the persisted D-42 30m-vs-1d consistency banner (non-blocking)."""
+    from quantide.data.datasets.consistency import load_consistency_report
+
+    report = load_consistency_report()
+    if not report:
+        return Span("")
+    status = str(report.get("status") or "OK")
+    summary = str(report.get("rule_summary") or "")
+    tone = (
+        "mb-3 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
+        if status == "WARN"
+        else "mb-3 rounded border border-emerald-200 bg-emerald-50 px-3 py-2 "
+        "text-xs text-emerald-700"
+    )
+    return Div(
+        f"30m/日线一致性 [{status}]：{summary}",
+        cls=tone,
+        data_consistency_report=status,
     )
 
 
@@ -183,10 +206,10 @@ def provider_listing() -> dict[str, Any]:
 
 def enable_from_form(provider_id: str, dataset: str, market: str, interval: str | None) -> str:
     """Enable through the shared service; returns a human-readable outcome."""
-    from quantide.service.provider_service import enable
+    from quantide.service.provider_service import enable_with_consistency
 
     try:
-        key = enable(
+        key, consistency = enable_with_consistency(
             provider_id,
             dataset=cast(DatasetId, dataset),
             market=market,
@@ -194,4 +217,8 @@ def enable_from_form(provider_id: str, dataset: str, market: str, interval: str 
         )
     except Exception as exc:
         return f"启用失败：{exc}"
+    if consistency is not None:
+        status = str(consistency.get("status") or "OK")
+        summary = str(consistency.get("rule_summary") or "")
+        return f"已启用 {key} → {provider_id}（30m/日线一致性 {status}：{summary}）"
     return f"已启用 {key} → {provider_id}"

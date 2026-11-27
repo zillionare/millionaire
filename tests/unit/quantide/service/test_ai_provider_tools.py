@@ -101,12 +101,13 @@ def workbench(tmp_path, monkeypatch):
     set_app_config_dir_override(previous)
 
 
-def test_tool_set_is_exactly_the_four_provider_tools():
+def test_tool_set_is_exactly_the_five_provider_tools():
     names = {item["function"]["name"] for item in TOOL_SCHEMAS}
     assert names == {
         "write_provider_plugin",
         "run_provider_wind_tunnel",
         "register_provider",
+        "enable_provider",
         "sync_provider_sample",
     }
     assert set(TOOL_HANDLERS) == names

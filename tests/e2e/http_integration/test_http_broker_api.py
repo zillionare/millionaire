@@ -161,8 +161,7 @@ class TestStrategiesEndpoint:
             assert isinstance(data, dict), f"response not §3.1 dict, got {type(data).__name__}"
             assert "strategies" in data, "response missing 'strategies' key"
             assert isinstance(data["strategies"], list), "'strategies' is not a list"
-            if not data["strategies"]:
-                pytest.skip("no strategies discovered; enumeration fixture 待 PR3 补齐")
+            assert data["strategies"], "expected /broker/strategies to discover strategies"
             entry = data["strategies"][0]
             assert "strategy_id" in entry
             assert "name" in entry

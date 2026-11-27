@@ -29,6 +29,8 @@ def test_matrix_without_results_reports_mapped_not_covered() -> None:
         "mapped",
         "manual",
         "partial",
+        "deferred",
+        "withdrawn",
         "missing_evidence",
     }
 
@@ -246,16 +248,95 @@ def test_matrix_with_declared_v05_manifest_requires_exact_instance_set(tmp_path)
     )
     statuses = {entry["ac"]: entry["status"] for entry in payload["entries"]}
     assert statuses["AC-5016"] == "mapped"
-    # D-45: v0.5 scope covers AC-50/52/53 (26 + 27 + 27).
-    assert payload["total"] == 80
+    # D-45: v0.5 scope spans AC-50 (26) + AC-52 (28 incl AC-5224) + AC-53 (27) = 81;
+    # active count excludes withdrawn (AC-5224) and deferred (AC-5325) = 79.
+    assert payload["total"] == 81
+    assert payload["active_total"] == 79
 
 
 def test_v05_scope_covered_count_matches_selected_entries() -> None:
     payload = matrix(scope="v05")
-    # D-45: the v0.5 scope now spans AC-50 (26), AC-52 (27) and AC-53 (27).
-    assert payload["total"] == 80
+    assert payload["total"] == 81
+    assert payload["active_total"] == 79
     assert payload["covered"] == 0
-    assert payload["total"] == payload["covered"] + len(payload["pending"])
+    assert payload["deferred"] == ["AC-5325"]
+    assert payload["withdrawn"] == ["AC-5224"]
+    assert payload["active_total"] == payload["covered"] + len(payload["pending"])
+
+
+def test_v05_002_and_003_entries_include_ac5224_decisions_and_spec_requirements() -> None:
+    import re
+    from pathlib import Path
+
+    from quantide.audit.acceptance import ENTRIES
+
+    root = Path(__file__).resolve().parents[4]
+    by_ac = {entry.ac: entry for entry in ENTRIES}
+    assert {f"AC-52{i:02d}" for i in range(1, 29)} <= set(by_ac)
+    assert {f"AC-53{i:02d}" for i in range(1, 28)} <= set(by_ac)
+
+    assert by_ac["AC-5224"].status == "withdrawn"
+    assert by_ac["AC-5224"].decision == "spec-numbering-gap"
+    assert by_ac["AC-5325"].status == "deferred"
+    assert by_ac["AC-5325"].decision == "D-41"
+    assert by_ac["AC-5218"].decision == "D-44"
+    assert by_ac["AC-5323"].decision == "D-43"
+    assert "D-40" in by_ac["AC-5315"].decision
+    assert "D-42" in by_ac["AC-5307"].behavior
+    assert all(
+        "test_schema_oracles.py" not in item and "test_builtin.py" not in item
+        for item in by_ac["AC-5307"].evidence
+    )
+
+    spec_map: dict[str, str] = {}
+    row_re = re.compile(r"^\|\s*(AC-5[23]\d{2})\s*\|\s*([^|]+?)\s*\|", re.MULTILINE)
+    for spec_path in (
+        root / ".louke/project/specs/v0.5-002-data-sources/acceptance.md",
+        root / ".louke/project/specs/v0.5-003-multi-interval-strategies/acceptance.md",
+    ):
+        for match in row_re.finditer(spec_path.read_text(encoding="utf-8")):
+            spec_map[match.group(1)] = match.group(2).strip()
+    for ac, req in spec_map.items():
+        assert by_ac[ac].requirement == req, (ac, by_ac[ac].requirement, req)
+
+
+def test_deferred_and_withdrawn_never_count_toward_covered(tmp_path) -> None:
+    from xml.sax.saxutils import quoteattr
+
+    from quantide.audit.acceptance import ENTRIES, collect_manifest
+
+    manifest = collect_manifest()
+    by_ac = {entry.ac: entry for entry in ENTRIES}
+    cases = []
+    for ac, nodes in manifest.items():
+        if not ac.startswith("AC-5"):
+            continue
+        for nodeid in nodes:
+            path, _, rest = nodeid.partition("::")
+            parts = rest.split("::")
+            mod = path[:-3].replace("/", ".")
+            if len(parts) == 2:
+                classname = f"{mod}.{parts[0]}"
+                name = parts[1]
+            else:
+                classname = mod
+                name = parts[0]
+            cases.append(f"<testcase classname={quoteattr(classname)} name={quoteattr(name)} />")
+    report = tmp_path / "all_v05.xml"
+    report.write_text(f"<testsuites><testsuite>{''.join(cases)}</testsuite></testsuites>", "utf-8")
+    payload = matrix([report], manifest, declared=manifest, scope="v05")
+    statuses = {entry["ac"]: entry for entry in payload["entries"]}
+
+    assert statuses["AC-5224"]["status"] == "withdrawn"
+    assert statuses["AC-5224"]["decision"] == "spec-numbering-gap"
+    assert statuses["AC-5325"]["status"] == "deferred"
+    assert statuses["AC-5325"]["decision"] == "D-41"
+    assert "AC-5224" not in payload["pending"]
+    assert "AC-5325" not in payload["pending"]
+    assert payload["covered"] == payload["active_total"] == 79
+    assert payload["total"] == 81
+    assert payload["release_ready"] is True
+    assert by_ac["AC-5325"].status == "deferred"
 
 
 def test_a_misspelled_required_selector_cannot_hide_behind_a_real_one(monkeypatch) -> None:

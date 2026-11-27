@@ -247,6 +247,9 @@ from quantide.web.pages.strategy_report_views import (
     _build_cheat_on_close_badge as _build_cheat_on_close_badge,
 )
 from quantide.web.pages.strategy_report_views import (
+    _build_strategy_consistency_badge as _build_strategy_consistency_badge,
+)
+from quantide.web.pages.strategy_report_views import (
     _normalize_backtest_tab as _normalize_backtest_tab,
 )
 from quantide.web.pages.strategy_report_views import (
@@ -594,36 +597,29 @@ def strategy_detail(req: Request, session: SessionData, name: str) -> Any:
         return RedirectResponse("/strategy")
 
     cls = strategies[name]
-    doc = cls.__doc__ or "暂无描述"
     params = _get_strategy_default_params(cls)
-
-    # Get history
-    history_table = _strategy_backtest_history(name)
-
     detail_actions: list[Any] = [
         Button(
             "运行回测",
             type="button",
             cls=(
-                "px-4 py-2 bg-[#e41815] text-white rounded-lg "
-                "hover:bg-[#c91412] text-sm font-medium"
+                "px-4 py-2 bg-[#e41815] text-white rounded-lg hover:bg-[#c91412] "
+                "text-sm font-medium"
             ),
             hx_get=f"/strategy/{name}/backtest/modal",
             hx_target="#modal-container",
             hx_indicator="#global-loading",
-        )
-    ]
-    detail_actions.append(
+        ),
         A(
             "参数优化",
             title="在样本内挑选参数并用样本外区间检验",
             href=f"/strategy/{name}/optimize",
             cls=(
-                "uk-btn px-4 py-2 bg-[#e41815] text-white rounded-lg "
-                "hover:bg-[#c91412] text-sm font-medium inline-block"
+                "uk-btn px-4 py-2 bg-[#e41815] text-white rounded-lg hover:bg-[#c91412] "
+                "text-sm font-medium inline-block"
             ),
-        )
-    )
+        ),
+    ]
 
     layout.set_main_block(
         lambda: Div(
@@ -644,13 +640,14 @@ def strategy_detail(req: Request, session: SessionData, name: str) -> Any:
                                 _strategy_interval_label(cls),
                                 cls="mr-2 px-1.5 py-0.5 rounded bg-gray-100 text-xs text-gray-600",
                             ),
-                            doc,
+                            cls.__doc__ or "暂无描述",
                             cls="text-gray-600",
                         ),
                     ),
                     Div(*detail_actions, cls="flex items-center gap-3 shrink-0"),
                     cls=("flex flex-col md:flex-row md:items-start md:justify-between gap-4 mb-6"),
                 ),
+                _build_strategy_consistency_badge(cls),
                 Card(
                     CardHeader(H3("默认参数")),
                     CardBody(Pre(str(params), cls="bg-gray-50 p-4 rounded text-sm")),
@@ -658,7 +655,7 @@ def strategy_detail(req: Request, session: SessionData, name: str) -> Any:
                 ),
                 Div(
                     H3("回测历史", cls="text-xl font-bold mb-4"),
-                    history_table,
+                    _strategy_backtest_history(name),
                     cls="bg-white p-6 rounded-lg shadow-sm border border-gray-100",
                 ),
                 _strategy_modal_script(),

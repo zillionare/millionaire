@@ -15,6 +15,7 @@ from quantide.audit.acceptance import (
     ENTRIES,
     WITHDRAWN_ACCEPTANCE,
     acceptance_keys,
+    collect_manifest,
 )
 
 #: ``acceptance.md`` in the v0.5-001 spec only lists v0.5 criteria; the v0.4
@@ -66,3 +67,23 @@ def test_active_entries_are_not_marked_withdrawn() -> None:
         assert not any(marker in body for marker in _WITHDRAWN_MARKERS), (
             f"{entry.ac} is active in ACCEPTANCE_ENTRIES but marked withdrawn in acceptance.md"
         )
+
+
+def test_v05_active_evidence_requires_exact_node_selectors_and_matches_collection() -> None:
+    """Every active AC-50*/52*/53* entry must bind exact file::test selectors."""
+    active = [
+        entry
+        for entry in ENTRIES
+        if entry.ac.startswith(("AC-50", "AC-52", "AC-53"))
+        and entry.status not in {"deferred", "withdrawn"}
+    ]
+    for entry in active:
+        assert entry.evidence, f"{entry.ac} missing evidence"
+        for selector in entry.evidence:
+            assert "::" in selector, f"{entry.ac} binds whole file instead of node: {selector}"
+            source = selector.split("::", 1)[0]
+            assert (ROOT / source).is_file(), f"{entry.ac} missing test file: {source}"
+
+    manifest = collect_manifest()
+    for entry in active:
+        assert manifest.get(entry.ac), f"{entry.ac} matched zero collected test nodes"

@@ -83,6 +83,15 @@ def _minute30_progress(task: DataSyncTask | None) -> None:
         wizard_state._sync_status["minute30_error"] = task.error
 
 
+def _run_post_minute30_consistency() -> None:
+    """Run local D-42 consistency check after 30m download finishes."""
+    from quantide.data.datasets.consistency import run_and_persist_local_consistency
+
+    report = run_and_persist_local_consistency(source="wizard")
+    if report is not None:
+        wizard_state._sync_status["consistency_report"] = report.as_dict()
+
+
 async def _run_minute30_sync(state: object, start: datetime.date, end: datetime.date) -> None:
     """Download the optional 30-minute window *after* core initialization.
 
@@ -117,6 +126,7 @@ async def _run_minute30_sync(state: object, start: datetime.date, end: datetime.
             wait_for_sync(task.task_id, _minute30_progress, data_sync_service),
             timeout=MINUTE30_SYNC_TIMEOUT_SECONDS,
         )
+        _run_post_minute30_consistency()
     except asyncio.CancelledError:
         raise
     except Exception:

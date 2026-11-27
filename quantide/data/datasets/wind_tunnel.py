@@ -545,6 +545,24 @@ def evaluate_provider(
     return [l1, l2, l3], _coverage(dataset, capability, expected, frame)[0], first
 
 
+def evaluate_minute_daily_check(daily: pl.DataFrame, minute: pl.DataFrame) -> WindTunnelCheck:
+    """Compare 30m bars against daily bars under D-42 tolerances (non-blocking WARN)."""
+    from quantide.data.datasets.consistency import check_minute_daily_consistency
+
+    report = check_minute_daily_consistency(daily, minute, source="wind_tunnel")
+    status = STATUS_WARN if report.has_differences else STATUS_PASS
+    return WindTunnelCheck(
+        check_id="L3.minute_daily_consistency",
+        layer="L3",
+        dataset="bars:30m",
+        required=False,
+        status=status,
+        message=report.rule_summary,
+        sample_size=report.comparable_days,
+        details=report.as_dict(),
+    )
+
+
 def missing_core_datasets(capabilities: tuple[DatasetCapability, ...]) -> tuple[DatasetId, ...]:
     """Report which core datasets the enabled provider set does not cover."""
     covered = {capability.dataset for capability in capabilities}

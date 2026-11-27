@@ -19,7 +19,7 @@ from quantide.service.cli_exit import EXIT_CONTRACT, EXIT_FAIL, EXIT_INSUFFICIEN
 from quantide.service.provider_service import (
     CheckOutcome,
     check_provider,
-    enable,
+    enable_with_consistency,
     error_code_for,
     register_provider,
 )
@@ -213,7 +213,7 @@ def register_command(args: Namespace) -> tuple[dict[str, Any], int]:
 def enable_command(args: Namespace) -> tuple[dict[str, Any], int]:
     """Enable a provider for one (dataset, market, interval) key."""
     try:
-        key = enable(
+        key, consistency = enable_with_consistency(
             args.provider_id,
             dataset=args.dataset,
             market=args.market,
@@ -228,12 +228,15 @@ def enable_command(args: Namespace) -> tuple[dict[str, Any], int]:
             diagnostics=[{"code": "INVALID_REQUEST", "message": str(exc)}],
         )
         return payload, EXIT_CONTRACT
+    data: dict[str, Any] = {"key": key, "provider_id": args.provider_id}
+    if consistency is not None:
+        data["consistency"] = consistency
     payload = envelope(
         "provider.enable",
         ok=True,
         status="OK",
         exit_code=0,
-        data={"key": key, "provider_id": args.provider_id},
+        data=data,
     )
     return payload, 0
 
