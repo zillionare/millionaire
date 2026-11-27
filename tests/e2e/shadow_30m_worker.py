@@ -101,6 +101,7 @@ def main() -> int:
     parser.add_argument("--observed-file", required=True)
     args = parser.parse_args()
 
+    from quantide.service import discovery
     from quantide.service import shadow_intraday as module
     from quantide.service.model_store import ModelStore
     from quantide.service.shadow_intraday import IntradayShadowRunner
@@ -130,6 +131,8 @@ def main() -> int:
     models = ModelStore(Path(args.models))
 
     class Strategy:
+        BAR_INTERVAL = "30m"
+
         def __init__(self, broker: Any, config: dict[str, Any]) -> None:
             self.broker = broker
             self.config = config
@@ -191,6 +194,9 @@ def main() -> int:
                 )
             return None
 
+    discovery.strategy_loader.load_from_cache = (  # type: ignore[method-assign,assignment]
+        lambda: {"ShadowLedgerWorker": Strategy}
+    )
     module.build_shadow_strategy = _build  # type: ignore[assignment]
     runner = IntradayShadowRunner(store)
     runner.frame = lambda item, _runtime: (  # type: ignore[method-assign,assignment]
