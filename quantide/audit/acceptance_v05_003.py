@@ -56,7 +56,7 @@ _V05_003_EVIDENCE: dict[str, tuple[str, ...]] = {
         f"{_S}/test_strategy_engine.py",
         "test_perturbation_only_touches_bars_after_the_cutoff",
         "test_the_last_slot_daily_bar_is_invisible_by_default",
-        "test_the_last_slot_daily_bar_is_visible_under_cheat_on_close",
+        "test_the_last_slot_daily_bar_stays_invisible_even_with_cheat_on_close",
     )
     + _nodes(f"{_G}/test_minute_factors.py", "test_alignment_never_leaks_the_same_day_value"),
     "AC-5312": _nodes(

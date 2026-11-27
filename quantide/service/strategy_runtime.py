@@ -18,7 +18,7 @@ from quantide.core.strategy import BaseStrategy, RiskStrategy, Strategy
 from quantide.data.models.calendar import calendar
 from quantide.data.models.daily_bars import daily_bars
 from quantide.data.sqlite import db
-from quantide.service.backtest_options import resolve_slippage
+from quantide.service.backtest_options import resolve_execution_for_interval, resolve_slippage
 from quantide.service.backtest_restore import (
     new_backtest_run,
     persisted_backtest_interval,
@@ -85,6 +85,7 @@ def _validate_runtime_start(
         from quantide.service.runner import BacktestRunner
 
         BacktestRunner.validate_strategy_interval(strategy_cls, config, interval)
+    resolve_execution_for_interval(config, strategy_cls, interval)
     account_key = self._account_key(mode, portfolio_id)
     account_block = self._blocked_accounts.get(account_key)
     if account_block is not None:
@@ -260,6 +261,7 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             from quantide.service.runner import BacktestRunner
 
             BacktestRunner.validate_strategy_interval(strategy_cls, config, interval)
+        resolve_execution_for_interval(config, strategy_cls, interval)
         return config
 
     def complete_backtest_runtime(self, portfolio_id: str, error: str = "") -> None:

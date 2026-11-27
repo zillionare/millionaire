@@ -62,6 +62,7 @@ from quantide.web.pages.strategy_format import (
     _format_range,
     _get_strategy_default_params,
     _params_to_text,
+    _strategy_dialog_modal,
     _strategy_display_name,
     _strategy_interval_label,
     _strategy_version,
@@ -867,17 +868,28 @@ def backtest_modal(name: str, req: Request | None = None) -> Any:
     if not cls:
         return "Strategy not found"
 
-    interval = BacktestRunner.strategy_interval(cls)
-    display_name = _strategy_display_name(name, cls)
-    prefill = _decode_backtest_prefill(req)
-    supports_feature_selection = bool(getattr(cls, "SUPPORTS_FEATURE_SELECTION", False))
-    steps, labels = _build_backtest_steps(
-        _build_backtest_step1(cls, interval, prefill, feature_selection=supports_feature_selection),
-        cls,
-        interval,
-        supports_feature_selection,
-        prefill=prefill,
-    )
+    try:
+        interval = BacktestRunner.strategy_interval(cls)
+        display_name = _strategy_display_name(name, cls)
+        prefill = _decode_backtest_prefill(req)
+        supports_feature_selection = bool(getattr(cls, "SUPPORTS_FEATURE_SELECTION", False))
+        steps, labels = _build_backtest_steps(
+            _build_backtest_step1(
+                cls, interval, prefill, feature_selection=supports_feature_selection
+            ),
+            cls,
+            interval,
+            supports_feature_selection,
+            prefill=prefill,
+        )
+    except ValueError as exc:
+        return _strategy_dialog_modal(
+            "回测配置无效",
+            P(str(exc), cls="text-sm text-red-600 whitespace-pre-wrap"),
+            strategy_close_button("关闭"),
+            modal_id="backtest-error-modal",
+            width_cls="max-w-lg",
+        )
     footer_controls = _build_backtest_footer(name, labels)
     return Div(
         Div(

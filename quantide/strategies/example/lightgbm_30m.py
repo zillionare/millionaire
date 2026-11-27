@@ -32,7 +32,6 @@ from quantide.data.datasets.example_pool import EXAMPLE_POOL_30M
 from quantide.data.datasets.schema import DatasetId
 from quantide.strategies.example._ml_intraday import (
     DEFAULT_DAILY_FEATURES,
-    LAST_SLOT,
     MINUTE_LABEL_SPEC,
     InsufficientMinuteTrainingData,
     MinuteRankModel,
@@ -188,12 +187,8 @@ class LightGBM30mStrategy(BaseStrategy):
     def load_daily_bars(
         self, tm: datetime.datetime, *, include_forming_bar: bool = False
     ) -> pl.DataFrame:
-        """Read the daily factors' source bars.
-
-        ``include_forming_bar`` is ``True`` only for the ``cheat_on_close`` last
-        slot (D-39), where the alignment may read ``d``'s own forming bar; every
-        other slot reads closed bars only.
-        """
+        """Read the daily factors' source bars (closed ``d-1`` bars only)."""
+        del include_forming_bar
         start = self._history_window(tm).date() - datetime.timedelta(days=60)
         broker = self.broker
         getter = getattr(broker, "get_bars_range", None)
@@ -203,7 +198,7 @@ class LightGBM30mStrategy(BaseStrategy):
                 start,
                 tm.date(),
                 adjust=None,
-                include_forming_bar=include_forming_bar,
+                include_forming_bar=False,
             )
             return pl.DataFrame() if frame is None else frame
         return pl.DataFrame()
@@ -216,9 +211,7 @@ class LightGBM30mStrategy(BaseStrategy):
             self._data_missing = True
             return pl.DataFrame()
         plan = _resolve_execution(self.config, type(self))
-        # D-39: only the cheat_on_close last slot may read d's forming daily bar.
-        forming_daily = plan.mode == "cheat_on_close" and _naive(tm).time() >= LAST_SLOT
-        daily = self.load_daily_bars(tm, include_forming_bar=forming_daily)
+        daily = self.load_daily_bars(tm, include_forming_bar=False)
         panel = build_minute_panel(
             minutes,
             daily,

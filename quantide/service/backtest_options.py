@@ -59,8 +59,8 @@ FillVariant = Literal["next_open", "cheat_on_close"]
 _FILL_KEYS = ("fill_mode", "fill_timing")
 #: Legacy input aliases that all mean "decide just before the close" (D-47).
 _CLOSE_ALIASES = frozenset({"auction_close", "auction", "close", "cheat", "cheat_on_close"})
-#: The 30m interval's last closed slot spans 30 minutes; the decision must land inside it.
-_MAX_LEAD_MINUTES_30M = 29
+#: Message raised when 30m strategies request unsupported cheat-on-close execution.
+_UNSUPPORTED_30M_CHEAT_MESSAGE = "30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6"
 
 
 @dataclass(frozen=True)
@@ -180,9 +180,7 @@ def resolve_lead_minutes(
 
     ``config["cheat_on_close_lead_minutes"]`` > strategy class attribute >
     ``default_config()`` > the global setting.  Every value is validated; an
-    invalid persisted global falls back to the default (D-47).  The interval
-    bound (``1 ≤ n ≤ 29`` for 30m) is checked in :func:`resolve_execution`,
-    where the strategy's interval is known.
+    invalid persisted global falls back to the default (D-47).
     """
     values = config or {}
     from_config = _lead_minutes_from(values)
@@ -202,28 +200,38 @@ def resolve_lead_minutes(
     return get_cheat_on_close_lead_minutes()
 
 
-def _interval_of(strategy_cls: type[Any] | None) -> str:
-    if strategy_cls is None:
-        return ""
-    raw = getattr(strategy_cls, "BAR_INTERVAL", None) or getattr(strategy_cls, "bar_interval", None)
-    return str(raw or "").strip()
+def _str_attr(obj: Any, *names: str) -> str:
+    for name in names:
+        value = getattr(obj, name, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
 
 
-def _validate_lead_minutes(lead: int, strategy_cls: type[Any] | None) -> int:
-    """Reject a lead time that would place the decision outside the trading day.
+def _interval_of(config: Mapping[str, Any] | None, strategy_cls: type[Any] | None) -> str:
+    from quantide.core.intervals import normalize_interval
 
-    ``1d``/``1M`` keep the documented 09:00–15:00 bound; ``30m`` additionally
-    requires ``1 ≤ n ≤ 29`` so the decision lands inside the last 30-minute slot.
-    """
+    raw = ""
+    if strategy_cls is not None:
+        raw = _str_attr(strategy_cls, "BAR_INTERVAL", "bar_interval", "INTERVAL")
+        if not raw:
+            defaults = _defaults(strategy_cls)
+            candidate = defaults.get("bar_interval") or defaults.get("interval")
+            if isinstance(candidate, str):
+                raw = candidate.strip()
+    if not raw and config:
+        candidate = config.get("bar_interval") or config.get("interval")
+        if isinstance(candidate, str):
+            raw = candidate.strip()
+    return normalize_interval(raw) if raw else ""
+
+
+def _validate_lead_minutes(lead: int) -> int:
+    """Reject a lead time that would place the decision outside the trading day."""
     if not 1 <= lead <= MAX_CHEAT_ON_CLOSE_LEAD_MINUTES:
         raise ValueError(
             f"cheat_on_close_lead_minutes 必须在 1..{MAX_CHEAT_ON_CLOSE_LEAD_MINUTES} 之间，"
             f"当前 {lead}"
-        )
-    if _interval_of(strategy_cls) == "30m" and lead > _MAX_LEAD_MINUTES_30M:
-        raise ValueError(
-            "30 分钟策略的 cheat_on_close_lead_minutes 必须在 1..29 之间，"
-            f"否则决策时点会落在最后一个 30 分钟槽位之外，当前 {lead}"
         )
     return lead
 
@@ -241,10 +249,13 @@ def resolve_execution(
     ``auction_close``, ``close`` and ``cheat_on_close`` all resolve to one
     ``cheat_on_close`` plan whose decision instant is ``close − n`` minutes
     (D-47); ``n`` is resolved and validated here so every caller reads one value.
+    30-minute strategies do not support ``cheat_on_close`` in v0.5.
     """
     variant = resolve_fill_variant(config, strategy_cls)
     if variant == "cheat_on_close":
-        lead = _validate_lead_minutes(resolve_lead_minutes(config, strategy_cls), strategy_cls)
+        if _interval_of(config, strategy_cls) == "30m":
+            raise ValueError(_UNSUPPORTED_30M_CHEAT_MESSAGE)
+        lead = _validate_lead_minutes(resolve_lead_minutes(config, strategy_cls))
         return ExecutionPlan(
             mode="cheat_on_close",
             variant=variant,
@@ -267,6 +278,20 @@ def resolve_fill_mode(
 ) -> FillMode:
     """Coarse execution mode, accepting legacy ``fill_timing`` values."""
     return resolve_execution(config, strategy_cls).mode
+
+
+def resolve_execution_for_interval(
+    config: Mapping[str, Any] | None,
+    strategy_cls: type[Any] | None = None,
+    interval: str = "",
+) -> ExecutionPlan:
+    """Resolve execution with an explicit interval fallback when omitted from config."""
+    from quantide.core.intervals import normalize_interval
+
+    values = dict(config or {})
+    if "bar_interval" not in values and "interval" not in values and interval:
+        values["bar_interval"] = normalize_interval(interval)
+    return resolve_execution(values, strategy_cls)
 
 
 def resolve_slippage(config: Mapping[str, Any] | None) -> float:

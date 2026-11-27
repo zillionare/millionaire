@@ -85,9 +85,7 @@ def parse_cheat_on_close_lead_minutes(value: Any) -> int:
 
     The decision instant is ``session close - n minutes`` (D-47).  ``n = 0`` is
     the close itself, when no order can be placed any more, so it is rejected.
-    The upper bound keeps the instant at or after a 09:00 open.  The 30-minute
-    interval's tighter upper bound is enforced by ``resolve_execution`` where the
-    strategy's interval is known.
+    The upper bound keeps the instant at or after a 09:00 open.
     """
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"cheat_on_close_lead_minutes must be int, got {type(value).__name__}")

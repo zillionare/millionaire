@@ -535,9 +535,12 @@ class BacktestRunner:
     def _normalized_run_config(
         self, strategy_cls: type[BaseStrategy], config: dict[str, Any], frame_type: FrameType
     ) -> dict[str, Any]:
+        from quantide.service.backtest_options import resolve_execution_for_interval
+
         if inspect.isclass(strategy_cls) and issubclass(strategy_cls, RiskStrategy):
             raise RiskStrategyNotBacktestable(getattr(strategy_cls, "__name__", ""))
         self.validate_strategy_interval(strategy_cls, config, frame_type)
+        resolve_execution_for_interval(config, strategy_cls, frame_type.value)
         if RISK_PROGRAMS_KEY in config:
             config = dict(config)
             config[RISK_PROGRAMS_KEY] = normalize_risk_programs(

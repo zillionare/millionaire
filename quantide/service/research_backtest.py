@@ -536,12 +536,14 @@ def run_single_backtest(
     benchmark: str | None = None,
 ) -> dict[str, Any]:
     """Execute one isolated backtest and return metrics, fees and equity curve."""
+    from quantide.service.backtest_options import resolve_execution
     from quantide.service.research_cli import _ensure_data
 
     _ensure_data()
     config, benchmark = _prepare_single_config(
         strategy_id, preset, params, fixed, benchmark, start, end
     )
+    resolve_execution(config, resolve_strategy(strategy_id))
     portfolio_id = portfolio_id or uuid.uuid4().hex
     interval = strategy_interval(strategy_id)
     _freeze_experiment_binding(

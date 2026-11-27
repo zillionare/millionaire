@@ -194,13 +194,26 @@ class BacktestEvidence:
         )
 
 
+def _resolve_strategy_class(path: str) -> type[BaseStrategy] | None:
+    if not path or "." not in path:
+        return None
+    try:
+        return _import_strategy(path)
+    except Exception:
+        return None
+
+
 def market_for(request: EngineRequest, scratch: Path) -> tuple[Any, Any, Path, Path]:
     """Build one request's market frames and their calendar/stock files."""
     # R-10: the perturbation must know whether the cutoff day's daily bar is
     # visible, which depends on the execution mode (D-39).
-    from quantide.service.backtest_options import resolve_execution
+    from quantide.service.backtest_options import resolve_execution_for_interval
 
-    cheat_on_close = resolve_execution(request.config()).mode == "cheat_on_close"
+    strategy_cls = _resolve_strategy_class(request.strategy_class)
+    cheat_on_close = (
+        resolve_execution_for_interval(request.config(), strategy_cls, request.interval).mode
+        == "cheat_on_close"
+    )
     if request.market_source == "local":
         return prepare_local_market(
             Path(request.fixtures_root),

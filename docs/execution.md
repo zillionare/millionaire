@@ -30,11 +30,11 @@ cheat-on-close 是一个明确的建模假设。最终收盘价事前并不可�
 
 `fill_mode`/`fill_timing` 的解析优先级为：显式 `fill_mode` > `fill_timing` > `cheat_on_close` > 策略类属性 > `default_config()`。回测、仿真、实盘和影子盘共用同一份解析结果。
 
-**决策时点是"收盘前 n 分钟"（D-47）。** `cheat_on_close` 的决策时刻 = 当日收盘时间 − `n` 分钟，`n` 是参数，默认 3（默认结果为 14:57）；代码不再把 14:57 当成决策时点写死，收盘时间也取自会话定义，提前收盘时决策时点自动跟随。`n` 的解析优先级为：`config["cheat_on_close_lead_minutes"]` > 策略类属性 > `default_config()` > 全局设置 `cheat_on_close_lead_minutes`。校验：`n` 为整数且 ≥ 1，日线/月线上限沿用"09:00–15:00"的含义；**30 分钟策略要求 1 ≤ n ≤ 29**，保证决策时点仍落在最后一个 30 分钟槽位内，否则拒绝配置并说明原因。
+**决策时点是"收盘前 n 分钟"（D-47）。** `cheat_on_close` 的决策时刻 = 当日收盘时间 − `n` 分钟，`n` 是参数，默认 3（默认结果为 14:57）；代码不再把 14:57 当成决策时点写死，收盘时间也取自会话定义，提前收盘时决策时点自动跟随。`n` 的解析优先级为：`config["cheat_on_close_lead_minutes"]` > 策略类属性 > `default_config()` > 全局设置 `cheat_on_close_lead_minutes`。校验：`n` 为整数且 ≥ 1，日线/月线上限沿用"09:00–15:00"的含义；30 分钟策略在 v0.5 暂不支持收盘价成交（`cheat_on_close`），计划于 v0.6 支持，配置 30 分钟策略使用 `cheat_on_close` 会被直接拒绝。
 
 **`auction_close` 与 `close` 已合并（D-47）。** `fill_timing="auction_close"`、`fill_timing="close"` 与 `cheat_on_close=True` 都解析为同一个 `cheat_on_close` 计划，`ExecutionPlan.variant` 只剩 `next_open` / `cheat_on_close`。旧的 `cheat_on_close_time` 持久化值**直接忽略、不迁移**：统一改用 `n`（默认 3）。自定义过收盘决策时间的用户升级后需在设置里重新设定 `n`。
 
-收盘集合竞价窗口（14:57–15:00）是**交易所规则**，与 `n` 无关：由"收盘时间 − 竞价时长（3 分钟）"导出，只用于撮合规则，不参与决策时刻的计算。`n=5` 时决策时点是 14:55，竞价窗口仍是 14:57–15:00。`auction_epsilon` 原本是竞价限价缓冲，为了不改动历史回测的数值，`resolve_slippage` 在缺少 `slippage`/`slippage_pct` 时仍把它作为最后的滑点回退；实验契约与执行路径读取同一个值。30 分钟收盘信号使用对应 bar 窗口内的决策时点，不套用日线的收盘时刻。
+收盘集合竞价窗口（14:57–15:00）是**交易所规则**，与 `n` 无关：由"收盘时间 − 竞价时长（3 分钟）"导出，只用于撮合规则，不参与决策时刻的计算。`n=5` 时决策时点是 14:55，竞价窗口仍是 14:57–15:00。`auction_epsilon` 原本是竞价限价缓冲，为了不改动历史回测的数值，`resolve_slippage` 在缺少 `slippage`/`slippage_pct` 时仍把它作为最后的滑点回退；实验契约与执行路径读取同一个值。30 分钟策略在 v0.5 暂不支持收盘价成交（`cheat_on_close`），计划于 v0.6 支持。
 
 ## 框架检查什么
 

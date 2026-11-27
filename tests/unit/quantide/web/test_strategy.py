@@ -1856,3 +1856,62 @@ def test_strategy_table_keeps_headers_and_actions_on_one_line(monkeypatch):
     assert "max-w-md" in html
     assert "whitespace-normal" in html
     assert "break-words" in html
+
+
+def test_n1_web_backtest_run_rejects_30m_cheat_on_close_with_visible_error(monkeypatch):
+    """N-1: Submitting 30m + cheat_on_close via web route returns visible modal error, not 500."""
+    from quantide.strategies.templates.rule_30m import Rule30mStrategy
+
+    monkeypatch.setattr(
+        strategy_page.strategy_loader,
+        "load_from_cache",
+        lambda: {"Rule30mStrategy": Rule30mStrategy},
+    )
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_backtest_coverage", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_minute_backtest_coverage",
+        lambda *args, **kwargs: None,
+    )
+    with system_settings_e2e_session() as session:
+        response = session.client.post(
+            "/strategy/Rule30mStrategy/backtest/run",
+            data={
+                "start_date": "2024-01-02",
+                "end_date": "2024-01-10",
+                "initial_cash": "1000000",
+                "interval": "30m",
+                "param_symbols": "000001.SZ",
+                "param_fill_mode": "cheat_on_close",
+            },
+        )
+
+    assert response.status_code == 200
+    assert "回测启动失败" in response.text
+    assert "30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6" in response.text
+
+
+def test_n1_web_backtest_modal_rejects_30m_cheat_on_close_class_without_500(monkeypatch):
+    """N-1: Opening wizard modal for a 30m cheat_on_close class returns visible error, not 500."""
+    from quantide.core.strategy import BaseStrategy
+
+    class _Bad30mCheat(BaseStrategy):
+        BAR_INTERVAL = "30m"
+        DISPLAY_NAME = "非法30m策略"
+        cheat_on_close = True
+
+        @staticmethod
+        def default_config():
+            return {"symbols": ["000001.SZ"]}
+
+    monkeypatch.setattr(
+        strategy_page.strategy_loader,
+        "load_from_cache",
+        lambda: {"Bad30mCheat": _Bad30mCheat},
+    )
+    with system_settings_e2e_session() as session:
+        response = session.client.get("/strategy/Bad30mCheat/backtest/modal")
+
+    assert response.status_code == 200
+    assert "30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6" in response.text

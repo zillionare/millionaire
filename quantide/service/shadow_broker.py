@@ -17,7 +17,10 @@ from quantide.core.errors import (
 from quantide.core.ports.broker import ExecutionResult
 from quantide.data.models import Asset, Position, Trade
 from quantide.data.models.daily_bars import daily_bars
-from quantide.service.backtest_options import resolve_execution, resolve_slippage
+from quantide.service.backtest_options import (
+    resolve_execution_for_interval,
+    resolve_slippage,
+)
 from quantide.service.bar_views import HistBarView
 
 
@@ -236,10 +239,13 @@ class ShadowBroker:
             float(row.get("up_limit") or 0),
         )
 
+    def _execution_queued(self) -> bool:
+        return resolve_execution_for_interval(self._config, interval=self._bar_interval).queued
+
     def _execution_reference_price(self, asset: str) -> float:
         """Use the target day's open only for next-open shadow orders."""
         self._close_price(asset)
-        if resolve_execution(self._config).queued:
+        if self._execution_queued():
             return self._open_cache.get(asset, 0.0)
         return self._price_cache.get(asset, 0.0)
 
@@ -435,7 +441,7 @@ class ShadowBroker:
         if float(price) > 0:
             return float(price)
         self._close_price(asset)
-        if resolve_execution(self._config).queued:
+        if self._execution_queued():
             _, up_limit = self._limits(asset)
             if up_limit > 0:
                 return up_limit

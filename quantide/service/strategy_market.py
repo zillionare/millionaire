@@ -36,8 +36,6 @@ DEFAULT_WINDOWS: dict[str, int] = {"30m": 8, "1d": 120, "1M": 18}
 #: Deterministic shock applied to every bar strictly after a truncation point.
 FUTURE_PRICE_FACTOR = 1.37
 FUTURE_VOLUME_FACTOR = 3.0
-#: The final closed 30m slot: the daily bar is complete from this moment on.
-CLOSE_SLOT = dt.time(15, 0)
 
 
 class TunnelEnvironmentError(RuntimeError):
@@ -683,16 +681,14 @@ def perturb_market(
     """Shock every bar strictly after ``cutoff``; the past stays bit-identical.
 
     An intraday (30m) cutoff shocks the daily *decision* fields of the cutoff
-    day because that day's close is not known while the session is open.  Per
-    D-39/R-10, the cutoff day's daily bar is visible **only** when the plan is
-    ``cheat_on_close`` and the cutoff is the last 30m slot (15:00): then the
-    forming daily bar is legitimately readable.  Every other slot leaves the
-    day's daily bar invisible (shocked), so a strategy peeking at it is caught.
-    The execution fields of the cutoff day (limits, adjustment and ST) always
-    stay intact because they are known before the session opens.
+    day across every slot (including 15:00) because 30m strategies only read
+    closed ``d-1`` daily bars (N-1).  The execution fields of the cutoff day
+    (limits, adjustment and ST) always stay intact because they are known before
+    the session opens.
     """
+    del cheat_on_close
     if isinstance(cutoff, dt.datetime):
-        shocked_daily = _perturb_intraday_daily(daily, cutoff, cheat_on_close=cheat_on_close)
+        shocked_daily = _perturb_intraday_daily(daily, cutoff)
         shocked_minutes = None if minutes is None else perturb_frame(minutes, cutoff)
         return shocked_daily, shocked_minutes
     shocked_daily = perturb_frame(daily, cutoff) if not daily.is_empty() else daily
@@ -700,9 +696,10 @@ def perturb_market(
     return shocked_daily, shocked_minutes
 
 
-def _daily_bar_visible(cutoff: dt.datetime, *, cheat_on_close: bool) -> bool:
-    """Whether the cutoff day's daily bar is visible at this decision instant (D-39/R-10)."""
-    return cheat_on_close and cutoff.time() >= CLOSE_SLOT
+def _daily_bar_visible(cutoff: dt.datetime, *, cheat_on_close: bool = False) -> bool:
+    """Whether the cutoff day's daily bar is visible at an intraday cutoff (always False)."""
+    del cutoff, cheat_on_close
+    return False
 
 
 def _perturb_intraday_daily(
@@ -715,13 +712,11 @@ def _perturb_intraday_daily(
     shock unchanged; a strategy peeking at the current session's daily bar
     intraday is therefore caught, not merely rescaled.
     """
+    del cheat_on_close
     if frame.is_empty():
         return frame
     day = cutoff.date()
-    if _daily_bar_visible(cutoff, cheat_on_close=cheat_on_close):
-        decision_future = pl.col("date") > pl.lit(day)
-    else:
-        decision_future = pl.col("date") >= pl.lit(day)
+    decision_future = pl.col("date") >= pl.lit(day)
     execution_future = pl.col("date") > pl.lit(day)
     up_scale = pl.when(decision_future).then(pl.lit(FUTURE_PRICE_FACTOR)).otherwise(pl.lit(1.0))
     down_scale = (

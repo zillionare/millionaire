@@ -18,7 +18,8 @@ def validate_execution_keys(
     ``fill_timing``.  When both describe different execution moments we cannot
     silently pick one, because that would change the backtest the user asked for.
     """
-    del strategy_cls
+    from quantide.service.backtest_options import resolve_execution
+
     mode = config.get("fill_mode")
     cheat = config.get("cheat_on_close")
     timing = config.get("fill_timing")
@@ -33,14 +34,14 @@ def validate_execution_keys(
             + "、".join(sorted(minutes))
             + "）。请只保留一个成交模式。"
         )
-    if cheat is None or mode is None:
-        return
-    requested = str(mode).strip().lower()
-    if bool(cheat) != (requested in _CLOSE_MODES):
-        raise ValueError(
-            "成交模式参数冲突：cheat_on_close="
-            f"{bool(cheat)} 与 fill_mode={requested} 不一致。请只保留一个成交模式。"
-        )
+    if cheat is not None and mode is not None:
+        requested = str(mode).strip().lower()
+        if bool(cheat) != (requested in _CLOSE_MODES):
+            raise ValueError(
+                "成交模式参数冲突：cheat_on_close="
+                f"{bool(cheat)} 与 fill_mode={requested} 不一致。请只保留一个成交模式。"
+            )
+    resolve_execution(config, strategy_cls)
 
 
 __all__ = ["validate_execution_keys"]

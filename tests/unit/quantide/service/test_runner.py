@@ -402,3 +402,98 @@ def test_backtest_broker_receives_fee_params_from_config(monkeypatch):
     assert captured["min_commission"] == pytest.approx(3.0)
     assert "commission" in captured["desc"]
     assert "0.0002" in captured["desc"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"fill_mode": "cheat_on_close"},
+        {"cheat_on_close": True},
+    ],
+)
+async def test_n1_backtest_runner_rejects_30m_cheat_on_close_from_config(monkeypatch, config):
+    """N-1: BacktestRunner.run must reject 30m + cheat_on_close from config."""
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_minute_backtest_coverage", lambda *a, **k: None
+    )
+
+    class _Strat30m(SimpleStrategy):
+        BAR_INTERVAL = "30m"
+
+    mock_clock = MagicMock()
+    mock_clock.iter_frames.return_value = []
+    with (
+        patch("quantide.service.runner.record_backtest_log"),
+        patch("quantide.service.runner.calendar") as mock_calendar,
+        patch("quantide.service.runner.BacktestBroker") as mock_broker,
+        patch("quantide.service.runner.daily_bars"),
+        patch("quantide.service.runner.db"),
+        patch("quantide.service.runner.metrics"),
+    ):
+        mock_calendar.ceiling.return_value = datetime.date(2024, 1, 2)
+        mock_calendar.floor.return_value = datetime.date(2024, 1, 2)
+        mock_calendar.is_trade_day.return_value = True
+        mock_calendar.first_min_frame.return_value = datetime.datetime(2024, 1, 2, 10, 0)
+        mock_calendar.last_min_frame.return_value = datetime.datetime(2024, 1, 2, 15, 0)
+        mock_calendar.replace_time.side_effect = lambda d, h, m: datetime.datetime(
+            d.year, d.month, d.day, h, m
+        )
+        mock_broker.return_value.stop_backtest = AsyncMock()
+        mock_broker.return_value.positions = {}
+
+        with pytest.raises(
+            ValueError, match="30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6"
+        ):
+            await BacktestRunner(clock=mock_clock).run(
+                _Strat30m,
+                config,
+                datetime.date(2024, 1, 2),
+                datetime.date(2024, 1, 2),
+                frame_type=FrameType.MIN30,
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attr", ["cheat_on_close", "fill_mode"])
+async def test_n1_backtest_runner_rejects_30m_cheat_on_close_from_class(monkeypatch, attr):
+    """N-1: BacktestRunner.run must reject 30m strategy classes declaring cheat_on_close."""
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_minute_backtest_coverage", lambda *a, **k: None
+    )
+
+    attrs: dict[str, object] = {"BAR_INTERVAL": "30m"}
+    attrs[attr] = True if attr == "cheat_on_close" else "cheat_on_close"
+    _Cheat30m = type("Cheat30m", (SimpleStrategy,), attrs)
+
+    mock_clock = MagicMock()
+    mock_clock.iter_frames.return_value = []
+    with (
+        patch("quantide.service.runner.record_backtest_log"),
+        patch("quantide.service.runner.calendar") as mock_calendar,
+        patch("quantide.service.runner.BacktestBroker") as mock_broker,
+        patch("quantide.service.runner.daily_bars"),
+        patch("quantide.service.runner.db"),
+        patch("quantide.service.runner.metrics"),
+    ):
+        mock_calendar.ceiling.return_value = datetime.date(2024, 1, 2)
+        mock_calendar.floor.return_value = datetime.date(2024, 1, 2)
+        mock_calendar.is_trade_day.return_value = True
+        mock_calendar.first_min_frame.return_value = datetime.datetime(2024, 1, 2, 10, 0)
+        mock_calendar.last_min_frame.return_value = datetime.datetime(2024, 1, 2, 15, 0)
+        mock_calendar.replace_time.side_effect = lambda d, h, m: datetime.datetime(
+            d.year, d.month, d.day, h, m
+        )
+        mock_broker.return_value.stop_backtest = AsyncMock()
+        mock_broker.return_value.positions = {}
+
+        with pytest.raises(
+            ValueError, match="30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6"
+        ):
+            await BacktestRunner(clock=mock_clock).run(
+                _Cheat30m,
+                {},
+                datetime.date(2024, 1, 2),
+                datetime.date(2024, 1, 2),
+                frame_type=FrameType.MIN30,
+            )

@@ -215,13 +215,13 @@ def test_the_last_slot_daily_bar_is_invisible_by_default():
     assert shocked["close"].to_list() == [10.0 * FUTURE_PRICE_FACTOR]
 
 
-def test_the_last_slot_daily_bar_is_visible_under_cheat_on_close():
-    """R-10/D-39: cheat_on_close + last slot may read the forming daily bar."""
+def test_the_last_slot_daily_bar_stays_invisible_even_with_cheat_on_close():
+    """N-1: 30m has no 15:00 same-day exception; cutoff day's daily bar is always shocked."""
     daily = _intraday_daily()
     shocked, _ = perturb_market(
         daily, None, dt.datetime(2024, 1, 3, 15, 0), cheat_on_close=True
     )
-    assert shocked["close"].to_list() == [10.0]
+    assert shocked["close"].to_list() == [10.0 * FUTURE_PRICE_FACTOR]
 
 
 def test_a_mid_session_daily_bar_stays_invisible_even_under_cheat_on_close():
@@ -382,3 +382,27 @@ def test_monthly_intent_evidence_survives_cutoff_before_next_open_fill(monkeypat
     assert difference["kind"] == "signal"
     assert difference["expected"]["direction"] == "buy"
     assert difference["actual"]["direction"] == "sell"
+
+
+def test_n1_30m_wind_tunnel_shocks_same_day_daily_bar_at_1500(tmp_path):
+    """N-1: At 15:00 cutoff under 30m, same-day daily bar is always invisible and shocked."""
+    from quantide.service.strategy_engine import EngineRequest, market_for
+
+    daily = _intraday_daily()
+    shocked, _ = perturb_market(
+        daily, None, dt.datetime(2024, 1, 3, 15, 0), cheat_on_close=True
+    )
+    assert shocked["close"].to_list() == [10.0 * FUTURE_PRICE_FACTOR]
+
+    request = EngineRequest(
+        strategy_class="quantide.strategies.templates.rule_30m.Rule30mStrategy",
+        config_json='{"fill_mode": "cheat_on_close"}',
+        start="2024-01-02",
+        end="2024-01-03",
+        interval="30m",
+        fixtures_root=str(sample_root()),
+    )
+    with pytest.raises(
+        ValueError, match="30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6"
+    ):
+        market_for(request, tmp_path)

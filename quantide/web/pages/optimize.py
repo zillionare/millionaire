@@ -352,6 +352,7 @@ def _build_spec(
     form: Mapping[str, object],
 ) -> OptimizationSpec:
     """由表单构造优化配置。"""
+    from quantide.service.backtest_options import resolve_execution
     from quantide.service.discovery import strategy_loader
 
     from .strategy import _get_strategy_default_params, _split_backtest_params
@@ -359,9 +360,10 @@ def _build_spec(
     strategies = strategy_loader.load_from_cache()
     cls = strategies.get(name)
     default_params = _get_strategy_default_params(cls) if cls else {}
-    strategy_params, _ = _split_backtest_params(default_params)
+    strategy_params, _ = _split_backtest_params(default_params, cls)
 
     base_config, param_grid = optimization_parameters(strategy_params, default_params, form)
+    resolve_execution(base_config, cls)
     return OptimizationSpec(
         strategy_name=name,
         base_config=base_config,

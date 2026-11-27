@@ -889,7 +889,7 @@ def test_a_30m_non_next_open_fill_mode_is_rejected(minute_market):
     config = {**config_for_run("Rule30mStrategy", Rule30mStrategy), "fill_mode": "cheat_on_close"}
     verdict = _verdict_30m(minute_market, config=config)
     assert verdict.badge is Status.INCONCLUSIVE
-    assert "next_open" in verdict.reason
+    assert "30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6" in verdict.reason
 
 
 # -------------------------------------------------------------- monthly gate

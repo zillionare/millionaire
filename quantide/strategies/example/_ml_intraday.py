@@ -128,40 +128,28 @@ def daily_feature_frame(daily: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-#: The final closed 30m slot of a session; only here may a cheat-on-close
-#: decision read the day's own (forming) daily bar (D-39).
-LAST_SLOT = dt.time(15, 0)
-
-
 def daily_source_day(
     slot_time: dt.datetime,
     *,
-    execution_mode: str,
+    execution_mode: str = "next_open",
     calendar: Any = None,
 ) -> dt.date:
     """Return the session whose daily factors a 30m slot may read (D-39).
 
-    Default: the **previous trading day** (by the exchange calendar, never the
-    data frame), so a daily value computed at the close of ``d`` first appears on
-    ``d+1``.  The one exception: the last slot of ``d`` under
-    ``cheat_on_close`` may read ``d``'s own forming daily bar, matching the 1d
-    ``cheat_on_close`` semantics.  Training and inference call this same
-    function, so the panel is built by one rule.
+    30m slots (including 15:00) always read the **previous trading day** by the
+    exchange calendar (never the data frame), so a daily value computed at the
+    close of ``d`` first appears on ``d+1``.  Training and inference call this
+    same function, so the panel is built by one rule.
     """
     from quantide.service.bar_access import previous_session
 
+    del execution_mode
     day = slot_time.date() if isinstance(slot_time, dt.datetime) else slot_time
-    if execution_mode == "cheat_on_close" and _slot_time(slot_time) >= LAST_SLOT:
-        return day
     if calendar is None:
         from quantide.data.models.calendar import calendar as exchange_calendar
 
         calendar = exchange_calendar
     return previous_session(calendar, day)
-
-
-def _slot_time(slot_time: dt.datetime) -> dt.time:
-    return slot_time.time() if isinstance(slot_time, dt.datetime) else LAST_SLOT
 
 
 def align_daily_to_slots(
@@ -173,11 +161,10 @@ def align_daily_to_slots(
 ) -> pl.DataFrame:
     """Attach each slot's daily factors from its causal source day (D-39).
 
-    The source day is decided by :func:`daily_source_day` — the previous trading
-    day by default, or the same day for the last slot under ``cheat_on_close``.
-    The previous session comes from the exchange calendar, so the alignment is
-    identical whether or not the day's own daily bar happens to be in the frame
-    (the backtest/simulation divergence D-39 fixes).
+    The source day is decided by :func:`daily_source_day` — always the previous
+    trading day from the exchange calendar, so the alignment is identical
+    whether or not the day's own daily bar happens to be in the frame (the
+    backtest/simulation divergence D-39 fixes).
     """
     if daily_features.is_empty() or slots.is_empty():
         return slots

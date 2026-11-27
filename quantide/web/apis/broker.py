@@ -588,5 +588,7 @@ async def run_backtest_job(req: Request) -> Any:
             portfolio_id=params.get("portfolio_id"),
         )
         return result
+    except ValueError as e:
+        return Response(f"Backtest failed: {str(e)}", status_code=400)
     except Exception as e:
         return Response(f"Backtest failed: {str(e)}", status_code=500)

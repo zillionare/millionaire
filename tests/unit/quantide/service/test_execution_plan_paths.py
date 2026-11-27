@@ -125,20 +125,19 @@ class _ThirtyMinuteStrategy:
     BAR_INTERVAL = "30m"
 
 
-def test_thirty_minute_lead_minutes_cap_is_29(monkeypatch) -> None:
+def test_thirty_minute_cheat_on_close_is_rejected_regardless_of_lead_minutes(monkeypatch) -> None:
+    """N-1: 30m rejects cheat_on_close for any lead_minutes value (no 1..29 special cap)."""
     import quantide.service.backtest_options as options
 
     monkeypatch.setattr(options, "get_cheat_on_close_lead_minutes", lambda: 3)
-    ok = _plan(
-        {"fill_mode": "cheat_on_close", "cheat_on_close_lead_minutes": 29},
-        _ThirtyMinuteStrategy,
-    )
-    assert ok.decision_time == (14, 31)
-    with pytest.raises(ValueError, match="29"):
-        _plan(
-            {"fill_mode": "cheat_on_close", "cheat_on_close_lead_minutes": 30},
-            _ThirtyMinuteStrategy,
-        )
+    for lead in (3, 29, 30):
+        with pytest.raises(
+            ValueError, match="30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6"
+        ):
+            _plan(
+                {"fill_mode": "cheat_on_close", "cheat_on_close_lead_minutes": lead},
+                _ThirtyMinuteStrategy,
+            )
 
 
 def test_lead_minutes_precedence_config_over_class_over_defaults(monkeypatch) -> None:
@@ -213,3 +212,61 @@ def test_no_cheat_on_close_time_string_remains() -> None:
         or "parse_cheat_on_close_time" in path.read_text(encoding="utf-8")
     ]
     assert not offenders, "retired cheat_on_close_time API still imported: " + ", ".join(offenders)
+
+
+class _ClassCheat30m:
+    BAR_INTERVAL = "30m"
+    cheat_on_close = True
+
+
+class _ClassFillModeCheat30m:
+    BAR_INTERVAL = "30m"
+    fill_mode = "cheat_on_close"
+
+
+class _ClassIntervalAttr30m:
+    INTERVAL = "30m"
+    cheat_on_close = True
+
+
+@pytest.mark.parametrize(
+    ("config", "cls"),
+    [
+        ({"fill_mode": "cheat_on_close"}, _ThirtyMinuteStrategy),
+        ({"fill_timing": "auction_close"}, _ThirtyMinuteStrategy),
+        ({"fill_timing": "close"}, _ThirtyMinuteStrategy),
+        ({"cheat_on_close": True}, _ThirtyMinuteStrategy),
+        ({"bar_interval": "30m", "fill_mode": "cheat_on_close"}, None),
+        ({"interval": "30m", "cheat_on_close": True}, None),
+    ],
+)
+def test_n1_30m_config_cheat_on_close_is_rejected(config, cls) -> None:
+    """N-1: 30m + cheat_on_close via config must fail with the v0.6 message."""
+    with pytest.raises(ValueError, match="30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6"):
+        _plan(config, cls)
+
+
+@pytest.mark.parametrize("cls", [_ClassCheat30m, _ClassFillModeCheat30m, _ClassIntervalAttr30m])
+def test_n1_30m_class_declared_cheat_on_close_is_rejected(cls) -> None:
+    """N-1: 30m strategy class declaring cheat_on_close/fill_mode must fail too."""
+    with pytest.raises(ValueError, match="30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6"):
+        _plan({}, cls)
+
+
+def test_n1_1d_cheat_on_close_behaviour_is_unchanged(monkeypatch) -> None:
+    """N-1 guard: 1d cheat_on_close and its 1..360 lead window stay intact."""
+    import quantide.service.backtest_options as options
+
+    class _DailyStrategy:
+        BAR_INTERVAL = "1d"
+
+    monkeypatch.setattr(options, "get_cheat_on_close_lead_minutes", lambda: 3)
+    plan_default = _plan({"fill_mode": "cheat_on_close"}, _DailyStrategy)
+    assert plan_default.mode == "cheat_on_close"
+    assert plan_default.decision_time == (14, 57)
+    plan_30 = _plan(
+        {"fill_mode": "cheat_on_close", "cheat_on_close_lead_minutes": 30},
+        _DailyStrategy,
+    )
+    assert plan_30.mode == "cheat_on_close"
+    assert plan_30.decision_time == (14, 30)
