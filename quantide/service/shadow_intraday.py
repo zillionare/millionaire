@@ -138,6 +138,8 @@ def _exchange_naive(value: datetime.datetime) -> datetime.datetime:
 
 
 def _previous_session_close(day: datetime.date) -> datetime.datetime | None:
+    from quantide.service.execution_clock import session_close_time
+
     current = day
     for _ in range(10):
         try:
@@ -146,7 +148,7 @@ def _previous_session_close(day: datetime.date) -> datetime.datetime | None:
             current = current - datetime.timedelta(days=1)
         try:
             if calendar.is_trade_day(current):
-                return datetime.datetime.combine(current, datetime.time(15, 0))
+                return datetime.datetime.combine(current, session_close_time(calendar, current))
         except Exception:
             continue
     return None
@@ -328,34 +330,52 @@ class IntradayShadowRunner:
         )
         return True
 
-    def _replay(
-        self, runtime: StrategyRuntime, bar_slot: datetime.datetime, frame: pl.DataFrame
-    ) -> dict[str, Any] | None:
-        state = self.store.get_shadow_state(runtime.runtime_id) or {}
-        config = dict(runtime.config or {})
-        actual = self.store.get_bar(runtime.runtime_id, bar_slot_text(bar_slot), source="actual")
-        if actual and (actual.get("model_ref") or actual.get("model_hash")):
-            config["_model_ref"] = str(actual.get("model_ref") or actual["model_hash"])
+    @staticmethod
+    def _replay_strategy_cls(runtime: StrategyRuntime) -> type[Any] | None:
+        from quantide.service.discovery import strategy_loader
+
+        name = str(getattr(runtime, "strategy_name", "") or "")
+        try:
+            return strategy_loader.load_from_cache().get(name)
+        except Exception:
+            return None
+
+    def _build_replay_broker(
+        self,
+        runtime: StrategyRuntime,
+        bar_slot: datetime.datetime,
+        frame: pl.DataFrame,
+        state: dict[str, Any],
+        config: dict[str, Any],
+    ) -> ShadowBroker:
+        principal = float(getattr(runtime, "principal", 0) or 0)
+        cash = float(state["cash"] if "cash" in state else principal)
         broker = ShadowBroker(
             portfolio_id=runtime.portfolio_id,
-            principal=float(getattr(runtime, "principal", 0) or 0),
+            principal=principal,
             config=config,
             trade_date=bar_slot.date(),
-            cash=float(state["cash"] if "cash" in state else getattr(runtime, "principal", 0) or 0),
+            cash=cash,
             positions=list(state.get("positions") or []),
             portfolio_name=f"{runtime.portfolio_id}-dry-run",
             bar_interval="30m",
             bar_time=bar_slot,
             bar_frame=frame,
             minute_model=self.minute_model,
+            strategy_cls=self._replay_strategy_cls(runtime),
         )
         if self._new_session(state, bar_slot):
             broker.settle_t1()
-        intent_ids = self._process_intents(runtime, broker, bar_slot)
-        strategy = build_shadow_strategy(runtime, broker, bar_slot.date(), config)
-        if strategy is None:
-            _record_shadow_signal(runtime, None, bar_slot, store=self.store, error="策略未就绪")
-            return None
+        return broker
+
+    def _execute_replay_strategy(
+        self,
+        runtime: StrategyRuntime,
+        broker: ShadowBroker,
+        strategy: Any,
+        bar_slot: datetime.datetime,
+        config: dict[str, Any],
+    ) -> bool:
         try:
             from quantide.service.backtest_options import resolve_execution
 
@@ -373,10 +393,29 @@ class IntradayShadowRunner:
             asyncio.run(strategy.on_bar(bar_slot))
             if getattr(strategy, "_data_missing", False):
                 _record_shadow_signal(runtime, strategy, bar_slot, store=self.store)
-                return None
+                return False
         except Exception as exc:
             logger.exception("30m dry-run 运行失败 {} {}: {}", runtime.runtime_id, bar_slot, exc)
             _record_shadow_signal(runtime, None, bar_slot, store=self.store, error=str(exc))
+            return False
+        return True
+
+    def _replay(
+        self, runtime: StrategyRuntime, bar_slot: datetime.datetime, frame: pl.DataFrame
+    ) -> dict[str, Any] | None:
+        state = self.store.get_shadow_state(runtime.runtime_id) or {}
+        config = dict(runtime.config or {})
+        actual = self.store.get_bar(runtime.runtime_id, bar_slot_text(bar_slot), source="actual")
+        model_ref = (actual or {}).get("model_ref") or (actual or {}).get("model_hash")
+        if model_ref:
+            config["_model_ref"] = str(model_ref)
+        broker = self._build_replay_broker(runtime, bar_slot, frame, state, config)
+        intent_ids = self._process_intents(runtime, broker, bar_slot)
+        strategy = build_shadow_strategy(runtime, broker, bar_slot.date(), config)
+        if strategy is None:
+            _record_shadow_signal(runtime, None, bar_slot, store=self.store, error="策略未就绪")
+            return None
+        if not self._execute_replay_strategy(runtime, broker, strategy, bar_slot, config):
             return None
         _record_shadow_signal(runtime, strategy, bar_slot, store=self.store)
         positions = position_snapshots(broker)

@@ -130,12 +130,13 @@ class BacktestBroker(BacktestSnapshots, BacktestOrders, AbstractBroker):
     def is_auction_time(tm: datetime.datetime) -> bool:
         """Whether ``tm`` is inside the closing call auction (exchange rule, D-47).
 
-        The window is derived from the session close and the auction duration
-        (15:00 − 3 min = 14:57), never from the ``n`` decision lead.
+        The window is derived from the session close for ``tm.date()`` and the
+        auction duration (3 min), never from the ``n`` decision lead.
         """
-        from quantide.service.execution_clock import AUCTION_END, AUCTION_START
+        from quantide.service.execution_clock import auction_start_time, session_close_time
 
-        return AUCTION_START <= tm.time() <= AUCTION_END
+        day = tm.date()
+        return auction_start_time(calendar, day) <= tm.time() <= session_close_time(calendar, day)
 
     def _apply_slippage(self, price: float, side: OrderSide) -> float:
         """Apply the configured proportional slippage to one matched price."""
@@ -284,8 +285,10 @@ class BacktestBroker(BacktestSnapshots, BacktestOrders, AbstractBroker):
     def get_bar_for_date(self, asset: str, date: datetime.date) -> dict[str, Any] | None:
         """Return the raw daily bar for ``asset`` on ``date`` if available."""
         try:
+            from quantide.service.execution_clock import session_close_time
+
             df = self._data_feed.get_price_for_match(
-                asset, datetime.datetime.combine(date, datetime.time(15, 0))
+                asset, datetime.datetime.combine(date, session_close_time(calendar, date))
             )
         except Exception:
             return None

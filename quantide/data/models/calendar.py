@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import itertools
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo
@@ -28,6 +29,8 @@ from quantide.data.models.calendar_frames import CalendarFrameOperations
 
 #: 日历至少从该日期开始拉取，保证 ``day_shift`` 在配置 epoch 附近可用。
 _CALENDAR_FETCH_START = datetime.date(2005, 1, 1)
+#: 默认收盘时间（正常 A 股交易日）。
+_DEFAULT_SESSION_CLOSE = datetime.time(15, 0)
 
 
 def _calendar_fetch_start() -> datetime.date:
@@ -122,6 +125,34 @@ class Calendar(CalendarFrameOperations):
         self.day_frames = None
         self.week_frames = None
         self.month_frames = None
+        self._close_times: dict[datetime.date, datetime.time] = {}
+
+    def set_close_time(
+        self,
+        day: datetime.date | datetime.datetime | Arrow,
+        close_time: datetime.time | None,
+    ) -> None:
+        """设置或清除指定交易日的提前收盘时间覆盖（D-47）."""
+        target = day.date() if isinstance(day, (datetime.datetime, Arrow)) else day
+        if close_time is None:
+            self._close_times.pop(target, None)
+        else:
+            self._close_times[target] = close_time
+
+    def set_session_close_times(
+        self, overrides: Mapping[datetime.date, datetime.time] | None
+    ) -> None:
+        """批量替换按日收盘时间覆盖表（默认空映射，D-47）."""
+        self._close_times = dict(overrides) if overrides else {}
+
+    def session_close_time(
+        self, day: datetime.date | datetime.datetime | Arrow | None = None
+    ) -> datetime.time:
+        """查询交易日 ``day`` 的收盘时间，无覆盖时返回默认 15:00（D-47）."""
+        if day is None:
+            return _DEFAULT_SESSION_CLOSE
+        target = day.date() if isinstance(day, (datetime.datetime, Arrow)) else day
+        return self._close_times.get(target, _DEFAULT_SESSION_CLOSE)
 
     @property
     def epoch(self) -> datetime.date:
@@ -734,8 +765,10 @@ class Calendar(CalendarFrameOperations):
         if not self.is_trade_day(tm):
             return False
 
+        close_tm = self.session_close_time(tm.date())
+        close_minutes = close_tm.hour * 60 + close_tm.minute
         minutes = tm.hour * 60 + tm.minute
-        return 15 * 60 - 3 <= minutes < 15 * 60
+        return close_minutes - 3 <= minutes < close_minutes
 
     def get_frames(
         self, start: Frame, end: Frame, frame_type: FrameType

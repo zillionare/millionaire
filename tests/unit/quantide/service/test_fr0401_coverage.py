@@ -102,6 +102,8 @@ async def test_runner_calls_one_day_lifecycle_in_order(
     strategy._current_time = None
     strategy_cls = MagicMock(return_value=strategy)
     strategy_cls.__name__ = "RecordedStrategy"
+    strategy_cls.cheat_on_close = False
+    strategy_cls.cheat_on_close_lead_minutes = None
 
     await BacktestRunner(clock=clock).run(strategy_cls, {}, day, day, FrameType.DAY)
 

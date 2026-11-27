@@ -465,6 +465,7 @@ def _calendar_snapshot(calendar: Any) -> dict[str, Any]:
         "month_frames": calendar.month_frames,
         "minute_frames": getattr(calendar, "minute_level_frames", None),
         "ticks": getattr(calendar, "ticks", None),
+        "close_times": dict(getattr(calendar, "_close_times", {}) or {}),
     }
 
 
@@ -474,6 +475,8 @@ def _calendar_restore(calendar: Any, state: dict[str, Any]) -> None:
     calendar.day_frames = state["day_frames"]
     calendar.week_frames = state["week_frames"]
     calendar.month_frames = state["month_frames"]
+    if hasattr(calendar, "_close_times"):
+        calendar._close_times = dict(state.get("close_times") or {})
 
 
 def _connect_minutes(minutes: pl.DataFrame | None, scratch: Path) -> Any:
@@ -696,15 +699,7 @@ def perturb_market(
     return shocked_daily, shocked_minutes
 
 
-def _daily_bar_visible(cutoff: dt.datetime, *, cheat_on_close: bool = False) -> bool:
-    """Whether the cutoff day's daily bar is visible at an intraday cutoff (always False)."""
-    del cutoff, cheat_on_close
-    return False
-
-
-def _perturb_intraday_daily(
-    frame: pl.DataFrame, cutoff: dt.datetime, *, cheat_on_close: bool = False
-) -> pl.DataFrame:
+def _perturb_intraday_daily(frame: pl.DataFrame, cutoff: dt.datetime) -> pl.DataFrame:
     """Shock the daily factor inputs but keep that day's execution metadata.
 
     The close side and the open side move in opposite directions, so a daily
@@ -712,7 +707,6 @@ def _perturb_intraday_daily(
     shock unchanged; a strategy peeking at the current session's daily bar
     intraday is therefore caught, not merely rescaled.
     """
-    del cheat_on_close
     if frame.is_empty():
         return frame
     day = cutoff.date()

@@ -261,6 +261,7 @@ def _replay_with_store(
         cash=float(config.get("initial_cash", 1_000_000)),
         positions=[],
         portfolio_name=f"{PORTFOLIO_ID}-parity",
+        strategy_cls=strategy_class,
     )
     broker.settle_t1()
     strategy = strategy_class(broker, config)

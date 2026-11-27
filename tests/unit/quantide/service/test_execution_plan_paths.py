@@ -160,44 +160,167 @@ def test_lead_minutes_precedence_config_over_class_over_defaults(monkeypatch) ->
     assert _plan({"cheat_on_close": True}, _ClassLead).lead_minutes == 7
 
 
-#: The auction window constant's own definition is the one legitimate literal.
-_GREP_ALLOWED = {"quantide/service/execution_clock.py"}
+def _docstring_node_ids(tree: object) -> set[int]:
+    """Return AST node IDs for module/class/function/attribute docstrings."""
+    import ast
+
+    ids: set[int] = set()
+    for node in ast.walk(tree):  # type: ignore[arg-type]
+        body = getattr(node, "body", None)
+        if not isinstance(body, list):
+            continue
+        for idx, stmt in enumerate(body):
+            if not (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
+                continue
+            is_container_doc = idx == 0 and isinstance(
+                node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            )
+            is_attr_doc = idx > 0 and isinstance(body[idx - 1], (ast.Assign, ast.AnnAssign))
+            if is_container_doc or is_attr_doc:
+                ids.add(id(stmt.value))
+    return ids
+
+
+def _int_constant(node: object) -> int | None:
+    import ast
+
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return int(node.value)
+    return None
+
+
+def _is_time_call_for(node: object, hour: int, minute: int) -> bool:
+    import ast
+
+    if not isinstance(node, ast.Call):
+        return False
+    name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+    if name != "time":
+        return False
+    by_name: dict[str, int] = {}
+    positional_names = ("hour", "minute", "second", "microsecond")
+    if len(node.args) > len(positional_names):
+        return False
+    for param, arg in zip(positional_names, node.args, strict=False):
+        val = _int_constant(arg)
+        if val is None:
+            return False
+        by_name[param] = val
+    for kw in node.keywords:
+        if kw.arg is None:
+            return False
+        val = _int_constant(kw.value)
+        if val is None:
+            return False
+        by_name[kw.arg] = val
+    return (
+        by_name.get("hour") == hour
+        and by_name.get("minute") == minute
+        and by_name.get("second", 0) == 0
+    )
+
+
+def _is_tuple_for(node: object, hour: int, minute: int) -> bool:
+    import ast
+
+    if not isinstance(node, ast.Tuple) or len(node.elts) not in (2, 3):
+        return False
+    vals = [_int_constant(elt) for elt in node.elts]
+    if any(v is None for v in vals):
+        return False
+    return vals[0] == hour and vals[1] == minute and (len(vals) == 2 or vals[2] == 0)
+
+
+def find_decision_time_literals(source: str, rel_path: str = "<string>") -> list[str]:
+    """Detect hardcoded ``14:57`` / ``(14, 57)`` / ``time(14, 57)`` literals in Python code.
+
+    Docstrings (module/class/function/attribute) and comments are excluded so
+    explanatory prose ("默认 3，即 14:57") stays allowed while every executable
+    time call, tuple literal, and string expression is rejected.
+    """
+    import ast
+    import re
+
+    tree = ast.parse(source, filename=rel_path)
+    doc_ids = _docstring_node_ids(tree)
+    time_text = re.compile(r"\b14:57(?::00)?\b")
+    offenders: list[str] = []
+    for node in ast.walk(tree):
+        if _is_time_call_for(node, 14, 57) or _is_tuple_for(node, 14, 57):
+            offenders.append(f"{rel_path}:{node.lineno}")
+            continue
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in doc_ids
+            and time_text.search(node.value)
+        ):
+            offenders.append(f"{rel_path}:{node.lineno}")
+    return offenders
 
 
 def test_no_decision_time_literal_remains_under_quantide() -> None:
-    """D-47 grep gate: no ``time(14, 57)`` used as a decision instant.
-
-    Parsed with ``ast`` so prose that explains the default ("即 14:57") is
-    ignored while a real ``datetime.time(14, 57)`` literal is caught.  The
-    closing-auction constant is an exchange rule; only ``execution_clock`` may
-    define it, and nothing may hardcode it as the resolved decision time.
-    """
-    import ast
-    import datetime as dt
+    """D-47 AST gate: no hardcoded 14:57 literal anywhere under ``quantide/``."""
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[4] / "quantide"
-    auction = dt.time(14, 57)
     offenders: list[str] = []
     for path in sorted(root.rglob("*.py")):
         rel = path.relative_to(root.parent).as_posix()
-        if rel in _GREP_ALLOWED:
-            continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not node.args:
-                continue
-            func = node.func
-            name = getattr(func, "attr", getattr(func, "id", ""))
-            if name != "time":
-                continue
-            try:
-                value = ast.literal_eval(node)
-            except (ValueError, TypeError):
-                continue
-            if value == auction:
-                offenders.append(f"{rel}:{node.lineno}")
+        offenders.extend(find_decision_time_literals(path.read_text(encoding="utf-8"), rel))
     assert not offenders, "D-47: decision-time literal still present:\n" + "\n".join(offenders)
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "t = time(14, 57)\n",
+        "t = time(14, 57, 0)\n",
+        "t = dt.time(14, 57)\n",
+        "t = datetime.time(14, 57)\n",
+        "t = datetime.time(hour=14, minute=57)\n",
+        "t = time(14, minute=57)\n",
+        "t = dt.time(hour=14, minute=57, second=0)\n",
+        "t = (14, 57)\n",
+        "t = (14, 57, 0)\n",
+        't = "14:57"\n',
+        't = "14:57:00"\n',
+    ],
+)
+def test_decision_time_literal_scanner_catches_all_forms(snippet: str) -> None:
+    """Self-test: AST gate catches every call, keyword, tuple and string form."""
+    hits = find_decision_time_literals(snippet, "sample.py")
+    assert hits == ["sample.py:1"], f"expected AST gate to reject {snippet!r}, got {hits}"
+
+
+def test_decision_time_literal_scanner_ignores_explanatory_docstrings() -> None:
+    """Explanatory prose in docstrings is not treated as a runtime literal."""
+    source = '"""默认 n=3，即 14:57。"""\n\ndef f():\n    """默认 14:57"""\n    x: int = 3\n    """默认 3，即 14:57"""\n    return x\n'
+    assert find_decision_time_literals(source, "doc.py") == []
+
+
+@pytest.mark.parametrize("bad", [0, -3, "bad", 500, True, False, 3.5])
+def test_class_declared_invalid_lead_minutes_raises(bad) -> None:
+    """D-47: invalid class-level cheat_on_close_lead_minutes must raise ValueError."""
+    from quantide.service.backtest_options import resolve_execution, resolve_lead_minutes
+
+    class _CheatWithBadLead:
+        cheat_on_close = True
+        cheat_on_close_lead_minutes = bad
+
+    class _PlainWithBadLead:
+        cheat_on_close_lead_minutes = bad
+
+    with pytest.raises(ValueError):
+        resolve_lead_minutes({}, _CheatWithBadLead)
+    with pytest.raises(ValueError):
+        resolve_execution({}, _CheatWithBadLead)
+    with pytest.raises(ValueError):
+        resolve_execution({"fill_mode": "cheat_on_close"}, _PlainWithBadLead)
 
 
 def test_no_cheat_on_close_time_string_remains() -> None:

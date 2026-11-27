@@ -93,7 +93,9 @@ class MonthlyMAStrategy(BaseStrategy):
         """Execute due intents, then persist at most one signal for a closed month."""
         day = tm.date() if isinstance(tm, datetime.datetime) else tm
         await self._execute_due(day)
-        if isinstance(tm, datetime.datetime) and tm.time() < datetime.time(15):
+        from quantide.service.execution_clock import session_close_time
+
+        if isinstance(tm, datetime.datetime) and tm.time() < session_close_time(calendar, day):
             return
         days = tuple(
             calendar.get_trade_dates(calendar.day_shift(day, -self.HISTORY_TRADING_DAYS), day)

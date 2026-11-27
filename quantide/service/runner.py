@@ -161,13 +161,17 @@ class BacktestRunner:
         return bool(getattr(strategy_cls, "cheat_on_close", False))
 
     @staticmethod
-    def _resolve_cheat_on_close_time(cheat: bool) -> tuple[int, int]:
+    def _resolve_cheat_on_close_time(
+        cheat: bool, day: datetime.date | None = None
+    ) -> tuple[int, int]:
         """Return the decision instant: ``close - n`` when cheating, else 09:30 (D-47)."""
         if not cheat:
             return (9, 30)
         from quantide.service.execution_clock import cheat_on_close_decision_time
 
-        moment = cheat_on_close_decision_time(get_cheat_on_close_lead_minutes())
+        moment = cheat_on_close_decision_time(
+            get_cheat_on_close_lead_minutes(), calendar=calendar, day=day
+        )
         return (moment.hour, moment.minute)
 
     @classmethod
@@ -175,6 +179,7 @@ class BacktestRunner:
         cls,
         strategy_cls: type[BaseStrategy],
         config: dict[str, Any],
+        day: datetime.date | None = None,
     ) -> tuple[str, bool, tuple[int, int]]:
         """解析成交时点（与仿真/实盘/影子共用同一份解析结果）。
 
@@ -188,7 +193,12 @@ class BacktestRunner:
         plan = resolve_execution(config, strategy_cls)
         if plan.mode == "next_open":
             return "next_open", False, (9, 30)
-        return "cheat_on_close", True, plan.decision_time
+        if day is None:
+            return "cheat_on_close", True, plan.decision_time
+        from quantide.service.execution_clock import cheat_on_close_decision_time
+
+        moment = cheat_on_close_decision_time(plan.lead_minutes, calendar=calendar, day=day)
+        return "cheat_on_close", True, (moment.hour, moment.minute)
 
     def _align_backtest_dates(
         self,
@@ -604,6 +614,27 @@ class BacktestRunner:
         self.logger.info(f"回测成交时点: {plan.variant}")
         return proxy, cheat_tm
 
+    @staticmethod
+    def _resolve_frame_bar_time(
+        tm: datetime.date | datetime.datetime,
+        frame_type: FrameType,
+        plan: Any,
+    ) -> datetime.datetime:
+        if isinstance(tm, datetime.datetime):
+            return tm
+        from quantide.service.execution_clock import (
+            cheat_on_close_decision_time,
+            session_close_time,
+        )
+
+        if frame_type == FrameType.MONTH:
+            close_tm = session_close_time(calendar, tm)
+            return calendar.replace_time(tm, close_tm.hour, close_tm.minute)
+        if plan.mode == "cheat_on_close":
+            moment = cheat_on_close_decision_time(plan.lead_minutes, calendar=calendar, day=tm)
+            return calendar.replace_time(tm, moment.hour, moment.minute)
+        return calendar.replace_time(tm, 9, 30)
+
     async def _run_clock_frames(
         self,
         strategy: BaseStrategy,
@@ -614,7 +645,10 @@ class BacktestRunner:
         end_date: datetime.date,
         frame_type: FrameType,
     ) -> None:
-        proxy, cheat_tm = self._next_open_settings(strategy_cls, config, frame_type, broker)
+        from quantide.service.backtest_options import resolve_execution
+
+        plan = resolve_execution(config, strategy_cls)
+        proxy = self._next_open_settings(strategy_cls, config, frame_type, broker)[0]
         strategy.interval = frame_type.value
         last_trade_day = None
         if frame_type == FrameType.MONTH:
@@ -623,19 +657,18 @@ class BacktestRunner:
             if self._stop_event.is_set():
                 raise InterruptedError("服务停止，回测被中断；已完成的交易记录保留")
             current_date = tm.date() if isinstance(tm, datetime.datetime) else tm
-            bar_tm = (
-                tm
-                if isinstance(tm, datetime.datetime)
-                else calendar.replace_time(tm, 15, 0)
-                if frame_type == FrameType.MONTH
-                else calendar.replace_time(tm, *cheat_tm)
-            )
             last_trade_day = await self._handle_day_switch(
                 strategy, broker, current_date, last_trade_day
             )
             broker.begin_risk_overlay_cycle()
             await self._run_strategy_bar(
-                strategy, broker, current_date, bar_tm, config, frame_type, proxy
+                strategy,
+                broker,
+                current_date,
+                self._resolve_frame_bar_time(tm, frame_type, plan),
+                config,
+                frame_type,
+                proxy,
             )
             last_trade_day = await self._run_monthly_next_open(
                 strategy,
@@ -646,10 +679,19 @@ class BacktestRunner:
                 frame_type,
                 last_trade_day,
             )
-        if last_trade_day is not None:
-            close_tm = calendar.replace_time(last_trade_day, 15, 30)
-            self._set_strategy_time(strategy, broker, close_tm)
-            await strategy.on_day_close(close_tm)
+        await self._close_last_day(strategy, broker, last_trade_day)
+
+    async def _close_last_day(
+        self,
+        strategy: BaseStrategy,
+        broker: BacktestBroker,
+        last_trade_day: datetime.date | None,
+    ) -> None:
+        if last_trade_day is None:
+            return
+        close_tm = calendar.replace_time(last_trade_day, 15, 30)
+        self._set_strategy_time(strategy, broker, close_tm)
+        await strategy.on_day_close(close_tm)
 
     async def _run_monthly_next_open(
         self,
@@ -702,7 +744,10 @@ class BacktestRunner:
         if proxy is not None:
             await proxy.flush(bar_tm)
             if frame_type == FrameType.DAY:
-                bar_tm = calendar.replace_time(current_date, 15, 0)
+                from quantide.service.execution_clock import session_close_time
+
+                close_tm = session_close_time(calendar, current_date)
+                bar_tm = calendar.replace_time(current_date, close_tm.hour, close_tm.minute)
         self._set_strategy_time(strategy, broker, bar_tm)
         self._get_bar_quote(broker, current_date, bar_tm, config, frame_type)
         overlay = frame_type in {FrameType.DAY, FrameType.MIN30}

@@ -195,12 +195,17 @@ class BacktestEvidence:
 
 
 def _resolve_strategy_class(path: str) -> type[BaseStrategy] | None:
-    if not path or "." not in path:
+    text = str(path or "").strip()
+    if not text:
         return None
+    if "." not in text:
+        raise TunnelEnvironmentError(f"无法解析策略类路径：{path!r}")
     try:
-        return _import_strategy(path)
-    except Exception:
-        return None
+        return _import_strategy(text)
+    except TunnelEnvironmentError:
+        raise
+    except Exception as exc:
+        raise TunnelEnvironmentError(f"无法导入策略类 {text}：{exc}") from exc
 
 
 def market_for(request: EngineRequest, scratch: Path) -> tuple[Any, Any, Path, Path]:

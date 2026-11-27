@@ -125,6 +125,7 @@ async def test_run_daily():
         # Mock strategy_cls
         MockStrategyCls = MagicMock(return_value=strategy)
         MockStrategyCls.__name__ = "SimpleStrategy"
+        MockStrategyCls.cheat_on_close_lead_minutes = None
         # ``cheat_on_close = False`` is an explicit next-open declaration, so the
         # runner queues orders and runs the bar at the close of the day.
         MockStrategyCls.cheat_on_close = False
@@ -232,6 +233,8 @@ async def test_run_minute():
 
         MockStrategyCls = MagicMock(return_value=strategy)
         MockStrategyCls.__name__ = "SimpleStrategy"
+        MockStrategyCls.cheat_on_close = False
+        MockStrategyCls.cheat_on_close_lead_minutes = None
 
         mock_clock = MagicMock()
         mock_clock.iter_frames.return_value = [tm1, tm2]

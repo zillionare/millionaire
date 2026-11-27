@@ -599,13 +599,19 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
 
                 return execution_clock.phase(tm).name == "post_close"
             except Exception:
-                return tm.time() >= datetime.time(15, 0)
-        from quantide.service.execution_clock import SESSION_CLOSE
+                from quantide.service.execution_clock import session_close_time
+
+                return tm.time() >= session_close_time(day=tm.date())
+        from quantide.service.execution_clock import (
+            cheat_on_close_decision_time,
+            session_close_time,
+        )
 
         # 只允许在"收盘前 n 分钟"之后、收盘之前"启动"新决策；已开始的计算可以
         # 自然跑过 15:00，但收盘后重启/新进入的 on_bar 不再补交易。
-        hour, minute = self.execution.decision_time
-        return datetime.time(hour, minute) <= tm.time() < SESSION_CLOSE
+        day = tm.date()
+        decision_tm = cheat_on_close_decision_time(self.execution.lead_minutes, day=day)
+        return decision_tm <= tm.time() < session_close_time(day=day)
 
     def _mark_retrained(self) -> None:
         """记录一次重训完成，重置交易日计数。"""

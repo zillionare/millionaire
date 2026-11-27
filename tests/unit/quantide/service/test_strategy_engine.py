@@ -406,3 +406,37 @@ def test_n1_30m_wind_tunnel_shocks_same_day_daily_bar_at_1500(tmp_path):
         ValueError, match="30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6"
     ):
         market_for(request, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "NoModuleDot",
+        "quantide.does.not.exist.FakeStrategy",
+        "builtins.dict",
+    ],
+)
+def test_resolve_strategy_class_rejects_invalid_nonempty_paths(bad_path: str) -> None:
+    """R-10: non-empty unimportable or non-strategy paths must fail loudly, not return None."""
+    from quantide.service.strategy_engine import _resolve_strategy_class
+
+    with pytest.raises(TunnelEnvironmentError):
+        _resolve_strategy_class(bad_path)
+    assert _resolve_strategy_class("") is None
+    assert _resolve_strategy_class("   ") is None
+
+
+def test_market_for_rejects_bad_strategy_class_path(tmp_path) -> None:
+    """R-10: market_for must refuse a non-empty broken strategy_class instead of ignoring class settings."""
+    from quantide.service.strategy_engine import EngineRequest, market_for
+
+    request = EngineRequest(
+        strategy_class="quantide.does.not.exist.FakeStrategy",
+        config_json="{}",
+        start="2024-01-02",
+        end="2024-01-03",
+        interval="1d",
+        fixtures_root=str(sample_root()),
+    )
+    with pytest.raises(TunnelEnvironmentError):
+        market_for(request, tmp_path)

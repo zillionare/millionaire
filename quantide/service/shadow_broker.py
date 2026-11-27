@@ -57,6 +57,7 @@ class ShadowBroker:
         bar_time: datetime.datetime | None = None,
         bar_frame: pl.DataFrame | None = None,
         minute_model: Any | None = None,
+        strategy_cls: type[Any] | None = None,
     ) -> None:
         self.portfolio_id = portfolio_id
         self.portfolio_name = portfolio_name
@@ -66,7 +67,8 @@ class ShadowBroker:
         self._cash = float(cash if cash is not None else principal)
         self._trade_date = trade_date
         self._config = dict(config or {})
-        self._positions: dict[str, Position] = {}
+        self._strategy_cls = strategy_cls
+        self._positions = self._load_positions(portfolio_id, trade_date, positions)
         self._price_cache: dict[str, float] = {}
         self._open_cache: dict[str, float] = {}
         self._limit_cache: dict[str, tuple[float, float]] = {}
@@ -74,6 +76,10 @@ class ShadowBroker:
         self._bar_time = bar_time
         self._bar_rows = _frame_rows(bar_frame)
         self._bar_view = HistBarView(daily_bars, minute_model)
+        self._configure_fees(config)
+        self.trades: list[dict[str, Any]] = []
+
+    def _configure_fees(self, config: dict[str, Any]) -> None:
         from quantide.service.backtest_params import normalize_fee_keys
 
         fee_config = normalize_fee_keys(dict(config or {}))
@@ -83,10 +89,17 @@ class ShadowBroker:
         self._min_commission = _config_float(fee_config, "min_commission", 5.0)
         self._slippage = resolve_slippage(config)
         self._auction_epsilon = _config_float(config, "auction_epsilon", 0.001)
-        self.trades: list[dict[str, Any]] = []
+
+    @staticmethod
+    def _load_positions(
+        portfolio_id: str,
+        trade_date: datetime.date,
+        positions: list[dict[str, Any]] | None,
+    ) -> dict[str, Position]:
+        loaded: dict[str, Position] = {}
         for item in positions or []:
             try:
-                self._positions[str(item["asset"])] = Position(
+                loaded[str(item["asset"])] = Position(
                     portfolio_id=portfolio_id,
                     dt=trade_date,
                     asset=str(item["asset"]),
@@ -98,6 +111,7 @@ class ShadowBroker:
                 )
             except Exception:
                 continue
+        return loaded
 
     # ------------------------------------------------------------------
     # 账户/数据接口
@@ -240,7 +254,9 @@ class ShadowBroker:
         )
 
     def _execution_queued(self) -> bool:
-        return resolve_execution_for_interval(self._config, interval=self._bar_interval).queued
+        return resolve_execution_for_interval(
+            self._config, self._strategy_cls, interval=self._bar_interval
+        ).queued
 
     def _execution_reference_price(self, asset: str) -> float:
         """Use the target day's open only for next-open shadow orders."""
@@ -307,6 +323,11 @@ class ShadowBroker:
         price: float,
         fee: float,
     ) -> Trade:
+        from quantide.service.execution_clock import session_close_time
+
+        default_tm = datetime.datetime.combine(
+            self._trade_date, session_close_time(day=self._trade_date)
+        )
         trade = Trade(
             portfolio_id=self.portfolio_id,
             tid=uuid.uuid4().hex,
@@ -316,7 +337,7 @@ class ShadowBroker:
             shares=shares,
             price=price,
             amount=price * shares,
-            tm=self._bar_time or datetime.datetime.combine(self._trade_date, datetime.time(15, 0)),
+            tm=self._bar_time or default_tm,
             side=side,
             cid="shadow",
             fee=fee,

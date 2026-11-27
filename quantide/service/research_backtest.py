@@ -185,24 +185,24 @@ def _integer(value: Any, default: int) -> int:
         return default
 
 
-def _fill_mode(config: dict[str, Any]) -> str:
+def _fill_mode(config: dict[str, Any], strategy_cls: Any = None) -> str:
     from quantide.service.backtest_options import resolve_fill_mode
 
-    return resolve_fill_mode(config)
+    return resolve_fill_mode(config, strategy_cls)
 
 
-def _fill_variant(config: dict[str, Any]) -> str:
+def _fill_variant(config: dict[str, Any], strategy_cls: Any = None) -> str:
     """Record the resolved variant; ``auction_close``/``close`` share one (D-47)."""
     from quantide.service.backtest_options import resolve_execution
 
-    return resolve_execution(config).variant
+    return resolve_execution(config, strategy_cls).variant
 
 
-def _decision_lead_minutes(config: dict[str, Any]) -> int:
+def _decision_lead_minutes(config: dict[str, Any], strategy_cls: Any = None) -> int:
     """Record ``n`` so changing it turns an old ablation contract stale (D-47)."""
     from quantide.service.backtest_options import resolve_execution
 
-    return resolve_execution(config).lead_minutes
+    return resolve_execution(config, strategy_cls).lead_minutes
 
 
 def _slippage(config: dict[str, Any]) -> float:
@@ -212,7 +212,7 @@ def _slippage(config: dict[str, Any]) -> float:
     return resolve_slippage(config)
 
 
-def _effective_contract(config: dict[str, Any]) -> dict[str, Any]:
+def _effective_contract(config: dict[str, Any], strategy_cls: Any = None) -> dict[str, Any]:
     """Resolve the same effective selection/execution values the strategy consumes."""
     filter_values = _canonical_filter(config)
     top_k = max(1, _integer(config.get("top_k"), 5))
@@ -231,9 +231,9 @@ def _effective_contract(config: dict[str, Any]) -> dict[str, Any]:
                 0.5, max(0.0, _number(config.get("market_cap_trim_pct"), 0.05))
             ),
             "universe_rebalance_days": max(1, _integer(config.get("universe_rebalance_days"), 20)),
-            "fill_mode": _fill_mode(config),
-            "fill_variant": _fill_variant(config),
-            "decision_lead_minutes": _decision_lead_minutes(config),
+            "fill_mode": _fill_mode(config, strategy_cls),
+            "fill_variant": _fill_variant(config, strategy_cls),
+            "decision_lead_minutes": _decision_lead_minutes(config, strategy_cls),
             "slippage": _slippage(config),
             "commission": _number(config.get("commission"), 0.0),
             "stamp_duty": _number(config.get("stamp_duty", config.get("stamp_tax")), 0.0),
@@ -659,11 +659,14 @@ def run_ablation(spec: AblationStudySpec) -> dict[str, Any]:
     for preset in (baseline_preset, *variants):
         if preset.strategy_id != strategy_id:
             raise ValueError("Baseline/Variant 必须绑定同一策略")
+    strategy_cls = resolve_strategy(strategy_id)
     baseline_config = _config_for(strategy_id, baseline_preset, None)
-    baseline_contract = _effective_contract(baseline_config)
+    baseline_contract = _effective_contract(baseline_config, strategy_cls)
     for preset in variants:
         variant_config = _config_for(strategy_id, preset, None)
-        conflicts = _contract_conflicts(baseline_contract, _effective_contract(variant_config))
+        conflicts = _contract_conflicts(
+            baseline_contract, _effective_contract(variant_config, strategy_cls)
+        )
         if conflicts:
             raise ValueError(
                 "Variant 必须保持与 Baseline 相同的有效选池/执行合同: " + ", ".join(conflicts)

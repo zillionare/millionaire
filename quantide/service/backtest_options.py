@@ -188,12 +188,7 @@ def resolve_lead_minutes(
         return from_config
     declared = getattr(strategy_cls, "cheat_on_close_lead_minutes", None)
     if declared is not None:
-        try:
-            return parse_cheat_on_close_lead_minutes(declared)
-        except ValueError:
-            # A non-int class attribute (e.g. a descriptor placeholder) is not a
-            # declaration; fall through to ``default_config``/global.
-            pass
+        return parse_cheat_on_close_lead_minutes(declared)
     from_defaults = _lead_minutes_from(_defaults(strategy_cls))
     if from_defaults is not None:
         return from_defaults

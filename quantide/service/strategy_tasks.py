@@ -95,21 +95,26 @@ _EOD_HOUR = 18
 _EOD_MINUTE = 45
 _MORNING_HOUR = 8
 _MORNING_MINUTE = 30
-#: Next-open decisions are formed after the close; the order waits for the open.
-_SHADOW_NEXT_OPEN_DECISION_TIME = datetime.time(15, 0)
+
+
+def _runtime_strategy_class(runtime: StrategyRuntime) -> type[Any] | None:
+    from quantide.service.discovery import strategy_loader
+
+    name = str(getattr(runtime, "strategy_name", "") or "")
+    try:
+        return strategy_loader.load_from_cache().get(name)
+    except Exception:
+        return None
 
 
 def _execution_plan(runtime: StrategyRuntime, config: dict[str, Any] | None = None) -> Any:
     """Resolve the shared execution contract for this runtime."""
     from quantide.service.backtest_options import resolve_execution
-    from quantide.service.discovery import strategy_loader
 
-    name = str(getattr(runtime, "strategy_name", "") or "")
-    try:
-        strategy_cls = strategy_loader.load_from_cache().get(name)
-    except Exception:
-        strategy_cls = None
-    return resolve_execution(config if config is not None else (runtime.config or {}), strategy_cls)
+    return resolve_execution(
+        config if config is not None else (runtime.config or {}),
+        _runtime_strategy_class(runtime),
+    )
 
 
 def _job_prefix(runtime_id: str) -> str:
@@ -349,6 +354,22 @@ class StrategyTaskManager:
             positions=positions,
         )
 
+    @staticmethod
+    def _shadow_decision_moment(plan: Any, day: datetime.date) -> datetime.datetime:
+        from quantide.service.execution_clock import (
+            cheat_on_close_decision_time,
+            session_close_time,
+        )
+
+        # next-open decides after the bar closes; close variants decide
+        # at session close - n minutes on that day's calendar.
+        decision_time = (
+            session_close_time(calendar, day)
+            if plan.queued
+            else cheat_on_close_decision_time(plan.lead_minutes, calendar=calendar, day=day)
+        )
+        return datetime.datetime.combine(day, decision_time)
+
     def _run_shadow(self, runtime: StrategyRuntime, day: datetime.date) -> dict[str, Any] | None:
         config = dict(runtime.config or {})
         plan = _execution_plan(runtime, config)
@@ -361,6 +382,7 @@ class StrategyTaskManager:
             cash=float(state.get("cash") or 0),
             positions=list(state.get("positions") or []),
             portfolio_name=f"{runtime.portfolio_id}-dry-run",
+            strategy_cls=_runtime_strategy_class(runtime),
         )
         broker.settle_t1()
 
@@ -379,13 +401,7 @@ class StrategyTaskManager:
                     strategy_id=f"{getattr(runtime, 'strategy_id', '')}:shadow",
                     signal_date=day,
                 )
-                # next-open decides after the bar closes; the legacy close
-                # variants decide inside their own execution window.
-                decision_time = _SHADOW_NEXT_OPEN_DECISION_TIME
-            else:
-                hour, minute = plan.decision_time
-                decision_time = datetime.time(hour, minute)
-            asyncio.run(strategy.on_bar(datetime.datetime.combine(day, decision_time)))
+            asyncio.run(strategy.on_bar(self._shadow_decision_moment(plan, day)))
             if getattr(strategy, "_data_missing", False):
                 logger.warning("dry-run 行情缺失，记为缺口: {} {}", runtime.runtime_id, day)
                 # Still record the slot so the page can show "waiting for data"
@@ -443,6 +459,7 @@ class StrategyTaskManager:
             cash=float(state.get("cash") or 0),
             positions=list(state.get("positions") or []),
             portfolio_name=f"{runtime.portfolio_id}-dry-run",
+            strategy_cls=_runtime_strategy_class(runtime),
         )
         broker.settle_t1()
         order_time = datetime.datetime.combine(day, datetime.time(9, 25))

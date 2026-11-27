@@ -355,3 +355,61 @@ def test_runner_resolve_cheat_on_close_time_default_is_9_30(monkeypatch):
     assert BacktestRunner._resolve_cheat_on_close_time(True) == (14, 57)
     monkeypatch.setattr(runner_module, "get_cheat_on_close_lead_minutes", lambda: 10)
     assert BacktestRunner._resolve_cheat_on_close_time(True) == (14, 50)
+
+
+@pytest.mark.asyncio
+async def test_runner_uses_early_close_decision_time_on_early_close_day():
+    """D-47: BacktestRunner uses calendar.session_close_time - n per trading day."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    import polars as pl
+
+    from quantide.core.enums import FrameType
+    from quantide.data.models.calendar import Calendar
+
+    early_day = datetime.date(2024, 1, 2)
+    normal_day = datetime.date(2024, 1, 3)
+    raw_cls = getattr(Calendar, "__wrapped__", Calendar)
+    cal = raw_cls()
+    cal.set_close_time(early_day, datetime.time(11, 30))
+
+    recorded_bars: list[datetime.datetime] = []
+
+    class _EarlyStrategy(BaseStrategy):
+        BAR_INTERVAL = "1d"
+        cheat_on_close = True
+
+        async def on_bar(self, tm: datetime.datetime) -> None:
+            recorded_bars.append(tm)
+
+    mock_clock = MagicMock()
+    mock_clock.iter_frames.return_value = [early_day, normal_day]
+
+    with (
+        patch("quantide.service.runner.record_backtest_log"),
+        patch("quantide.service.runner.calendar", cal),
+        patch("quantide.service.runner.BacktestBroker") as mock_broker,
+        patch("quantide.service.runner.daily_bars") as mock_daily,
+        patch("quantide.service.runner.db"),
+        patch("quantide.service.runner.metrics"),
+        patch("quantide.service.data_coverage.validate_backtest_coverage"),
+    ):
+        cal.ceiling = lambda d, ft: d
+        cal.floor = lambda d, ft: d
+        mock_daily.end = normal_day
+        mock_daily.get_bars_in_range.return_value = pl.DataFrame()
+        mock_broker.return_value.stop_backtest = AsyncMock()
+        mock_broker.return_value.positions = {}
+
+        await BacktestRunner(clock=mock_clock).run(
+            _EarlyStrategy,
+            {"cheat_on_close": True, "cheat_on_close_lead_minutes": 3},
+            early_day,
+            normal_day,
+            frame_type=FrameType.DAY,
+        )
+
+    assert recorded_bars == [
+        cal.replace_time(early_day, 11, 27),
+        cal.replace_time(normal_day, 14, 57),
+    ]

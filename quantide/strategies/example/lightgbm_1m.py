@@ -116,7 +116,9 @@ class LightGBM1MStrategy(BaseStrategy):
         self._decision = None
         day = tm.date() if isinstance(tm, datetime.datetime) else tm
         await self._execute_due(day)
-        if isinstance(tm, datetime.datetime) and tm.time() < datetime.time(15):
+        from quantide.service.execution_clock import session_close_time
+
+        if isinstance(tm, datetime.datetime) and tm.time() < session_close_time(day=day):
             return
         if not self._is_month_end(day):
             return

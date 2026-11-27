@@ -137,6 +137,8 @@ def test_strategy_loop_handles_exception_and_updates_spec():
     }
 
     strategy_cls = MagicMock()
+    strategy_cls.cheat_on_close = False
+    strategy_cls.cheat_on_close_lead_minutes = None
     strategy_instance = MagicMock()
     strategy_cls.return_value = strategy_instance
     # init returns awaitable None (must be async-compatible)
