@@ -650,12 +650,22 @@ def real_engine_inputs(
         rerun=bundle.rerun,
         cutoffs=bundle.cutoffs,
     )
+    from quantide.service import strategy_gate as sg
+
+    effective = sg.canonical_backtest_config(strategy_class, config)
+    features = sg.selected_features(strategy_class, effective)
+    intervals = sg.feature_intervals(features)
     scope = TunnelScope(
         start=bundle.start,
         end=bundle.end,
         preset_id=preset_id,
         data_hash=sample_data_hash(fixtures),
-        alignment_rules={"cutoffs": ",".join(value.isoformat() for value in bundle.cutoffs)},
+        feature_ids=features,
+        feature_intervals=intervals,
+        feature_source_hashes=sg.feature_source_hashes(features),
+        label_spec=sg.label_spec_for(strategy_class, effective),
+        alignment_rules=sg.alignment_rules_for(strategy_class, bundle.cutoffs, intervals),
+        execution_spec=sg.execution_spec_for(strategy_class, effective),
     )
     return inputs, scope
 

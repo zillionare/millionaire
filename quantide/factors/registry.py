@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import polars as pl
 
@@ -38,8 +38,14 @@ MINUTE_GROUP = "30分钟内置"
 CROSS_INTERVAL_SAMPLING: dict[str, dict[str, str]] = {
     "1d": {"1d": "same_bar"},
     "30m": {"30m": "same_bar", "1d": "previous_day_close"},
+    # 1M preset factors deferred to v0.6 (pending maintainer confirmation).
     "1M": {"1M": "same_bar", "1d": "month_end_close"},
 }
+
+ALIGNMENT_SAME_INTERVAL = "same_interval"
+ALIGNMENT_D1_CALENDAR = "d-1_calendar"
+#: 1M preset factors deferred to v0.6 (pending maintainer confirmation).
+ALIGNMENT_MONTH_END_CALENDAR = "month_end_calendar"
 
 
 def allowed_factor_intervals(interval: str | None) -> set[str]:
@@ -47,6 +53,44 @@ def allowed_factor_intervals(interval: str | None) -> set[str]:
     if interval is None:
         return {"1d", "30m", "1M"}
     return set(CROSS_INTERVAL_SAMPLING.get(interval, {interval}))
+
+
+def factor_interval(factor_id: str) -> str:
+    """Return a factor's source interval: built-in 30m, plugin, else 1d (D-40)."""
+    if factor_id in _minute_factor_ids():
+        return "30m"
+    plugin = factor_plugin(factor_id)
+    return plugin.bar_interval if plugin is not None else "1d"
+
+
+def factor_intervals_map(factor_ids: Sequence[str]) -> dict[str, str]:
+    """Map each factor ID to its live source bar interval (D-40)."""
+    minute_ids = frozenset(_minute_factor_ids())
+    by_id = discovery().by_id
+    intervals: dict[str, str] = {}
+    for factor_id in factor_ids:
+        if factor_id in minute_ids:
+            intervals[factor_id] = "30m"
+        else:
+            plugin = by_id(factor_id)
+            intervals[factor_id] = plugin.bar_interval if plugin is not None else "1d"
+    return intervals
+
+
+def cross_interval_alignment_rule(
+    strategy_interval: str,
+    intervals_by_factor: Mapping[str, str],
+) -> str:
+    """Return the canonical alignment rule identifier for a strategy and factor set.
+
+    1M preset factors deferred to v0.6 (pending maintainer confirmation).
+    """
+    source_intervals = set(intervals_by_factor.values())
+    if strategy_interval == "30m" and "1d" in source_intervals:
+        return ALIGNMENT_D1_CALENDAR
+    if strategy_interval == "1M" and "1d" in source_intervals:
+        return ALIGNMENT_MONTH_END_CALENDAR
+    return ALIGNMENT_SAME_INTERVAL
 
 
 def _tracking_defaults(plugin: FactorPlugin) -> TrackingDefaults:
@@ -339,15 +383,21 @@ def compute_feature_panel(
 
 
 __all__ = [
+    "ALIGNMENT_D1_CALENDAR",
+    "ALIGNMENT_MONTH_END_CALENDAR",
+    "ALIGNMENT_SAME_INTERVAL",
     "CROSS_INTERVAL_SAMPLING",
     "EXTERNAL_GROUP",
     "all_factor_ids",
     "allowed_factor_intervals",
     "catalog_version",
     "compute_feature_panel",
+    "cross_interval_alignment_rule",
     "discovery",
     "external_feature_ids",
     "factor_definition",
+    "factor_interval",
+    "factor_intervals_map",
     "factor_metadata",
     "factor_plugin",
     "factor_source_hash",

@@ -390,3 +390,62 @@ def test_a_thirty_minute_preset_may_mix_daily_factors(preset_home: Path) -> None
     validated = validate_preset(preset)
     assert validated.feature_intervals["ma20_slope"] == "1d"
     assert validated.feature_intervals["m30_vwap_dev"] == "30m"
+
+
+def test_d40_preset_records_alignment_rule_in_hash_and_reads_legacy_json(
+    preset_home: Path,
+) -> None:
+    """D-40: presets record alignment rule ID in payload/hash and stay backward-compatible."""
+    from dataclasses import replace
+
+    from quantide.audit.models import canonical_hash
+
+    daily_preset = save_preset("daily_rule", "Daily", ["ma20_slope"])
+    assert daily_preset.alignment_rule == "same_interval"
+    assert daily_preset.payload()["alignment_rule"] == "same_interval"
+
+    mix_preset = save_preset(
+        "m30_rule_mix",
+        "30m Mix",
+        ["m30_vwap_dev", "ma20_slope"],
+        strategy_id="LightGBM30mStrategy",
+    )
+    assert mix_preset.alignment_rule == "d-1_calendar"
+    assert mix_preset.payload()["alignment_rule"] == "d-1_calendar"
+    reloaded = load_preset("m30_rule_mix")
+    assert reloaded.alignment_rule == "d-1_calendar"
+    assert reloaded.preset_hash == mix_preset.preset_hash
+
+    shifted = replace(mix_preset, alignment_rule="same_interval")
+    assert shifted.compute_hash() != mix_preset.compute_hash()
+
+    m30_only = save_preset(
+        "m30_only",
+        "30m Only",
+        ["m30_vwap_dev"],
+        strategy_id="LightGBM30mStrategy",
+    )
+    assert m30_only.alignment_rule == "same_interval"
+
+    # Legacy preset JSON written before alignment_rule existed must load cleanly.
+    legacy_payload = {
+        "preset_id": "legacy_daily",
+        "name": "Legacy",
+        "description": "",
+        "strategy_id": "LightGBM1DStrategy",
+        "bar_interval": "1d",
+        "features": ["ma20_slope"],
+        "strategy_params": {},
+        "label_kind": "raw_return",
+        "feature_intervals": {"ma20_slope": "1d"},
+        "updated_at": "2026-11-25T00:00:00+00:00",
+    }
+    legacy_for_hash = {k: v for k, v in legacy_payload.items() if k != "updated_at"}
+    legacy_payload["preset_hash"] = canonical_hash(legacy_for_hash)
+    legacy_path = preset_home / "presets" / "legacy_daily.json"
+    legacy_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+    loaded_legacy = load_preset("legacy_daily", validate=False)
+    assert loaded_legacy.alignment_rule == "same_interval"
+    validated_legacy = load_preset("legacy_daily", validate=True)
+    assert validated_legacy.alignment_rule == "same_interval"

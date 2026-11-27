@@ -262,3 +262,15 @@ def test_stamp_tax_alias_unifies_runner_shadow_gate_paper_and_restart(monkeypatc
     assert paper_captured["stamp_tax"] == pytest.approx(0.002)
     assert "stamp_tax" not in mgr._runtime_specs[runtime.runtime_id]["config"]
     assert mgr._runtime_specs[runtime.runtime_id]["config"]["stamp_duty"] == pytest.approx(0.002)
+
+
+def test_default_backtest_params_lightgbm_30m_includes_minute_and_default_daily_factors() -> None:
+    """N-2: LightGBM30mStrategy default params must include its 5 30m + 5 default 1d factors."""
+    from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
+    from quantide.strategies.example._ml_intraday import DEFAULT_DAILY_FEATURES
+    from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
+
+    defaults = default_backtest_params(LightGBM30mStrategy)
+
+    assert set(defaults["features"]) == set(MINUTE_FACTOR_IDS) | set(DEFAULT_DAILY_FEATURES)
+    assert len(defaults["features"]) == len(MINUTE_FACTOR_IDS) + len(DEFAULT_DAILY_FEATURES)

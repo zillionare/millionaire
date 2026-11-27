@@ -1213,3 +1213,128 @@ def test_gate_allows_explicit_pool_with_suspension_and_names_real_gap(market):
     assert gap_verdict.badge is Status.INCONCLUSIVE
     assert pool[0] in gap_verdict.reason
     assert "2024-07-02" in gap_verdict.reason
+
+
+def test_d40_gate_scope_matches_lightgbm_30m_features_and_plugin_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """D-40: gate feature_ids/intervals/hashes/alignment match LightGBM30mStrategy exactly."""
+    from quantide.factors import plugins
+    from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
+    from quantide.service.strategy_gate import (
+        alignment_rules_for,
+        canonical_backtest_config,
+        feature_intervals,
+        feature_source_hashes,
+        selected_features,
+    )
+    from quantide.service.strategy_wind_tunnel import TunnelScope, declaration_from_class, scope_fingerprint
+    from quantide.strategies.example._ml_intraday import DEFAULT_DAILY_FEATURES
+    from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
+
+    plugin_dir = tmp_path / "factors"
+    plugin_dir.mkdir()
+    daily_plugin = plugin_dir / "ai_daily_sig.py"
+    minute_plugin = plugin_dir / "ai_m30_sig.py"
+    daily_plugin.write_text(
+        "from quantide.factors.plugins import FactorPlugin\n"
+        "# v1\n"
+        "FACTOR_PLUGIN = FactorPlugin(\n"
+        '    factor_id="ai_daily_sig",\n'
+        '    display_name="daily sig",\n'
+        '    compute=lambda panel: panel["close"],\n'
+        '    required_columns=("close",),\n'
+        '    bar_interval="1d",\n'
+        ")\n",
+        encoding="utf-8",
+    )
+    minute_plugin.write_text(
+        "from quantide.factors.plugins import FactorPlugin\n"
+        "# v1\n"
+        "FACTOR_PLUGIN = FactorPlugin(\n"
+        '    factor_id="ai_m30_sig",\n'
+        '    display_name="m30 sig",\n'
+        '    compute=lambda panel: panel["close"],\n'
+        '    required_columns=("close",),\n'
+        '    bar_interval="30m",\n'
+        ")\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("quantide.config.settings.get_factor_dir", lambda: str(plugin_dir))
+    plugins.clear_plugin_cache()
+    try:
+        # 1. Default (no preset): exact 5 30m + 5 default 1d, ignoring unused plugins.
+        default_eff = canonical_backtest_config(LightGBM30mStrategy, {})
+        default_feats = selected_features(LightGBM30mStrategy, default_eff)
+        expected_default = (*MINUTE_FACTOR_IDS, *DEFAULT_DAILY_FEATURES)
+        assert set(default_feats) == set(expected_default)
+        assert len(default_feats) == len(expected_default)
+        assert feature_source_hashes(default_feats) == {}
+        default_intervals = feature_intervals(default_feats)
+        assert default_intervals == {
+            **{name: "30m" for name in MINUTE_FACTOR_IDS},
+            **{name: "1d" for name in DEFAULT_DAILY_FEATURES},
+        }
+        assert alignment_rules_for(LightGBM30mStrategy, (), default_intervals)["alignment_rule"] == "d-1_calendar"
+
+        # 2. Preset with extra 1d builtin + 1d plugin: matches strategy and tracks plugin source.
+        cfg_1d = canonical_backtest_config(
+            LightGBM30mStrategy, {"features": ["m30_open_return", "bias_5", "ai_daily_sig"]}
+        )
+        feats_1d = selected_features(LightGBM30mStrategy, cfg_1d)
+        assert {f.removesuffix("_d1") for f in LightGBM30mStrategy._resolve_feature_ids(cfg_1d)} == set(feats_1d)
+        assert feature_intervals(feats_1d) == {
+            "m30_open_return": "30m",
+            "bias_5": "1d",
+            "ai_daily_sig": "1d",
+        }
+        hashes_1d = feature_source_hashes(feats_1d)
+        assert list(hashes_1d) == ["ai_daily_sig"]
+
+        def _fp(feats):
+            f_int = feature_intervals(feats)
+            return scope_fingerprint(
+                declaration_from_class(LightGBM30mStrategy),
+                TunnelScope(
+                    start=THIRTY_START,
+                    end=THIRTY_END,
+                    data_hash="local-30m:test",
+                    feature_ids=feats,
+                    feature_intervals=f_int,
+                    feature_source_hashes=feature_source_hashes(feats),
+                    alignment_rules=alignment_rules_for(LightGBM30mStrategy, (), f_int),
+                ),
+            )
+
+        fp_1d_before = _fp(feats_1d)
+        daily_plugin.write_text(
+            daily_plugin.read_text(encoding="utf-8").replace("# v1", "# v2"), encoding="utf-8"
+        )
+        plugins.clear_plugin_cache()
+        assert _fp(feats_1d) != fp_1d_before
+
+        # 3. Preset with 30m plugin + 1d factor: tracks 30m plugin source hash and interval.
+        cfg_m30 = canonical_backtest_config(
+            LightGBM30mStrategy, {"features": ["ai_m30_sig", "ma20_slope"]}
+        )
+        feats_m30 = selected_features(LightGBM30mStrategy, cfg_m30)
+        assert {f.removesuffix("_d1") for f in LightGBM30mStrategy._resolve_feature_ids(cfg_m30)} == set(feats_m30)
+        assert feature_intervals(feats_m30) == {"ai_m30_sig": "30m", "ma20_slope": "1d"}
+        fp_m30_before = _fp(feats_m30)
+        minute_plugin.write_text(
+            minute_plugin.read_text(encoding="utf-8").replace("# v1", "# v2"), encoding="utf-8"
+        )
+        plugins.clear_plugin_cache()
+        assert _fp(feats_m30) != fp_m30_before
+
+        # 4. Minute-only preset: alignment rule is same_interval, no daily factors included.
+        cfg_only30 = canonical_backtest_config(
+            LightGBM30mStrategy, {"features": ["m30_open_return"]}
+        )
+        feats_only30 = selected_features(LightGBM30mStrategy, cfg_only30)
+        assert feats_only30 == ("m30_open_return",)
+        intervals_only30 = feature_intervals(feats_only30)
+        assert intervals_only30 == {"m30_open_return": "30m"}
+        assert alignment_rules_for(LightGBM30mStrategy, (), intervals_only30)["alignment_rule"] == "same_interval"
+    finally:
+        plugins.clear_plugin_cache()

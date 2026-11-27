@@ -273,3 +273,165 @@ def test_training_is_deterministic_for_the_same_panel():
 
 def _tz() -> dt.tzinfo:
     return dt.timezone(dt.timedelta(hours=8))
+
+
+def _write_plugin(directory, filename: str, body: str) -> None:
+    import textwrap
+
+    (directory / filename).write_text(textwrap.dedent(body), encoding="utf-8")
+
+
+def test_n2_preset_with_non_default_and_plugin_daily_factors_runs_without_crashing(
+    tmp_path, monkeypatch
+):
+    """N-2: 30m strategy with non-default 1d builtin + 1d plugin runs and computes *_d1."""
+    from quantide.factors import plugins
+
+    _write_plugin(
+        tmp_path,
+        "ai_daily_hl.py",
+        """
+        from quantide.factors.plugins import FactorPlugin
+
+        FACTOR_PLUGIN = FactorPlugin(
+            factor_id="ai_daily_hl",
+            display_name="daily hl",
+            compute=lambda panel: (panel["high"] - panel["low"]) / panel["close"],
+            required_columns=("high", "low", "close"),
+            bar_interval="1d",
+            warmup_bars=0,
+        )
+        """,
+    )
+    monkeypatch.setattr("quantide.config.settings.get_factor_dir", lambda: str(tmp_path))
+    plugins.clear_plugin_cache()
+    try:
+        assets = _assets()
+        minutes = _pool_bars(assets)
+        daily = _daily_bars(assets)
+        selected = ["m30_open_return", "bias_5", "ai_daily_hl"]
+        strategy, _ = _strategy(minutes, daily, assets, features=selected)
+
+        assert strategy.feature_ids == ("m30_open_return", "bias_5_d1", "ai_daily_hl_d1")
+        days = sorted({value.date() for value in minutes["date"].to_list()})
+        for day in days:
+            for slot in SLOTS:
+                asyncio.run(strategy.on_bar(dt.datetime.combine(day, slot, tzinfo=_tz())))
+
+        assert strategy._panel is not None
+        assert "bias_5_d1" in strategy._panel.columns
+        assert "ai_daily_hl_d1" in strategy._panel.columns
+        assert "bias_5_d1_z" in strategy._panel.columns
+        assert "ai_daily_hl_d1_z" in strategy._panel.columns
+        assert strategy._panel["bias_5_d1"].drop_nulls().len() > 0
+        assert strategy._panel["ai_daily_hl_d1"].drop_nulls().len() > 0
+        assert strategy._model is not None and strategy._model.ready
+        assert strategy._model.feature_ids == (
+            "m30_open_return_z",
+            "bias_5_d1_z",
+            "ai_daily_hl_d1_z",
+        )
+        assert strategy._decision is not None
+        assert strategy._decision["status"] in {"ready", "empty"}
+
+        # Minute-only selection must also work without requiring daily columns.
+        minute_only, _ = _strategy(
+            minutes, daily, assets, features=["m30_open_return", "m30_vwap_dev"]
+        )
+        assert minute_only.feature_ids == ("m30_open_return", "m30_vwap_dev")
+        last_slot = dt.datetime.combine(days[-1], SLOTS[-1], tzinfo=_tz())
+        asyncio.run(minute_only.on_bar(last_slot))
+        assert minute_only._model is not None and minute_only._model.ready
+    finally:
+        plugins.clear_plugin_cache()
+
+
+def test_n2_thirty_minute_plugin_factor_is_computed_as_30m_not_d1(tmp_path, monkeypatch):
+    """N-2: 30m plugin factors stay 30m (no _d1 suffix) and survive >5 minute selection."""
+    from quantide.factors import plugins
+
+    _write_plugin(
+        tmp_path,
+        "ai_intraday_ret.py",
+        """
+        from quantide.factors.plugins import FactorPlugin
+
+        FACTOR_PLUGIN = FactorPlugin(
+            factor_id="ai_intraday_ret",
+            display_name="intraday ret",
+            compute=lambda panel: panel["close"] / panel["open"] - 1.0,
+            required_columns=("open", "close"),
+            bar_interval="30m",
+            warmup_bars=0,
+        )
+        """,
+    )
+    monkeypatch.setattr("quantide.config.settings.get_factor_dir", lambda: str(tmp_path))
+    plugins.clear_plugin_cache()
+    try:
+        assets = _assets()
+        minutes = _pool_bars(assets)
+        daily = _daily_bars(assets)
+        selected = [*MINUTE_FACTOR_IDS, "ai_intraday_ret", "ma20_slope"]
+        strategy, _ = _strategy(minutes, daily, assets, features=selected)
+
+        assert "ai_intraday_ret" in strategy.feature_ids
+        assert "ai_intraday_ret_d1" not in strategy.feature_ids
+        assert "ma20_slope_d1" in strategy.feature_ids
+
+        last_day = max(value.date() for value in minutes["date"].to_list())
+        asyncio.run(strategy.on_bar(dt.datetime.combine(last_day, SLOTS[-1], tzinfo=_tz())))
+        assert strategy._panel is not None
+        assert "ai_intraday_ret" in strategy._panel.columns
+        assert "ai_intraday_ret_z" in strategy._panel.columns
+        assert "ma20_slope_d1_z" in strategy._panel.columns
+        assert strategy._panel["ai_intraday_ret"].drop_nulls().len() > 0
+        assert strategy._model is not None and strategy._model.ready
+        assert set(strategy._model.feature_ids) == {f"{name}_z" for name in strategy.feature_ids}
+    finally:
+        plugins.clear_plugin_cache()
+
+
+def test_d39_training_excludes_rows_with_null_or_nan_cross_interval_factors():
+    """D-39: rows with null/NaN *_d1 cross-interval factors are excluded, never filled to 0."""
+    from quantide.strategies.example._ml_intraday import (
+        MIN_TRAINING_ROWS,
+        InsufficientMinuteTrainingData,
+        MinuteRankModel,
+        standardize_panel,
+        training_rows,
+    )
+
+    assets = _assets(POOL_MIN)
+    minutes = _pool_bars(assets, days=5)
+    daily = _daily_bars(assets, days=30)
+    raw = build_minute_panel(minutes, daily)
+    panel = standardize_panel(raw)
+    decision_time = max(panel["date"].to_list())
+    matured = training_rows(panel, decision_time, train_window_bars=1000)
+    assert matured.height >= MIN_TRAINING_ROWS + 15
+
+    # Take exactly 30 valid rows + 10 null + 5 NaN cross-interval rows -> fitted_rows == 30.
+    subset = matured.sort(["date", "asset"]).head(MIN_TRAINING_ROWS + 15)
+    indexed = subset.with_row_index("_idx")
+    corrupted = indexed.with_columns(
+        pl.when(pl.col("_idx") < 10)
+        .then(None)
+        .otherwise(pl.col("rev_5d_shrink_vol_d1"))
+        .alias("rev_5d_shrink_vol_d1"),
+        pl.when((pl.col("_idx") >= 10) & (pl.col("_idx") < 15))
+        .then(float("nan"))
+        .otherwise(pl.col("ma20_slope_d1"))
+        .alias("ma20_slope_d1"),
+    ).drop("_idx")
+
+    filtered = training_rows(corrupted, decision_time, train_window_bars=1000)
+    assert filtered.height == MIN_TRAINING_ROWS
+
+    model = MinuteRankModel().fit(corrupted)
+    assert model.fitted_rows == MIN_TRAINING_ROWS
+
+    # Removing one more valid row leaves 29 (< MIN_TRAINING_ROWS=30) -> must raise.
+    insufficient = corrupted.head(MIN_TRAINING_ROWS + 14)
+    with pytest.raises(InsufficientMinuteTrainingData):
+        MinuteRankModel().fit(insufficient)

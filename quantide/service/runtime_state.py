@@ -115,16 +115,17 @@ def _compute_live_gate_fingerprint(
         ) from exc
     effective = sg.canonical_backtest_config(strategy_cls, config)
     features = sg.selected_features(strategy_cls, effective)
+    intervals = sg.feature_intervals(features)
     scope = swt.TunnelScope(
         start=snap[0],
         end=snap[1],
         preset_id=snap[4],
         data_hash=snap[3],
         feature_ids=features,
-        feature_intervals=sg.feature_intervals(features),
+        feature_intervals=intervals,
         feature_source_hashes=sg.feature_source_hashes(features),
         label_spec=sg.label_spec_for(strategy_cls, effective),
-        alignment_rules=sg.alignment_rules_for(strategy_cls, snap[2]),
+        alignment_rules=sg.alignment_rules_for(strategy_cls, snap[2], intervals),
         execution_spec=sg.execution_spec_for(strategy_cls, effective),
     )
     return (

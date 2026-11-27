@@ -8,11 +8,18 @@ combination drives the factor set.
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from collections.abc import Iterable
 from typing import Any
 
 from fasthtml.common import Button, Div, Input, Label, P, Script, Span
 
-from quantide.factors.registry import EXTERNAL_GROUP, feature_docs, feature_groups
+from quantide.factors.registry import (
+    EXTERNAL_GROUP,
+    allowed_factor_intervals,
+    feature_docs,
+    feature_groups,
+)
 from quantide.service.factor_audit import factor_wind_tunnel_badge
 
 PICKER_SCRIPT = """
@@ -120,16 +127,18 @@ PICKER_SCRIPT = """
 """
 
 
-def _factor_choice(name: str, doc: str, field: str) -> Any:
+def _factor_choice(name: str, doc: str, field: str, *, selected: bool = False) -> tuple[Any, bool]:
     badge = factor_wind_tunnel_badge(name)
     blocked = badge.badge_status == "FAIL"
-    return Label(
+    is_checked = selected and not blocked
+    node = Label(
         Input(
             type="checkbox",
             name=field,
             value=name,
             data_factor_id=name,
             data_blocked="1" if blocked else "0",
+            checked=is_checked,
             disabled=blocked,
             onchange="qFactorPickerChanged(this)",
             cls="checkbox checkbox-sm",
@@ -143,13 +152,14 @@ def _factor_choice(name: str, doc: str, field: str) -> Any:
             + ("cursor-not-allowed text-red-700" if blocked else "cursor-pointer")
         ),
     )
+    return node, is_checked
 
 
-def _group_tab(group: str, index: int) -> Any:
+def _group_tab(group: str, index: int, count: int = 0) -> Any:
     return Button(
         Span(group),
         Span(
-            "0",
+            str(count),
             data_factor_count=group,
             cls="ml-1 rounded bg-gray-100 px-1 text-[10px] text-gray-600",
         ),
@@ -162,12 +172,60 @@ def _group_tab(group: str, index: int) -> Any:
     )
 
 
+def _picker_groups(interval: str) -> OrderedDict[str, list[str]]:
+    """Collect groups for ``interval`` plus allowed coarser intervals (D-40)."""
+    allowed = allowed_factor_intervals(interval)
+    if allowed == {interval}:
+        return feature_groups(interval)
+    merged: OrderedDict[str, list[str]] = OrderedDict()
+    coarser = [name for name in ("1d", "1M") if name in allowed and name != interval]
+    for current in (interval, *coarser):
+        for group, names in feature_groups(current).items():
+            bucket = merged.setdefault(group, [])
+            for name in names:
+                if name not in bucket:
+                    bucket.append(name)
+    return merged
+
+
+def _build_group_panels(
+    groups: OrderedDict[str, list[str]],
+    field: str,
+    selected_set: set[str],
+) -> tuple[list[Any], list[Any], int]:
+    """Render tab buttons and grid panels for each factor group."""
+    order = [EXTERNAL_GROUP, *(name for name in groups if name != EXTERNAL_GROUP)]
+    docs = feature_docs()
+    tabs: list[Any] = []
+    panels: list[Any] = []
+    total_selected = 0
+    for i, group in enumerate(order):
+        choices = [
+            _factor_choice(name, docs.get(name, ""), field, selected=name in selected_set)
+            for name in groups.get(group, [])
+        ]
+        group_count = sum(1 for _, checked in choices if checked)
+        total_selected += group_count
+        tabs.append(_group_tab(group, i, group_count))
+        body = (
+            Div(
+                *(node for node, _ in choices),
+                cls="grid grid-cols-1 sm:grid-cols-2 gap-x-3",
+            )
+            if choices
+            else P("暂无自定义因子", cls="text-sm text-gray-500")
+        )
+        panels.append(Div(body, data_factor_group=group, role="tabpanel", hidden=i != 0))
+    return tabs, panels, total_selected
+
+
 def factor_picker(
     interval: str,
     *,
     field: str,
     preset_select: Any = None,
     heading: str = "选择因子",
+    selected: Iterable[str] = (),
 ) -> Any:
     """Render grouped factor tabs; ``preset_select`` links an optional combination.
 
@@ -177,37 +235,25 @@ def factor_picker(
         preset_select: Optional ``select`` element rendered above the tabs; when
             it holds a value the manual checkboxes are disabled.
         heading: Heading text shown with the inline selected-factor count.
+        selected: Optional factor IDs to pre-check on initial render.
 
     Returns:
         A ``Div`` carrying the picker data attributes and its client script.
     """
-    groups = feature_groups(interval)
-    order = [EXTERNAL_GROUP, *(name for name in groups if name != EXTERNAL_GROUP)]
-    docs = feature_docs()
-    tabs = [_group_tab(group, i) for i, group in enumerate(order)]
-    panels = [
-        Div(
-            Div(
-                *[
-                    _factor_choice(name, docs.get(name, ""), field)
-                    for name in groups.get(group, [])
-                ],
-                cls="grid grid-cols-1 sm:grid-cols-2 gap-x-3",
-            )
-            if groups.get(group)
-            else P("暂无自定义因子", cls="text-sm text-gray-500"),
-            data_factor_group=group,
-            role="tabpanel",
-            hidden=i != 0,
-        )
-        for i, group in enumerate(order)
-    ]
+    selected_set = {str(item) for item in (selected or ())}
+    tabs, panels, total_selected = _build_group_panels(
+        _picker_groups(interval), field, selected_set
+    )
     return Div(
         preset_select,
         Div(
             Span(heading, cls="text-sm font-semibold text-gray-600"),
             Span("（已选择 ", cls="ml-1 text-xs text-gray-500"),
-            Span("0", data_factor_total="1", cls="font-semibold text-gray-900 text-xs"),
+            Span(
+                str(total_selected),
+                data_factor_total="1",
+                cls="font-semibold text-gray-900 text-xs",
+            ),
             Span(" 个因子）", cls="text-xs text-gray-500"),
             cls="mb-2 flex items-center",
         ),

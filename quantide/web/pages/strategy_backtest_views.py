@@ -51,6 +51,7 @@ from quantide.web.components.factor_picker import factor_picker
 from quantide.web.components.risk_inputs import RiskParameterInput, RiskProgramCheckbox
 from quantide.web.pages.strategy_backtest_config import (
     _decode_backtest_prefill,
+    _default_wizard_features,
     _split_backtest_params,
 )
 from quantide.web.pages.strategy_format import (
@@ -391,9 +392,12 @@ def _build_param_inputs(
     return rows
 
 
-def _preset_selector() -> Any:
+def _preset_selector(interval: str | None = None) -> Any:
     """因子组合下拉：只读示例与用户组合，默认不选。"""
-    presets = list_presets()
+    presets = [
+        preset for preset in list_presets() if interval is None or preset.bar_interval == interval
+    ]
+    examples = example_presets() if interval in (None, "1d") else ()
     example_options = [
         fh.Option(
             f"示例：{example.name}",
@@ -401,7 +405,7 @@ def _preset_selector() -> Any:
             data_features=json.dumps(list(example.features)),
             data_example="1",
         )
-        for example in example_presets()
+        for example in examples
     ]
     user_options = [
         fh.Option(
@@ -441,11 +445,15 @@ def _preset_selector() -> Any:
     )
 
 
-def _build_feature_selection_panel(interval: str = "1d") -> Any:
+def _build_feature_selection_panel(
+    interval: str = "1d",
+    strategy_cls: Any = None,
+    prefill: Mapping[str, Any] | None = None,
+) -> Any:
     """构建因子选择面板（向导第二步）。
 
-    顺序固定为「训练标签」→「因子组合」→「选择因子」，默认不选组合、
-    不勾任何因子；未选择时前后端都会拒绝继续。
+    顺序固定为「训练标签」→「因子组合」→「选择因子」；日线默认不选组合、
+    不勾任何因子；含 ``DEFAULT_FEATURES`` 的策略预勾选其默认因子集。
     """
     return Div(
         H4("因子与训练标签", cls="text-sm font-semibold text-gray-600 mb-2"),
@@ -470,8 +478,9 @@ def _build_feature_selection_panel(interval: str = "1d") -> Any:
         factor_picker(
             interval,
             field="param_features",
-            preset_select=_preset_selector(),
+            preset_select=_preset_selector(interval),
             heading="选择因子",
+            selected=_default_wizard_features(strategy_cls, prefill),
         ),
     )
 
@@ -792,7 +801,7 @@ def _build_backtest_steps(
             step1,
             _build_universe_filter_step(cls, prefill),
             Div(
-                _build_feature_selection_panel(interval),
+                _build_feature_selection_panel(interval, strategy_cls=cls, prefill=prefill),
                 data_bt_step="3",
                 cls="hidden",
             ),

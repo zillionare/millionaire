@@ -247,6 +247,18 @@ def _form_to_config(
     return normalize_fee_keys(out)
 
 
+def _default_wizard_features(
+    strategy_cls: Any,
+    prefill: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Return initial checked factor IDs for the backtest wizard."""
+    prefill_params = (prefill or {}).get("params")
+    if isinstance(prefill_params, Mapping) and prefill_params.get("features"):
+        return tuple(str(item) for item in prefill_params["features"])
+    defaults = getattr(strategy_cls, "DEFAULT_FEATURES", None) if strategy_cls else None
+    return tuple(str(item) for item in defaults) if defaults else ()
+
+
 def _deployment_risk_config(
     form: Mapping[str, Any],
     base_config: dict[str, Any],

@@ -120,7 +120,10 @@ def default_backtest_params(strategy_cls: Any = None) -> dict[str, Any]:
 
     interval = str(getattr(strategy_cls, "BAR_INTERVAL", "1d")) if strategy_cls else "1d"
     defaults: dict[str, Any] = dict(DEFAULT_FEE_PARAMS)
-    defaults[FEATURE_PARAM_KEY] = list(all_factor_ids(interval))
+    default_features = getattr(strategy_cls, "DEFAULT_FEATURES", None) if strategy_cls else None
+    defaults[FEATURE_PARAM_KEY] = (
+        list(default_features) if default_features is not None else list(all_factor_ids(interval))
+    )
     if strategy_cls is not None:
         params = getattr(strategy_cls, "PARAMS", None)
         if not isinstance(params, dict):

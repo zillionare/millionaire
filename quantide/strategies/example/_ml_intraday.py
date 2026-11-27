@@ -19,14 +19,16 @@ Everything here is pure so the golden tests can recompute it by hand.
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 import polars as pl
 
-from quantide.factors.alpha import compute_alpha_features, standardize_features
+from quantide.factors.alpha import standardize_features
 from quantide.factors.minute_factors import MINUTE_FACTOR_IDS, compute_minute_features
+from quantide.factors.registry import compute_feature_panel
 from quantide.strategies.example._ml_intraday_labels import (
     ReturnLabelSpec,
     compute_minute_labels,
@@ -63,6 +65,43 @@ class InsufficientMinuteTrainingData(RuntimeError):
     """There are not enough matured, labelled rows to fit a model."""
 
 
+def _requested_cross_interval_columns(
+    frame_columns: set[str], feature_ids: Sequence[str]
+) -> list[str]:
+    candidates: list[str] = []
+    for name in feature_ids:
+        raw = name[:-2] if name.endswith("_z") else name
+        if not raw.endswith("_d1"):
+            continue
+        for col in (raw, f"{raw}_z"):
+            if col in frame_columns:
+                candidates.append(col)
+    return list(dict.fromkeys(candidates))
+
+
+def _cross_interval_columns(
+    frame: pl.DataFrame, feature_ids: Sequence[str] | None = None
+) -> list[str]:
+    """Collect the cross-interval (``*_d1`` / ``*_d1_z``) columns to validate."""
+    if feature_ids is not None:
+        return _requested_cross_interval_columns(set(frame.columns), feature_ids)
+    raw_cols = [col for col in frame.columns if col.endswith("_d1")]
+    return raw_cols or [col for col in frame.columns if col.endswith("_d1_z")]
+
+
+def _filter_valid_cross_interval(
+    frame: pl.DataFrame, feature_ids: Sequence[str] | None = None
+) -> pl.DataFrame:
+    """Exclude rows where any cross-interval factor is null, NaN or non-finite (D-39)."""
+    cols = _cross_interval_columns(frame, feature_ids)
+    if not cols or frame.is_empty():
+        return frame
+    mask = pl.all_horizontal(
+        *(pl.col(col).is_not_null() & pl.col(col).cast(pl.Float64).is_finite() for col in cols)
+    )
+    return frame.filter(mask)
+
+
 @dataclass
 class MinuteRankModel:
     """A fitted LightGBM regressor plus the provenance a verdict depends on."""
@@ -79,18 +118,17 @@ class MinuteRankModel:
         return self._model is not None
 
     def fit(self, panel: pl.DataFrame, label_col: str = "label") -> MinuteRankModel:
-        """Fit on matured rows only; the caller has already purged the panel."""
+        """Fit on matured rows only; cross-interval nulls are excluded (D-39)."""
+        selected = tuple(self.feature_ids or feature_columns())
         usable = panel.filter(pl.col(label_col).is_not_null() & pl.col(label_col).is_finite())
+        usable = _filter_valid_cross_interval(usable, selected)
         if usable.height < MIN_TRAINING_ROWS:
             raise InsufficientMinuteTrainingData(
                 f"30 分钟训练样本不足：{usable.height} < {MIN_TRAINING_ROWS}"
             )
         import lightgbm as lgb
 
-        features = tuple(
-            name if name.endswith("_z") else f"{name}_z"
-            for name in (self.feature_ids or feature_columns())
-        )
+        features = tuple(name if name.endswith("_z") else f"{name}_z" for name in selected)
         x = usable.select(features).fill_null(0.0).fill_nan(0.0).to_numpy().astype(np.float64)
         y = usable[label_col].to_numpy().astype(np.float64)
         model = lgb.LGBMRegressor(**LIGHTGBM_PARAMS)
@@ -119,13 +157,29 @@ class MinuteRankModel:
         return [float(value) for value in self._model.predict(x)]
 
 
-def daily_feature_frame(daily: pl.DataFrame) -> pl.DataFrame:
-    """Compute the daily cross-interval factors from closed daily bars."""
-    if daily.is_empty():
-        return pl.DataFrame({"date": [], "asset": []})
-    return compute_alpha_features(daily.sort(["date", "asset"]), stock_meta=None).select(
-        ["date", "asset", *DEFAULT_DAILY_FEATURES]
+def daily_feature_frame(
+    daily: pl.DataFrame,
+    daily_features: Sequence[str] = DEFAULT_DAILY_FEATURES,
+) -> pl.DataFrame:
+    """Compute the requested daily cross-interval factors (builtins + 1d plugins)."""
+    cols = tuple(dict.fromkeys(daily_features))
+    if daily.is_empty() or not cols:
+        return (
+            pl.DataFrame({"date": [], "asset": []})
+            if daily.is_empty()
+            else daily.select(["date", "asset"])
+        )
+    computed = compute_feature_panel(
+        daily.sort(["date", "asset"]),
+        feature_cols=cols,
+        stock_meta=None,
+        strict_plugins=True,
+        interval="1d",
     )
+    missing = [name for name in cols if name not in computed.columns]
+    if missing:
+        raise ValueError(f"未知或未计算的日线因子：{', '.join(missing)}")
+    return computed.select(["date", "asset", *cols])
 
 
 def daily_source_day(
@@ -156,6 +210,7 @@ def align_daily_to_slots(
     slots: pl.DataFrame,
     daily_features: pl.DataFrame,
     *,
+    feature_names: Sequence[str] | None = None,
     execution_mode: str = "next_open",
     calendar: Any = None,
 ) -> pl.DataFrame:
@@ -166,7 +221,12 @@ def align_daily_to_slots(
     whether or not the day's own daily bar happens to be in the frame (the
     backtest/simulation divergence D-39 fixes).
     """
-    if daily_features.is_empty() or slots.is_empty():
+    cols = (
+        tuple(dict.fromkeys(feature_names))
+        if feature_names is not None
+        else tuple(c for c in daily_features.columns if c not in {"date", "asset"})
+    )
+    if not cols or daily_features.is_empty() or slots.is_empty():
         return slots
     slot_dates = slots["date"].unique(maintain_order=True)
     mapping = pl.DataFrame(
@@ -179,8 +239,8 @@ def align_daily_to_slots(
         },
         schema={"date": slots.schema["date"], "_source_day": pl.Date},
     )
-    renamed = daily_features.rename({"date": "_source_day"}).rename(
-        {name: f"{name}_d1" for name in DEFAULT_DAILY_FEATURES}
+    renamed = daily_features.select(["date", "asset", *cols]).rename(
+        {"date": "_source_day", **{name: f"{name}_d1" for name in cols}}
     )
     aligned = (
         slots.with_row_index("_row")
@@ -191,6 +251,47 @@ def align_daily_to_slots(
     return aligned.drop(["_row", "_source_day"])
 
 
+def _compute_minute_feature_frame(
+    minute_bars: pl.DataFrame,
+    feature_ids: Sequence[str],
+    *,
+    adjusted_minutes: bool = False,
+) -> pl.DataFrame:
+    """Compute built-in 30m factors and 30m external factor plugins."""
+    ordered_ids = tuple(dict.fromkeys(feature_ids))
+    builtin_set = frozenset(MINUTE_FACTOR_IDS)
+    builtin = tuple(name for name in ordered_ids if name in builtin_set)
+    external = tuple(name for name in ordered_ids if name not in builtin_set)
+    features = compute_minute_features(minute_bars, builtin)
+    if not external:
+        return features
+    # ``load_pool_bars`` returns QFQ-adjusted 30m prices along with ``adjust``;
+    # strip ``adjust`` so hfq plugins do not scale already-adjusted bars twice.
+    plugin_input = (
+        minute_bars.drop("adjust")
+        if adjusted_minutes and "adjust" in minute_bars.columns
+        else minute_bars
+    )
+    plugin_input = plugin_input.with_columns(pl.col("date").cast(pl.Datetime("ms")).alias("dt"))
+    plugin_panel = compute_feature_panel(
+        plugin_input,
+        feature_cols=external,
+        strict_plugins=True,
+        interval="30m",
+    )
+    missing = [name for name in external if name not in plugin_panel.columns]
+    if missing:
+        raise ValueError(f"未知的 30 分钟因子：{', '.join(missing)}")
+    joined = (
+        plugin_panel.select(["asset", "dt", *external])
+        .rename({"dt": "date"})
+        .with_columns(pl.col("date").cast(features.schema["date"]))
+    )
+    return features.join(joined, on=["date", "asset"], how="left").select(
+        ["date", "asset", *ordered_ids]
+    )
+
+
 def build_minute_panel(
     minute_bars: pl.DataFrame,
     daily_bars: pl.DataFrame,
@@ -199,6 +300,7 @@ def build_minute_panel(
     daily_features: tuple[str, ...] = DEFAULT_DAILY_FEATURES,
     execution_mode: str = "next_open",
     calendar: Any = None,
+    adjusted_minutes: bool = False,
 ) -> pl.DataFrame:
     """Assemble ``date, asset, <factors>, <daily factors>, label``.
 
@@ -209,7 +311,9 @@ def build_minute_panel(
     """
     if minute_bars.is_empty():
         return pl.DataFrame({"date": [], "asset": []})
-    features = compute_minute_features(minute_bars, feature_ids)
+    features = _compute_minute_feature_frame(
+        minute_bars, feature_ids, adjusted_minutes=adjusted_minutes
+    )
     labelled = compute_minute_labels(minute_bars)
     if "exit_date" not in labelled.columns:
         labelled = labelled.with_columns(pl.lit(None, dtype=pl.Datetime("us")).alias("exit_date"))
@@ -218,14 +322,20 @@ def build_minute_panel(
     ]
     labels = labelled.select(columns).with_columns(pl.col("date").cast(features.schema["date"]))
     panel = features.join(labels, on=["date", "asset"], how="left")
-    if daily_bars is not None and not daily_bars.is_empty():
-        aligned = align_daily_to_slots(
-            panel.select(["date", "asset"]),
-            daily_feature_frame(daily_bars),
-            execution_mode=execution_mode,
-            calendar=calendar,
-        )
-        panel = panel.join(aligned, on=["date", "asset"], how="left")
+    if daily_features:
+        if daily_bars is not None and not daily_bars.is_empty():
+            aligned = align_daily_to_slots(
+                panel.select(["date", "asset"]),
+                daily_feature_frame(daily_bars, daily_features),
+                feature_names=daily_features,
+                execution_mode=execution_mode,
+                calendar=calendar,
+            )
+            panel = panel.join(aligned, on=["date", "asset"], how="left")
+        else:
+            panel = panel.with_columns(
+                pl.lit(None, dtype=pl.Float64).alias(f"{name}_d1") for name in daily_features
+            )
     return panel.sort(["date", "asset"])
 
 
@@ -267,6 +377,8 @@ def standardize_panel(
     if panel.is_empty():
         return panel
     raw_columns = feature_columns(feature_ids, daily_features)
+    if not raw_columns:
+        return panel
     return standardize_features(panel, list(raw_columns))
 
 
@@ -275,16 +387,21 @@ def training_rows(
     decision_time: dt.datetime,
     *,
     train_window_bars: int = 480,
+    feature_ids: tuple[str, ...] | None = None,
 ) -> pl.DataFrame:
     """Return the labelled rows a model may train on at ``decision_time``.
 
     Purge runs before the window is cut, so a label whose exit bar closes after
     the decision instant can never enter training even if it is the most recent
-    row in the frame.
+    row in the frame.  Cross-interval rows with null/NaN values are excluded
+    (D-39).
     """
     if standardized.is_empty() or "label" not in standardized.columns:
         return standardized.head(0)
     matured = standardized.filter(purge_mask(standardized, decision_time))
+    if matured.is_empty():
+        return matured
+    matured = _filter_valid_cross_interval(matured, feature_ids)
     if matured.is_empty():
         return matured
     return matured.sort("date").tail(max(1, train_window_bars))

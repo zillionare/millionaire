@@ -37,7 +37,6 @@ from quantide.strategies.example._ml_intraday import (
     MinuteRankModel,
     build_minute_panel,
     cross_interval_missing,
-    feature_columns,
     rank_slot,
     standardize_panel,
     training_rows,
@@ -75,6 +74,14 @@ class LightGBM30mStrategy(BaseStrategy):
     WARMUP_SESSIONS = WARMUP_SESSIONS
     #: D-40: accept preset-selected factors (30m + daily), like the 1d strategy.
     SUPPORTS_FEATURE_SELECTION = True
+    DEFAULT_FEATURES: tuple[str, ...] = (
+        "m30_open_return",
+        "m30_vwap_dev",
+        "m30_volume_ratio",
+        "m30_realized_vol",
+        "m30_limit_distance",
+        *DEFAULT_DAILY_FEATURES,
+    )
     PARAMS: dict[str, Any] = {
         "pool": list(EXAMPLE_POOL_30M),
         "top_k": 3,
@@ -112,7 +119,11 @@ class LightGBM30mStrategy(BaseStrategy):
         self.train_window_bars = max(1, int(merged["train_window_bars"]))
         self.retrain_bars = max(1, int(merged["retrain_bars"]))
         self.min_history_bars = max(2, int(merged["min_history_bars"]))
-        self.feature_ids = self._resolve_feature_ids(merged)
+        self._minute_features, self._daily_features = self._split_feature_ids(merged)
+        self.feature_ids = (
+            *self._minute_features,
+            *(f"{name}_d1" for name in self._daily_features),
+        )
         self._model = model
         self._panel: pl.DataFrame | None = None
         self._last_retrain_slot: datetime.datetime | None = None
@@ -128,23 +139,31 @@ class LightGBM30mStrategy(BaseStrategy):
         )
 
     @staticmethod
-    def _resolve_feature_ids(config: dict[str, Any]) -> tuple[str, ...]:
-        """Resolve the factor set from config/preset, allowing 30m + 1d (D-40).
-
-        With no explicit selection the default stays the five 30m factors plus the
-        five daily factors, so the existing golden standard is unchanged.  A preset
-        may add daily factors (coarse→fine) or restrict the set; a 30m factor set
-        is validated by the registry, which rejects a fine factor for a coarse
-        strategy only (so this path cannot silently accept a mismatched set).
-        """
+    def _split_feature_ids(config: dict[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Split config/preset factors into 30m and 1d lists by source interval (N-2, D-40)."""
         requested = config.get("features")
         if not requested:
-            return feature_columns()
-        from quantide.factors.registry import resolve_feature_selection
+            from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
+
+            return tuple(MINUTE_FACTOR_IDS), DEFAULT_DAILY_FEATURES
+        from quantide.factors.registry import factor_intervals_map, resolve_feature_selection
 
         selected = resolve_feature_selection(list(requested), "30m")
-        minute = tuple(name for name in selected if name in _minute_factor_ids())
-        daily = tuple(name for name in selected if name not in minute)
+        if tuple(requested) == LightGBM30mStrategy.DEFAULT_FEATURES and set(selected) == set(
+            LightGBM30mStrategy.DEFAULT_FEATURES
+        ):
+            from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
+
+            return tuple(MINUTE_FACTOR_IDS), DEFAULT_DAILY_FEATURES
+        intervals = factor_intervals_map(selected)
+        minute = tuple(name for name in selected if intervals.get(name) == "30m")
+        daily = tuple(name for name in selected if intervals.get(name) != "30m")
+        return minute, daily
+
+    @staticmethod
+    def _resolve_feature_ids(config: dict[str, Any]) -> tuple[str, ...]:
+        """Resolve model feature columns (30m IDs + ``*_d1`` daily IDs)."""
+        minute, daily = LightGBM30mStrategy._split_feature_ids(config)
         return (*minute, *(f"{name}_d1" for name in daily))
 
     # --------------------------------------------------------------- data
@@ -211,14 +230,25 @@ class LightGBM30mStrategy(BaseStrategy):
             self._data_missing = True
             return pl.DataFrame()
         plan = _resolve_execution(self.config, type(self))
-        daily = self.load_daily_bars(tm, include_forming_bar=False)
+        daily = (
+            self.load_daily_bars(tm, include_forming_bar=False)
+            if self._daily_features
+            else pl.DataFrame()
+        )
         panel = build_minute_panel(
             minutes,
             daily,
+            feature_ids=self._minute_features,
+            daily_features=self._daily_features,
             execution_mode=plan.mode,
             calendar=_calendar(),
+            adjusted_minutes=True,
         )
-        self._panel = standardize_panel(panel, feature_ids=self.feature_ids[:5])
+        self._panel = standardize_panel(
+            panel,
+            feature_ids=self._minute_features,
+            daily_features=self._daily_features,
+        )
         return self._panel
 
     def maybe_retrain(self, tm: datetime.datetime, elapsed_bars: int) -> bool:
@@ -228,7 +258,12 @@ class LightGBM30mStrategy(BaseStrategy):
         del elapsed_bars
         if not due or self._panel is None:
             return False
-        rows = training_rows(self._panel, tm, train_window_bars=self.train_window_bars)
+        rows = training_rows(
+            self._panel,
+            tm,
+            train_window_bars=self.train_window_bars,
+            feature_ids=self.feature_ids,
+        )
         try:
             self._model = MinuteRankModel(feature_ids=self.feature_ids).fit(rows)
         except InsufficientMinuteTrainingData as exc:
@@ -255,7 +290,7 @@ class LightGBM30mStrategy(BaseStrategy):
             # The feed handed us a bar that is not a closed slot; do not trade.
             self._publish(tm, "awaiting_data", [], reason="该时点不是已闭合槽位")
             return
-        if cross_interval_missing(slot, DEFAULT_DAILY_FEATURES):
+        if self._daily_features and cross_interval_missing(slot, self._daily_features):
             # D-39: all daily factors null is a data gap, never a zero score.
             self._data_missing = True
             self.log("跨周期日线因子缺失，本槽位不决策", level="WARNING")
@@ -375,13 +410,6 @@ def _naive(tm: datetime.datetime) -> datetime.datetime:
     if tm.tzinfo is None:
         return tm
     return tm.astimezone(datetime.timezone(datetime.timedelta(hours=8))).replace(tzinfo=None)
-
-
-def _minute_factor_ids() -> frozenset[str]:
-    """Return the built-in 30m factor IDs, to split a preset into minute vs daily."""
-    from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
-
-    return frozenset(MINUTE_FACTOR_IDS)
 
 
 def _resolve_execution(config: dict[str, Any], strategy_cls: type[Any]) -> Any:

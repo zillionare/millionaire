@@ -259,3 +259,36 @@ def test_backtest_unknown_combination_is_rejected(monkeypatch, tmp_path):
         _backtest_form_strategy(
             "FeatureStrategy", _Form({"interval": "1d", "preset_id": "missing_combo"})
         )
+
+
+def test_lightgbm_30m_wizard_defaults_preserve_minute_and_daily_factors(monkeypatch):
+    """N-2: 30m ML wizard exposes 1d factors, pre-checks 30m+1d defaults, and keeps them on submit."""
+    import re
+
+    from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
+    from quantide.strategies.example._ml_intraday import DEFAULT_DAILY_FEATURES
+    from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
+    from quantide.web.pages import strategy as strategy_mod
+
+    monkeypatch.setattr(
+        strategy_mod.strategy_loader,
+        "load_from_cache",
+        lambda: {"LightGBM30mStrategy": LightGBM30mStrategy},
+    )
+    html = to_xml(strategy_mod.backtest_modal("LightGBM30mStrategy"))
+
+    assert 'value="ma20_slope"' in html
+    checked_features = re.findall(
+        r'<input[^>]*name="param_features"[^>]*value="([^"]+)"[^>]*\bchecked\b|'
+        r'<input[^>]*\bchecked\b[^>]*name="param_features"[^>]*value="([^"]+)"',
+        html,
+    )
+    checked_values = [first or second for first, second in checked_features]
+    expected = set(MINUTE_FACTOR_IDS) | set(DEFAULT_DAILY_FEATURES)
+    assert set(checked_values) == expected
+
+    _, config, _ = strategy_mod._backtest_form_strategy(
+        "LightGBM30mStrategy",
+        _Form({"interval": "30m", "param_features": checked_values}),
+    )
+    assert set(config["features"]) == expected

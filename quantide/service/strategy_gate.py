@@ -327,33 +327,28 @@ def _strategy_id(strategy_cls: Any) -> str:
 
 
 def selected_features(strategy_cls: Any, config: dict[str, Any]) -> tuple[str, ...]:
-    """Return the factor IDs the run resolves to, including the implicit default set."""
+    """Return the exact factor IDs the run resolves to, matching strategy execution."""
     from quantide.factors.catalog import resolve_feature_selection
 
+    requested = config.get("features")
+    interval = class_interval(strategy_cls)
+    if not requested:
+        defaults = getattr(strategy_cls, "DEFAULT_FEATURES", None)
+        if defaults is not None:
+            return tuple(str(item) for item in defaults)
+        if not getattr(strategy_cls, "SUPPORTS_FEATURE_SELECTION", False):
+            return ()
     try:
-        return tuple(
-            resolve_feature_selection(config.get("features"), class_interval(strategy_cls))
-        )
+        return tuple(resolve_feature_selection(requested, interval))
     except Exception:
-        return tuple(str(item) for item in config.get("features") or ())
+        return tuple(str(item) for item in requested or ())
 
 
 def feature_intervals(feature_ids: tuple[str, ...]) -> dict[str, str]:
     """Map each factor to its source interval, as the fingerprint contract requires."""
-    from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
-    from quantide.factors.plugins import discover_factor_plugins
+    from quantide.factors.registry import factor_intervals_map
 
-    by_id = discover_factor_plugins().by_id
-    intervals: dict[str, str] = {}
-    for factor in feature_ids:
-        plugin = by_id(factor)
-        if plugin is not None:
-            intervals[factor] = plugin.bar_interval
-        elif factor in MINUTE_FACTOR_IDS:
-            intervals[factor] = "30m"
-        else:
-            intervals[factor] = "1d"
-    return intervals
+    return factor_intervals_map(feature_ids)
 
 
 def feature_source_hashes(feature_ids: tuple[str, ...]) -> dict[str, str]:
@@ -388,13 +383,20 @@ def label_spec_for(strategy_cls: Any, config: dict[str, Any]) -> dict[str, Any]:
 
 
 def alignment_rules_for(
-    strategy_cls: Any, cutoffs: tuple[dt.date | dt.datetime, ...]
+    strategy_cls: Any,
+    cutoffs: tuple[dt.date | dt.datetime, ...],
+    feature_intervals_map: dict[str, str] | None = None,
 ) -> dict[str, str]:
+    from quantide.factors.registry import cross_interval_alignment_rule
+
+    interval = class_interval(strategy_cls)
     rules = {
         "cutoffs": ",".join(value.isoformat() for value in cutoffs),
-        "interval": class_interval(strategy_cls),
+        "interval": interval,
+        "alignment_rule": cross_interval_alignment_rule(interval, feature_intervals_map or {}),
     }
-    if class_interval(strategy_cls) == "1M":
+    if interval == "1M":
+        # 1M preset factors deferred to v0.6 (pending maintainer confirmation).
         rules.update(
             decision="actual_month_end_only",
             execution="next_open",
@@ -565,16 +567,17 @@ def scope_for_local(
 ) -> TunnelScope:
     """Build the fingerprint scope for a signed local market."""
     features = selected_features(strategy_cls, config)
+    intervals = feature_intervals(features)
     return TunnelScope(
         start=frames.snapshot.window_start,
         end=frames.snapshot.end,
         preset_id=preset_id,
         data_hash=frames.snapshot.digest,
         feature_ids=features,
-        feature_intervals=feature_intervals(features),
+        feature_intervals=intervals,
         feature_source_hashes=feature_source_hashes(features),
         label_spec=label_spec_for(strategy_cls, config),
-        alignment_rules=alignment_rules_for(strategy_cls, cutoffs),
+        alignment_rules=alignment_rules_for(strategy_cls, cutoffs, intervals),
         execution_spec=execution_spec_for(strategy_cls, config),
     )
 

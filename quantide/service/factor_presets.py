@@ -15,8 +15,12 @@ from quantide.audit.models import canonical_hash
 from quantide.config.paths import ensure_app_config_dir
 from quantide.core.atomic_files import atomic_path, write_json
 from quantide.core.market_time import market_now
-from quantide.factors.plugins import discover_factor_plugins
-from quantide.factors.registry import all_factor_ids
+from quantide.factors.registry import (
+    all_factor_ids,
+    cross_interval_alignment_rule,
+    factor_interval,
+    factor_intervals_map,
+)
 from quantide.service.factor_audit import factor_wind_tunnel_badge
 
 _PRESET_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
@@ -121,19 +125,15 @@ def strategy_interval(strategy_id: str) -> str:
 
 def _feature_interval(factor_id: str) -> str:
     """Return a factor's source interval: plugin, built-in 30m, else 1d (D-40)."""
-    from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
-
-    if factor_id in MINUTE_FACTOR_IDS:
-        return "30m"
-    plugin = discover_factor_plugins().by_id(factor_id)
-    return plugin.bar_interval if plugin is not None else "1d"
+    return factor_interval(factor_id)
 
 
 def _validate_features(features: list[str], bar_interval: str) -> tuple[str, ...]:
     """Validate a preset's factors under the cross-interval rule (D-40).
 
-    A preset for a ``30m``/``1M`` strategy may include ``1d`` factors (aligned by
-    D-39); a finer factor for a coarser strategy is rejected.
+    A preset for a ``30m`` strategy may include ``1d`` factors (aligned by D-39);
+    a finer factor for a coarser strategy is rejected.
+    1M preset factors deferred to v0.6 (pending maintainer confirmation).
     """
     from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
     from quantide.factors.registry import allowed_factor_intervals
@@ -169,6 +169,8 @@ class FactorPreset:
     #: D-40: each factor's source interval, recorded so the preset carries the
     #: cross-interval sampling and a source-period change moves the hash.
     feature_intervals: dict[str, str] = field(default_factory=dict)
+    #: D-40: canonical cross-interval alignment rule ID shared with strategy_gate.
+    alignment_rule: str = ""
     updated_at: str = ""
     preset_hash: str = ""
 
@@ -185,6 +187,8 @@ class FactorPreset:
         }
         if self.feature_intervals:
             payload["feature_intervals"] = dict(sorted(self.feature_intervals.items()))
+        if self.alignment_rule:
+            payload["alignment_rule"] = self.alignment_rule
         if self.label_kind is not None:
             payload["label_kind"] = self.label_kind
         else:
@@ -213,32 +217,51 @@ class FactorPreset:
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> FactorPreset:
         preset = cls(
-            preset_id=str(payload.get("preset_id") or ""),
-            name=str(payload.get("name") or ""),
-            description=str(payload.get("description") or ""),
-            strategy_id=str(payload.get("strategy_id") or DEFAULT_STRATEGY_ID),
-            bar_interval=str(payload.get("bar_interval") or "1d"),
-            features=tuple(str(item) for item in payload.get("features") or []),
+            preset_id=_payload_text(payload, "preset_id"),
+            name=_payload_text(payload, "name"),
+            description=_payload_text(payload, "description"),
+            strategy_id=_payload_text(payload, "strategy_id", DEFAULT_STRATEGY_ID),
+            bar_interval=_payload_text(payload, "bar_interval", "1d"),
+            features=tuple(str(item) for item in _payload_seq(payload, "features")),
             label_kind=None
             if payload.get("factor_only")
-            else str(payload.get("label_kind") or "raw_return"),
+            else _payload_text(payload, "label_kind", "raw_return"),
             strategy_params=dict(payload.get("strategy_params") or {}),
-            feature_intervals={
-                str(key): str(value)
-                for key, value in (payload.get("feature_intervals") or {}).items()
-            },
-            updated_at=str(payload.get("updated_at") or ""),
-            preset_hash=str(payload.get("preset_hash") or ""),
+            feature_intervals=_payload_str_dict(payload.get("feature_intervals")),
+            alignment_rule=_payload_text(payload, "alignment_rule"),
+            updated_at=_payload_text(payload, "updated_at"),
+            preset_hash=_payload_text(payload, "preset_hash"),
         )
-        expected = preset.compute_hash()
-        if preset.preset_hash and preset.preset_hash != expected:
+        if preset.preset_hash and preset.preset_hash != preset.compute_hash():
             raise ValueError(f"组合指纹不匹配: {preset.preset_id}")
+        return _backfill_legacy_alignment(preset)
+
+
+def _payload_text(payload: dict[str, Any], key: str, default: str = "") -> str:
+    value = payload.get(key)
+    return str(value) if value else default
+
+
+def _payload_seq(payload: dict[str, Any], key: str) -> Any:
+    return payload.get(key) or ()
+
+
+def _payload_str_dict(raw: Any) -> dict[str, str]:
+    items = raw.items() if isinstance(raw, dict) else ()
+    return {str(key): str(value) for key, value in items}
+
+
+def _backfill_legacy_alignment(preset: FactorPreset) -> FactorPreset:
+    if preset.alignment_rule:
         return preset
+    intervals = preset.feature_intervals or _feature_intervals(preset.features)
+    rule = cross_interval_alignment_rule(preset.bar_interval, intervals)
+    return replace(preset, feature_intervals=intervals, alignment_rule=rule)
 
 
 def _feature_intervals(features: tuple[str, ...]) -> dict[str, str]:
     """Record each factor's source interval for the preset and its hash (D-40)."""
-    return {factor: _feature_interval(factor) for factor in features}
+    return factor_intervals_map(features)
 
 
 def validate_preset(preset: FactorPreset) -> FactorPreset:
@@ -254,9 +277,15 @@ def validate_preset(preset: FactorPreset) -> FactorPreset:
             )
     features = _validate_features(list(preset.features), preset.bar_interval)
     intervals = _feature_intervals(features)
-    # Compute the hash on the *validated* preset (with features + intervals) so a
-    # later ``from_dict`` reproduces it exactly.
-    validated = replace(preset, features=features, feature_intervals=intervals)
+    alignment_rule = cross_interval_alignment_rule(preset.bar_interval, intervals)
+    # Compute the hash on the *validated* preset (with features + intervals + rule)
+    # so a later ``from_dict`` reproduces it exactly.
+    validated = replace(
+        preset,
+        features=features,
+        feature_intervals=intervals,
+        alignment_rule=alignment_rule,
+    )
     return replace(validated, preset_hash=validated.compute_hash())
 
 
