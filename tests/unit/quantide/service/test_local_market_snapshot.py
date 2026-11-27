@@ -375,3 +375,296 @@ def test_calendar_dates_before_bars_cannot_fake_warmup(tmp_path):
             end=SESSIONS[-1],
             warmup_sessions=10,
         )
+
+
+LIFECYCLE_SESSIONS = tuple(
+    dt.date(2024, 1, day) for day in (2, 3, 4, 5, 8, 9, 10, 11)
+)
+LIFECYCLE_HISTORY = LIFECYCLE_SESSIONS[:3]
+LIFECYCLE_WINDOW = LIFECYCLE_SESSIONS[3:]
+
+
+def _lifecycle_bar_row(asset: str, day: dt.date, close: float, volume: float = 1_000_000.0) -> dict:
+    amount = 0.0 if volume == 0.0 else close * volume
+    return {
+        "date": day,
+        "asset": asset,
+        "open": close,
+        "high": round(close * 1.01, 2),
+        "low": round(close * 0.99, 2),
+        "close": close,
+        "volume": float(volume),
+        "amount": float(amount),
+        "adjust": 1.0,
+        "is_st": False,
+        "up_limit": round(close * 1.1, 2),
+        "down_limit": round(close * 0.9, 2),
+    }
+
+
+def _seed_lifecycle_store(
+    root: Path,
+    *,
+    suspend_mode: str = "zero_volume",
+    extra_suspension_rows: list[tuple[dt.date, str]] | None = None,
+) -> Path:
+    """Create a store with normal, suspended, newly-listed, and delisted assets."""
+    data = root / "data"
+    (data / "bars" / "daily").mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"date": list(LIFECYCLE_SESSIONS)}).with_columns(
+        pl.col("date").cast(pl.Date), pl.lit(1, dtype=pl.Int64).alias("is_open")
+    ).write_parquet(data / "calendar.parquet")
+
+    suspended_days = {LIFECYCLE_WINDOW[1], LIFECYCLE_WINDOW[2]}
+    new_ipo_date = LIFECYCLE_WINDOW[1]
+    delist_in_window = LIFECYCLE_WINDOW[-1]
+    delist_before_window = LIFECYCLE_WINDOW[0]
+
+    stock_list = pl.DataFrame(
+        {
+            "asset": ["000001.SZ", "600000.SH", "301551.SZ", "300262.SZ", "000999.SZ"],
+            "name": ["平安银行", "浦发银行", "无线传媒", "退市示例", "早退示例"],
+            "list_date": [
+                dt.date(1991, 4, 3),
+                dt.date(1999, 11, 10),
+                new_ipo_date,
+                dt.date(2011, 9, 16),
+                dt.date(2000, 1, 5),
+            ],
+            "delist_date": [None, None, None, delist_in_window, delist_before_window],
+        }
+    ).with_columns(
+        pl.col("list_date").cast(pl.Date),
+        pl.col("delist_date").cast(pl.Date),
+    )
+    stock_list.write_parquet(data / "stock_list.parquet")
+
+    rows: list[dict] = []
+    suspensions: list[dict] = []
+    for index, day in enumerate(LIFECYCLE_SESSIONS):
+        rows.append(_lifecycle_bar_row("000001.SZ", day, 10.0 + index * 0.1))
+        if day in suspended_days:
+            if suspend_mode == "zero_volume":
+                rows.append(_lifecycle_bar_row("600000.SH", day, 8.2, volume=0.0))
+            else:
+                suspensions.append({"date": day, "asset": "600000.SH"})
+        else:
+            rows.append(_lifecycle_bar_row("600000.SH", day, 8.0 + index * 0.1))
+        if day >= new_ipo_date:
+            rows.append(_lifecycle_bar_row("301551.SZ", day, 20.0 + index * 0.2))
+        if day < delist_in_window:
+            rows.append(_lifecycle_bar_row("300262.SZ", day, 5.0 + index * 0.05))
+        if day < delist_before_window:
+            rows.append(_lifecycle_bar_row("000999.SZ", day, 4.0 + index * 0.05))
+
+    if extra_suspension_rows:
+        for day, asset in extra_suspension_rows:
+            suspensions.append({"date": day, "asset": asset})
+
+    pl.DataFrame(rows).with_columns(pl.col("date").cast(pl.Date)).sort(
+        ["asset", "date"]
+    ).write_parquet(data / "bars" / "daily" / "part-0.parquet")
+
+    if suspensions:
+        pl.DataFrame(suspensions).with_columns(pl.col("date").cast(pl.Date)).write_parquet(
+            data / "suspensions.parquet"
+        )
+    return root
+
+
+def test_auto_universe_keeps_suspended_newly_listed_and_delisted_assets(tmp_path):
+    """R-08: auto universe must retain suspended, IPO, and in-window delisted names."""
+    root = _seed_lifecycle_store(tmp_path / "zero-vol", suspend_mode="zero_volume")
+    frames = read_local_store_market(
+        root,
+        assets=None,
+        start=LIFECYCLE_WINDOW[0],
+        end=LIFECYCLE_WINDOW[-1],
+        warmup_sessions=len(LIFECYCLE_HISTORY),
+    )
+
+    assert set(frames.snapshot.assets) == {
+        "000001.SZ",
+        "300262.SZ",
+        "301551.SZ",
+        "600000.SH",
+    }
+    assert "000999.SZ" not in frames.snapshot.assets
+    tables = {table.name: table for table in frames.snapshot.tables}
+    assert tables["suspensions"].present is True
+    assert tables["suspensions"].rows == 2
+
+
+def test_suspension_state_and_suspended_bar_change_snapshot_digest(tmp_path):
+    """R-08: changing suspension markers or suspended-day bars moves the digest."""
+    base_root = _seed_lifecycle_store(tmp_path / "base", suspend_mode="zero_volume")
+    base = read_local_store_market(
+        base_root,
+        assets=None,
+        start=LIFECYCLE_WINDOW[0],
+        end=LIFECYCLE_WINDOW[-1],
+        warmup_sessions=len(LIFECYCLE_HISTORY),
+    )
+
+    bars_path = base_root / "data" / "bars" / "daily" / "part-0.parquet"
+    edited_close = pl.read_parquet(bars_path).with_columns(
+        pl.when((pl.col("asset") == "600000.SH") & (pl.col("date") == LIFECYCLE_WINDOW[1]))
+        .then(pl.col("close") + 0.5)
+        .otherwise(pl.col("close"))
+        .alias("close")
+    )
+    edited_close.write_parquet(bars_path)
+    after_price_edit = read_local_store_market(
+        base_root,
+        assets=None,
+        start=LIFECYCLE_WINDOW[0],
+        end=LIFECYCLE_WINDOW[-1],
+        warmup_sessions=len(LIFECYCLE_HISTORY),
+    )
+    assert after_price_edit.snapshot.digest != base.snapshot.digest
+
+    # Omitted-row + explicit suspension table round-trips and detects tampering.
+    omitted_root = _seed_lifecycle_store(tmp_path / "omitted", suspend_mode="omitted_marked")
+    omitted = read_local_store_market(
+        omitted_root,
+        assets=["000001.SZ", "600000.SH", "301551.SZ", "300262.SZ"],
+        start=LIFECYCLE_WINDOW[0],
+        end=LIFECYCLE_WINDOW[-1],
+        warmup_sessions=len(LIFECYCLE_HISTORY),
+    )
+    mat_dir = write_local_market(omitted, tmp_path / "materialized")
+    restored = read_materialized_market(mat_dir)
+    assert restored.snapshot.digest == omitted.snapshot.digest
+
+    # Changing a suspension status (turning 600000.SH WINDOW[1] into active) alters digest.
+    restored_active = edited_close.with_columns(
+        pl.when((pl.col("asset") == "600000.SH") & (pl.col("date") == LIFECYCLE_WINDOW[1]))
+        .then(1_000_000.0)
+        .otherwise(pl.col("volume"))
+        .alias("volume")
+    )
+    restored_active.write_parquet(bars_path)
+    after_resume = read_local_store_market(
+        base_root,
+        assets=None,
+        start=LIFECYCLE_WINDOW[0],
+        end=LIFECYCLE_WINDOW[-1],
+        warmup_sessions=len(LIFECYCLE_HISTORY),
+    )
+    assert after_resume.snapshot.digest != after_price_edit.snapshot.digest
+
+
+def test_explicit_universe_allows_suspension_and_ipo_but_rejects_true_gap(tmp_path):
+    """R-08: explicit pools allow suspensions/IPOs/delists, while real gaps raise with details."""
+    root = _seed_lifecycle_store(tmp_path / "explicit", suspend_mode="omitted_marked")
+    frames = read_local_store_market(
+        root,
+        assets=["000001.SZ", "600000.SH", "301551.SZ", "300262.SZ"],
+        start=LIFECYCLE_WINDOW[0],
+        end=LIFECYCLE_WINDOW[-1],
+        warmup_sessions=len(LIFECYCLE_HISTORY),
+    )
+    assert frames.snapshot.digest.startswith("local-daily:")
+
+    # Removing explicit suspension marks makes the omitted bar a real unexplained gap.
+    (root / "data" / "suspensions.parquet").unlink()
+    with pytest.raises(LocalMarketIncomplete) as exc_info:
+        read_local_store_market(
+            root,
+            assets=["000001.SZ", "600000.SH", "301551.SZ", "300262.SZ"],
+            start=LIFECYCLE_WINDOW[0],
+            end=LIFECYCLE_WINDOW[-1],
+            warmup_sessions=len(LIFECYCLE_HISTORY),
+        )
+    msg = str(exc_info.value)
+    assert "600000.SH" in msg
+    assert LIFECYCLE_WINDOW[1].isoformat() in msg
+
+    # Deleting every asset's bars on one trading session raises whole-market gap error.
+    all_gone_root = _seed_lifecycle_store(tmp_path / "whole-day-gone", suspend_mode="zero_volume")
+    bars_path = all_gone_root / "data" / "bars" / "daily" / "part-0.parquet"
+    pl.read_parquet(bars_path).filter(pl.col("date") != LIFECYCLE_WINDOW[2]).write_parquet(
+        bars_path
+    )
+    with pytest.raises(LocalMarketIncomplete) as day_exc:
+        read_local_store_market(
+            all_gone_root,
+            assets=["000001.SZ", "600000.SH"],
+            start=LIFECYCLE_WINDOW[0],
+            end=LIFECYCLE_WINDOW[-1],
+            warmup_sessions=len(LIFECYCLE_HISTORY),
+        )
+    assert LIFECYCLE_WINDOW[2].isoformat() in str(day_exc.value)
+
+
+def test_window_index_weight_is_signed_materialized_and_scoped(tmp_path):
+    """R-11: window + PIT index weights enter snapshot digest and materialize to index_weight.parquet."""
+    from quantide.data.models.calendar import Calendar
+    from quantide.data.stores.index_weight import IndexWeightStore
+
+    root = _seed_store(tmp_path / "store")
+    cal = Calendar()
+    cal.load(root / "data" / "calendar.parquet", fetch_missing=False)
+    iw_store = IndexWeightStore(root / "data" / "index_weight", cal)
+    # Include a pre-window PIT snapshot, an in-window snapshot, and a post-window future snapshot.
+    iw_rows = pl.DataFrame(
+        {
+            "date": [HISTORY[0], WINDOW[0], dt.date(2024, 2, 15)],
+            "index_code": ["000300.SH", "000300.SH", "000300.SH"],
+            "con_code": ["000001.SZ", "600000.SH", "000001.SZ"],
+            "weight": [0.5, 0.4, 0.9],
+        }
+    ).with_columns(pl.col("date").cast(pl.Date))
+    iw_store.append_data(iw_rows)
+
+    before = read_local_store_market(
+        root, assets=list(ASSETS), start=WINDOW[0], end=WINDOW[-1], warmup_sessions=WARMUP
+    )
+    tables = {table.name: table for table in before.snapshot.tables}
+    assert tables["index_weight"].present is True
+    assert tables["index_weight"].rows == 2  # future 2024-02-15 row excluded from slice
+
+    directory = write_local_market(before, tmp_path / "materialized")
+    assert (directory / "index_weight.parquet").exists()
+    restored = read_materialized_market(directory)
+    assert restored.snapshot.digest == before.snapshot.digest
+
+    # Editing an out-of-window future row must NOT alter the digest.
+    iw_store.append_data(
+        pl.DataFrame(
+            {
+                "date": [dt.date(2024, 2, 15)],
+                "index_code": ["000300.SH"],
+                "con_code": ["000001.SZ"],
+                "weight": [0.75],
+            }
+        ).with_columns(pl.col("date").cast(pl.Date))
+    )
+    unchanged = read_local_store_market(
+        root, assets=list(ASSETS), start=WINDOW[0], end=WINDOW[-1], warmup_sessions=WARMUP
+    )
+    assert unchanged.snapshot.digest == before.snapshot.digest
+
+    # Editing an in-window constituent weight MUST alter the digest.
+    iw_store.append_data(
+        pl.DataFrame(
+            {
+                "date": [WINDOW[0]],
+                "index_code": ["000300.SH"],
+                "con_code": ["600000.SH"],
+                "weight": [0.65],
+            }
+        ).with_columns(pl.col("date").cast(pl.Date))
+    )
+    after = read_local_store_market(
+        root, assets=list(ASSETS), start=WINDOW[0], end=WINDOW[-1], warmup_sessions=WARMUP
+    )
+    assert after.snapshot.digest != before.snapshot.digest
+
+    # Tampering materialized index_weight.parquet must fail verification.
+    mat_iw = directory / "index_weight.parquet"
+    pl.read_parquet(mat_iw).with_columns((pl.col("weight") + 0.1).alias("weight")).write_parquet(
+        mat_iw
+    )
+    with pytest.raises(LocalMarketIncomplete, match="内容与签名不符"):
+        read_materialized_market(directory)

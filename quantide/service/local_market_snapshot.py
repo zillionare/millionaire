@@ -29,7 +29,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -40,8 +40,26 @@ import polars as pl
 from quantide.core.bar_schema import STANDARD_BAR_COLUMNS, STANDARD_MINUTE_BAR_COLUMNS
 from quantide.service.local_market_context import (
     LocalMarketIncomplete,
+    LocalMarketSignInput,
     as_date,
     read_local_store_source,
+    sign_input_from_store,
+)
+from quantide.service.local_market_rules import (
+    INDEX_WEIGHT_COLUMNS,
+    SUSPENSION_COLUMNS,
+    basic_rows,
+    covered_daily_universe,
+    empty_index_weight,
+    empty_suspensions,
+    extract_row_suspension_flags,
+    extract_suspensions,
+    require_daily_complete,
+    security_rows,
+    slice_index_weight,
+    suspension_key_set,
+    typed_minute_bars,
+    validate_daily_rows,
 )
 
 SNAPSHOT_SCHEMA = "local-daily-v1"
@@ -67,15 +85,6 @@ _FLOAT_COLUMNS: tuple[str, ...] = tuple(
 _MINUTE_FLOAT_COLUMNS: tuple[str, ...] = tuple(
     name for name in MINUTE_COLUMNS if name not in {"date", "asset"}
 )
-_POSITIVE_COLUMNS: tuple[str, ...] = (
-    "open",
-    "high",
-    "low",
-    "close",
-    "adjust",
-    "up_limit",
-    "down_limit",
-)
 SECURITY_COLUMNS: tuple[str, ...] = ("asset", "name", "list_date", "delist_date")
 BASIC_COLUMNS: tuple[str, ...] = ("date", "asset", "total_mv", "circ_mv")
 #: File names inside a materialised market directory.
@@ -85,6 +94,8 @@ MARKET_FILES: dict[str, str] = {
     "calendar": "calendar.parquet",
     "security_list": "security_list.parquet",
     "daily_basic": "daily_basic.parquet",
+    "suspensions": "suspensions.parquet",
+    "index_weight": "index_weight.parquet",
 }
 SNAPSHOT_FILE = "snapshot.json"
 
@@ -133,6 +144,8 @@ class _SnapshotInput:
     interval: str = "1d"
     minute: pl.DataFrame | None = None
     slots: tuple[str, ...] = ()
+    suspensions: pl.DataFrame | None = None
+    index_weight: pl.DataFrame | None = None
 
 
 @dataclass(frozen=True)
@@ -150,6 +163,8 @@ class _FramesInput:
     daily_basic: pl.DataFrame | None
     interval: str = "1d"
     calendar_days: Sequence[dt.date] | None = None
+    suspensions: pl.DataFrame | None = None
+    index_weight: pl.DataFrame | None = None
 
 
 @dataclass(frozen=True)
@@ -217,6 +232,8 @@ class LocalMarketFrames:
     daily_basic: pl.DataFrame
     #: Closed 30-minute bars for a ``30m`` snapshot; ``None`` for ``1d``.
     minute: pl.DataFrame | None = None
+    suspensions: pl.DataFrame = field(default_factory=empty_suspensions)
+    index_weight: pl.DataFrame = field(default_factory=empty_index_weight)
 
 
 # ------------------------------------------------------------------ calendars
@@ -263,22 +280,14 @@ def sign_local_daily(
     daily_basic: pl.DataFrame | None = None,
 ) -> LocalMarketFrames:
     """Sign exactly the daily bytes a 1d replay reads, warm-up included."""
-    window = tuple(sorted(set(sessions)))
-    expected = _expected_window(window, window_start, end)
-    history_start = history_start or window_start
-    typed = _typed(frame).filter((pl.col("date") >= history_start) & (pl.col("date") <= end))
-    universe = _signed_universe(assets, typed, expected)
-    scoped = typed.filter(pl.col("asset").is_in(list(universe)))
-    _require_well_formed(scoped, expected)
-    _require_complete(scoped, universe, expected)
-    return _frames_from(
-        _FramesInput(
-            typed=typed,
-            scoped=scoped.sort(["asset", "date"]),
-            universe=universe,
-            history_start=history_start,
+    return _sign_daily(
+        LocalMarketSignInput(
+            daily=frame,
+            assets=assets,
             window_start=window_start,
             end=end,
+            sessions=sessions,
+            history_start=history_start,
             warmup_sessions=warmup_sessions,
             security_list=security_list,
             daily_basic=daily_basic,
@@ -286,12 +295,131 @@ def sign_local_daily(
     )
 
 
+def _prepare_daily_scope(
+    source: LocalMarketSignInput,
+    expected: tuple[dt.date, ...],
+    hist_start: dt.date,
+    *,
+    aux_window_only: bool = False,
+) -> tuple[
+    pl.DataFrame, pl.DataFrame, tuple[str, ...], set[tuple[dt.date, str]], set[tuple[dt.date, str]]
+]:
+    flagged = extract_row_suspension_flags(source.daily)
+    explicit_susp = suspension_key_set(source.suspensions)
+    typed = _typed(source.daily).filter(
+        (pl.col("date") >= hist_start) & (pl.col("date") <= source.end)
+    )
+    universe = _signed_universe(
+        source.assets,
+        typed,
+        expected,
+        security_list=source.security_list,
+        explicit_suspensions=explicit_susp,
+        flagged=flagged,
+        aux_window_only=aux_window_only,
+    )
+    scoped = typed.filter(pl.col("asset").is_in(list(universe))).sort(["asset", "date"])
+    return typed, scoped, universe, flagged, explicit_susp
+
+
+def _complete_and_build_daily_frames(
+    source: LocalMarketSignInput,
+    typed: pl.DataFrame,
+    scoped: pl.DataFrame,
+    universe: tuple[str, ...],
+    expected_complete: tuple[dt.date, ...],
+    hist_start: dt.date,
+    flagged: set[tuple[dt.date, str]],
+    explicit_susp: set[tuple[dt.date, str]],
+    *,
+    interval: str = "1d",
+    calendar_days: Sequence[dt.date] | None = None,
+) -> LocalMarketFrames:
+    _require_complete(
+        scoped,
+        universe,
+        expected_complete,
+        security_list=source.security_list,
+        explicit_suspensions=explicit_susp,
+        flagged=flagged,
+    )
+    return _frames_from(
+        _FramesInput(
+            typed=typed,
+            scoped=scoped,
+            universe=universe,
+            history_start=hist_start,
+            window_start=source.window_start,
+            end=source.end,
+            warmup_sessions=source.warmup_sessions,
+            security_list=source.security_list,
+            daily_basic=source.daily_basic,
+            interval=interval,
+            calendar_days=calendar_days,
+            suspensions=extract_suspensions(
+                scoped,
+                source.suspensions,
+                hist_start,
+                source.end,
+                universe=universe,
+                flagged=flagged,
+            ),
+            index_weight=slice_index_weight(
+                source.index_weight,
+                history_start=hist_start,
+                window_start=source.window_start,
+                end=source.end,
+                index_codes=source.index_codes,
+                required=source.require_index_weight,
+            ),
+        )
+    )
+
+
+def _sign_daily(source: LocalMarketSignInput) -> LocalMarketFrames:
+    expected = _expected_window(
+        tuple(sorted(set(source.sessions))), source.window_start, source.end
+    )
+    hist_start = source.history_start or source.window_start
+    typed, scoped, universe, flagged, explicit_susp = _prepare_daily_scope(
+        source, expected, hist_start
+    )
+    _require_well_formed(scoped, expected, flagged=flagged, explicit_suspensions=explicit_susp)
+    return _complete_and_build_daily_frames(
+        source,
+        typed,
+        scoped,
+        universe,
+        expected,
+        hist_start,
+        flagged,
+        explicit_susp,
+        calendar_days=source.calendar_days,
+    )
+
+
 def _signed_universe(
-    assets: Sequence[str] | None, typed: pl.DataFrame, expected: tuple[dt.date, ...]
+    assets: Sequence[str] | None,
+    typed: pl.DataFrame,
+    expected: tuple[dt.date, ...],
+    *,
+    security_list: pl.DataFrame | None = None,
+    explicit_suspensions: Collection[tuple[dt.date, str]] = (),
+    flagged: Collection[tuple[dt.date, str]] = (),
+    aux_window_only: bool = False,
 ) -> tuple[str, ...]:
-    """Return the declared universe, or the names the store covers on every session."""
+    """Return the declared universe, or names covering their active, non-suspended days."""
     universe = (
-        tuple(sorted(set(assets))) if assets is not None else _covered_universe(typed, expected)
+        tuple(sorted(set(assets)))
+        if assets is not None
+        else _covered_universe(
+            typed,
+            expected,
+            security_list=security_list,
+            explicit_suspensions=explicit_suspensions,
+            flagged=flagged,
+            aux_window_only=aux_window_only,
+        )
     )
     if not universe:
         raise LocalMarketIncomplete("本地日线在签名区间内没有任何完整覆盖的标的")
@@ -302,12 +430,20 @@ def _frames_from(source: _FramesInput) -> LocalMarketFrames:
     """Build the signed snapshot and the replay frames for one validated universe."""
     security = _security_rows(source.security_list, source.universe)
     basic = _basic_rows(source.daily_basic, source.universe, source.history_start, source.end)
+    suspensions = source.suspensions if source.suspensions is not None else empty_suspensions()
+    index_weight = source.index_weight if source.index_weight is not None else empty_index_weight()
     signed_dates = tuple(sorted(set(source.scoped["date"].to_list())))
     calendar = (
         _calendar_frame(source.calendar_days)
         if source.calendar_days is not None
         else _calendar_frame(signed_dates)
     )
+    window_assets = {
+        str(a)
+        for a in source.typed.filter(pl.col("date") >= source.window_start)["asset"]
+        .unique()
+        .to_list()
+    }
     snapshot = _snapshot(
         _SnapshotInput(
             universe=source.universe,
@@ -319,11 +455,11 @@ def _frames_from(source: _FramesInput) -> LocalMarketFrames:
             security=security,
             basic=basic,
             warmup_sessions=source.warmup_sessions,
-            excluded_assets=len(
-                set(source.typed["asset"].unique().to_list()) - set(source.universe)
-            ),
+            excluded_assets=len(window_assets - set(source.universe)),
             interval=source.interval,
             calendar=calendar if source.interval != "1d" else None,
+            suspensions=suspensions,
+            index_weight=index_weight,
         )
     )
     return LocalMarketFrames(
@@ -332,6 +468,8 @@ def _frames_from(source: _FramesInput) -> LocalMarketFrames:
         calendar=calendar,
         security_list=security,
         daily_basic=basic,
+        suspensions=suspensions,
+        index_weight=index_weight,
     )
 
 
@@ -358,9 +496,13 @@ def read_local_daily_snapshot(
         raise LocalMarketIncomplete("证券池为空，无法签名本地日线")
     start = shift_window(reader, window_start, warmup_sessions)
     frame = reader.get(None, start, end)
+    flagged = extract_row_suspension_flags(frame)
     typed = _typed(frame).filter(pl.col("asset").is_in(list(universe)))
-    _require_well_formed(typed, window)
-    _require_complete(typed, universe, window)
+    _require_well_formed(typed, window, flagged=flagged)
+    _require_complete(typed, universe, window, flagged=flagged)
+    suspensions_df = extract_suspensions(
+        typed, None, start or window_start, end, universe=universe, flagged=flagged
+    )
     return _snapshot(
         _SnapshotInput(
             universe=universe,
@@ -370,6 +512,8 @@ def read_local_daily_snapshot(
             dates=tuple(sorted(set(typed["date"].to_list()))),
             daily=typed.sort(["asset", "date"]),
             warmup_sessions=int(warmup_sessions),
+            suspensions=suspensions_df,
+            index_weight=empty_index_weight(),
         )
     )
 
@@ -400,6 +544,8 @@ def read_local_store_market(
     end: dt.date,
     warmup_sessions: int = 0,
     interval: str = "1d",
+    require_index_weight: bool = False,
+    index_codes: Sequence[str] | None = None,
 ) -> LocalMarketFrames:
     """Read the configured local store and sign the market this run may read.
 
@@ -417,6 +563,8 @@ def read_local_store_market(
             start=start,
             end=end,
             warmup_sessions=warmup_sessions,
+            require_index_weight=require_index_weight,
+            index_codes=index_codes,
         )
     if interval != "1d":
         raise LocalMarketIncomplete(f"日线快照不支持 {interval} 周期")
@@ -425,16 +573,20 @@ def read_local_store_market(
     _require_pre_window_bars(
         source.daily, start=start, assets=assets, warmup_sessions=warmup_sessions
     )
-    return sign_local_daily(
-        source.daily,
-        assets=assets,
-        window_start=start,
-        end=end,
-        sessions=source.context.window,
-        history_start=source.context.history[0] if source.context.history else start,
-        warmup_sessions=min(len(source.context.history), max(0, warmup_sessions)),
-        security_list=source.security_list,
-        daily_basic=source.daily_basic,
+    history_start = source.context.history[0] if source.context.history else start
+    return _sign_daily(
+        sign_input_from_store(
+            source,
+            assets=assets,
+            start=start,
+            end=end,
+            warmup_sessions=min(len(source.context.history), max(0, warmup_sessions)),
+            calendar_days=tuple(
+                day for day in source.context.open_days if history_start <= day <= end
+            ),
+            require_index_weight=require_index_weight,
+            index_codes=index_codes,
+        )
     )
 
 
@@ -495,6 +647,12 @@ def write_local_market(frames: LocalMarketFrames, directory: Path) -> Path:
     )
     frames.security_list.write_parquet(directory / MARKET_FILES["security_list"])
     frames.daily_basic.write_parquet(directory / MARKET_FILES["daily_basic"])
+    frames.suspensions.select(SUSPENSION_COLUMNS).sort(["asset", "date"]).write_parquet(
+        directory / MARKET_FILES["suspensions"]
+    )
+    frames.index_weight.select(INDEX_WEIGHT_COLUMNS).sort(
+        ["index_code", "date", "con_code"]
+    ).write_parquet(directory / MARKET_FILES["index_weight"])
     (directory / SNAPSHOT_FILE).write_text(
         json.dumps(frames.snapshot.as_dict(), sort_keys=True, ensure_ascii=False),
         encoding="utf-8",
@@ -503,7 +661,7 @@ def write_local_market(frames: LocalMarketFrames, directory: Path) -> Path:
 
 
 def _required_market_files(interval: str) -> tuple[str, ...]:
-    names = ["daily", "calendar", "security_list", "daily_basic"]
+    names = ["daily", "calendar", "security_list", "daily_basic", "suspensions", "index_weight"]
     if interval == "30m":
         names.append("minute30")
     return tuple(MARKET_FILES[name] for name in names) + (SNAPSHOT_FILE,)
@@ -526,6 +684,8 @@ def read_materialized_market(directory: Path) -> LocalMarketFrames:
     security = pl.read_parquet(directory / MARKET_FILES["security_list"])
     calendar = pl.read_parquet(directory / MARKET_FILES["calendar"])
     basic = pl.read_parquet(directory / MARKET_FILES["daily_basic"])
+    suspensions = pl.read_parquet(directory / MARKET_FILES["suspensions"])
+    index_weight = pl.read_parquet(directory / MARKET_FILES["index_weight"])
     minute = (
         _typed_minute(pl.read_parquet(directory / MARKET_FILES["minute30"]))
         if interval == "30m"
@@ -551,6 +711,8 @@ def read_materialized_market(directory: Path) -> LocalMarketFrames:
             interval=interval,
             minute=minute,
             slots=tuple(str(value) for value in header.get("slots") or ()),
+            suspensions=suspensions,
+            index_weight=index_weight,
         )
     )
     if snapshot.digest != header.get("digest"):
@@ -564,6 +726,8 @@ def read_materialized_market(directory: Path) -> LocalMarketFrames:
         security_list=security,
         daily_basic=basic,
         minute=minute,
+        suspensions=suspensions,
+        index_weight=index_weight,
     )
 
 
@@ -634,161 +798,33 @@ def _typed(frame: pl.DataFrame | None) -> pl.DataFrame:
 
 
 def _typed_minute(frame: pl.DataFrame | None) -> pl.DataFrame:
-    """Cast a closed 30m frame to the replay schema, refusing a missing bar time."""
-    if frame is None or frame.is_empty():
-        raise LocalMarketIncomplete("本地 30 分钟行情在签名区间内没有任何已收盘 bar")
-    missing = [name for name in MINUTE_COLUMNS if name not in frame.columns]
-    if missing:
-        raise LocalMarketIncomplete(f"本地 30 分钟行情缺少必需列：{', '.join(missing)}")
-    dtype = frame.schema["date"]
-    if not isinstance(dtype, pl.Datetime):
-        raise LocalMarketIncomplete(
-            "本地 30 分钟行情的 date 必须是 bar 收盘时刻（Datetime），"
-            f"当前为 {dtype}，不能用日线或日期代替"
-        )
-    try:
-        typed = frame.select(MINUTE_COLUMNS)
-        if dtype.time_zone is not None:
-            from quantide.config.settings import get_timezone
-
-            typed = typed.with_columns(
-                pl.col("date").dt.convert_time_zone(str(get_timezone())).dt.replace_time_zone(None)
-            )
-        return typed.with_columns(
-            pl.col("date").cast(pl.Datetime("ms")),
-            pl.col("asset").cast(pl.Utf8),
-            *(pl.col(name).cast(pl.Float64) for name in _MINUTE_FLOAT_COLUMNS),
-        )
-    except pl.exceptions.PolarsError as exc:
-        raise LocalMarketIncomplete(f"本地 30 分钟行情列类型不可解析：{exc}") from exc
+    return typed_minute_bars(frame, MINUTE_COLUMNS, _MINUTE_FLOAT_COLUMNS)
 
 
-def _covered_universe(frame: pl.DataFrame, expected: tuple[dt.date, ...]) -> tuple[str, ...]:
-    """Names with a complete, well-formed row on every expected session."""
-    required = list(_POSITIVE_COLUMNS)
-    covered = (
-        frame.filter(pl.col("date").is_in(list(expected)))
-        .group_by("asset")
-        .agg(
-            pl.col("date").n_unique().alias("sessions"),
-            *(
-                (pl.col(name).is_null() | (pl.col(name) <= 0)).sum().alias(f"bad_{name}")
-                for name in required
-            ),
-            pl.col("volume").is_null().sum().alias("bad_volume"),
-            pl.col("amount").is_null().sum().alias("bad_amount"),
-            pl.col("is_st").is_null().sum().alias("bad_is_st"),
-        )
-        .filter(pl.col("sessions") == len(set(expected)))
-    )
-    bad_columns = [
-        *(f"bad_{column}" for column in required),
-        "bad_volume",
-        "bad_amount",
-        "bad_is_st",
-    ]
-    for name in bad_columns:
-        covered = covered.filter(pl.col(name) == 0)
-    return tuple(sorted(covered["asset"].to_list()))
+def _covered_universe(
+    frame: pl.DataFrame, expected: tuple[dt.date, ...], **kwargs: Any
+) -> tuple[str, ...]:
+    return covered_daily_universe(frame, expected, DAILY_COLUMNS, **kwargs)
 
 
-def _require_well_formed(frame: pl.DataFrame, expected: tuple[dt.date, ...]) -> None:
-    """Reject defects that make the signed bytes untradeable, never filling them.
-
-    Prices and the adjustment factor must be positive everywhere.  Limits are
-    required only inside the decision window, where a fill can happen: a provider
-    may legitimately record "no limit" as ``0`` for warm-up history, but a
-    missing limit on a decision session would make a correct sell look like a
-    strategy fault, so it is excluded from the universe instead.
-    """
-    if frame.height == 0:
-        raise LocalMarketIncomplete("本地日线在签名区间内没有任何行情")
-    keys = pl.struct(["asset", "date"])
-    if frame.select(keys.is_duplicated().any()).item():
-        raise LocalMarketIncomplete("本地日线存在重复的 (asset, date) 行")
-    nulls = {name: frame[name].null_count() for name in DAILY_COLUMNS if frame[name].null_count()}
-    if nulls:
-        detail = ", ".join(f"{name}={count}" for name, count in nulls.items())
-        raise LocalMarketIncomplete(f"本地日线存在空值，不做填充：{detail}")
-    bad = {
-        name: int((frame[name] <= 0).sum())
-        for name in ("open", "high", "low", "close", "adjust")
-        if int((frame[name] <= 0).sum()) > 0
-    }
-    if bad:
-        detail = ", ".join(f"{name}<=0 共 {count} 行" for name, count in bad.items())
-        raise LocalMarketIncomplete(f"本地日线价格或复权非正，不做填充：{detail}")
-    window = frame.filter(pl.col("date").is_in(list(expected)))
-    for name in ("up_limit", "down_limit"):
-        count = int((window[name] <= 0).sum())
-        if count:
-            raise LocalMarketIncomplete(
-                f"本地日线在决策窗口内缺少涨跌停价（{name}<=0 共 {count} 行），不做填充"
-            )
+def _require_well_formed(frame: pl.DataFrame, expected: tuple[dt.date, ...], **kwargs: Any) -> None:
+    validate_daily_rows(frame, expected, DAILY_COLUMNS, **kwargs)
 
 
 def _require_complete(
-    frame: pl.DataFrame, universe: tuple[str, ...], expected: tuple[dt.date, ...]
+    frame: pl.DataFrame, universe: tuple[str, ...], expected: tuple[dt.date, ...], **kwargs: Any
 ) -> None:
-    """Every name in the universe must have every decision-window session."""
-    window = frame.filter(pl.col("date").is_in(list(expected)))
-    counts = window.group_by("asset").agg(pl.col("date").n_unique().alias("sessions"))
-    assets = counts["asset"].to_list()
-    sessions = counts["sessions"].to_list()
-    have = {str(asset): int(count) for asset, count in zip(assets, sessions, strict=True)}
-    expected_count = len(set(expected))
-    for asset in universe:
-        present = have.get(asset, 0)
-        if present == 0:
-            raise LocalMarketIncomplete(f"证券池缺少行情：{asset}")
-        if present == expected_count:
-            continue
-        gaps = sorted(
-            set(expected) - set(window.filter(pl.col("asset") == asset)["date"].to_list())
-        )
-        raise LocalMarketIncomplete(
-            f"{asset} 缺少 {len(gaps)} 个交易日行情，首个为 {gaps[0].isoformat()}"
-        )
-    inside = frame.filter((pl.col("date") >= expected[0]) & (pl.col("date") <= expected[-1]))
-    extra = sorted(set(inside["date"].to_list()) - set(expected))
-    if extra:
-        raise LocalMarketIncomplete(f"本地日线含有非交易日行情 {extra[0].isoformat()}")
+    require_daily_complete(frame, universe, expected, **kwargs)
 
 
 def _security_rows(frame: pl.DataFrame | None, universe: tuple[str, ...]) -> pl.DataFrame:
-    if frame is None or frame.is_empty() or "asset" not in frame.columns:
-        return pl.DataFrame({"asset": list(universe)}, schema={"asset": pl.Utf8})
-    columns = [name for name in SECURITY_COLUMNS if name in frame.columns]
-    rows = frame.select(columns).unique("asset", keep="last")
-    return rows.filter(pl.col("asset").is_in(list(universe))).sort("asset")
-
-
-def _empty_basic() -> pl.DataFrame:
-    return pl.DataFrame(
-        schema={
-            "date": pl.Date,
-            "asset": pl.Utf8,
-            "total_mv": pl.Float64,
-            "circ_mv": pl.Float64,
-        }
-    )
+    return security_rows(frame, universe, SECURITY_COLUMNS)
 
 
 def _basic_rows(
     frame: pl.DataFrame | None, universe: tuple[str, ...], start: dt.date, end: dt.date
 ) -> pl.DataFrame:
-    columns = [name for name in BASIC_COLUMNS if frame is not None and name in frame.columns]
-    if frame is None or frame.is_empty() or len(columns) < len(BASIC_COLUMNS):
-        return _empty_basic()
-    typed = frame.select(columns).with_columns(
-        pl.col("date").cast(pl.Date),
-        pl.col("asset").cast(pl.Utf8),
-        pl.col("total_mv").cast(pl.Float64),
-        pl.col("circ_mv").cast(pl.Float64),
-    )
-    return typed.filter(
-        pl.col("asset").is_in(list(universe)) & (pl.col("date") >= start) & (pl.col("date") <= end)
-    ).sort(["asset", "date"])
+    return basic_rows(frame, universe, start, end, BASIC_COLUMNS)
 
 
 # ---------------------------------------------------------------------- digest
@@ -799,6 +835,8 @@ def _snapshot(source: _SnapshotInput) -> LocalDailySnapshot:
         _table("bars:1d", source.daily, DAILY_COLUMNS),
         _table("security_list", source.security, SECURITY_COLUMNS),
         _table("daily_basic", source.basic, BASIC_COLUMNS),
+        _table("suspensions", source.suspensions, SUSPENSION_COLUMNS),
+        _table("index_weight", source.index_weight, INDEX_WEIGHT_COLUMNS),
     )
     if source.interval == "30m":
         tables = (

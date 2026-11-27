@@ -343,6 +343,8 @@ def _connect_market(
     scratch: Path,
 ) -> Any:
     """Point the singletons at the offline market and return an undo callback."""
+    import quantide.data as data_package
+    from quantide.data import install_index_weight_store
     from quantide.data.models.calendar import calendar
     from quantide.data.models.daily_bars import daily_bars
     from quantide.data.models.daily_basic import daily_basic
@@ -352,12 +354,6 @@ def _connect_market(
     daily_path = scratch / "daily" / "part-0.parquet"
     daily_path.parent.mkdir(parents=True, exist_ok=True)
     daily.write_parquet(daily_path)
-    # Snapshot the shared singletons first: the tunnel must leave the process
-    # exactly as it found it, or a later run (or a test) inherits this market.
-    import quantide.data as data_package
-
-    # Strategy-level panels are cached by market identity, not by object; a
-    # switch of the underlying market must not reuse them.
     _clear_strategy_caches()
     state = _MarketState(
         calendar=_calendar_snapshot(calendar),
@@ -367,15 +363,18 @@ def _connect_market(
         intents=_isolate_intents(scratch),
         daily=_daily_dates_snapshot(daily_bars),
         minute_store=data_package._minute_bars_store,
-        index_weight=data_package._index_weight_store,
+        index_weight=None,
     )
     calendar.load(calendar_path, fetch_missing=False)
     daily_bars.connect(daily_path, calendar_path, fetch_missing=False)
     stock_list.load(stock_path, fetch_missing=False)
-    basic_path = scratch / "daily_basic.parquet"
-    daily_basic.load(basic_path if basic_path.exists() else scratch / "absent-daily-basic.parquet")
+    daily_basic.load(
+        scratch / "daily_basic.parquet"
+        if (scratch / "daily_basic.parquet").exists()
+        else scratch / "absent-daily-basic.parquet"
+    )
     state.minute_store = _connect_minutes(minutes, scratch)
-    data_package._index_weight_store = _isolate_index_weight(scratch, calendar)
+    state.index_weight = install_index_weight_store(_isolate_index_weight(scratch, calendar))
 
     def restore() -> None:
         _restore_market(state)
@@ -401,6 +400,7 @@ class _MarketState:
 
 def _restore_market(state: _MarketState) -> None:
     import quantide.data as data_package
+    from quantide.data import install_index_weight_store
     from quantide.data.models.calendar import calendar
     from quantide.data.models.daily_bars import daily_bars
     from quantide.data.models.daily_basic import daily_basic
@@ -411,7 +411,7 @@ def _restore_market(state: _MarketState) -> None:
     daily_bars._initialized = False
     minute_bars._store = state.minutes
     data_package._minute_bars_store = state.minute_store
-    data_package._index_weight_store = state.index_weight
+    install_index_weight_store(state.index_weight)
     for module, store in state.intents:
         module.monthly_intent_store = store
     _calendar_restore(calendar, state.calendar)
@@ -503,28 +503,21 @@ def _connect_minutes(minutes: pl.DataFrame | None, scratch: Path) -> Any:
 
 
 def _isolate_index_weight(scratch: Path, calendar: Any) -> Any:
-    """Copy the real index-weight snapshots into the scratch store (R-11).
+    """Install a scratch index-weight store from the materialized window slice (R-11).
 
-    The ``index_pit`` universe reads ``get_index_weight_store()``, which the
-    tunnel otherwise leaves pointing at the real, unsigned global store.  The
-    replay must read exactly the bytes the gate could sign, so the store is
-    rebuilt from the real rows inside the scratch directory; the caller restores
-    the original reference afterwards.  When the real store is absent or empty a
-    fresh empty store is installed, so a strategy that needs constituents fails
-    loudly instead of silently reading production data.
+    Local signed replays materialize ``index_weight.parquet`` inside ``scratch``;
+    this loader reads only that signed window slice without accessing any private
+    global singleton or swallowing read errors.  Sample-fixture runs without a
+    materialized constituent file receive an empty isolated store.
     """
-    import quantide.data as data_package
     from quantide.data.stores.index_weight import IndexWeightStore
+    from quantide.service.local_market_snapshot import MARKET_FILES
 
     isolated = IndexWeightStore(scratch / "index_weight", calendar)
-    real = data_package._index_weight_store
-    if real is not None:
-        try:
-            scan = real._scan_store(keep_partition_col=False)
-            rows = scan.collect() if scan is not None else None
-        except Exception:
-            rows = None
-        if rows is not None and not rows.is_empty():
+    mat_path = scratch / MARKET_FILES["index_weight"]
+    if mat_path.exists():
+        rows = pl.read_parquet(mat_path)
+        if not rows.is_empty():
             isolated.append_data(rows)
     return isolated
 
@@ -652,6 +645,8 @@ def prepare_local_market(
     frames.calendar.write_parquet(calendar_path)
     frames.security_list.write_parquet(stock_path)
     frames.daily_basic.write_parquet(scratch / MARKET_FILES["daily_basic"])
+    frames.suspensions.write_parquet(scratch / MARKET_FILES["suspensions"])
+    frames.index_weight.write_parquet(scratch / MARKET_FILES["index_weight"])
     daily = frames.daily
     minutes = frames.minute if interval == "30m" else None
     if interval == "30m" and minutes is None:

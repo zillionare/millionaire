@@ -22,7 +22,7 @@ The resulting digest uses the ``local-30m:`` prefix, so a daily verdict and a
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,9 +30,18 @@ import polars as pl
 
 from quantide.service.local_market_context import (
     LocalMarketSignInput,
-    compose_sign_input,
     read_local_store_source,
     sign_input_from_store,
+)
+from quantide.service.local_market_rules import (
+    active_sessions_for_asset,
+    covered_minute_universe,
+    extract_row_suspension_flags,
+    extract_suspensions,
+    security_lifespans,
+    slice_index_weight,
+    suspension_key_set,
+    validate_minute_rows,
 )
 from quantide.service.local_market_snapshot import (
     DAILY_COLUMNS,
@@ -70,6 +79,8 @@ def read_local_store_minute_market(
     start: dt.date,
     end: dt.date,
     warmup_sessions: int = 0,
+    require_index_weight: bool = False,
+    index_codes: Sequence[str] | None = None,
 ) -> LocalMarketFrames:
     """Read and sign the local store's closed 30m market for one universe."""
     from quantide.service.local_market_snapshot import (
@@ -94,6 +105,8 @@ def read_local_store_minute_market(
             calendar_days=tuple(
                 day for day in store.context.open_days if store.history_start <= day <= end
             ),
+            require_index_weight=require_index_weight,
+            index_codes=index_codes,
         )
     )
 
@@ -159,18 +172,18 @@ def sign_local_minute(
     calendar_days: Sequence[dt.date] | None = None,
 ) -> LocalMarketFrames:
     """Sign closed 30m bars plus their daily reference rows for one replay."""
-    source = compose_sign_input(
-        daily,
-        minute,
-        assets,
-        window_start,
-        end,
-        sessions,
-        history_start,
-        warmup_sessions,
-        security_list,
-        daily_basic,
-        calendar_days,
+    source = LocalMarketSignInput(
+        daily=daily,
+        minute=minute,
+        assets=assets,
+        calendar_days=calendar_days,
+        window_start=window_start,
+        end=end,
+        sessions=sessions,
+        warmup_sessions=warmup_sessions,
+        history_start=history_start,
+        daily_basic=daily_basic,
+        security_list=security_list,
     )
     return _sign_minute(source)
 
@@ -186,6 +199,9 @@ def _scope_minute_market(source: LocalMarketSignInput) -> _ScopedMinuteMarket:
     window = tuple(sorted(set(source.sessions)))
     expected = _expected_window(window, source.window_start, source.end)
     history_start = source.history_start or source.window_start
+    daily_flagged = extract_row_suspension_flags(source.daily, is_datetime=False)
+    min_flagged = extract_row_suspension_flags(source.minute, is_datetime=True)
+    explicit_susp = suspension_key_set(source.suspensions)
     daily = _typed(source.daily).filter(
         (pl.col("date") >= history_start) & (pl.col("date") <= source.end)
     )
@@ -194,31 +210,65 @@ def _scope_minute_market(source: LocalMarketSignInput) -> _ScopedMinuteMarket:
     )
     _require_minute_slots(minute)
     _require_minute_closed_at_now(minute, _local_now())
-    _require_minute_well_formed(minute)
-    universe = _signed_universe(source.assets, daily, minute, expected)
+    _require_minute_well_formed(minute, flagged=min_flagged, explicit_suspensions=explicit_susp)
+    susp_df = extract_suspensions(
+        daily,
+        source.suspensions,
+        history_start,
+        source.end,
+        flagged=daily_flagged | min_flagged,
+        minute=minute,
+    )
+    susp_keys = suspension_key_set(susp_df)
+    universe = _signed_universe(
+        source.assets,
+        daily,
+        minute,
+        expected,
+        security_list=source.security_list,
+        suspension_keys=susp_keys,
+        daily_flagged=daily_flagged,
+    )
     scoped_daily = daily.filter(pl.col("asset").is_in(list(universe)))
     scoped_minute = minute.filter(pl.col("asset").is_in(list(universe)))
-    _require_well_formed(scoped_daily, expected)
+    _require_well_formed(
+        scoped_daily, expected, flagged=daily_flagged, explicit_suspensions=susp_keys
+    )
     _require_finite(
         scoped_daily,
         tuple(name for name in DAILY_COLUMNS if name not in {"date", "asset", "is_st"}),
         "30 分钟关联日线/辅助行情",
     )
-    _require_complete(scoped_daily, universe, expected)
+    _require_complete(
+        scoped_daily,
+        universe,
+        expected,
+        security_list=source.security_list,
+        explicit_suspensions=susp_keys,
+        flagged=daily_flagged,
+    )
     _require_daily_reference(scoped_minute, scoped_daily)
     _require_minute_complete(
         scoped_minute,
         universe,
         expected,
         tuple(source.calendar_days) if source.calendar_days is not None else expected,
+        security_list=source.security_list,
+        suspension_keys=susp_keys,
     )
+    window_min_assets = {
+        str(a)
+        for a in minute.filter(pl.col("date").dt.date().is_in(list(expected)))["asset"]
+        .unique()
+        .to_list()
+    }
     return _ScopedMinuteMarket(
         expected,
         history_start,
         universe,
         scoped_daily,
         scoped_minute,
-        len(set(minute["asset"].unique().to_list()) - set(universe)),
+        len(window_min_assets - set(universe)),
     )
 
 
@@ -240,6 +290,24 @@ def _build_minute_frames(
     )
     security = _security_rows(source.security_list, scoped.universe)
     basic = _basic_rows(source.daily_basic, scoped.universe, scoped.history_start, source.end)
+    suspensions_df = extract_suspensions(
+        scoped.daily,
+        source.suspensions,
+        scoped.history_start,
+        source.end,
+        universe=scoped.universe,
+        flagged=extract_row_suspension_flags(source.daily)
+        | extract_row_suspension_flags(source.minute, is_datetime=True),
+        minute=scoped.minute,
+    )
+    index_weight_df = slice_index_weight(
+        source.index_weight,
+        history_start=scoped.history_start,
+        window_start=source.window_start,
+        end=source.end,
+        index_codes=source.index_codes,
+        required=source.require_index_weight,
+    )
     snapshot = _snapshot(
         _SnapshotInput(
             universe=scoped.universe,
@@ -256,6 +324,8 @@ def _build_minute_frames(
             interval="30m",
             minute=scoped.minute,
             slots=slots,
+            suspensions=suspensions_df,
+            index_weight=index_weight_df,
         )
     )
     return LocalMarketFrames(
@@ -265,6 +335,8 @@ def _build_minute_frames(
         security_list=security,
         daily_basic=basic,
         minute=scoped.minute.sort(["asset", "date"]),
+        suspensions=suspensions_df,
+        index_weight=index_weight_df,
     )
 
 
@@ -349,35 +421,19 @@ def _require_minute_slots(minute: pl.DataFrame) -> None:
         )
 
 
-def _require_minute_well_formed(minute: pl.DataFrame) -> None:
+def _require_minute_well_formed(
+    minute: pl.DataFrame,
+    *,
+    flagged: Collection[tuple[dt.date, str]] = (),
+    explicit_suspensions: Collection[tuple[dt.date, str]] = (),
+) -> None:
     """Reject defects that make a signed intraday fill untradeable."""
-    if minute.height == 0:
-        raise LocalMarketIncomplete("本地 30 分钟行情在签名区间内没有任何已收盘 bar")
-    if minute.select(pl.struct(["asset", "date"]).is_duplicated().any()).item():
-        raise LocalMarketIncomplete("本地 30 分钟行情存在重复的 (asset, date) 行")
-    nulls = {
-        name: minute[name].null_count() for name in MINUTE_COLUMNS if minute[name].null_count()
-    }
-    if nulls:
-        detail = ", ".join(f"{name}={count}" for name, count in nulls.items())
-        raise LocalMarketIncomplete(f"本地 30 分钟行情存在空值，不做填充：{detail}")
-    _require_finite(minute, ("open", "high", "low", "close", "volume", "amount"), "30 分钟行情")
-    bad = {
-        name: int((minute[name] <= 0).sum())
-        for name in ("open", "high", "low", "close")
-        if int((minute[name] <= 0).sum()) > 0
-    }
-    if bad:
-        detail = ", ".join(f"{name}<=0 共 {count} 行" for name, count in bad.items())
-        raise LocalMarketIncomplete(f"本地 30 分钟价格非正，不做填充：{detail}")
-    negative = {
-        name: int((minute[name] < 0).sum())
-        for name in ("volume", "amount")
-        if int((minute[name] < 0).sum()) > 0
-    }
-    if negative:
-        detail = ", ".join(f"{name}<0 共 {count} 行" for name, count in negative.items())
-        raise LocalMarketIncomplete(f"本地 30 分钟成交量/额为负，不做填充：{detail}")
+    validate_minute_rows(
+        minute,
+        MINUTE_COLUMNS,
+        flagged=flagged,
+        explicit_suspensions=explicit_suspensions,
+    )
 
 
 def _signed_universe(
@@ -385,15 +441,34 @@ def _signed_universe(
     daily: pl.DataFrame,
     minute: pl.DataFrame,
     expected: tuple[dt.date, ...],
+    *,
+    security_list: pl.DataFrame | None = None,
+    suspension_keys: Collection[tuple[dt.date, str]] = (),
+    daily_flagged: Collection[tuple[dt.date, str]] = (),
 ) -> tuple[str, ...]:
-    """Return the declared universe, or names covering every slot and session."""
+    """Return the declared universe, or names covering every active slot and session."""
     if assets is not None:
         universe = tuple(sorted(set(assets)))
         if not universe:
             raise LocalMarketIncomplete("证券池为空，无法签名本地 30 分钟行情")
         return universe
-    daily_covered = set(_covered_universe(daily, expected))
-    minute_covered = set(_covered_minute_universe(minute, expected))
+    daily_covered = set(
+        _covered_universe(
+            daily,
+            expected,
+            security_list=security_list,
+            explicit_suspensions=suspension_keys,
+            flagged=daily_flagged,
+        )
+    )
+    minute_covered = set(
+        _covered_minute_universe(
+            minute,
+            expected,
+            security_list=security_list,
+            suspension_keys=suspension_keys,
+        )
+    )
     universe = tuple(sorted(daily_covered & minute_covered))
     if not universe:
         raise LocalMarketIncomplete(
@@ -403,19 +478,19 @@ def _signed_universe(
 
 
 def _covered_minute_universe(
-    minute: pl.DataFrame, expected: tuple[dt.date, ...]
+    minute: pl.DataFrame,
+    expected: tuple[dt.date, ...],
+    *,
+    security_list: pl.DataFrame | None = None,
+    suspension_keys: Collection[tuple[dt.date, str]] = (),
 ) -> tuple[str, ...]:
-    window = minute.filter(pl.col("date").dt.date().is_in(list(expected)))
-    per_day = window.group_by(["asset", pl.col("date").dt.date().alias("day")]).agg(
-        pl.len().alias("bars")
+    return covered_minute_universe(
+        minute,
+        expected,
+        len(MINUTE_SLOT_TIMES),
+        security_list=security_list,
+        suspension_keys=set(suspension_keys),
     )
-    covered = (
-        per_day.filter(pl.col("bars") == len(MINUTE_SLOT_TIMES))
-        .group_by("asset")
-        .agg(pl.col("day").n_unique().alias("days"))
-        .filter(pl.col("days") == len(set(expected)))
-    )
-    return tuple(sorted(covered["asset"].to_list()))
 
 
 def _require_daily_reference(minute: pl.DataFrame, daily: pl.DataFrame) -> None:
@@ -437,13 +512,40 @@ def _require_daily_reference(minute: pl.DataFrame, daily: pl.DataFrame) -> None:
         )
 
 
+def _check_asset_minute_slots(
+    asset: str,
+    present: set[tuple[dt.date, dt.time]],
+    active: tuple[dt.date, ...],
+    windows: set[dt.date],
+    suspension_keys: set[tuple[dt.date, str]],
+) -> None:
+    for day in active:
+        if (day, asset) in suspension_keys and not any(d == day for d, _ in present):
+            continue
+        for slot in MINUTE_SLOT_TIMES:
+            if (day, slot) not in present:
+                raise LocalMarketIncomplete(
+                    f"{asset} 缺少 30 分钟已收盘 bar：{day.isoformat()} {slot.strftime('%H:%M')}"
+                )
+    extra = sorted(
+        moment for day, moment in present if day in windows and moment not in _slot_set()
+    )
+    if extra:
+        raise LocalMarketIncomplete(
+            f"{asset} 的 30 分钟 bar 不是已收盘槽位：{extra[0].isoformat()}"
+        )
+
+
 def _require_minute_complete(
     minute: pl.DataFrame,
     universe: tuple[str, ...],
     expected: tuple[dt.date, ...],
     calendar_days: tuple[dt.date, ...],
+    *,
+    security_list: pl.DataFrame | None = None,
+    suspension_keys: Collection[tuple[dt.date, str]] = (),
 ) -> None:
-    """Every name needs all eight closed slots on every decision-window session."""
+    """Every name needs all eight closed slots on every active, non-suspended session."""
     seen = set(calendar_days)
     outside = sorted({day for day in minute["date"].dt.date().unique() if day not in seen})
     if outside:
@@ -453,23 +555,14 @@ def _require_minute_complete(
     have: dict[str, set[tuple[dt.date, dt.time]]] = {}
     for asset, moment in zip(minute["asset"].to_list(), minute["date"].to_list(), strict=True):
         have.setdefault(str(asset), set()).add((moment.date(), moment.time()))
+    lifespans = security_lifespans(security_list)
     windows = set(expected)
+    susp_set = set(suspension_keys)
     for asset in universe:
-        present = have.get(asset, set())
-        for day in expected:
-            for slot in MINUTE_SLOT_TIMES:
-                if (day, slot) not in present:
-                    raise LocalMarketIncomplete(
-                        f"{asset} 缺少 30 分钟已收盘 bar：{day.isoformat()} "
-                        f"{slot.strftime('%H:%M')}"
-                    )
-        extra = sorted(
-            moment for day, moment in present if day in windows and moment not in _slot_set()
-        )
-        if extra:
-            raise LocalMarketIncomplete(
-                f"{asset} 的 30 分钟 bar 不是已收盘槽位：{extra[0].isoformat()}"
-            )
+        active = active_sessions_for_asset(asset, expected, lifespans)
+        if not active:
+            raise LocalMarketIncomplete(f"证券池标的 {asset} 在 30 分钟签名区间内未上市或已退市")
+        _check_asset_minute_slots(asset, have.get(asset, set()), active, windows, susp_set)
 
 
 __all__ = [

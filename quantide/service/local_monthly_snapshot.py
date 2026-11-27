@@ -10,7 +10,7 @@ missing auxiliary values in warm-up history instead of manufacturing them.
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 
 import polars as pl
@@ -20,16 +20,18 @@ from quantide.service.local_market_context import (
     read_local_store_source,
     sign_input_from_store,
 )
+from quantide.service.local_market_rules import (
+    _check_positive_and_nonneg,
+    _check_suspended_ohlc,
+    _split_suspended_rows,
+)
 from quantide.service.local_market_snapshot import (
     DAILY_COLUMNS,
     LocalMarketFrames,
     LocalMarketIncomplete,
+    _complete_and_build_daily_frames,
     _expected_window,
-    _frames_from,
-    _FramesInput,
-    _require_complete,
-    _signed_universe,
-    _typed,
+    _prepare_daily_scope,
 )
 
 
@@ -40,6 +42,8 @@ def read_local_store_monthly_market(
     start: dt.date,
     end: dt.date,
     warmup_sessions: int,
+    require_index_weight: bool = False,
+    index_codes: Sequence[str] | None = None,
 ) -> LocalMarketFrames:
     """Read the local daily store plus enough real calendar for 1M execution."""
     store = read_local_store_source(data_home, start, end, warmup_sessions)
@@ -53,6 +57,8 @@ def read_local_store_monthly_market(
             end=end,
             warmup_sessions=warmup_sessions,
             calendar_days=signed_calendar,
+            require_index_weight=require_index_weight,
+            index_codes=index_codes,
         )
     )
 
@@ -70,32 +76,28 @@ def _sign_monthly(source: LocalMarketSignInput) -> LocalMarketFrames:
         tuple(day for day in calendar_days if day < source.window_start),
         source.warmup_sessions,
     )
-    typed = _typed(source.daily).filter(
-        (pl.col("date") >= history_start) & (pl.col("date") <= source.end)
+    typed, scoped, universe, flagged, explicit_susp = _prepare_daily_scope(
+        source, expected, history_start, aux_window_only=True
     )
-    universe = _signed_universe(source.assets, typed, expected)
-    scoped = typed.filter(pl.col("asset").is_in(list(universe))).sort(["asset", "date"])
-    _require_monthly_well_formed(scoped, expected)
+    _require_monthly_well_formed(
+        scoped, expected, flagged=flagged, explicit_suspensions=explicit_susp
+    )
     warmup = (
         tuple(day for day in calendar_days if day < source.window_start)[-source.warmup_sessions :]
         if source.warmup_sessions > 0
         else ()
     )
-    _require_complete(scoped, universe, (*warmup, *expected))
-    return _frames_from(
-        _FramesInput(
-            typed=typed,
-            scoped=scoped,
-            universe=universe,
-            history_start=history_start,
-            window_start=source.window_start,
-            end=source.end,
-            warmup_sessions=source.warmup_sessions,
-            security_list=source.security_list,
-            daily_basic=source.daily_basic,
-            interval="1M",
-            calendar_days=calendar_days,
-        )
+    return _complete_and_build_daily_frames(
+        source,
+        typed,
+        scoped,
+        universe,
+        (*warmup, *expected),
+        history_start,
+        flagged,
+        explicit_susp,
+        interval="1M",
+        calendar_days=calendar_days,
     )
 
 
@@ -124,21 +126,36 @@ def _monthly_calendar_window(
     return tuple(day for day in open_days if history_start <= day <= next_session)
 
 
-def _require_monthly_well_formed(frame: pl.DataFrame, decision_days: tuple[dt.date, ...]) -> None:
+def _require_monthly_well_formed(
+    frame: pl.DataFrame,
+    decision_days: tuple[dt.date, ...],
+    *,
+    flagged: Collection[tuple[dt.date, str]] = (),
+    explicit_suspensions: Collection[tuple[dt.date, str]] = (),
+) -> None:
     """Require raw feature history and complete real auxiliary data on run days."""
     if frame.is_empty():
         raise LocalMarketIncomplete("本地月线重检没有可用的日线历史")
     if frame.select(pl.struct(["asset", "date"]).is_duplicated().any()).item():
         raise LocalMarketIncomplete("本地日线存在重复的 (asset, date) 行")
-    raw_columns = ("open", "high", "low", "close", "volume", "amount")
-    raw_nulls = {name: frame[name].null_count() for name in raw_columns if frame[name].null_count()}
-    if raw_nulls:
-        detail = ", ".join(f"{name}={count}" for name, count in raw_nulls.items())
-        raise LocalMarketIncomplete(f"1M 原始日线特征存在空值，不做填充：{detail}")
     _require_monthly_finite(frame)
-    _require_monthly_prices(frame)
-    window = frame.filter(pl.col("date").is_in(list(decision_days)))
-    _require_monthly_execution_aux(window)
+    active, suspended = _split_suspended_rows(frame, set(flagged) | set(explicit_suspensions))
+    raw_columns = ("open", "high", "low", "close", "volume", "amount")
+    if not active.is_empty():
+        raw_nulls = {
+            name: active[name].null_count() for name in raw_columns if active[name].null_count()
+        }
+        if raw_nulls:
+            detail = ", ".join(f"{name}={count}" for name, count in raw_nulls.items())
+            raise LocalMarketIncomplete(f"1M 原始日线特征存在空值，不做填充：{detail}")
+        _check_positive_and_nonneg(
+            active, ("open", "high", "low", "close"), ("volume", "amount"), "1M 日线"
+        )
+    if not suspended.is_empty():
+        _check_suspended_ohlc(suspended, "1M 日线")
+    window = active.filter(pl.col("date").is_in(list(decision_days)))
+    if not window.is_empty():
+        _require_monthly_execution_aux(window)
 
 
 def _require_monthly_finite(frame: pl.DataFrame) -> None:
@@ -153,25 +170,6 @@ def _require_monthly_finite(frame: pl.DataFrame) -> None:
     if bad:
         detail = ", ".join(f"{name}={count}" for name, count in bad.items())
         raise LocalMarketIncomplete(f"1M 日线含非有限值，不做填充：{detail}")
-
-
-def _require_monthly_prices(frame: pl.DataFrame) -> None:
-    bad = {
-        name: int((frame[name] <= 0).sum())
-        for name in ("open", "high", "low", "close")
-        if int((frame[name] <= 0).sum())
-    }
-    if bad:
-        detail = ", ".join(f"{name}<=0 共 {count} 行" for name, count in bad.items())
-        raise LocalMarketIncomplete(f"1M 日线价格非正：{detail}")
-    negative = {
-        name: int((frame[name] < 0).sum())
-        for name in ("volume", "amount")
-        if int((frame[name] < 0).sum())
-    }
-    if negative:
-        detail = ", ".join(f"{name}<0 共 {count} 行" for name, count in negative.items())
-        raise LocalMarketIncomplete(f"1M 日线成交量/额为负：{detail}")
 
 
 def _require_monthly_execution_aux(window: pl.DataFrame) -> None:

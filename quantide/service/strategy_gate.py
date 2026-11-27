@@ -485,11 +485,13 @@ def read_market_for(
 ) -> LocalMarketFrames:
     """Read and sign the local market one replay of this identity would read."""
     from quantide.config.settings import get_data_home
+    from quantide.service.local_market_rules import index_weight_requirements
 
     home = data_home or get_data_home()
     assets = local_universe(strategy_cls, config)
     interval = class_interval(strategy_cls)
     warmup_sessions = declared_warmup_sessions(strategy_cls, interval, config)
+    req_iw, index_codes = index_weight_requirements(strategy_cls, config, assets)
     if interval == "30m":
         from quantide.service.local_minute_snapshot import (
             read_local_store_minute_market,
@@ -501,6 +503,8 @@ def read_market_for(
             start=start,
             end=end,
             warmup_sessions=warmup_sessions,
+            require_index_weight=req_iw,
+            index_codes=index_codes,
         )
     return read_local_store_market(
         home,
@@ -509,6 +513,8 @@ def read_market_for(
         end=end,
         warmup_sessions=warmup_sessions,
         interval=interval,
+        require_index_weight=req_iw,
+        index_codes=index_codes,
     )
 
 

@@ -32,6 +32,19 @@ def get_index_weight_store() -> IndexWeightStore:
     return _index_weight_store
 
 
+def has_index_weight_store() -> bool:
+    """Return whether the process-wide IndexWeightStore singleton is initialized."""
+    return _index_weight_store is not None
+
+
+def install_index_weight_store(store: IndexWeightStore | None) -> IndexWeightStore | None:
+    """Replace the process-wide IndexWeightStore singleton and return the previous one."""
+    global _index_weight_store
+    previous = _index_weight_store
+    _index_weight_store = store
+    return previous
+
+
 def get_limit_price_store() -> LimitPriceStore:
     """返回 LimitPriceStore 单例（涨跌停限价）。"""
     if _limit_price_store is None:

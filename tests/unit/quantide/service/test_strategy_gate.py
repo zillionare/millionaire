@@ -28,6 +28,7 @@ from quantide.service.local_market_snapshot import (
 from quantide.service.strategy_gate import (
     LOCAL_REPLAY_GAP,
     TunnelToolError,
+    canonical_backtest_config,
     config_for_run,
     current_verdict,
     declaration_for_config,
@@ -1080,3 +1081,135 @@ def test_config_train_window_override_enforces_matching_warmup(market):
             data_home=market,
             config={"symbols": ["000001.SZ"], "train_window": 200},
         )
+
+
+def test_index_pit_gate_requires_index_weight_and_stales_on_edit(market):
+    """R-11: missing/broken index_weight makes index_pit gate INCONCLUSIVE; edits stale PASS."""
+    from quantide.data.models.calendar import Calendar
+    from quantide.data.stores.index_weight import IndexWeightStore
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
+
+    cfg = {
+        "universe_mode": "index_pit",
+        "index_pool_codes": ["000300.SH"],
+        "train_window": 10,
+        "retrain_days": 5,
+        "future_return_horizon": 2,
+        "min_listing_days": 0,
+        "top_k": 2,
+        "invest_amount": 300_000,
+        "features": ["ma20_slope"],
+        "fill_mode": "next_open",
+    }
+    # 1. Empty index_weight store -> INCONCLUSIVE & run_class_check rejects with market_incomplete.
+    missing_verdict = _verdict(market, config=cfg, strategy_cls=LightGBM1DStrategy)
+    assert missing_verdict.badge is Status.INCONCLUSIVE
+    with pytest.raises(TunnelToolError) as exc_info:
+        from quantide.service.strategy_gate import _run_local_check_for
+
+        _run_local_check_for(
+            LightGBM1DStrategy,
+            config=canonical_backtest_config(LightGBM1DStrategy, cfg),
+            preset_id=None,
+            start=START,
+            end=END,
+            data_home=market,
+        )
+    assert exc_info.value.code == "market_incomplete"
+
+    # 2. Corrupt parquet in index_weight -> INCONCLUSIVE (never swallow read error).
+    bad_part = (
+        market / "data/index_weight/partition_key_year=2024/partition_key_month=06/part-0.parquet"
+    )
+    bad_part.parent.mkdir(parents=True, exist_ok=True)
+    bad_part.write_bytes(b"not-a-parquet-file")
+    corrupt_verdict = _verdict(market, config=cfg, strategy_cls=LightGBM1DStrategy)
+    assert corrupt_verdict.badge is Status.INCONCLUSIVE
+    bad_part.unlink()
+
+    # 3. Valid index_weight snapshots covering pre-window PIT & window -> passes and stales on edit.
+    cal = Calendar()
+    cal.load(market / "data/calendar.parquet", fetch_missing=False)
+    iw_store = IndexWeightStore(market / "data/index_weight", cal)
+    snapshot_days = [dt.date(2024, 3, 29), dt.date(2024, 5, 31), dt.date(2024, 6, 28)]
+    constituents = ["600519.SH", "000001.SZ", "600036.SH", "600000.SH", "000002.SZ"]
+    rows = [
+        {"date": d, "index_code": "000300.SH", "con_code": asset, "weight": 20.0}
+        for d in snapshot_days
+        for asset in constituents
+    ]
+    iw_store.append_data(pl.DataFrame(rows).with_columns(pl.col("date").cast(pl.Date)))
+
+    unverified = _verdict(market, config=cfg, strategy_cls=LightGBM1DStrategy)
+    assert unverified.badge is Status.UNVERIFIED
+    report = _run_local_check_for(
+        LightGBM1DStrategy,
+        config=canonical_backtest_config(LightGBM1DStrategy, cfg),
+        preset_id=None,
+        start=START,
+        end=END,
+        data_home=market,
+    )
+    assert report.status is Status.PASS, [c.as_dict() for c in report.checks]
+    passed = _verdict(market, config=cfg, strategy_cls=LightGBM1DStrategy)
+    assert passed.badge is Status.PASS
+
+    # Edit weight inside window -> PASS turns STALE.
+    iw_store.append_data(
+        pl.DataFrame(
+            {
+                "date": [dt.date(2024, 6, 28)],
+                "index_code": ["000300.SH"],
+                "con_code": ["600000.SH"],
+                "weight": [25.5],
+            }
+        ).with_columns(pl.col("date").cast(pl.Date))
+    )
+    stale = _verdict(market, config=cfg, strategy_cls=LightGBM1DStrategy)
+    assert stale.badge is Status.STALE
+
+
+def test_gate_allows_explicit_pool_with_suspension_and_names_real_gap(market):
+    """R-08: explicit pool with suspended day passes gate check; true non-suspended gap names asset/date."""
+    from quantide.service.strategy_gate import config_for_run as _config
+
+    pool = _config(engine_name(RuleRotationStrategy), RuleRotationStrategy)["pool"]
+    part = Path(market) / "data/bars/daily/partition_key_year=2024/partition_key_month=07/part-0.parquet"
+    frame = pl.read_parquet(part).with_columns(
+        pl.when((pl.col("asset") == pool[1]) & (pl.col("date") == dt.date(2024, 7, 1)))
+        .then(None)
+        .otherwise(pl.col("close"))
+        .alias("close"),
+        pl.when((pl.col("asset") == pool[1]) & (pl.col("date") == dt.date(2024, 7, 1)))
+        .then(None)
+        .otherwise(pl.col("open"))
+        .alias("open"),
+        pl.when((pl.col("asset") == pool[1]) & (pl.col("date") == dt.date(2024, 7, 1)))
+        .then(None)
+        .otherwise(pl.col("high"))
+        .alias("high"),
+        pl.when((pl.col("asset") == pool[1]) & (pl.col("date") == dt.date(2024, 7, 1)))
+        .then(None)
+        .otherwise(pl.col("low"))
+        .alias("low"),
+        pl.when((pl.col("asset") == pool[1]) & (pl.col("date") == dt.date(2024, 7, 1)))
+        .then(0.0)
+        .otherwise(pl.col("volume"))
+        .alias("volume"),
+        pl.when((pl.col("asset") == pool[1]) & (pl.col("date") == dt.date(2024, 7, 1)))
+        .then(0.0)
+        .otherwise(pl.col("amount"))
+        .alias("amount"),
+    )
+    frame.write_parquet(part)
+
+    ok_verdict = _verdict(market)
+    assert ok_verdict.badge is Status.UNVERIFIED
+
+    # Now delete a non-suspended bar row -> must refuse as INCONCLUSIVE naming asset and date.
+    broken = frame.filter(~((pl.col("asset") == pool[0]) & (pl.col("date") == dt.date(2024, 7, 2))))
+    broken.write_parquet(part)
+    gap_verdict = _verdict(market)
+    assert gap_verdict.badge is Status.INCONCLUSIVE
+    assert pool[0] in gap_verdict.reason
+    assert "2024-07-02" in gap_verdict.reason

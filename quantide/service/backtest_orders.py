@@ -25,6 +25,7 @@ from quantide.core.errors import (
 from quantide.core.ports.broker import ExecutionResult
 from quantide.data.models import Order, Position, Trade
 from quantide.data.sqlite import db
+from quantide.service.backtest_fill_prices import ensure_bar_tradable
 
 if TYPE_CHECKING:
     from quantide.service.bar_views import HistBarView
@@ -52,6 +53,7 @@ def _prepare_backtest_buy_order(
     # 3. 根据报单价格（考虑涨停）和 shares 确定现金是否充足
     # 日线取第一行，分钟线也取第一行作为报单时的参考价
     row = bars.row(0, named=True)
+    ensure_bar_tradable(asset, row)
     up_limit = row.get("up_limit", 0.0)
 
     # 处理 extra 信息
@@ -150,6 +152,7 @@ def _prepare_backtest_sell_order(
 
     # 2. 确定基准价格
     row = bars.row(0, named=True)
+    ensure_bar_tradable(asset, row)
     down_limit = row.get("down_limit", 0.0)
     ask_price = price
     if ask_price == 0 and self.is_auction_time(order_time):

@@ -31,16 +31,20 @@ class LocalMarketSignInput:
     """Common scoped source input for interval-specific daily/minute signing."""
 
     daily: pl.DataFrame
-    minute: pl.DataFrame | None
     assets: Sequence[str] | None
     window_start: dt.date
     end: dt.date
     sessions: Sequence[dt.date]
-    history_start: dt.date | None
-    warmup_sessions: int
-    security_list: pl.DataFrame | None
-    daily_basic: pl.DataFrame | None
-    calendar_days: Sequence[dt.date] | None
+    minute: pl.DataFrame | None = None
+    history_start: dt.date | None = None
+    warmup_sessions: int = 0
+    security_list: pl.DataFrame | None = None
+    daily_basic: pl.DataFrame | None = None
+    calendar_days: Sequence[dt.date] | None = None
+    suspensions: pl.DataFrame | None = None
+    index_weight: pl.DataFrame | None = None
+    require_index_weight: bool = False
+    index_codes: Sequence[str] | None = None
 
 
 def as_date(value: Any) -> dt.date:
@@ -79,6 +83,7 @@ class LocalStoreSource:
     daily: pl.DataFrame
     security_list: pl.DataFrame | None
     daily_basic: pl.DataFrame | None
+    suspensions: pl.DataFrame | None = None
 
     @property
     def history_start(self) -> dt.date:
@@ -92,6 +97,8 @@ def read_local_store_source(
     warmup_sessions: int,
 ) -> LocalStoreSource:
     """Read the daily frame and auxiliary tables for one signed store window."""
+    from quantide.service.local_market_rules import read_store_suspensions
+
     context = read_local_store_context(data_home, start, end, warmup_sessions)
     history_start = context.history[0] if context.history else context.window[0]
     return LocalStoreSource(
@@ -99,6 +106,7 @@ def read_local_store_source(
         daily=read_bars(context.daily_path, history_start, end),
         security_list=optional_parquet(context.data / "stock_list.parquet"),
         daily_basic=optional_parquet(context.data / "daily_basic.parquet"),
+        suspensions=read_store_suspensions(context.data),
     )
 
 
@@ -152,35 +160,6 @@ def _sessions_with_warmup(
     return window, history
 
 
-def compose_sign_input(
-    daily: pl.DataFrame,
-    minute: pl.DataFrame | None,
-    assets: Sequence[str] | None,
-    window_start: dt.date,
-    end: dt.date,
-    sessions: Sequence[dt.date],
-    history_start: dt.date | None,
-    warmup_sessions: int,
-    security_list: pl.DataFrame | None,
-    daily_basic: pl.DataFrame | None,
-    calendar_days: Sequence[dt.date] | None,
-) -> LocalMarketSignInput:
-    """Construct the one signing input used by every interval reader."""
-    return LocalMarketSignInput(
-        daily=daily,
-        minute=minute,
-        assets=assets,
-        window_start=window_start,
-        end=end,
-        sessions=sessions,
-        history_start=history_start,
-        warmup_sessions=warmup_sessions,
-        security_list=security_list,
-        daily_basic=daily_basic,
-        calendar_days=calendar_days,
-    )
-
-
 def sign_input_from_store(
     store: LocalStoreSource,
     *,
@@ -190,20 +169,36 @@ def sign_input_from_store(
     warmup_sessions: int,
     minute: pl.DataFrame | None = None,
     calendar_days: Sequence[dt.date] | None = None,
+    require_index_weight: bool = False,
+    index_codes: Sequence[str] | None = None,
 ) -> LocalMarketSignInput:
     """Build one interval's signing input from a shared local store read."""
-    return compose_sign_input(
-        store.daily,
-        minute,
-        assets,
-        start,
-        end,
-        store.context.window,
-        store.history_start,
-        warmup_sessions,
-        store.security_list,
-        store.daily_basic,
-        calendar_days,
+    from quantide.service.local_market_rules import read_store_index_weight
+
+    index_weight = read_store_index_weight(
+        store.context.data,
+        history_start=store.history_start,
+        window_start=start,
+        end=end,
+        index_codes=index_codes,
+        required=require_index_weight,
+    )
+    return LocalMarketSignInput(
+        daily=store.daily,
+        assets=assets,
+        window_start=start,
+        end=end,
+        sessions=store.context.window,
+        minute=minute,
+        history_start=store.history_start,
+        warmup_sessions=warmup_sessions,
+        security_list=store.security_list,
+        daily_basic=store.daily_basic,
+        calendar_days=calendar_days,
+        suspensions=store.suspensions,
+        index_weight=index_weight,
+        require_index_weight=require_index_weight,
+        index_codes=index_codes,
     )
 
 
@@ -217,6 +212,5 @@ __all__ = [
     "read_bars",
     "read_local_store_context",
     "read_local_store_source",
-    "compose_sign_input",
     "sign_input_from_store",
 ]

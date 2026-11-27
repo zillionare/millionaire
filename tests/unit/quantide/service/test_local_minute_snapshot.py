@@ -325,3 +325,116 @@ def test_a_materialised_30m_market_requires_its_minute_file(market, tmp_path):
 
     with pytest.raises(LocalMarketIncomplete, match="缺少文件：minute30.parquet"):
         read_materialized_market(directory)
+
+
+def test_30m_auto_and_explicit_universe_keep_suspended_and_new_ipo_assets(market):
+    """R-08: 30m snapshot retains suspended and mid-window newly listed names."""
+    suspended_asset = "600000.SH"
+    new_ipo_asset = "301551.SZ"
+    suspended_day = SESSIONS[2]
+    ipo_day = SESSIONS[-2]
+
+    # Seed daily bars & minute bars for suspended_asset (volume=0 on suspended_day)
+    # and new_ipo_asset (listed at ipo_day in stock_list, rows starting ipo_day).
+    source_daily = pl.read_parquet(ASSETS_ROOT / "2024_bars.parquet").with_columns(
+        pl.col("date").cast(pl.Date)
+    )
+    extra_daily_src = (
+        source_daily.filter(
+            (pl.col("asset") == ASSET) & pl.col("date").is_in(list(SESSIONS))
+        )
+        .sort("date")
+    )
+    daily_rows: list[pl.DataFrame] = []
+    susp_day_df = extra_daily_src.with_columns(
+        pl.lit(suspended_asset).alias("asset"),
+        pl.lit(1.0).alias("adjust"),
+        pl.lit(False).alias("is_st"),
+        (pl.col("close") * 1.1).alias("up_limit"),
+        (pl.col("close") * 0.9).alias("down_limit"),
+        pl.when(pl.col("date") == suspended_day)
+        .then(0.0)
+        .otherwise(pl.col("volume"))
+        .alias("volume"),
+        pl.when(pl.col("date") == suspended_day)
+        .then(0.0)
+        .otherwise(pl.col("amount"))
+        .alias("amount"),
+    )
+    daily_rows.append(susp_day_df)
+    ipo_daily_df = (
+        extra_daily_src.filter(pl.col("date") >= ipo_day)
+        .with_columns(
+            pl.lit(new_ipo_asset).alias("asset"),
+            pl.lit(1.0).alias("adjust"),
+            pl.lit(False).alias("is_st"),
+            (pl.col("close") * 1.1).alias("up_limit"),
+            (pl.col("close") * 0.9).alias("down_limit"),
+        )
+    )
+    daily_rows.append(ipo_daily_df)
+
+    daily_path = (
+        market / "data/bars/daily/partition_key_year=2024/partition_key_month=01/part-0.parquet"
+    )
+    existing_daily = pl.read_parquet(daily_path).filter(
+        ~pl.col("asset").is_in([suspended_asset, new_ipo_asset])
+    )
+    pl.concat([existing_daily, *daily_rows], how="diagonal_relaxed").sort(
+        ["asset", "date"]
+    ).write_parquet(daily_path)
+
+    stock_path = market / "data/stock_list.parquet"
+    stock_df = pl.read_parquet(stock_path)
+    stock_df = stock_df.with_columns(
+        pl.when(pl.col("asset") == new_ipo_asset)
+        .then(pl.lit(ipo_day))
+        .otherwise(pl.col("list_date"))
+        .alias("list_date")
+    )
+    stock_df.write_parquet(stock_path)
+
+    minute_path = market / MINUTE_PART
+    existing_min = pl.read_parquet(minute_path).filter(
+        ~pl.col("asset").is_in([suspended_asset, new_ipo_asset])
+    )
+    susp_min = minute_bars_from_daily(
+        source_daily, assets=[ASSET], sessions=[d for d in SESSIONS if d != suspended_day]
+    ).with_columns(pl.lit(suspended_asset).alias("asset"))
+    ipo_min = minute_bars_from_daily(
+        source_daily, assets=[ASSET], sessions=[d for d in SESSIONS if d >= ipo_day]
+    ).with_columns(pl.lit(new_ipo_asset).alias("asset"))
+    pl.concat([existing_min, susp_min, ipo_min], how="diagonal_relaxed").sort(
+        ["asset", "date"]
+    ).write_parquet(minute_path)
+
+    frames = read_local_store_minute_market(
+        market, assets=None, start=START, end=END, warmup_sessions=0
+    )
+    assert set(frames.snapshot.assets) >= {ASSET, suspended_asset, new_ipo_asset}
+
+    explicit = read_local_store_minute_market(
+        market,
+        assets=[ASSET, suspended_asset, new_ipo_asset],
+        start=START,
+        end=END,
+        warmup_sessions=0,
+    )
+    assert explicit.snapshot.assets == tuple(sorted([ASSET, suspended_asset, new_ipo_asset]))
+
+    # Missing a non-suspended active slot for new_ipo_asset on SESSIONS[-1] must still raise.
+    broken = pl.read_parquet(minute_path).filter(
+        ~(
+            (pl.col("asset") == new_ipo_asset)
+            & (pl.col("date") == dt.datetime.combine(SESSIONS[-1], dt.time(10, 0)))
+        )
+    )
+    broken.write_parquet(minute_path)
+    with pytest.raises(LocalMarketIncomplete, match=new_ipo_asset):
+        read_local_store_minute_market(
+            market,
+            assets=[ASSET, suspended_asset, new_ipo_asset],
+            start=START,
+            end=END,
+            warmup_sessions=0,
+        )

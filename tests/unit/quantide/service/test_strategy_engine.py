@@ -440,3 +440,382 @@ def test_market_for_rejects_bad_strategy_class_path(tmp_path) -> None:
     )
     with pytest.raises(TunnelEnvironmentError):
         market_for(request, tmp_path)
+
+
+from quantide.core.errors import TradeError, TradingHaltedError  # noqa: E402
+from quantide.core.strategy import BaseStrategy  # noqa: E402
+
+
+class _LifecycleParityStrategy(BaseStrategy):
+    """Auto-universe strategy used to compare normal BacktestRunner vs local wind-tunnel replay."""
+
+    BAR_INTERVAL = "1d"
+    STRATEGY_ID = "LifecycleParityStrategy"
+    VERSION = "1.0.0"
+    DISPLAY_NAME = "停牌与次新股一致性测试"
+    fill_mode = "cheat_on_close"
+    WARMUP_SESSIONS = 0
+    PARAMS: dict[str, object] = {
+        "fill_mode": "cheat_on_close",
+        "invest": 50_000,
+    }
+
+    @staticmethod
+    def default_config() -> dict[str, object]:
+        return dict(_LifecycleParityStrategy.PARAMS)
+
+    async def on_bar(self, tm: dt.datetime) -> None:
+        from quantide.data.models.calendar import calendar
+        from quantide.data.models.daily_bars import daily_bars
+
+        prev_day = calendar.day_shift(tm.date(), -1)
+        prev = daily_bars.get_bars_in_range(prev_day, prev_day)
+        if prev.is_empty():
+            return
+        assets = sorted(prev["asset"].unique().to_list())
+        for asset in assets:
+            pos = self.broker.positions.get(asset)
+            held = float(getattr(pos, "shares", 0) or 0) if pos is not None else 0.0
+            avail = float(getattr(pos, "avail", 0) or 0) if pos is not None else 0.0
+            if asset == "600000.SH" and avail > 0 and tm.date() >= dt.date(2024, 1, 12):
+                try:
+                    await self.broker.sell(asset, avail, price=0, order_time=tm)
+                except TradeError:
+                    pass
+                continue
+            if held <= 0:
+                try:
+                    await self.broker.buy(asset, 500, price=0, order_time=tm)
+                except TradeError:
+                    pass
+
+
+def _seed_e2e_lifecycle_store(root):
+    """Build a self-contained local store with multi-day suspension and mid-window new listing."""
+    sessions = [
+        dt.date(2024, 1, day)
+        for day in (2, 3, 4, 5, 8, 9, 10, 11, 12, 15, 16, 17, 18, 19, 22)
+    ]
+    window_start = sessions[5]  # 2024-01-09
+    end = sessions[-1]  # 2024-01-22
+    ipo_day = sessions[8]  # 2024-01-12 (inside window)
+    halt_days = {sessions[7], sessions[8], sessions[9], sessions[10]}  # 4-day suspension
+
+    data = root / "data"
+    for sub in ("bars/daily", "limit_price", "bars/index", "index_weight", "bars/minute30"):
+        (data / sub).mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"date": sessions}).with_columns(
+        pl.col("date").cast(pl.Date), pl.lit(1, dtype=pl.Int64).alias("is_open")
+    ).write_parquet(data / "calendar.parquet")
+    pl.DataFrame(
+        {
+            "asset": ["000001.SZ", "600000.SH", "301551.SZ"],
+            "name": ["平安银行", "浦发银行", "无线传媒"],
+            "pinyin": ["PAYH", "PFYH", "WXCM"],
+            "list_date": [dt.date(1991, 4, 3), dt.date(1999, 11, 10), ipo_day],
+            "delist_date": [None, None, None],
+        }
+    ).with_columns(
+        pl.col("list_date").cast(pl.Date), pl.col("delist_date").cast(pl.Date)
+    ).write_parquet(data / "stock_list.parquet")
+
+    rows = []
+    limit_rows = []
+    adj_rows = []
+    basic_rows = []
+    for idx, day in enumerate(sessions):
+        for asset, base in (("000001.SZ", 10.0), ("600000.SH", 8.0)):
+            is_halt = asset == "600000.SH" and day in halt_days
+            price = round(base + idx * 0.1, 2)
+            vol = 0.0 if is_halt else 1_000_000.0
+            amt = 0.0 if is_halt else price * vol
+            rows.append(
+                {
+                    "date": day,
+                    "asset": asset,
+                    "open": price,
+                    "high": round(price * 1.02, 2),
+                    "low": round(price * 0.98, 2),
+                    "close": price,
+                    "volume": vol,
+                    "amount": amt,
+                    "adjust": 1.0,
+                    "is_st": False,
+                    "up_limit": round(price * 1.1, 2),
+                    "down_limit": round(price * 0.9, 2),
+                }
+            )
+            limit_rows.append(
+                {
+                    "date": day,
+                    "asset": asset,
+                    "up_limit": round(price * 1.1, 2),
+                    "down_limit": round(price * 0.9, 2),
+                }
+            )
+            adj_rows.append({"date": day, "asset": asset, "adj_factor": 1.0})
+            basic_rows.append(
+                {"date": day, "asset": asset, "total_mv": 1e10, "circ_mv": 1e10}
+            )
+        if day >= ipo_day:
+            price = round(20.0 + idx * 0.2, 2)
+            rows.append(
+                {
+                    "date": day,
+                    "asset": "301551.SZ",
+                    "open": price,
+                    "high": round(price * 1.02, 2),
+                    "low": round(price * 0.98, 2),
+                    "close": price,
+                    "volume": 500_000.0,
+                    "amount": price * 500_000.0,
+                    "adjust": 1.0,
+                    "is_st": False,
+                    "up_limit": round(price * 1.2, 2),
+                    "down_limit": round(price * 0.8, 2),
+                }
+            )
+            limit_rows.append(
+                {
+                    "date": day,
+                    "asset": "301551.SZ",
+                    "up_limit": round(price * 1.2, 2),
+                    "down_limit": round(price * 0.8, 2),
+                }
+            )
+            adj_rows.append({"date": day, "asset": "301551.SZ", "adj_factor": 1.0})
+            basic_rows.append(
+                {"date": day, "asset": "301551.SZ", "total_mv": 5e9, "circ_mv": 5e9}
+            )
+
+    part_dir = data / "bars/daily/partition_key_year=2024/partition_key_month=01"
+    part_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(rows).with_columns(pl.col("date").cast(pl.Date)).sort(
+        ["asset", "date"]
+    ).write_parquet(part_dir / "part-0.parquet")
+    lim_dir = data / "limit_price/partition_key_year=2024/partition_key_month=01"
+    lim_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(limit_rows).with_columns(pl.col("date").cast(pl.Date)).write_parquet(
+        lim_dir / "part-0.parquet"
+    )
+    pl.DataFrame(adj_rows).with_columns(pl.col("date").cast(pl.Date)).write_parquet(
+        data / "adj_factor.parquet"
+    )
+    pl.DataFrame(basic_rows).with_columns(pl.col("date").cast(pl.Date)).write_parquet(
+        data / "daily_basic.parquet"
+    )
+    return window_start, end
+
+
+def test_offline_market_reads_only_materialized_index_weight_slice(tmp_path):
+    """R-11 & N-12: offline_market reads materialized slice, never private global store or swallows errors."""
+    import quantide.data as data_package
+    from quantide.data import get_index_weight_store, init_data
+    from quantide.data.sqlite import db
+    from quantide.service.local_market_snapshot import read_local_store_market, write_local_market
+    from quantide.service.strategy_market import offline_market, prepare_local_market
+
+    store_home = tmp_path / "global_store"
+    mat_dir = tmp_path / "materialized"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    sessions = [dt.date(2024, 1, day) for day in (2, 3, 4, 5, 8)]
+    (store_home / "data" / "bars" / "daily").mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({"date": sessions}).with_columns(
+        pl.col("date").cast(pl.Date), pl.lit(1, dtype=pl.Int64).alias("is_open")
+    ).write_parquet(store_home / "data" / "calendar.parquet")
+    pl.DataFrame(
+        {
+            "date": sessions,
+            "asset": ["000001.SZ"] * len(sessions),
+            "open": [10.0] * len(sessions),
+            "high": [10.2] * len(sessions),
+            "low": [9.8] * len(sessions),
+            "close": [10.0] * len(sessions),
+            "volume": [1000.0] * len(sessions),
+            "amount": [10000.0] * len(sessions),
+            "adjust": [1.0] * len(sessions),
+            "is_st": [False] * len(sessions),
+            "up_limit": [11.0] * len(sessions),
+            "down_limit": [9.0] * len(sessions),
+        }
+    ).with_columns(pl.col("date").cast(pl.Date)).write_parquet(
+        store_home / "data" / "bars" / "daily" / "part-0.parquet"
+    )
+    pl.DataFrame(
+        {
+            "asset": ["000001.SZ", "888888.SZ"],
+            "name": ["平安", "全局干扰"],
+            "list_date": [dt.date(1991, 4, 3), dt.date(1991, 4, 3)],
+            "delist_date": [None, None],
+        }
+    ).with_columns(
+        pl.col("list_date").cast(pl.Date), pl.col("delist_date").cast(pl.Date)
+    ).write_parquet(store_home / "data" / "stock_list.parquet")
+
+    # Seed signed snapshot BEFORE adding extra un-signed global rows.
+    from quantide.data.models.calendar import Calendar
+    from quantide.data.stores.index_weight import IndexWeightStore
+
+    cal = Calendar()
+    cal.load(store_home / "data" / "calendar.parquet", fetch_missing=False)
+    iw = IndexWeightStore(store_home / "data" / "index_weight", cal)
+    iw.append_data(
+        pl.DataFrame(
+            {
+                "date": [sessions[0]],
+                "index_code": ["000300.SH"],
+                "con_code": ["000001.SZ"],
+                "weight": [100.0],
+            }
+        ).with_columns(pl.col("date").cast(pl.Date))
+    )
+    frames = read_local_store_market(
+        store_home, assets=["000001.SZ"], start=sessions[0], end=sessions[-1], warmup_sessions=0
+    )
+    write_local_market(frames, mat_dir)
+
+    # Now mutate the global store on disk and install it globally via official init_data.
+    iw.append_data(
+        pl.DataFrame(
+            {
+                "date": [sessions[0], dt.date(2024, 12, 31)],
+                "index_code": ["000300.SH", "000300.SH"],
+                "con_code": ["888888.SZ", "999999.SZ"],
+                "weight": [50.0, 50.0],
+            }
+        ).with_columns(pl.col("date").cast(pl.Date))
+    )
+    prev_iw = data_package._index_weight_store
+    prev_db = db.db_path if db.is_ready else None
+    try:
+        init_data(store_home, init_db=True, db_path=tmp_path / "app.db", fetch_missing=False)
+        market = prepare_local_market(mat_dir, scratch, sessions[0], sessions[-1], "1d")
+        with offline_market(*market, scratch):
+            isolated = get_index_weight_store()
+            cons = isolated.constituents("000300.SH", as_of=dt.date(2024, 12, 31))
+            assert cons["con_code"].to_list() == ["000001.SZ"]
+    finally:
+        data_package._index_weight_store = prev_iw
+        if prev_db:
+            db.init(prev_db)
+        else:
+            db._initialized = False
+            db.db_path = ""
+
+    # Corrupted scratch index_weight.parquet must fail loudly, not be swallowed.
+    (scratch / "index_weight.parquet").write_bytes(b"corrupt")
+    with pytest.raises(Exception):
+        with offline_market(*market, scratch):
+            pass
+
+
+def test_e2e_local_replay_matches_normal_backtest_with_suspension_and_new_listing(tmp_path):
+    """R-08 E2E: normal BacktestRunner and wind-tunnel local replay produce identical orders/fills."""
+    import asyncio
+    import quantide.data as data_package
+    from quantide.core.enums import FrameType
+    from quantide.data import init_data
+    from quantide.data.models.calendar import calendar
+    from quantide.data.models.daily_bars import daily_bars
+    from quantide.data.models.daily_basic import daily_basic
+    from quantide.data.models.minute_bars import minute_bars
+    from quantide.data.models.stocks import stock_list
+    from quantide.data.sqlite import db
+    from quantide.service.local_market_snapshot import read_local_store_market
+    from quantide.service.runner import BacktestRunner
+    from quantide.service.strategy_engine import build_local_bundle, run_backtest
+    from quantide.service.strategy_market import (
+        _calendar_restore,
+        _calendar_snapshot,
+        _daily_dates_restore,
+        _daily_dates_snapshot,
+    )
+
+    store_home = tmp_path / "store"
+    window_start, end = _seed_e2e_lifecycle_store(store_home)
+
+    prev_cal = _calendar_snapshot(calendar)
+    prev_daily = _daily_dates_snapshot(daily_bars)
+    prev_daily_init = daily_bars._initialized
+    prev_stock = stock_list.data
+    prev_basic = (daily_basic._data, daily_basic._loaded)
+    prev_min = minute_bars._store
+    prev_stores = (
+        data_package._index_bars_store,
+        data_package._index_weight_store,
+        data_package._limit_price_store,
+        data_package._minute_bars_store,
+    )
+    prev_db = db.db_path if db.is_ready else None
+
+    pid = "bt-r08-e2e"
+    cfg = _LifecycleParityStrategy.default_config()
+    try:
+        init_data(store_home, init_db=True, db_path=tmp_path / "normal.db", fetch_missing=False)
+        asyncio.run(
+            BacktestRunner().run(
+                _LifecycleParityStrategy,
+                cfg,
+                window_start,
+                end,
+                frame_type=FrameType.DAY,
+                initial_cash=1_000_000,
+                portfolio_id=pid,
+            )
+        )
+        normal_orders = reduce_orders(db.orders_all(pid))
+        normal_trades = reduce_trades(db.trades_all(pid))
+    finally:
+        _daily_dates_restore(daily_bars, prev_daily)
+        daily_bars._initialized = prev_daily_init
+        _calendar_restore(calendar, prev_cal)
+        stock_list._data = prev_stock
+        daily_basic._data, daily_basic._loaded = prev_basic
+        minute_bars._store = prev_min
+        (
+            data_package._index_bars_store,
+            data_package._index_weight_store,
+            data_package._limit_price_store,
+            data_package._minute_bars_store,
+        ) = prev_stores
+        if prev_db:
+            db.init(prev_db)
+        else:
+            db._initialized = False
+            db.db_path = ""
+
+    frames = read_local_store_market(
+        store_home, assets=None, start=window_start, end=end, warmup_sessions=0
+    )
+    assert set(frames.snapshot.assets) == {"000001.SZ", "301551.SZ", "600000.SH"}
+
+    bundle = build_local_bundle(
+        _LifecycleParityStrategy, frames, tmp_path / "materialized", config=cfg
+    )
+    evidence = run_backtest(bundle.request)
+
+    assert evidence.error == ""
+    assert evidence.orders == normal_orders
+    assert evidence.trades == normal_trades
+    traded_assets = {row["asset"] for row in evidence.trades}
+    assert {"000001.SZ", "600000.SH", "301551.SZ"} <= traded_assets
+    # Suspended days must produce JUNK/rejected sell attempts, never silent fills.
+    assert any(
+        o["asset"] == "600000.SH" and o["status"] != 0 and o["side"] == "sell"
+        for o in evidence.orders
+    )
+
+    # Editing suspended-day bar alters snapshot digest.
+    part = store_home / "data/bars/daily/partition_key_year=2024/partition_key_month=01/part-0.parquet"
+    pl.read_parquet(part).with_columns(
+        pl.when((pl.col("asset") == "600000.SH") & (pl.col("date") == dt.date(2024, 1, 12)))
+        .then(pl.col("close") + 0.25)
+        .otherwise(pl.col("close"))
+        .alias("close")
+    ).write_parquet(part)
+    mutated = read_local_store_market(
+        store_home, assets=None, start=window_start, end=end, warmup_sessions=0
+    )
+    assert mutated.snapshot.digest != frames.snapshot.digest

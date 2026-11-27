@@ -13,8 +13,19 @@ import datetime
 from typing import Any
 
 from quantide.core.enums import BidType, OrderSide
-from quantide.core.errors import LimitPrice
+from quantide.core.errors import LimitPrice, TradingHaltedError
 from quantide.data.models import Order
+
+
+def ensure_bar_tradable(asset: str, row: dict[str, Any]) -> None:
+    """Reject explicitly suspended bars (`volume <= 0`, `price_status`, or null close)."""
+    status = str(row.get("price_status") or "").strip().lower()
+    if status == "suspended":
+        raise TradingHaltedError(asset)
+    if "volume" in row and row["volume"] is not None and float(row["volume"]) <= 0:
+        raise TradingHaltedError(asset)
+    if row.get("close") is None:
+        raise TradingHaltedError(asset)
 
 
 def clamp_fill_to_limit(order: Order, price: float, side: OrderSide) -> float:

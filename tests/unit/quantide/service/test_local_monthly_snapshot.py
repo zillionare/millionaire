@@ -106,3 +106,70 @@ def test_monthly_signature_refuses_a_missing_warmup_bar(market):
 
     with pytest.raises(LocalMarketIncomplete, match="缺少 1 个交易日行情"):
         _read(market)
+
+
+def test_monthly_auto_and_explicit_universe_keep_suspended_and_new_ipo_assets(market):
+    """R-08: 1M snapshot retains suspended and mid-window newly listed assets."""
+    suspended_asset = "600000.SH"
+    new_ipo_asset = "301551.SZ"
+    suspended_day = dt.date(2024, 6, 3)
+    ipo_day = dt.date(2024, 7, 1)
+
+    bars_root = market / "data/bars/daily"
+    all_parts = sorted(bars_root.rglob("*.parquet"))
+    base = pl.concat([pl.read_parquet(p) for p in all_parts]).filter(
+        pl.col("asset") == MONTHLY_ASSET
+    )
+    susp_clone = base.with_columns(
+        pl.lit(suspended_asset).alias("asset"),
+        pl.when(pl.col("date") == suspended_day)
+        .then(0.0)
+        .otherwise(pl.col("volume"))
+        .alias("volume"),
+        pl.when(pl.col("date") == suspended_day)
+        .then(0.0)
+        .otherwise(pl.col("amount"))
+        .alias("amount"),
+    )
+    ipo_clone = base.filter(pl.col("date") >= ipo_day).with_columns(
+        pl.lit(new_ipo_asset).alias("asset")
+    )
+    combined = pl.concat([base, susp_clone, ipo_clone]).with_columns(
+        pl.col("date").dt.year().alias("_year"),
+        pl.col("date").dt.month().alias("_month"),
+    )
+    for (year, month), part in combined.group_by(["_year", "_month"], maintain_order=True):
+        target = (
+            bars_root
+            / f"partition_key_year={int(year)}"
+            / f"partition_key_month={int(month):02d}"
+            / "part-0.parquet"
+        )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part.drop(["_year", "_month"]).sort(["asset", "date"]).write_parquet(target)
+
+    stock_path = market / "data/stock_list.parquet"
+    stock_df = pl.read_parquet(stock_path).with_columns(
+        pl.when(pl.col("asset") == new_ipo_asset)
+        .then(pl.lit(ipo_day))
+        .otherwise(pl.col("list_date"))
+        .alias("list_date")
+    )
+    stock_df.write_parquet(stock_path)
+
+    auto_frames = read_local_store_market(
+        market, assets=None, start=START, end=END, warmup_sessions=WARMUP, interval="1M"
+    )
+    assert set(auto_frames.snapshot.assets) == {MONTHLY_ASSET, suspended_asset, new_ipo_asset}
+
+    explicit_frames = read_local_store_market(
+        market,
+        assets=[MONTHLY_ASSET, suspended_asset, new_ipo_asset],
+        start=START,
+        end=END,
+        warmup_sessions=WARMUP,
+        interval="1M",
+    )
+    assert explicit_frames.snapshot.assets == tuple(
+        sorted([MONTHLY_ASSET, suspended_asset, new_ipo_asset])
+    )
