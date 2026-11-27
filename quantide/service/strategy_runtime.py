@@ -18,7 +18,8 @@ from quantide.core.strategy import BaseStrategy, RiskStrategy, Strategy
 from quantide.data.models.calendar import calendar
 from quantide.data.models.daily_bars import daily_bars
 from quantide.data.sqlite import db
-from quantide.service.backtest_options import resolve_execution_for_interval, resolve_slippage
+from quantide.service.backtest_options import resolve_execution_for_interval
+from quantide.service.backtest_params import normalize_fee_keys
 from quantide.service.backtest_restore import (
     new_backtest_run,
     persisted_backtest_interval,
@@ -28,7 +29,6 @@ from quantide.service.discovery import strategy_loader
 from quantide.service.factor_audit import feature_audit_binding
 from quantide.service.registry import BrokerRegistry
 from quantide.service.risk_programs import build_live_risk_strategies
-from quantide.service.runtime_config import _float_or
 from quantide.service.runtime_intents import RuntimeIntentExecution
 from quantide.service.runtime_models import BacktestRun, StrategyRuntime, build_backtest_spec
 from quantide.service.runtime_proxies import (
@@ -248,6 +248,7 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
     def _validate_backtest_config(
         strategy_name: str, config: dict[str, Any], interval: str
     ) -> dict[str, Any]:
+        config = normalize_fee_keys(config)
         strategy_cls = strategy_loader.load_from_cache().get(strategy_name)
         if strategy_cls is not None:
             strategy_cls = _independent_strategy(strategy_cls)
@@ -323,8 +324,10 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         market_data: Any,
         config: dict[str, Any] | None = None,
     ) -> StrategyRuntime:
-        # R-06: hold the lock across check → gate → start so a double click or retry
-        # cannot race two paper accounts into existence.
+        if not str(portfolio_id or "").strip():
+            from quantide.service.strategy_wind_tunnel import SimulationGateError
+
+            raise SimulationGateError("缺少源回测 ID，拒绝在无有效回测 PASS 时转入仿真")
         with self._deploy_lock("paper", portfolio_id):
             return self._deploy_to_paper_locked(
                 portfolio_id, principal, registry, market_data, config
@@ -344,38 +347,13 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         existing = self.get_active_backtest_deployment(run.portfolio_id, "paper")
         if existing is not None:
             return existing
-        effective_config = config if config is not None else run.config
+        effective_config = normalize_fee_keys(config if config is not None else run.config)
         self._validate_config_interval(effective_config, run.interval)
-        gate_config = {**dict(effective_config or {}), "initial_cash": float(principal)}
-        self._require_simulation_gate(run, gate_config)
-        account_id = f"paper-{run.strategy_name}-{uuid.uuid4().hex[:8]}"
-        config = effective_config or {}
-        broker = PaperBroker.create(
-            portfolio_id=account_id,
-            portfolio_name=f"{run.strategy_name}-paper",
-            principal=principal,
-            commission=_float_or(config.get("commission"), 1e-4),
-            stamp_tax=_float_or(config.get("stamp_duty"), 5e-4),
-            transfer_fee=_float_or(config.get("transfer_fee"), 1e-5),
-            min_commission=_float_or(config.get("min_commission"), 5.0),
-            slippage=resolve_slippage(config),
-            auction_epsilon=_float_or(config.get("auction_epsilon"), 0.001),
-            market_data=market_data,
+        verdict = self._require_simulation_gate(
+            run, {**effective_config, "initial_cash": float(principal)}
         )
-        runtime = self._runtime
-        if runtime is None:
-            raise RuntimeError("runtime 未初始化")
-        port = broker
-        handle = register_port_backed_broker(
-            registry=runtime.registry,
-            adapters=runtime.adapters,
-            # PaperBroker omits optional extension kwargs from the generic port.
-            port=cast(BrokerPort, port),
-            portfolio_id=account_id,
-            kind=BrokerKind.SIMULATION,
-            portfolio_name=f"{run.strategy_name}-paper",
-            status=True,
-            is_connected=True,
+        account_id, handle = self._create_paper_handle(
+            run.strategy_name, principal, effective_config, market_data
         )
         return self._start_strategy_runtime(
             mode="paper",
@@ -388,7 +366,47 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             interval=run.interval,
             market_data=market_data,
             principal=principal,
+            gate_verified=True,
+            gate_fingerprint=str(getattr(verdict, "fingerprint", "") or ""),
+            gate_snapshot=self._gate_snapshot_from_verdict(verdict, run),
         )
+
+    def _create_paper_handle(
+        self,
+        strategy_name: str,
+        principal: float,
+        config: dict[str, Any],
+        market_data: Any,
+    ) -> tuple[str, Any]:
+        from quantide.service.backtest_params import resolve_fee_config
+
+        if self._runtime is None:
+            raise RuntimeError("runtime 未初始化")
+        account_id = f"paper-{strategy_name}-{uuid.uuid4().hex[:8]}"
+        fees = resolve_fee_config(config)
+        broker = PaperBroker.create(
+            portfolio_id=account_id,
+            portfolio_name=f"{strategy_name}-paper",
+            principal=principal,
+            commission=fees["commission"],
+            stamp_tax=fees["stamp_duty"],
+            transfer_fee=fees["transfer_fee"],
+            min_commission=fees["min_commission"],
+            slippage=fees["slippage"],
+            auction_epsilon=fees["auction_epsilon"],
+            market_data=market_data,
+        )
+        handle = register_port_backed_broker(
+            registry=self._runtime.registry,
+            adapters=self._runtime.adapters,
+            port=cast(BrokerPort, broker),
+            portfolio_id=account_id,
+            kind=BrokerKind.SIMULATION,
+            portfolio_name=f"{strategy_name}-paper",
+            status=True,
+            is_connected=True,
+        )
+        return account_id, handle
 
     def deploy_to_live(
         self,
@@ -398,32 +416,31 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         market_data: Any,
         config: dict[str, Any] | None = None,
     ) -> StrategyRuntime:
-        require_live_trading()
-        run = self._resolve_backtest_run(portfolio_id)
-        if run.status == "failed":
-            raise RuntimeError(f"回测不可投放：{run.error or '回测已失败'}")
-        existing = self.get_active_backtest_deployment(run.portfolio_id, "live")
-        if existing is not None:
-            return existing
-        effective_config = config if config is not None else run.config
-        self._validate_config_interval(effective_config, run.interval)
-        broker = self._gateway_broker
-        account_kind = "gateway"
-        account_id = "gateway"
-        if broker is None:
-            raise RuntimeError("gateway broker 未初始化")
-        return self._start_strategy_runtime(
-            mode="live",
-            strategy_name=run.strategy_name,
-            config=effective_config,
-            broker=broker,
-            portfolio_id=account_id,
-            source_backtest_portfolio_id=run.portfolio_id,
-            account_kind=account_kind,
-            interval=run.interval,
-            market_data=market_data,
-            principal=0.0,
-        )
+        require_live_trading()  # CE refuses live trading; live gate deferred to v0.6.
+        with self._deploy_lock("live", portfolio_id):
+            run = self._resolve_backtest_run(portfolio_id)
+            if run.status == "failed":
+                raise RuntimeError(f"回测不可投放：{run.error or '回测已失败'}")
+            existing = self.get_active_backtest_deployment(run.portfolio_id, "live")
+            if existing is not None:
+                return existing
+            effective_config = normalize_fee_keys(config if config is not None else run.config)
+            self._validate_config_interval(effective_config, run.interval)
+            broker = self._gateway_broker
+            if broker is None:
+                raise RuntimeError("gateway broker 未初始化")
+            return self._start_strategy_runtime(
+                mode="live",
+                strategy_name=run.strategy_name,
+                config=effective_config,
+                broker=broker,
+                portfolio_id="gateway",
+                source_backtest_portfolio_id=run.portfolio_id,
+                account_kind="gateway",
+                interval=run.interval,
+                market_data=market_data,
+                principal=0.0,
+            )
 
     def stop_strategy_runtime(self, runtime_id: str) -> None:
         with self._lock:
@@ -447,49 +464,22 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             logger.warning("策略任务卸载失败 {}: {}", runtime_id, exc)
 
     def start_strategy_runtime(self, runtime_id: str) -> StrategyRuntime:
-        with self._lock:
-            current = self._strategy_runtimes.get(runtime_id)
-            if current is not None and current.status in {"running", "stopping"}:
-                return current
-            block = self._blocked_strategies.get(runtime_id)
-            if block is not None:
-                self._record_risk_event(
-                    scope="strategy",
-                    target_id=runtime_id,
-                    title="策略启动被阻止",
-                    message=(
-                        "策略运行时 "
-                        f"{runtime_id}"
-                        " 仍处于风控封锁："
-                        f"{block.get('reason') or '待确认解除'}"
-                    ),
-                    severity="critical",
-                    blocked=True,
+        """Start or resume one strategy runtime under a single critical-section lock (N-5)."""
+        from quantide.service.strategy_wind_tunnel import SimulationGateError
+
+        with self._deploy_lock("runtime", runtime_id):
+            prepared = self._prepare_runtime_start(runtime_id)
+            if isinstance(prepared, StrategyRuntime):
+                return prepared
+            try:
+                runtime = self._start_from_spec(prepared)
+            except SimulationGateError as exc:
+                self._mark_runtime_status(
+                    runtime_id, status="blocked", block_scope="gate", block_reason=str(exc)
                 )
-                raise RuntimeError(f"策略运行时已被封锁: {runtime_id}")
-            spec = self._runtime_specs.get(runtime_id)
-            if spec is None:
-                raise RuntimeError(f"策略运行时配置不存在: {runtime_id}")
-            account_key = self._account_key(
-                str(spec.get("mode") or ""), str(spec.get("portfolio_id") or "")
-            )
-            account_block = self._blocked_accounts.get(account_key)
-            if account_block is not None:
-                self._record_risk_event(
-                    scope="account",
-                    target_id=account_key,
-                    title="账户启动被阻止",
-                    message=(
-                        f"账户 {account_key} 仍处于风控封锁，无法恢复策略 {runtime_id}："
-                        f"{account_block.get('reason') or '待确认解除'}"
-                    ),
-                    severity="critical",
-                    blocked=True,
-                )
-                raise RuntimeError(f"账户已被封锁: {account_key}")
-            spec["status"] = "running"
-            self._save_specs()
-        return self._start_from_spec(spec)
+                raise
+            self._mark_runtime_status(runtime_id, status="running")
+            return runtime
 
     def backtest_deployment_modes(self, portfolio_id: str) -> dict[str, dict[str, Any]]:
         """返回某个回测当前活跃的投放模式。
@@ -634,17 +624,11 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             preset_id=str((spec or {}).get("preset_id") or ""),
         )
 
-    def _require_simulation_gate(self, run: BacktestRun, config: dict[str, Any] | None) -> None:
-        """Refuse paper deployment unless the backtest identity holds a current PASS.
-
-        The check uses the same fingerprint the wind tunnel records: strategy
-        source, effective config, preset, range, factors and the local market's
-        content signature.  A stale verdict, a sample-only verdict, a different
-        market or an unwired interval all block here with the reason attached.
-        """
+    def _require_simulation_gate(self, run: BacktestRun, config: dict[str, Any] | None) -> Any:
+        """Refuse paper deployment unless the backtest identity holds a current PASS."""
         from quantide.service.strategy_gate import require_backtest_paper_gate
 
-        require_backtest_paper_gate(run, config)
+        return require_backtest_paper_gate(run, config)
 
     @staticmethod
     def _validate_config_interval(config: dict[str, Any] | None, interval: str) -> None:
@@ -694,59 +678,83 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         runtime_id: str | None = None,
         strategy_id: str | None = None,
         persist: bool = True,
+        **gate_meta: Any,
     ) -> StrategyRuntime:
         if mode == "live":
             require_live_trading()
-        # R-05: a paper runtime that starts or resumes from a persisted spec must
-        # still hold a current PASS.  The gate verifies the strategy identity, so
-        # a deploy-time fee override that resolves to the same execution contract
-        # does not turn the verdict stale.
-        self._require_restart_gate(mode, source_backtest_portfolio_id, config)
-        strategy_id = strategy_id or f"{strategy_name}-{uuid.uuid4().hex[:8]}"
-        runtime_id = runtime_id or f"{mode}:{portfolio_id}:{strategy_id}"
-        _validate_runtime_start(
-            self, strategy_name, config, interval, mode, portfolio_id, runtime_id
-        )
-        runtime = StrategyRuntime(
-            runtime_id=runtime_id,
+        return self._start_verified_runtime(
             mode=mode,
             strategy_name=strategy_name,
-            strategy_id=strategy_id,
+            config=normalize_fee_keys(config),
+            broker=broker,
             portfolio_id=portfolio_id,
             source_backtest_portfolio_id=source_backtest_portfolio_id,
             account_kind=account_kind,
-            status="running",
-            config=config,
             interval=interval,
-            symbols=self._extract_symbols(config),
+            market_data=market_data,
             principal=principal,
+            runtime_id=runtime_id,
+            strategy_id=strategy_id,
+            persist=persist,
+            gate_meta=gate_meta,
+        )
+
+    def _start_verified_runtime(
+        self,
+        *,
+        gate_meta: dict[str, Any],
+        **params: Any,
+    ) -> StrategyRuntime:
+        if not gate_meta.get("gate_verified"):
+            self._require_restart_gate(
+                params["mode"],
+                params["source_backtest_portfolio_id"],
+                params["config"],
+                strategy_name=params["strategy_name"],
+                strategy_id=params.get("strategy_id") or "",
+                interval=params["interval"],
+                principal=params["principal"],
+                gate_fingerprint=str(gate_meta.get("gate_fingerprint") or ""),
+                gate_snapshot=gate_meta.get("gate_snapshot"),
+            )
+        strategy_id = (
+            params.get("strategy_id") or f"{params['strategy_name']}-{uuid.uuid4().hex[:8]}"
+        )
+        runtime_id = (
+            params.get("runtime_id") or f"{params['mode']}:{params['portfolio_id']}:{strategy_id}"
+        )
+        _validate_runtime_start(
+            self,
+            params["strategy_name"],
+            params["config"],
+            params["interval"],
+            params["mode"],
+            params["portfolio_id"],
+            runtime_id,
+        )
+        runtime = StrategyRuntime(
+            runtime_id=runtime_id,
+            mode=params["mode"],
+            strategy_name=params["strategy_name"],
+            strategy_id=strategy_id,
+            portfolio_id=params["portfolio_id"],
+            source_backtest_portfolio_id=params["source_backtest_portfolio_id"],
+            account_kind=params["account_kind"],
+            status="running",
+            config=params["config"],
+            interval=params["interval"],
+            symbols=self._extract_symbols(params["config"]),
+            principal=params["principal"],
             stop_event=threading.Event(),
-            broker=broker,
+            broker=params["broker"],
         )
         runtime.thread = threading.Thread(
             target=self._run_strategy_loop,
-            args=(runtime, interval, market_data),
+            args=(runtime, params["interval"], params["market_data"]),
             daemon=True,
             name=f"strategy-{strategy_id}",
         )
-        with self._lock:
-            self._strategy_runtimes[runtime_id] = runtime
-            if persist:
-                self._runtime_specs[runtime_id] = {
-                    "runtime_id": runtime_id,
-                    "mode": mode,
-                    "strategy_name": strategy_name,
-                    "strategy_id": strategy_id,
-                    "portfolio_id": portfolio_id,
-                    "source_backtest_portfolio_id": source_backtest_portfolio_id,
-                    "account_kind": account_kind,
-                    "status": "running",
-                    "config": config,
-                    "symbols": runtime.symbols,
-                    "principal": principal,
-                    "interval": interval,
-                }
-                self._save_specs()
+        self._store_runtime_entry(runtime, bool(params["persist"]), gate_meta)
         _attach_runtime_tasks(runtime)
         runtime.thread.start()
         return runtime
@@ -959,27 +967,6 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
     ) -> list[Any]:
         """Build only explicitly adapted selected risk programs."""
         return build_live_risk_strategies(strategy_cls, broker, config, frame_type=frame_type)
-
-    def _build_quotes(self, symbols: list[str], market_data: Any) -> dict[str, dict[str, Any]]:
-        result: dict[str, dict[str, Any]] = {}
-        if not symbols:
-            symbols = ["000001.SZ"]
-        if market_data is None:
-            return result
-        snaps = market_data.snapshot(symbols)
-        for symbol in symbols:
-            snap = snaps.get(symbol)
-            if snap is None:
-                continue
-            result[symbol] = {
-                "lastPrice": float(snap.price or 0),
-                "open": float(snap.open or 0),
-                "high": float(snap.high or 0),
-                "low": float(snap.low or 0),
-                "volume": float(snap.volume or 0),
-                "amount": float(snap.amount or 0),
-            }
-        return result
 
     def _extract_symbols(self, config: dict[str, Any]) -> list[str]:
         from quantide.service.shadow_support import config_symbols

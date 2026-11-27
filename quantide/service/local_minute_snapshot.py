@@ -72,11 +72,17 @@ def read_local_store_minute_market(
     warmup_sessions: int = 0,
 ) -> LocalMarketFrames:
     """Read and sign the local store's closed 30m market for one universe."""
-    from quantide.service.local_market_snapshot import _require_declared_warmup
+    from quantide.service.local_market_snapshot import (
+        _require_declared_warmup,
+        _require_pre_window_bars,
+    )
 
     store = read_local_store_source(data_home, start, end, warmup_sessions)
     _require_declared_warmup(store.context.history, warmup_sessions)
     minute = _read_minute_store(store.context.data / "bars" / "minute30", store.history_start, end)
+    _require_pre_window_bars(
+        minute, start=start, assets=assets, warmup_sessions=warmup_sessions, is_datetime=True
+    )
     return _sign_minute(
         sign_input_from_store(
             store,

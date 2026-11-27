@@ -97,14 +97,18 @@ _MORNING_HOUR = 8
 _MORNING_MINUTE = 30
 
 
-def _runtime_strategy_class(runtime: StrategyRuntime) -> type[Any] | None:
+def _runtime_strategy_class(runtime: StrategyRuntime) -> type[Any]:
+    """Load and require the persisted runtime's strategy class (R-10/Batch-3)."""
     from quantide.service.discovery import strategy_loader
 
     name = str(getattr(runtime, "strategy_name", "") or "")
-    try:
-        return strategy_loader.load_from_cache().get(name)
-    except Exception:
-        return None
+    if not name:
+        raise RuntimeError(f"运行时 {getattr(runtime, 'runtime_id', '')} 缺少策略名")
+    loaded = strategy_loader.load_from_cache()
+    strategy_cls = loaded.get(name) if isinstance(loaded, dict) else None
+    if strategy_cls is None:
+        raise RuntimeError(f"shadow 策略未加载或不存在: {name}")
+    return strategy_cls
 
 
 def _execution_plan(runtime: StrategyRuntime, config: dict[str, Any] | None = None) -> Any:
@@ -115,6 +119,17 @@ def _execution_plan(runtime: StrategyRuntime, config: dict[str, Any] | None = No
         config if config is not None else (runtime.config or {}),
         _runtime_strategy_class(runtime),
     )
+
+
+def _attach_execution_plan(runtime: StrategyRuntime) -> Any:
+    """Resolve scheduling execution plan on attach, tolerating test stubs without class."""
+    from quantide.service.backtest_options import resolve_execution
+
+    try:
+        strategy_cls: type[Any] | None = _runtime_strategy_class(runtime)
+    except Exception:
+        strategy_cls = None
+    return resolve_execution(runtime.config or {}, strategy_cls)
 
 
 def _job_prefix(runtime_id: str) -> str:
@@ -232,7 +247,7 @@ class StrategyTaskManager:
         if runtime_id in self._attached:
             return
         interval, start_slot = self._interval_and_slot(runtime)
-        plan = _execution_plan(runtime)
+        plan = _attach_execution_plan(runtime)
         tracking_store.ensure_run(
             runtime_id,
             runtime.portfolio_id,
@@ -372,7 +387,13 @@ class StrategyTaskManager:
 
     def _run_shadow(self, runtime: StrategyRuntime, day: datetime.date) -> dict[str, Any] | None:
         config = dict(runtime.config or {})
-        plan = _execution_plan(runtime, config)
+        try:
+            strategy_cls = _runtime_strategy_class(runtime)
+            plan = _execution_plan(runtime, config)
+        except Exception as exc:
+            logger.warning("日线 shadow 拒绝执行 {} {}: {}", runtime.runtime_id, day, exc)
+            _record_signal(runtime, None, day, source=SHADOW, interval="1d", error=str(exc))
+            return None
         state = tracking_store.get_shadow_state(runtime.runtime_id) or {}
         broker = ShadowBroker(
             portfolio_id=runtime.portfolio_id,
@@ -382,7 +403,7 @@ class StrategyTaskManager:
             cash=float(state.get("cash") or 0),
             positions=list(state.get("positions") or []),
             portfolio_name=f"{runtime.portfolio_id}-dry-run",
-            strategy_cls=_runtime_strategy_class(runtime),
+            strategy_cls=strategy_cls,
         )
         broker.settle_t1()
 
@@ -450,6 +471,12 @@ class StrategyTaskManager:
         if not rows:
             return 0
         config = dict(runtime.config or {})
+        try:
+            strategy_cls = _runtime_strategy_class(runtime)
+        except Exception as exc:
+            logger.warning("shadow next_open 拒绝执行 {} {}: {}", runtime.runtime_id, day, exc)
+            _record_signal(runtime, None, day, source=SHADOW, interval="1d", error=str(exc))
+            return 0
         state = tracking_store.get_shadow_state(runtime.runtime_id) or {}
         broker = ShadowBroker(
             portfolio_id=runtime.portfolio_id,
@@ -459,7 +486,7 @@ class StrategyTaskManager:
             cash=float(state.get("cash") or 0),
             positions=list(state.get("positions") or []),
             portfolio_name=f"{runtime.portfolio_id}-dry-run",
-            strategy_cls=_runtime_strategy_class(runtime),
+            strategy_cls=strategy_cls,
         )
         broker.settle_t1()
         order_time = datetime.datetime.combine(day, datetime.time(9, 25))
@@ -564,10 +591,16 @@ class StrategyTaskManager:
         if run.get("dry_run_enabled", True) and shadow is None:
             if day.isoformat() not in gaps:
                 gaps.append(day.isoformat())
+        try:
+            fill_timing = _execution_plan(runtime).variant
+        except Exception as exc:
+            logger.warning("EOD shadow 策略类加载失败 {} {}: {}", runtime_id, day, exc)
+            _record_signal(runtime, None, day, source=SHADOW, interval="1d", error=str(exc))
+            fill_timing = str(run.get("fill_timing") or "next_open")
         tracking_store.update_run(
             runtime_id,
             last_tracking_date=day.isoformat(),
-            fill_timing=_execution_plan(runtime).variant,
+            fill_timing=fill_timing,
             gap_dates=gaps,
         )
 
@@ -586,7 +619,13 @@ class StrategyTaskManager:
                 previous = day - datetime.timedelta(days=1)
             self._ensure_model_effective_today(runtime, day, previous)
             return
-        if _execution_plan(runtime).queued and str(getattr(runtime, "interval", "1d")) == "1d":
+        try:
+            plan = _execution_plan(runtime)
+        except Exception as exc:
+            logger.warning("早盘 shadow 拒绝执行 {} {}: {}", runtime_id, day, exc)
+            _record_signal(runtime, None, day, source=SHADOW, interval="1d", error=str(exc))
+            return
+        if plan.queued and str(getattr(runtime, "interval", "1d")) == "1d":
             self._process_shadow_intents(runtime, day)
         run = tracking_store.get_run(runtime_id) or {}
         last = str(run.get("last_tracking_date") or "")

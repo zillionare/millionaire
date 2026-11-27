@@ -137,3 +137,55 @@ def test_by_fingerprint_is_bounded_per_strategy(store):
     assert len(payload["by_fingerprint"]) == limit
     # The newest fingerprint survives.
     assert f"fp-{limit + 4}" in payload["by_fingerprint"]
+
+
+def test_trim_fingerprints_preserves_deployed_runtime_fingerprint(store):
+    """N-4: ``by_fingerprint`` retains protected fingerprints referenced by persisted specs."""
+    import json
+
+    from quantide.config.paths import get_strategy_runtime_state_path
+    from quantide.service import strategy_reports
+
+    state_path = get_strategy_runtime_state_path()
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(
+        json.dumps(
+            {
+                "strategy_runtimes": [
+                    {
+                        "runtime_id": "paper:acct:deployed",
+                        "mode": "paper",
+                        "strategy_name": "LightGBM30mStrategy",
+                        "status": "stopped",
+                        "gate_fingerprint": "fp-deployed",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    record_report(
+        _report(
+            fingerprint="fp-deployed",
+            preset_id="deployed-preset",
+            generated_at="2026-01-01T00:00:00+00:00",
+        )
+    )
+    limit = strategy_reports.MAX_FINGERPRINTS_PER_STRATEGY
+    for index in range(limit + 5):
+        record_report(
+            _report(
+                fingerprint=f"fp-{index}",
+                preset_id=f"p{index}",
+                generated_at=f"2026-02-{index + 1:02d}T00:00:00+00:00"
+                if index < 28
+                else f"2026-03-{index - 27:02d}T00:00:00+00:00",
+            )
+        )
+
+    deployed = load_report("LightGBM30mStrategy", fingerprint="fp-deployed")
+    assert deployed is not None
+    assert deployed["status"] == "PASS"
+    assert load_report("LightGBM30mStrategy", fingerprint=f"fp-{limit + 4}") is not None
+    assert load_report("LightGBM30mStrategy", fingerprint="fp-0") is None

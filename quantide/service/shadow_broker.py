@@ -17,10 +17,7 @@ from quantide.core.errors import (
 from quantide.core.ports.broker import ExecutionResult
 from quantide.data.models import Asset, Position, Trade
 from quantide.data.models.daily_bars import daily_bars
-from quantide.service.backtest_options import (
-    resolve_execution_for_interval,
-    resolve_slippage,
-)
+from quantide.service.backtest_options import resolve_execution_for_interval
 from quantide.service.bar_views import HistBarView
 
 
@@ -80,15 +77,15 @@ class ShadowBroker:
         self.trades: list[dict[str, Any]] = []
 
     def _configure_fees(self, config: dict[str, Any]) -> None:
-        from quantide.service.backtest_params import normalize_fee_keys
+        from quantide.service.backtest_params import resolve_fee_config
 
-        fee_config = normalize_fee_keys(dict(config or {}))
-        self._commission = _config_float(fee_config, "commission", 1e-4)
-        self._stamp_tax = _config_float(fee_config, "stamp_duty", 5e-4)
-        self._transfer_fee = _config_float(fee_config, "transfer_fee", 1e-5)
-        self._min_commission = _config_float(fee_config, "min_commission", 5.0)
-        self._slippage = resolve_slippage(config)
-        self._auction_epsilon = _config_float(config, "auction_epsilon", 0.001)
+        fees = resolve_fee_config(config)
+        self._commission = fees["commission"]
+        self._stamp_tax = fees["stamp_duty"]
+        self._transfer_fee = fees["transfer_fee"]
+        self._min_commission = fees["min_commission"]
+        self._slippage = fees["slippage"]
+        self._auction_epsilon = fees["auction_epsilon"]
 
     @staticmethod
     def _load_positions(

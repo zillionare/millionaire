@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from quantide.config.paths import get_backtest_log_path
 from quantide.core.intervals import normalize_interval
@@ -56,6 +56,50 @@ def _restore_legacy_config(
     return config, cheat, cheat_tm, strategy_cls, plan.lead_minutes if cheat else 0
 
 
+def _load_strategy_class(strategy_name: str, loader: Any) -> type[Strategy] | None:
+    try:
+        loaded = loader.load_from_cache()
+        cls = loaded.get(strategy_name) if isinstance(loaded, dict) else None
+        return cast("type[Strategy] | None", cls)
+    except Exception:
+        return None
+
+
+def _restored_cheat_fields(
+    spec: dict[str, Any],
+    config: dict[str, Any],
+    strategy_cls: type[Strategy] | None,
+) -> tuple[bool, str, int]:
+    from quantide.service.backtest_options import resolve_execution
+
+    persisted_lead = spec.get("cheat_on_close_lead_minutes")
+    exec_config = dict(config)
+    if (
+        "cheat_on_close_lead_minutes" not in exec_config
+        and persisted_lead is not None
+        and int(persisted_lead) > 0
+    ):
+        exec_config["cheat_on_close_lead_minutes"] = int(persisted_lead)
+    plan = resolve_execution(exec_config, strategy_cls)
+    persisted_cheat = spec.get("cheat_on_close")
+    if persisted_cheat is False:
+        return False, "", 0
+    if persisted_cheat is not True and plan.mode != "cheat_on_close":
+        return False, "", 0
+    persisted_time = str(spec.get("cheat_on_close_time") or "").strip()
+    cheat_tm = persisted_time or close_variant_time(plan)
+    if persisted_lead is not None and int(persisted_lead) > 0:
+        lead = int(persisted_lead)
+    elif "cheat_on_close_lead_minutes" in config and plan.mode == "cheat_on_close":
+        lead = plan.lead_minutes
+    elif persisted_time:
+        # N-10: historical specs stored HH:MM without lead_minutes; keep HH:MM intact.
+        lead = 0
+    else:
+        lead = plan.lead_minutes if plan.mode == "cheat_on_close" else 0
+    return True, cheat_tm, lead
+
+
 def restored_backtest_config(
     spec: dict[str, Any] | None,
     strategy_name: str,
@@ -63,32 +107,20 @@ def restored_backtest_config(
     portfolio_info: str = "",
     loader: Any | None = None,
 ) -> tuple[dict[str, Any], bool, str, type[Strategy] | None, int]:
-    """Restore persisted parameters or the strategy defaults for a legacy record.
-
-    Returns ``(config, cheat, decision_time, strategy_cls, lead_minutes)``; the
-    lead ``n`` (D-47) is what the record resolved to, so a restart can show the
-    same decision instant.
-    """
-    from quantide.service.backtest_options import resolve_execution
+    """Restore persisted config and execution flags for ``_resolve_backtest_run`` (N-3, N-10)."""
     from quantide.service.discovery import strategy_loader
 
+    effective_loader = loader or strategy_loader
     if spec is None:
         return _restore_legacy_config(
             strategy_name,
             portfolio_info,
-            loader or strategy_loader,
+            effective_loader,
         )
     config = dict(spec.get("config") or {})
-    # D-47: round-trip the persisted lead time into the config when the config
-    # does not carry one, so a restart reproduces the run's exact instant.
-    if "cheat_on_close_lead_minutes" not in config:
-        persisted_lead = spec.get("cheat_on_close_lead_minutes")
-        if persisted_lead is not None:
-            config["cheat_on_close_lead_minutes"] = persisted_lead
-    plan = resolve_execution(config, None)
-    cheat = plan.mode == "cheat_on_close"
-    cheat_tm = close_variant_time(plan) if cheat else ""
-    return config, cheat, cheat_tm, None, plan.lead_minutes if cheat else 0
+    strategy_cls = _load_strategy_class(strategy_name, effective_loader)
+    cheat, cheat_tm, cheat_lead = _restored_cheat_fields(spec, config, strategy_cls)
+    return config, cheat, cheat_tm, strategy_cls, cheat_lead
 
 
 def persisted_backtest_interval(

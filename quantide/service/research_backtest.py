@@ -214,6 +214,9 @@ def _slippage(config: dict[str, Any]) -> float:
 
 def _effective_contract(config: dict[str, Any], strategy_cls: Any = None) -> dict[str, Any]:
     """Resolve the same effective selection/execution values the strategy consumes."""
+    from quantide.service.backtest_params import normalize_fee_keys
+
+    config = normalize_fee_keys(config)
     filter_values = _canonical_filter(config)
     top_k = max(1, _integer(config.get("top_k"), 5))
     values: dict[str, Any] = {

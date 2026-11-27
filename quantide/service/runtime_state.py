@@ -14,8 +14,7 @@ from quantide.config.paths import get_strategy_runtime_state_path
 from quantide.core.atomic_files import write_json
 from quantide.core.enums import BrokerKind
 from quantide.core.intervals import normalize_interval
-from quantide.service.backtest_options import resolve_slippage
-from quantide.service.runtime_config import _optional_float
+from quantide.service.backtest_params import resolve_fee_config
 from quantide.service.runtime_models import StrategyRuntime
 
 if TYPE_CHECKING:
@@ -45,19 +44,135 @@ def _resolve_runtime_account(
 
 
 def _restore_paper_fees(account_kind: str, broker: Any, spec: dict[str, Any]) -> None:
-    """Restore paper fees."""
+    """Restore paper fees from the unified fee resolver (N-6, R-04)."""
     if account_kind == BrokerKind.SIMULATION.value:
         port = getattr(broker, "port", None)
         apply_fee_config = getattr(port, "apply_fee_config", None)
         if callable(apply_fee_config):
-            config = dict(spec.get("config") or {})
+            fees = resolve_fee_config(dict(spec.get("config") or {}))
             apply_fee_config(
-                commission=_optional_float(config.get("commission")),
-                stamp_tax=_optional_float(config.get("stamp_duty")),
-                transfer_fee=_optional_float(config.get("transfer_fee")),
-                min_commission=_optional_float(config.get("min_commission")),
-                slippage=resolve_slippage(config),
+                commission=fees["commission"],
+                stamp_tax=fees["stamp_duty"],
+                transfer_fee=fees["transfer_fee"],
+                min_commission=fees["min_commission"],
+                slippage=fees["slippage"],
             )
+
+
+def _parse_snapshot_cutoffs(raw: Any) -> tuple[datetime.date | datetime.datetime, ...]:
+    parsed: list[datetime.date | datetime.datetime] = []
+    for item in raw or ():
+        text = str(item or "").strip()
+        if not text:
+            continue
+        if "T" in text or " " in text or len(text) > 10:
+            parsed.append(datetime.datetime.fromisoformat(text))
+        else:
+            parsed.append(datetime.date.fromisoformat(text))
+    return tuple(parsed)
+
+
+def _parse_gate_snapshot_fields(
+    gate_snapshot: dict[str, Any],
+) -> tuple[
+    datetime.date,
+    datetime.date,
+    tuple[datetime.date | datetime.datetime, ...],
+    str,
+    str | None,
+]:
+    from quantide.service.strategy_wind_tunnel import SimulationGateError
+
+    start_text = str(gate_snapshot.get("start") or "")
+    end_text = str(gate_snapshot.get("end") or "")
+    data_hash = str(gate_snapshot.get("data_hash") or "")
+    if not start_text or not end_text or not data_hash:
+        raise SimulationGateError("门禁快照缺少起止日期或行情签名，请重新检验后再启动仿真")
+    try:
+        start = datetime.date.fromisoformat(start_text)
+        end = datetime.date.fromisoformat(end_text)
+        cutoffs = _parse_snapshot_cutoffs(gate_snapshot.get("cutoffs"))
+    except ValueError as exc:
+        raise SimulationGateError(f"门禁快照格式无效：{exc}") from exc
+    preset_raw = gate_snapshot.get("preset_id")
+    return start, end, cutoffs, data_hash, (str(preset_raw) if preset_raw else None)
+
+
+def _compute_live_gate_fingerprint(
+    strategy_name: str,
+    config: dict[str, Any],
+    gate_snapshot: dict[str, Any],
+) -> tuple[str, str, str | None, str, str]:
+    from quantide.service import strategy_gate as sg
+    from quantide.service import strategy_wind_tunnel as swt
+
+    snap = _parse_gate_snapshot_fields(gate_snapshot)
+    try:
+        strategy_cls = sg.resolve_strategy(strategy_name)
+    except ValueError as exc:
+        raise swt.SimulationGateError(
+            f"找不到策略 {strategy_name}，无法核对仿真门禁：{exc}"
+        ) from exc
+    effective = sg.canonical_backtest_config(strategy_cls, config)
+    features = sg.selected_features(strategy_cls, effective)
+    scope = swt.TunnelScope(
+        start=snap[0],
+        end=snap[1],
+        preset_id=snap[4],
+        data_hash=snap[3],
+        feature_ids=features,
+        feature_intervals=sg.feature_intervals(features),
+        feature_source_hashes=sg.feature_source_hashes(features),
+        label_spec=sg.label_spec_for(strategy_cls, effective),
+        alignment_rules=sg.alignment_rules_for(strategy_cls, snap[2]),
+        execution_spec=sg.execution_spec_for(strategy_cls, effective),
+    )
+    return (
+        swt.scope_fingerprint(sg.declaration_for_config(strategy_cls, effective), scope),
+        str(getattr(strategy_cls, "STRATEGY_ID", "") or strategy_cls.__name__),
+        snap[4],
+        snap[3],
+        f"{snap[0].isoformat()}|{snap[1].isoformat()}",
+    )
+
+
+def _verify_deployed_gate_fast(
+    *,
+    strategy_name: str,
+    config: dict[str, Any],
+    gate_fingerprint: str,
+    gate_snapshot: dict[str, Any],
+) -> None:
+    """Re-verify persisted gate fingerprint and PASS report without market replay (R-05)."""
+    from quantide.data.datasets.wind_tunnel import Status
+    from quantide.service.strategy_reports import load_report
+    from quantide.service.strategy_wind_tunnel import SimulationGateError
+
+    live_fp, strategy_id, preset_id, data_hash, span = _compute_live_gate_fingerprint(
+        strategy_name, config, gate_snapshot
+    )
+    if live_fp != gate_fingerprint:
+        raise SimulationGateError(
+            "策略源码、参数配置、外部因子或框架版本已变化，门禁指纹与部署时不一致；"
+            "请重新运行 millionaire strategy check 后再启动仿真"
+        )
+    start_text, end_text = span.split("|", 1)
+    report = load_report(
+        strategy_id,
+        preset_id=preset_id,
+        start=start_text,
+        end=end_text,
+        fingerprint=live_fp,
+    )
+    if (
+        report is None
+        or str(report.get("fingerprint") or "") != live_fp
+        or str(report.get("status") or "") != Status.PASS.value
+        or str(report.get("data_hash") or "") != data_hash
+    ):
+        raise SimulationGateError(
+            f"{strategy_id} 当前指纹缺少有效的 PASS 风洞报告，请重新完成风洞检验后再启动仿真"
+        )
 
 
 class RuntimeStatePersistence:
@@ -68,6 +183,7 @@ class RuntimeStatePersistence:
         _registry: BrokerRegistry | None
         _gateway_broker: Any
         _market_data: Any
+        _strategy_runtimes: dict[str, StrategyRuntime]
         _runtime_specs: dict[str, dict[str, Any]]
         _blocked_accounts: dict[str, dict[str, Any]]
         _blocked_strategies: dict[str, dict[str, Any]]
@@ -77,7 +193,7 @@ class RuntimeStatePersistence:
 
         def get_backtest_run_or_resolve(self, portfolio_id: str) -> Any: ...
 
-        def _require_simulation_gate(self, run: Any, config: dict[str, Any] | None) -> None: ...
+        def _require_simulation_gate(self, run: Any, config: dict[str, Any] | None) -> Any: ...
 
         def record_system_event(
             self,
@@ -103,6 +219,7 @@ class RuntimeStatePersistence:
             runtime_id: str | None = None,
             strategy_id: str | None = None,
             persist: bool = True,
+            **gate_meta: Any,
         ) -> StrategyRuntime: ...
 
     def _state_file(self) -> Path:
@@ -233,6 +350,8 @@ class RuntimeStatePersistence:
         return True
 
     def _restore_one_runtime(self, spec: dict[str, Any]) -> None:
+        from quantide.service.strategy_wind_tunnel import SimulationGateError
+
         runtime_id = str(spec.get("runtime_id") or "")
         if spec.get("mode") == "backtest":
             if spec.get("status") in {"pending", "running", "stopping"}:
@@ -255,6 +374,19 @@ class RuntimeStatePersistence:
                 message=f"重启恢复已重新启动运行时 {runtime_id}。",
                 severity="info",
                 blocked=False,
+            )
+        except SimulationGateError as exc:
+            self._refuse_restoration(
+                spec,
+                "gate",
+                str(exc),
+                {
+                    "scope": "strategy",
+                    "target_id": runtime_id,
+                    "title": "重启恢复被门禁阻止",
+                    "message": f"运行时 {runtime_id} 未自动恢复：{exc}",
+                    "severity": "critical",
+                },
             )
         except Exception as exc:
             spec.update(status="failed", error=str(exc))
@@ -336,6 +468,84 @@ class RuntimeStatePersistence:
         self._risk_events = self._risk_events[:100]
         self._save_specs()
 
+    def _prepare_runtime_start(self, runtime_id: str) -> StrategyRuntime | dict[str, Any]:
+        """Validate blocks and read spec snapshot under lock for ``start_strategy_runtime``."""
+        with self._lock:
+            current = self._strategy_runtimes.get(runtime_id)
+            if current is not None and current.status in {"running", "stopping"}:
+                return current
+            block = self._blocked_strategies.get(runtime_id)
+            if block is not None:
+                self._record_risk_event(
+                    scope="strategy",
+                    target_id=runtime_id,
+                    title="策略启动被阻止",
+                    message=(
+                        f"策略运行时 {runtime_id} 仍处于风控封锁："
+                        f"{block.get('reason') or '待确认解除'}"
+                    ),
+                    severity="critical",
+                    blocked=True,
+                )
+                raise RuntimeError(f"策略运行时已被封锁: {runtime_id}")
+            spec = self._runtime_specs.get(runtime_id)
+            if spec is None:
+                raise RuntimeError(f"策略运行时配置不存在: {runtime_id}")
+            account_key = self._account_key(
+                str(spec.get("mode") or ""), str(spec.get("portfolio_id") or "")
+            )
+            account_block = self._blocked_accounts.get(account_key)
+            if account_block is not None:
+                self._record_risk_event(
+                    scope="account",
+                    target_id=account_key,
+                    title="账户启动被阻止",
+                    message=(
+                        f"账户 {account_key} 仍处于风控封锁，无法恢复策略 {runtime_id}："
+                        f"{account_block.get('reason') or '待确认解除'}"
+                    ),
+                    severity="critical",
+                    blocked=True,
+                )
+                raise RuntimeError(f"账户已被封锁: {account_key}")
+            return dict(spec)
+
+    def _mark_runtime_status(
+        self,
+        runtime_id: str,
+        *,
+        status: str,
+        block_scope: str = "",
+        block_reason: str = "",
+    ) -> None:
+        with self._lock:
+            spec = self._runtime_specs.get(runtime_id)
+            if spec is None:
+                return
+            spec["status"] = status
+            if block_scope:
+                spec["block_scope"] = block_scope
+                spec["block_reason"] = block_reason
+            else:
+                spec.pop("block_scope", None)
+                spec.pop("block_reason", None)
+            self._save_specs()
+
+    @staticmethod
+    def _gate_snapshot_from_verdict(verdict: Any, run: Any) -> dict[str, Any] | None:
+        fp = str(getattr(verdict, "fingerprint", "") or "")
+        if not fp:
+            return None
+        return {
+            "fingerprint": fp,
+            "strategy_id": str(getattr(verdict, "strategy_id", "") or run.strategy_name),
+            "preset_id": getattr(verdict, "preset_id", None) or (run.preset_id or None),
+            "start": str(getattr(verdict, "start", "") or run.start_date),
+            "end": str(getattr(verdict, "end", "") or run.end_date),
+            "data_hash": str(getattr(verdict, "data_hash", "") or ""),
+            "cutoffs": list(getattr(verdict, "cutoffs", ()) or ()),
+        }
+
     def _start_from_spec(self, spec: dict[str, Any]) -> StrategyRuntime:
         account_kind, portfolio_id, broker = _resolve_runtime_account(self, spec)
         interval = normalize_interval(spec["interval"])
@@ -354,45 +564,143 @@ class RuntimeStatePersistence:
             runtime_id=str(spec.get("runtime_id") or ""),
             strategy_id=str(spec.get("strategy_id") or ""),
             persist=False,
+            gate_fingerprint=str(spec.get("gate_fingerprint") or ""),
+            gate_snapshot=spec.get("gate_snapshot"),
         )
 
+    def _store_runtime_entry(
+        self,
+        runtime: StrategyRuntime,
+        persist: bool,
+        gate_meta: dict[str, Any],
+    ) -> None:
+        with self._lock:
+            self._strategy_runtimes[runtime.runtime_id] = runtime
+            if not persist:
+                return
+            spec: dict[str, Any] = {
+                "runtime_id": runtime.runtime_id,
+                "mode": runtime.mode,
+                "strategy_name": runtime.strategy_name,
+                "strategy_id": runtime.strategy_id,
+                "portfolio_id": runtime.portfolio_id,
+                "source_backtest_portfolio_id": runtime.source_backtest_portfolio_id,
+                "account_kind": runtime.account_kind,
+                "status": "running",
+                "config": runtime.config,
+                "symbols": runtime.symbols,
+                "principal": runtime.principal,
+                "interval": runtime.interval,
+            }
+            if gate_meta.get("gate_fingerprint"):
+                spec["gate_fingerprint"] = gate_meta["gate_fingerprint"]
+            if gate_meta.get("gate_snapshot") is not None:
+                spec["gate_snapshot"] = gate_meta["gate_snapshot"]
+            self._runtime_specs[runtime.runtime_id] = spec
+            self._save_specs()
+
+    def _build_quotes(self, symbols: list[str], market_data: Any) -> dict[str, dict[str, Any]]:
+        result: dict[str, dict[str, Any]] = {}
+        if not symbols:
+            symbols = ["000001.SZ"]
+        if market_data is None:
+            return result
+        snaps = market_data.snapshot(symbols)
+        for symbol in symbols:
+            snap = snaps.get(symbol)
+            if snap is None:
+                continue
+            result[symbol] = {
+                "lastPrice": float(snap.price or 0),
+                "open": float(snap.open or 0),
+                "high": float(snap.high or 0),
+                "low": float(snap.low or 0),
+                "volume": float(snap.volume or 0),
+                "amount": float(snap.amount or 0),
+            }
+        return result
+
     def _deploy_lock(self, mode: str, portfolio_id: str) -> Any:
-        """Return the deployment lock for one (mode, portfolio) pair (R-06)."""
+        """Return the lock for one (mode, portfolio/runtime) pair (R-06, N-5)."""
         import threading
 
         with self._lock:
-            return self._deploy_locks.setdefault((mode, portfolio_id), threading.Lock())
+            locks = getattr(self, "_deploy_locks", None)
+            if locks is None:
+                locks = {}
+                self._deploy_locks = locks
+            return locks.setdefault((mode, portfolio_id), threading.Lock())
 
     def _require_restart_gate(
-        self, mode: str, source_backtest_portfolio_id: str, config: dict[str, Any]
+        self,
+        mode: str,
+        source_backtest_portfolio_id: str,
+        config: dict[str, Any],
+        *,
+        strategy_name: str = "",
+        strategy_id: str = "",
+        interval: str = "",
+        principal: float = 0.0,
+        gate_fingerprint: str = "",
+        gate_snapshot: dict[str, Any] | None = None,
     ) -> None:
-        """Re-check the simulation gate when a paper runtime starts or resumes (R-05).
-
-        ``start_strategy_runtime`` and the restart-resume path used to launch a
-        persisted paper spec without re-verifying its fingerprint, so a strategy
-        edited after it passed could run straight into simulation.  The source
-        backtest's identity is re-gated here; a mismatch records a risk event and
-        refuses to start.  Live restart is out of scope for CE
-        (``require_live_trading`` refuses it earlier), so only ``paper`` is re-gated.
-        """
-        if mode != "paper" or not source_backtest_portfolio_id:
+        """Re-verify paper gate identity before start/resume without full wind tunnel (R-05)."""
+        if mode != "paper":
+            # CE refuses live trading via require_live_trading(); live gate deferred to v0.6.
             return
         from quantide.service.strategy_wind_tunnel import SimulationGateError
 
-        run = self.get_backtest_run_or_resolve(source_backtest_portfolio_id)
-        if run is None:
-            raise SimulationGateError(
-                f"无法核对仿真门禁：找不到源回测 {source_backtest_portfolio_id}，请重新检验后再启动"
-            )
+        source_id = str(source_backtest_portfolio_id or "").strip()
         try:
-            self._require_simulation_gate(run, config)
+            self._verify_paper_restart_inputs(
+                source_id=source_id,
+                config=config,
+                strategy_name=strategy_name,
+                principal=principal,
+                gate_fingerprint=gate_fingerprint,
+                gate_snapshot=gate_snapshot,
+            )
         except SimulationGateError as exc:
             self._record_risk_event(
                 scope="strategy",
-                target_id=f"paper:{source_backtest_portfolio_id}",
+                target_id=f"paper:{source_id or strategy_id or strategy_name or 'unknown'}",
                 title="仿真启动被门禁阻止",
                 message=str(exc),
                 severity="critical",
                 blocked=False,
             )
             raise
+
+    def _verify_paper_restart_inputs(
+        self,
+        *,
+        source_id: str,
+        config: dict[str, Any],
+        strategy_name: str,
+        principal: float,
+        gate_fingerprint: str,
+        gate_snapshot: dict[str, Any] | None,
+    ) -> None:
+        from quantide.service.strategy_wind_tunnel import SimulationGateError
+
+        if not source_id:
+            raise SimulationGateError(
+                "无法核对仿真门禁：缺少源回测 ID，请先完成回测与风洞检验后再启动"
+            )
+        if not str(gate_fingerprint or "").strip() or not isinstance(gate_snapshot, dict):
+            raise SimulationGateError(
+                "旧版仿真配置缺少门禁指纹，拒绝自动启动；请重新完成风洞检验并从回测转入仿真"
+            )
+        effective = dict(config or {})
+        if "initial_cash" not in effective and principal > 0:
+            effective["initial_cash"] = float(principal)
+        resolved = strategy_name or str(gate_snapshot.get("strategy_id") or "")
+        if not resolved:
+            backtest = self.get_backtest_run_or_resolve(source_id)
+            resolved = str(getattr(backtest, "strategy_name", "") or "")
+        _verify_deployed_gate_fast(
+            strategy_name=resolved,
+            config=effective,
+            gate_fingerprint=gate_fingerprint,
+            gate_snapshot=gate_snapshot,
+        )

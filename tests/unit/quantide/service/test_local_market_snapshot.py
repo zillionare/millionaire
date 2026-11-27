@@ -331,14 +331,47 @@ def test_a_partial_warmup_is_refused_not_silently_shortened(tmp_path):
         )
 
 
-def test_a_fresh_store_with_no_history_is_signed_as_is(tmp_path):
-    """R-09: a store with no pre-window history is a genuine fresh start."""
+def test_zero_pre_window_history_raises_when_warmup_requested(tmp_path):
+    """N-11: declared warmup > 0 with zero pre-window history must raise."""
+    root = _seed_store(tmp_path)
+    with pytest.raises(LocalMarketIncomplete, match="预热历史不足"):
+        read_local_store_market(
+            root,
+            assets=list(ASSETS),
+            start=SESSIONS[0],
+            end=SESSIONS[-1],
+            warmup_sessions=WARMUP + 5,
+        )
+
+
+def test_zero_warmup_succeeds_without_pre_window_history(tmp_path):
+    """N-11: strategy declaring zero warmup passes without pre-window history."""
     root = _seed_store(tmp_path)
     frames = read_local_store_market(
         root,
         assets=list(ASSETS),
         start=SESSIONS[0],
         end=SESSIONS[-1],
-        warmup_sessions=WARMUP + 5,
+        warmup_sessions=0,
     )
     assert frames.snapshot.warmup_sessions == 0
+
+
+def test_calendar_dates_before_bars_cannot_fake_warmup(tmp_path):
+    """N-11: calendar dates without actual bar rows before start fail warmup check."""
+    root = _seed_store(tmp_path)
+    extra_dates = [
+        dt.date(2023, 12, d) for d in (1, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 18, 19, 20)
+    ] + list(SESSIONS)
+    pl.DataFrame({"date": extra_dates}).with_columns(
+        pl.col("date").cast(pl.Date), pl.lit(1, dtype=pl.Int64).alias("is_open")
+    ).write_parquet(root / "data" / "calendar.parquet")
+
+    with pytest.raises(LocalMarketIncomplete, match="预热历史不足"):
+        read_local_store_market(
+            root,
+            assets=list(ASSETS),
+            start=SESSIONS[0],
+            end=SESSIONS[-1],
+            warmup_sessions=10,
+        )

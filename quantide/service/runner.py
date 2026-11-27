@@ -24,7 +24,7 @@ from quantide.data.models.minute_bars import minute_bars
 from quantide.data.sqlite import db
 from quantide.service.backtest_broker import BacktestBroker
 from quantide.service.backtest_logs import record_backtest_log
-from quantide.service.backtest_options import resolve_slippage
+from quantide.service.backtest_params import resolve_fee_config
 from quantide.service.metrics import metrics
 from quantide.service.risk_programs import (
     ALLOW_SAME_BAR_REPURCHASE_KEY,
@@ -295,21 +295,18 @@ class BacktestRunner:
             db.init(db_path)
 
         # 1. Init Broker
-        risk_overlay = None
-        if RISK_PROGRAMS_KEY in config:
-            risk_overlay = build_backtest_risk_overlay(strategy_cls, config, frame_type)
-        broker_type = self._broker_class or BacktestBroker
-        broker = broker_type(
+        fees = resolve_fee_config(config)
+        broker = (self._broker_class or BacktestBroker)(
             bt_start=start_date,
             bt_end=end_date,
             portfolio_id=portfolio_id,
             data_feed=daily_bars,  # type: ignore
             minute_bars=minute_bars if frame_type == FrameType.MIN30 else None,
             principal=initial_cash,
-            commission=float(config.get("commission", 1e-4)),
-            stamp_duty=float(config.get("stamp_duty", 5e-4)),
-            min_commission=float(config.get("min_commission", 5.0)),
-            transfer_fee=float(config.get("transfer_fee", 1e-5)),
+            commission=fees["commission"],
+            stamp_duty=fees["stamp_duty"],
+            min_commission=fees["min_commission"],
+            transfer_fee=fees["transfer_fee"],
             match_level="day" if frame_type in {FrameType.DAY, FrameType.MONTH} else "minute",
             portfolio_name=strategy_cls.__name__,
             desc=json.dumps(
@@ -317,9 +314,13 @@ class BacktestRunner:
                 ensure_ascii=False,
             ),
             save_logs=save_logs,
-            risk_overlay=risk_overlay,
-            auction_epsilon=float(config.get("auction_epsilon", 0.001)),
-            slippage=resolve_slippage(config),
+            risk_overlay=(
+                build_backtest_risk_overlay(strategy_cls, config, frame_type)
+                if RISK_PROGRAMS_KEY in config
+                else None
+            ),
+            auction_epsilon=fees["auction_epsilon"],
+            slippage=fees["slippage"],
             allow_same_bar_repurchase=bool(config.get(ALLOW_SAME_BAR_REPURCHASE_KEY, True)),
         )
 

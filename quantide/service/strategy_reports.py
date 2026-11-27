@@ -92,22 +92,78 @@ def record_report(report: StrategyWindTunnelReport, *, path: Path | None = None)
         payload["reports"][key] = entry
         if report.fingerprint:
             payload["by_fingerprint"][report.fingerprint] = entry
-            payload["by_fingerprint"] = _trim_fingerprints(payload["by_fingerprint"])
+            protected = _protected_fingerprints(target)
+            payload["by_fingerprint"] = _trim_fingerprints(
+                payload["by_fingerprint"], protected=protected
+            )
         _quarantine_corrupt(target)
         write_json(target, payload)
     return entry
 
 
-def _trim_fingerprints(by_fingerprint: dict[str, Any]) -> dict[str, Any]:
-    """Keep the most recent ``MAX_FINGERPRINTS_PER_STRATEGY`` per strategy (R-07)."""
+def _spec_fingerprints(spec: Any, out: set[str]) -> None:
+    if not isinstance(spec, dict):
+        return
+    for key in ("gate_fingerprint", "pass_fingerprint", "fingerprint"):
+        value = str(spec.get(key) or "").strip()
+        if value:
+            out.add(value)
+    snapshot = spec.get("gate_snapshot")
+    if isinstance(snapshot, dict):
+        snap_fp = str(snapshot.get("fingerprint") or "").strip()
+        if snap_fp:
+            out.add(snap_fp)
+
+
+def _extract_protected(specs: Any, out: set[str]) -> None:
+    items = specs.values() if isinstance(specs, dict) else specs if isinstance(specs, list) else ()
+    for spec in items:
+        _spec_fingerprints(spec, out)
+
+
+def _protected_fingerprints(target: Path) -> set[str]:
+    """Collect fingerprints still pinned by persisted or live runtime specs (N-4)."""
+    from quantide.config.paths import get_strategy_runtime_state_path
+
+    protected: set[str] = set()
+    state_paths = {
+        get_strategy_runtime_state_path(),
+        target.parent.parent / "strategy_runtimes.json",
+    }
+    try:
+        from quantide.service.strategy_runtime import strategy_runtime_manager
+
+        _extract_protected(getattr(strategy_runtime_manager, "_runtime_specs", None), protected)
+        _extract_protected(getattr(strategy_runtime_manager, "_backtest_history", None), protected)
+        state_file = getattr(strategy_runtime_manager, "_state_file", None)
+        if callable(state_file):
+            state_paths.add(Path(state_file()))
+    except Exception:
+        pass
+    for state_path in state_paths:
+        payload = read_json_dict(state_path)
+        _extract_protected(payload.get("strategy_runtimes"), protected)
+        _extract_protected(payload.get("runtime_specs"), protected)
+        _extract_protected(payload.get("backtest_history"), protected)
+    return protected
+
+
+def _trim_fingerprints(
+    by_fingerprint: dict[str, Any], *, protected: set[str] | None = None
+) -> dict[str, Any]:
+    """Keep protected fingerprints plus recent ``MAX_FINGERPRINTS_PER_STRATEGY`` (R-07, N-4)."""
+    protected_set = protected or set()
     grouped: dict[str, list[tuple[str, str]]] = {}
+    keep: set[str] = set()
     for fingerprint, item in by_fingerprint.items():
         if not isinstance(item, dict):
+            continue
+        if fingerprint in protected_set:
+            keep.add(fingerprint)
             continue
         strategy = str(item.get("strategy_id") or "")
         generated = str(item.get("generated_at") or "")
         grouped.setdefault(strategy, []).append((generated, fingerprint))
-    keep: set[str] = set()
     for entries in grouped.values():
         entries.sort(reverse=True)
         keep.update(fingerprint for _, fingerprint in entries[:MAX_FINGERPRINTS_PER_STRATEGY])

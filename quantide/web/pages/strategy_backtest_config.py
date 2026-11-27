@@ -90,7 +90,9 @@ def _parse_params(form: Mapping[str, Any], prefix: str = "param_") -> dict[str, 
                 config[param_name] = []
             continue
         config[param_name] = _parse_param_value(param_name, values)
-    return config
+    from quantide.service.backtest_params import normalize_fee_keys
+
+    return normalize_fee_keys(config)
 
 
 def _parse_symbols(values: list[Any], *, single: bool) -> str | list[str]:
@@ -240,7 +242,9 @@ def _form_to_config(
             out[key] = _coerce_form_value(form[form_key])
         elif key not in out:
             out[key] = BROKER_FEE_PARAM_DEFAULTS.get(key)
-    return out
+    from quantide.service.backtest_params import normalize_fee_keys
+
+    return normalize_fee_keys(out)
 
 
 def _deployment_risk_config(

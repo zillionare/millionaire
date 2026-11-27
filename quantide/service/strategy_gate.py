@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from quantide.data.datasets.wind_tunnel import Status
-from quantide.service.backtest_options import resolve_execution, resolve_slippage
+from quantide.service.backtest_options import resolve_execution
 from quantide.service.factor_presets import (
     FactorPreset,
     class_interval,
@@ -46,7 +46,6 @@ from quantide.service.risk_programs import (
     RISK_PROGRAMS_KEY,
     normalize_risk_programs,
 )
-from quantide.service.runtime_config import _float_or
 from quantide.service.runtime_models import BacktestRun
 from quantide.service.strategy_reports import record_report, report_from_dict
 from quantide.service.strategy_wind_tunnel import (
@@ -96,6 +95,7 @@ class GateVerdict:
     reason: str
     fingerprint: str = ""
     data_hash: str = ""
+    cutoffs: tuple[str, ...] = ()
 
     @property
     def paper_eligible(self) -> bool:
@@ -137,11 +137,11 @@ def canonical_config(strategy_cls: Any, config: dict[str, Any] | None) -> dict[s
 
     default_fn = getattr(strategy_cls, "default_config", None)
     defaults = default_fn() if callable(default_fn) else getattr(strategy_cls, "PARAMS", {})
-    merged = dict(defaults or {})
-    merged.update(config or {})
+    # R-04/N-6: normalize default and override maps separately before merging so
+    # canonical user keys win cleanly while conflicting aliases in either raise.
+    merged = normalize_fee_keys(dict(defaults or {}))
+    merged.update(normalize_fee_keys(config))
     merged["bar_interval"] = class_interval(strategy_cls)
-    # R-04: one canonical fee key (``stamp_duty``) is signed and used.
-    merged = normalize_fee_keys(merged)
     normalised: dict[str, Any] = json.loads(json.dumps(merged, sort_keys=True, default=str))
     return normalised
 
@@ -187,6 +187,8 @@ _EXECUTION_KEYS: frozenset[str] = frozenset(
     {
         "fill_mode",
         "fill_timing",
+        "cheat_on_close",
+        "cheat_on_close_lead_minutes",
         "slippage",
         "slippage_pct",
         "auction_epsilon",
@@ -223,8 +225,11 @@ def execution_spec_for(
     initial_cash: float | None = None,
 ) -> dict[str, Any]:
     """Canonical matching, slippage, fee, risk and capital contract consumed by S2–S5/paper."""
+    from quantide.service.backtest_params import resolve_fee_config
+
     merged = canonical_backtest_config(strategy_cls, config, initial_cash=initial_cash)
     plan = resolve_execution(merged, strategy_cls)
+    fees = resolve_fee_config(merged)
     raw_risks = merged.get(RISK_PROGRAMS_KEY) or []
     try:
         risks = normalize_risk_programs(
@@ -241,12 +246,12 @@ def execution_spec_for(
         "fill_explicit": bool(plan.explicit),
         "decision_time": f"{plan.decision_time[0]:02d}:{plan.decision_time[1]:02d}",
         "decision_lead_minutes": plan.lead_minutes,
-        "slippage": round(float(resolve_slippage(merged)), 12),
-        "auction_epsilon": round(_float_or(merged.get("auction_epsilon"), 0.001), 12),
-        "commission": round(_float_or(merged.get("commission"), 1e-4), 12),
-        "stamp_duty": round(_float_or(merged.get("stamp_duty", merged.get("stamp_tax")), 5e-4), 12),
-        "transfer_fee": round(_float_or(merged.get("transfer_fee"), 1e-5), 12),
-        "min_commission": round(_float_or(merged.get("min_commission"), 5.0), 12),
+        "slippage": round(fees["slippage"], 12),
+        "auction_epsilon": round(fees["auction_epsilon"], 12),
+        "commission": round(fees["commission"], 12),
+        "stamp_duty": round(fees["stamp_duty"], 12),
+        "transfer_fee": round(fees["transfer_fee"], 12),
+        "min_commission": round(fees["min_commission"], 12),
         "initial_cash": round(float(merged["initial_cash"]), 6),
         "risk_programs": risks,
         "allow_same_bar_repurchase": bool(merged.get(ALLOW_SAME_BAR_REPURCHASE_KEY, True)),
@@ -442,25 +447,32 @@ def local_universe(
     return None
 
 
-def declared_warmup_sessions(strategy_cls: Any, interval: str) -> int:
-    """Return the warm-up sessions the strategy/preset declares (R-09).
-
-    A strategy declares ``WARMUP_SESSIONS``; a larger ``train_window`` (1d) or
-    ``train_window_bars`` (30m) raises the requirement so the replay never runs
-    on less history than the model needs.  ``1M`` keeps its 800-session
-    ``HISTORY_TRADING_DAYS`` floor.  The fixed module default is the fallback for
-    a strategy that declares nothing.
-    """
-    declared = int(getattr(strategy_cls, "WARMUP_SESSIONS", 0) or 0)
+def declared_warmup_sessions(
+    strategy_cls: Any, interval: str, config: dict[str, Any] | None = None
+) -> int:
+    """Return warm-up sessions declared on the strategy or effective config (N-11)."""
+    defaults = getattr(strategy_cls, "PARAMS", {}) or {}
+    eff = {**defaults, **(config or {})} if isinstance(defaults, dict) else dict(config or {})
+    raw_warmup = eff.get("warmup_sessions")
+    declared = int(
+        (raw_warmup if raw_warmup is not None else getattr(strategy_cls, "WARMUP_SESSIONS", 0)) or 0
+    )
+    lookback = int(eff.get("lookback") or getattr(strategy_cls, "LOOKBACK", 0) or 0)
+    declared = max(declared, lookback)
     if interval == "30m":
-        bars = int(getattr(strategy_cls, "PARAMS", {}).get("train_window_bars", 0) or 0)
-        declared = max(declared, bars // 8 + 20)
+        bars = int(eff.get("train_window_bars") or 0)
+        if bars > 0:
+            declared = max(declared, bars // 8 + 20)
     elif interval == "1d":
-        window = int(getattr(strategy_cls, "PARAMS", {}).get("train_window", 0) or 0)
-        declared = max(declared, window + 35)
+        window = int(eff.get("train_window") or 0)
+        if window > 0:
+            declared = max(declared, window + 35)
     elif interval == "1M":
-        declared = max(declared, int(getattr(strategy_cls, "HISTORY_TRADING_DAYS", 0) or 0))
-    return max(declared, WARMUP_SESSIONS)
+        days = int(
+            eff.get("history_trading_days") or getattr(strategy_cls, "HISTORY_TRADING_DAYS", 0) or 0
+        )
+        declared = max(declared, days)
+    return max(0, declared)
 
 
 def read_market_for(
@@ -477,7 +489,7 @@ def read_market_for(
     home = data_home or get_data_home()
     assets = local_universe(strategy_cls, config)
     interval = class_interval(strategy_cls)
-    warmup_sessions = declared_warmup_sessions(strategy_cls, interval)
+    warmup_sessions = declared_warmup_sessions(strategy_cls, interval, config)
     if interval == "30m":
         from quantide.service.local_minute_snapshot import (
             read_local_store_minute_market,
@@ -776,6 +788,7 @@ def _gate_verdict(
     reason: str,
     fingerprint: str = "",
     data_hash: str = "",
+    cutoffs: tuple[str, ...] = (),
 ) -> GateVerdict:
     """Build one verdict; the identity and range are always the requested ones."""
     return GateVerdict(
@@ -787,6 +800,7 @@ def _gate_verdict(
         reason=reason,
         fingerprint=fingerprint,
         data_hash=data_hash,
+        cutoffs=cutoffs,
     )
 
 
@@ -801,16 +815,17 @@ def _market_verdict(
     """Compare today's fingerprint and data hash with the stored verdict."""
     from quantide.service.strategy_reports import load_report
 
+    cutoffs = local_cutoffs(frames, start=start, end=end)
     scope = scope_for_local(
         strategy_cls,
         effective,
         frames,
         preset_id=preset_id,
-        cutoffs=local_cutoffs(frames, start=start, end=end),
+        cutoffs=cutoffs,
     )
+    cutoff_texts = tuple(c.isoformat() for c in cutoffs)
     fingerprint = scope_fingerprint(declaration_for_config(strategy_cls, effective), scope)
     strategy_id = _strategy_id(strategy_cls)
-    data_hash = frames.snapshot.digest
     report_dict = load_report(
         strategy_id,
         preset_id=preset_id,
@@ -829,10 +844,11 @@ def _market_verdict(
                 "该策略、预设与区间尚未在本地行情上通过风洞；请先运行 millionaire strategy check"
             ),
             fingerprint=fingerprint,
-            data_hash=data_hash,
+            data_hash=frames.snapshot.digest,
+            cutoffs=cutoff_texts,
         )
     stored_hash = str(report_dict.get("data_hash") or "")
-    if stored_hash != data_hash:
+    if stored_hash != frames.snapshot.digest:
         return _gate_verdict(
             strategy_id,
             preset_id,
@@ -841,7 +857,8 @@ def _market_verdict(
             badge=Status.STALE,
             reason=_stale_reason(stored_hash),
             fingerprint=fingerprint,
-            data_hash=data_hash,
+            data_hash=frames.snapshot.digest,
+            cutoffs=cutoff_texts,
         )
     badge = badge_for(report_from_dict(report_dict), current_fingerprint=fingerprint)
     return _gate_verdict(
@@ -852,7 +869,8 @@ def _market_verdict(
         badge=badge,
         reason="" if badge is Status.PASS else _badge_reason(badge),
         fingerprint=fingerprint,
-        data_hash=data_hash,
+        data_hash=frames.snapshot.digest,
+        cutoffs=cutoff_texts,
     )
 
 

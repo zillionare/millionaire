@@ -389,7 +389,6 @@ def test_resolve_backtest_run_restores_cheat_from_persisted_specs(tmp_path: Path
             "config": {"symbol": "000001.SZ", "cheat_on_close": True},
             "cheat_on_close": True,
             "cheat_on_close_time": "14:30",
-            "cheat_on_close_lead_minutes": 30,
             "interval": "1d",
         }
     }
@@ -405,6 +404,10 @@ def test_resolve_backtest_run_restores_cheat_from_persisted_specs(tmp_path: Path
     manager2._load_specs()
 
     from quantide.service import strategy_runtime as _rt_mod
+    monkeypatch_mod = pytest.MonkeyPatch()
+    monkeypatch_mod.setattr(
+        "quantide.config.settings.get_cheat_on_close_lead_minutes", lambda: 3
+    )
     manager2.get_backtest_run = lambda pid: None  # type: ignore[assignment]
     monkeypatch_obj = _rt_mod.db
     original_get_portfolio = monkeypatch_obj.get_portfolio
@@ -423,6 +426,7 @@ def test_resolve_backtest_run_restores_cheat_from_persisted_specs(tmp_path: Path
         )
     finally:
         monkeypatch_obj.get_portfolio = original_get_portfolio  # type: ignore[assignment]
+        monkeypatch_mod.undo()
 
 
 def test_strategy_loop_live_wires_broker_config_and_uses_real_time(monkeypatch):
@@ -580,3 +584,209 @@ def test_resolve_backtest_run_loads_specs_lazily_and_restores_principal(tmp_path
     assert run.initial_cash == 350000.0
     assert run.config["symbol"] == "600036.SH"
     assert run.config["fill_mode"] == "next_open"
+
+
+def test_resolve_backtest_run_restores_class_declared_cheat_on_close(
+    tmp_path: Path, monkeypatch
+):
+    """N-10: spec restoration passes loaded strategy_cls to resolve_execution."""
+    from types import SimpleNamespace
+
+    from quantide.service import strategy_runtime as _rt_mod
+
+    class _ClassCheat:
+        BAR_INTERVAL = "1d"
+        cheat_on_close = True
+        cheat_on_close_lead_minutes = 5
+
+    state_file = tmp_path / "strategy_runtimes.json"
+    writer = StrategyRuntimeManager()
+    writer._state_file = lambda: state_file
+    writer._runtime_specs = {
+        "backtest:bt-cls": {
+            "runtime_id": "backtest:bt-cls",
+            "mode": "backtest",
+            "strategy_name": "ClassCheatStrategy",
+            "portfolio_id": "bt-cls",
+            "account_kind": "bt",
+            "status": "finished",
+            "config": {"symbol": "000001.SZ"},
+            "interval": "1d",
+        }
+    }
+    writer._save_specs()
+
+    reader = StrategyRuntimeManager()
+    reader._state_file = lambda: state_file
+    portfolio = SimpleNamespace(
+        name="ClassCheatStrategy", start="2024-06-03", end="2024-08-30", info=""
+    )
+    monkeypatch.setattr(_rt_mod.db, "get_portfolio", lambda pid: portfolio)
+    monkeypatch.setattr(
+        _rt_mod.strategy_loader,
+        "load_from_cache",
+        lambda: {"ClassCheatStrategy": _ClassCheat},
+    )
+
+    run = reader._resolve_backtest_run("bt-cls")
+    assert run.cheat_on_close is True
+    assert run.cheat_on_close_time == "14:55"
+    assert run.config == {"symbol": "000001.SZ"}
+
+
+@pytest.mark.parametrize("fill_mode", ["next_open", "cheat_on_close"])
+def test_restored_backtest_keeps_identical_gate_fingerprint(
+    tmp_path: Path, monkeypatch, fill_mode: str
+):
+    """N-3: backtest restore does not inject cheat_on_close_lead_minutes or flip STALE."""
+    from types import SimpleNamespace
+
+    from quantide.service import strategy_gate as gate_mod
+    from quantide.service import strategy_runtime as _rt_mod
+    from quantide.service.strategy_wind_tunnel import (
+        declaration_from_class,
+        scope_fingerprint,
+    )
+    from quantide.strategies.example.dual_ma import DualMAStrategy
+
+    state_file = tmp_path / "strategy_runtimes.json"
+    writer = StrategyRuntimeManager()
+    writer._state_file = lambda: state_file
+    portfolio_id = f"bt-{fill_mode}"
+    in_mem_run = writer.create_backtest_runtime(
+        portfolio_id=portfolio_id,
+        strategy_name="DualMAStrategy",
+        config={"symbol": "000001.SZ", "fill_mode": fill_mode},
+        interval="1d",
+        start_date="2024-01-02",
+        end_date="2024-03-29",
+        initial_cash=100_000.0,
+    )
+
+    reader = StrategyRuntimeManager()
+    reader._state_file = lambda: state_file
+    portfolio = SimpleNamespace(
+        name="DualMAStrategy", start="2024-01-02", end="2024-03-29", info=""
+    )
+    monkeypatch.setattr(_rt_mod.db, "get_portfolio", lambda pid: portfolio)
+    monkeypatch.setattr(
+        _rt_mod.strategy_loader,
+        "load_from_cache",
+        lambda: {"DualMAStrategy": DualMAStrategy},
+    )
+
+    restored = reader._resolve_backtest_run(portfolio_id)
+    assert "cheat_on_close_lead_minutes" not in restored.config
+
+    in_mem_cfg = gate_mod.config_for_run(DualMAStrategy, in_mem_run)
+    restored_cfg = gate_mod.config_for_run(DualMAStrategy, restored)
+    assert in_mem_cfg == restored_cfg
+
+    fake_frames = SimpleNamespace(
+        snapshot=SimpleNamespace(
+            window_start=datetime.date(2024, 1, 2),
+            end=datetime.date(2024, 3, 29),
+            digest="local-daily:fixed",
+        )
+    )
+    decl = declaration_from_class(DualMAStrategy)
+    fp_in_mem = scope_fingerprint(
+        decl,
+        gate_mod.scope_for_local(DualMAStrategy, in_mem_cfg, fake_frames, preset_id=None),
+    )
+    fp_restored = scope_fingerprint(
+        decl,
+        gate_mod.scope_for_local(DualMAStrategy, restored_cfg, fake_frames, preset_id=None),
+    )
+    assert fp_in_mem == fp_restored
+
+    fp_with_zero_lead = scope_fingerprint(
+        decl,
+        gate_mod.scope_for_local(
+            DualMAStrategy,
+            {"symbol": "000001.SZ", "fill_mode": "next_open"},
+            fake_frames,
+            preset_id=None,
+        ),
+    )
+    fp_next_open_injected = scope_fingerprint(
+        decl,
+        gate_mod.scope_for_local(
+            DualMAStrategy,
+            {
+                "symbol": "000001.SZ",
+                "fill_mode": "next_open",
+                "cheat_on_close_lead_minutes": 0,
+            },
+            fake_frames,
+            preset_id=None,
+        ),
+    )
+    assert fp_with_zero_lead == fp_next_open_injected
+
+
+def test_concurrent_start_strategy_runtime_executes_once(tmp_path: Path, monkeypatch):
+    """N-5: concurrent start_strategy_runtime calls hold lock across gate and start."""
+    import threading
+    import time
+
+    manager = StrategyRuntimeManager()
+    manager._state_file = lambda: tmp_path / "strategy_runtimes.json"
+    runtime_id = "paper:p-n5:demo"
+    manager._runtime_specs[runtime_id] = {
+        "runtime_id": runtime_id,
+        "mode": "paper",
+        "strategy_name": "DemoStrategy",
+        "strategy_id": "demo",
+        "portfolio_id": "p-n5",
+        "source_backtest_portfolio_id": "bt-n5",
+        "account_kind": "sim",
+        "status": "stopped",
+        "config": {"symbol": "000001.SZ"},
+        "interval": "1d",
+        "principal": 100_000.0,
+    }
+
+    start_calls: list[str] = []
+    entry_barrier = threading.Barrier(2)
+
+    def _slow_start_from_spec(spec):
+        start_calls.append(spec["runtime_id"])
+        time.sleep(0.08)
+        rt = StrategyRuntime(
+            runtime_id=runtime_id,
+            mode="paper",
+            strategy_name="DemoStrategy",
+            strategy_id="demo",
+            portfolio_id="p-n5",
+            account_kind="sim",
+            status="running",
+            config=dict(spec.get("config") or {}),
+            source_backtest_portfolio_id="bt-n5",
+        )
+        with manager._lock:
+            manager._strategy_runtimes[runtime_id] = rt
+        return rt
+
+    monkeypatch.setattr(manager, "_start_from_spec", _slow_start_from_spec)
+
+    results: list[StrategyRuntime] = []
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            entry_barrier.wait(timeout=2)
+            results.append(manager.start_strategy_runtime(runtime_id))
+        except BaseException as exc:  # pragma: no cover - surfaced by assertions
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert not errors
+    assert len(start_calls) == 1
+    assert len(results) == 2
+    assert results[0] is results[1]

@@ -516,3 +516,94 @@ def test_run_next_open_cron_sync_path_drains_intents(tmp_path, monkeypatch):
     broker.buy_amount.assert_awaited_once()
     assert store.list_next_open_intents(runtime_id="paper:p1:cron", status="pending") == []
     assert len(store.list_next_open_intents(runtime_id="paper:p1:cron", status="processed")) == 1
+
+
+def test_shadow_records_failed_signal_when_strategy_class_missing_or_load_fails(
+    tmp_path, monkeypatch
+):
+    """R-10/Batch-3: shadow tasks refuse missing/errored strategy classes and record FAILED."""
+    import datetime
+
+    import quantide.service.discovery as discovery_mod
+    import quantide.service.strategy_tasks as module
+    from quantide.service.strategy_signals import FAILED, SHADOW, store_for
+
+    store = TrackingStore(tmp_path / "shadow-err.db")
+    monkeypatch.setattr(module, "tracking_store", store)
+    day = datetime.date(2026, 10, 28)
+    runtime = SimpleNamespace(
+        runtime_id="paper:p1:missing",
+        portfolio_id="p1",
+        strategy_name="MissingStrategy",
+        strategy_id="s-missing",
+        mode="paper",
+        status="running",
+        interval="1d",
+        symbols=["000001.SZ"],
+        config={"fill_mode": "next_open"},
+        principal=100_000.0,
+        broker=None,
+    )
+    store.ensure_run(
+        runtime.runtime_id,
+        "p1",
+        start_date=day,
+        fill_timing="next_open",
+        bar_interval="1d",
+    )
+    store.enqueue_next_open_intent(
+        runtime_id=f"{runtime.runtime_id}:shadow",
+        portfolio_id="p1",
+        strategy_id="s-missing",
+        signal_date=datetime.date(2026, 10, 27),
+        target_date=day,
+        method="buy_amount",
+        args=["000001.SZ", 1000.0],
+        kwargs={},
+        intent_key="shadow-intent-1",
+    )
+    from quantide.service.shadow_broker import ShadowBroker as _RealShadowBroker
+
+    broker_built: list[dict[str, object]] = []
+
+    class _SpyShadowBroker(_RealShadowBroker):
+        def __init__(self, **kw):
+            broker_built.append(kw)
+            super().__init__(**kw)
+
+    monkeypatch.setattr(module, "ShadowBroker", _SpyShadowBroker)
+
+    mgr = StrategyTaskManager()
+    monkeypatch.setattr(mgr, "_runtime", lambda rid: runtime if rid == runtime.runtime_id else None)
+
+    def _raise_load():
+        raise RuntimeError("loader boom")
+
+    monkeypatch.setattr(discovery_mod.strategy_loader, "load_from_cache", _raise_load)
+    assert mgr._run_shadow(runtime, day) is None
+    assert mgr._process_shadow_intents(runtime, day) == 0
+    assert broker_built == []
+
+    signal = store_for(store.path).get(
+        runtime.runtime_id, source=SHADOW, slot=day.isoformat(), bar_interval="1d"
+    )
+    assert signal is not None
+    assert signal.status == FAILED
+    assert "MissingStrategy" in signal.error or "loader boom" in signal.error
+
+    monkeypatch.setattr(discovery_mod.strategy_loader, "load_from_cache", lambda: {})
+    assert mgr._run_shadow(runtime, day) is None
+    assert mgr._process_shadow_intents(runtime, day) == 0
+    monkeypatch.setattr(mgr, "_trading_day", lambda: day)
+    mgr.run_morning(runtime.runtime_id)
+    assert broker_built == []
+    assert store.list_next_open_intents(
+        runtime_id=f"{runtime.runtime_id}:shadow", target_date=day, status="pending"
+    )
+
+    missing_signal = store_for(store.path).get(
+        runtime.runtime_id, source=SHADOW, slot=day.isoformat(), bar_interval="1d"
+    )
+    assert missing_signal is not None
+    assert missing_signal.status == FAILED
+    assert "MissingStrategy" in missing_signal.error

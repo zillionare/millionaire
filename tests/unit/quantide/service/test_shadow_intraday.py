@@ -474,3 +474,40 @@ def test_30m_shadow_reads_fill_mode_for_next_open(tmp_path, monkeypatch):
 
     assert runner._replay(runtime, slot, _frame(slot)) is not None
     assert seen["broker"] == "NextOpenBarBrokerProxy"
+
+
+def test_30m_shadow_records_failed_signal_when_strategy_class_missing(tmp_path, monkeypatch):
+    """R-10/Batch-3: IntradayShadowRunner._replay skips execution and records FAILED."""
+    from quantide.service import shadow_intraday as module
+    from quantide.service.strategy_signals import FAILED, SHADOW, store_for
+
+    store = TrackingStore(tmp_path / "shadow-30m-missing.db")
+    slot = _slot(27, 10, 0)
+    store.ensure_run(
+        "paper:p1", "p1", start_date=slot.date(), fill_timing="next_open", bar_interval="30m"
+    )
+    store.save_shadow_state("paper:p1", "p1", cash=100000, positions=[])
+    runtime = _runtime()
+
+    from quantide.service.shadow_broker import ShadowBroker as _RealShadowBroker
+
+    broker_calls: list[object] = []
+
+    class _SpyShadowBroker(_RealShadowBroker):
+        def __init__(self, **kw):
+            broker_calls.append(kw)
+            super().__init__(**kw)
+
+    monkeypatch.setattr(module, "ShadowBroker", _SpyShadowBroker)
+    monkeypatch.setattr("quantide.service.discovery.strategy_loader.load_from_cache", lambda: {})
+
+    runner = IntradayShadowRunner(store)
+    assert runner._replay(runtime, slot, _frame(slot)) is None
+    assert broker_calls == []
+
+    signal = store_for(store.path).get(
+        "paper:p1", source=SHADOW, slot=bar_slot_text(slot), bar_interval="30m"
+    )
+    assert signal is not None
+    assert signal.status == FAILED
+    assert "Dummy30m" in signal.error

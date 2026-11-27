@@ -872,7 +872,7 @@ def test_lightgbm_30m_default_pool_is_not_shrunk_to_the_rule_fixture(minute_mark
 
     verdict = current_verdict(
         LightGBM30mStrategy,
-        config=config,
+        config={**config, "warmup_sessions": 0, "train_window_bars": 0},
         preset_id=None,
         start=THIRTY_START,
         end=THIRTY_END,
@@ -1039,3 +1039,44 @@ def test_feature_intervals_is_empty_for_no_factors():
     from quantide.service.strategy_gate import feature_intervals
 
     assert feature_intervals(()) == {}
+
+
+def test_rule_strategy_is_not_capped_by_hardcoded_80_day_warmup(market):
+    """N-11: rule strategies with zero declared warmup pass without 80 pre-window days."""
+    from quantide.service.strategy_gate import declared_warmup_sessions, read_market_for
+
+    class _ZeroWarmupRule(RuleRotationStrategy):
+        STRATEGY_ID = "ZeroWarmupRule"
+        WARMUP_SESSIONS = 0
+        PARAMS = {"symbols": ["000001.SZ"], "invest": 100_000}
+
+    assert declared_warmup_sessions(_ZeroWarmupRule, "1d") == 0
+    # Market fixture starts at 2024-01-02; choosing 2024-02-01 gives ~22 pre-window days (< 80).
+    frames = read_market_for(
+        _ZeroWarmupRule,
+        start=dt.date(2024, 2, 1),
+        end=dt.date(2024, 3, 29),
+        data_home=market,
+        config=_ZeroWarmupRule.PARAMS,
+    )
+    assert frames.snapshot.warmup_sessions == 0
+
+
+def test_config_train_window_override_enforces_matching_warmup(market):
+    """N-11: enlarging config['train_window'] beyond PARAMS demands matching pre-window bars."""
+    from quantide.service.strategy_gate import declared_warmup_sessions, read_market_for
+
+    class _ParamML(RuleRotationStrategy):
+        STRATEGY_ID = "ParamML"
+        WARMUP_SESSIONS = 0
+        PARAMS = {"symbols": ["000001.SZ"], "train_window": 10}
+
+    assert declared_warmup_sessions(_ParamML, "1d", config={"train_window": 200}) >= 200
+    with pytest.raises(LocalMarketIncomplete, match="预热历史不足"):
+        read_market_for(
+            _ParamML,
+            start=dt.date(2024, 2, 1),
+            end=dt.date(2024, 3, 29),
+            data_home=market,
+            config={"symbols": ["000001.SZ"], "train_window": 200},
+        )

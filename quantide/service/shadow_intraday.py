@@ -331,14 +331,10 @@ class IntradayShadowRunner:
         return True
 
     @staticmethod
-    def _replay_strategy_cls(runtime: StrategyRuntime) -> type[Any] | None:
-        from quantide.service.discovery import strategy_loader
+    def _replay_strategy_cls(runtime: StrategyRuntime) -> type[Any]:
+        from quantide.service.strategy_tasks import _runtime_strategy_class
 
-        name = str(getattr(runtime, "strategy_name", "") or "")
-        try:
-            return strategy_loader.load_from_cache().get(name)
-        except Exception:
-            return None
+        return _runtime_strategy_class(runtime)
 
     def _build_replay_broker(
         self,
@@ -347,7 +343,11 @@ class IntradayShadowRunner:
         frame: pl.DataFrame,
         state: dict[str, Any],
         config: dict[str, Any],
+        strategy_cls: type[Any] | None = None,
     ) -> ShadowBroker:
+        resolved_cls = (
+            strategy_cls if strategy_cls is not None else self._replay_strategy_cls(runtime)
+        )
         principal = float(getattr(runtime, "principal", 0) or 0)
         cash = float(state["cash"] if "cash" in state else principal)
         broker = ShadowBroker(
@@ -362,7 +362,7 @@ class IntradayShadowRunner:
             bar_time=bar_slot,
             bar_frame=frame,
             minute_model=self.minute_model,
-            strategy_cls=self._replay_strategy_cls(runtime),
+            strategy_cls=resolved_cls,
         )
         if self._new_session(state, bar_slot):
             broker.settle_t1()
@@ -403,13 +403,21 @@ class IntradayShadowRunner:
     def _replay(
         self, runtime: StrategyRuntime, bar_slot: datetime.datetime, frame: pl.DataFrame
     ) -> dict[str, Any] | None:
+        try:
+            strategy_cls = self._replay_strategy_cls(runtime)
+        except Exception as exc:
+            logger.warning("30m shadow 拒绝执行 {} {}: {}", runtime.runtime_id, bar_slot, exc)
+            _record_shadow_signal(runtime, None, bar_slot, store=self.store, error=str(exc))
+            return None
         state = self.store.get_shadow_state(runtime.runtime_id) or {}
         config = dict(runtime.config or {})
         actual = self.store.get_bar(runtime.runtime_id, bar_slot_text(bar_slot), source="actual")
         model_ref = (actual or {}).get("model_ref") or (actual or {}).get("model_hash")
         if model_ref:
             config["_model_ref"] = str(model_ref)
-        broker = self._build_replay_broker(runtime, bar_slot, frame, state, config)
+        broker = self._build_replay_broker(
+            runtime, bar_slot, frame, state, config, strategy_cls=strategy_cls
+        )
         intent_ids = self._process_intents(runtime, broker, bar_slot)
         strategy = build_shadow_strategy(runtime, broker, bar_slot.date(), config)
         if strategy is None:

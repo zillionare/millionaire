@@ -422,6 +422,9 @@ def read_local_store_market(
         raise LocalMarketIncomplete(f"日线快照不支持 {interval} 周期")
     source = read_local_store_source(data_home, start, end, warmup_sessions)
     _require_declared_warmup(source.context.history, warmup_sessions)
+    _require_pre_window_bars(
+        source.daily, start=start, assets=assets, warmup_sessions=warmup_sessions
+    )
     return sign_local_daily(
         source.daily,
         assets=assets,
@@ -436,18 +439,39 @@ def read_local_store_market(
 
 
 def _require_declared_warmup(history: Sequence[dt.date], declared: int) -> None:
-    """Refuse a store whose warm-up is partial instead of silently truncating (R-09).
-
-    A store with *some* history before the window but fewer sessions than the
-    strategy declares would replay a shorter warm-up than the backtest the
-    verdict claims to cover, so it is reported as a gap.  A store with **no**
-    history before the window (a fresh install) is a genuine fresh start and is
-    signed as-is: the signed header records the warm-up it actually had.
-    """
+    """Refuse any store whose pre-window history is shorter than declared (N-11)."""
     available = len(history)
-    if declared and 0 < available < declared:
+    if declared > 0 and available < declared:
         raise LocalMarketIncomplete(
             f"本地预热历史不足：策略声明 {declared} 个交易日，本地仅有 {available} 个；"
+            "请补齐预热区间后重新检验"
+        )
+
+
+def _require_pre_window_bars(
+    frame: pl.DataFrame,
+    *,
+    start: dt.date,
+    assets: Sequence[str] | None,
+    warmup_sessions: int,
+    is_datetime: bool = False,
+) -> None:
+    """Verify actual bar rows (not just calendar rows) cover the declared warm-up (N-11)."""
+    if warmup_sessions <= 0:
+        return
+    if frame.is_empty():
+        actual = 0
+    else:
+        date_expr = pl.col("date").dt.date() if is_datetime else pl.col("date").cast(pl.Date)
+        scoped = frame.filter(date_expr < start)
+        if assets:
+            scoped = scoped.filter(pl.col("asset").is_in(list(assets)))
+        actual = (
+            int(scoped.select(date_expr.n_unique()).item() or 0) if not scoped.is_empty() else 0
+        )
+    if actual < warmup_sessions:
+        raise LocalMarketIncomplete(
+            f"本地预热历史不足：策略声明 {warmup_sessions} 个交易日，本地仅有 {actual} 个；"
             "请补齐预热区间后重新检验"
         )
 

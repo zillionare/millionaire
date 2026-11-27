@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 DEFAULT_FEE_PARAMS: dict[str, float] = {
@@ -25,17 +26,85 @@ FEATURE_PARAM_KEY = "features"
 _STAMP_DUTY_ALIAS = "stamp_tax"
 
 
-def normalize_fee_keys(config: dict[str, Any]) -> dict[str, Any]:
-    """Fold the legacy ``stamp_tax`` alias into the canonical ``stamp_duty`` (R-04).
+def _present_value(mapping: dict[str, Any], key: str) -> bool:
+    if key not in mapping or mapping[key] is None:
+        return False
+    value = mapping[key]
+    return not (isinstance(value, str) and not value.strip())
 
-    Runner and ``PaperBroker`` only read ``stamp_duty``; a config that carries
-    only ``stamp_tax`` used to fall back to the default silently.  Every fee
-    read goes through this normaliser so one canonical name is signed and used.
+
+def _parse_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} 必须是数字，不能是布尔值: {value!r}")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} 必须是有效数字: {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} 必须是有限数字: {value!r}")
+    return parsed
+
+
+def _try_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def normalize_fee_keys(config: dict[str, Any] | None) -> dict[str, Any]:
+    """Fold legacy fee aliases into canonical keys and reject conflicting pairs.
+
+    ``stamp_tax`` folds into ``stamp_duty``. Supplying both ``stamp_duty`` and
+    ``stamp_tax`` (or both ``slippage`` and ``slippage_pct`` as finite numbers)
+    with unequal values raises ``ValueError`` (N-6, R-04).
     """
-    if _STAMP_DUTY_ALIAS in config and "stamp_duty" not in config:
-        config = {**config, "stamp_duty": config[_STAMP_DUTY_ALIAS]}
-    config.pop(_STAMP_DUTY_ALIAS, None)
-    return config
+    out = dict(config or {})
+    has_duty = _present_value(out, "stamp_duty")
+    has_tax = _present_value(out, _STAMP_DUTY_ALIAS)
+    if has_duty and has_tax:
+        duty_val = _parse_finite_float(out["stamp_duty"], "stamp_duty")
+        tax_val = _parse_finite_float(out[_STAMP_DUTY_ALIAS], _STAMP_DUTY_ALIAS)
+        if not math.isclose(duty_val, tax_val, rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError(f"费用参数冲突：stamp_duty={duty_val} 与 stamp_tax={tax_val} 不一致")
+    elif has_tax and not has_duty:
+        out["stamp_duty"] = out[_STAMP_DUTY_ALIAS]
+    out.pop(_STAMP_DUTY_ALIAS, None)
+
+    slip = _try_finite_float(out.get("slippage"))
+    slip_pct = _try_finite_float(out.get("slippage_pct"))
+    if (
+        slip is not None
+        and slip_pct is not None
+        and not math.isclose(slip, slip_pct, rel_tol=1e-9, abs_tol=1e-12)
+    ):
+        raise ValueError(f"滑点参数冲突：slippage={slip} 与 slippage_pct={slip_pct} 不一致")
+    return out
+
+
+def resolve_fee_config(config: dict[str, Any] | None) -> dict[str, float]:
+    """Return canonical fee and slippage settings from one shared entry point (N-6, R-04)."""
+    from quantide.service.backtest_options import resolve_slippage
+
+    cleaned = normalize_fee_keys(config)
+
+    def _fee(key: str, default: float) -> float:
+        parsed = _try_finite_float(cleaned.get(key))
+        return parsed if parsed is not None else default
+
+    return {
+        "commission": _fee("commission", DEFAULT_FEE_PARAMS["commission"]),
+        "stamp_duty": _fee("stamp_duty", DEFAULT_FEE_PARAMS["stamp_duty"]),
+        "transfer_fee": _fee("transfer_fee", DEFAULT_FEE_PARAMS["transfer_fee"]),
+        "min_commission": _fee("min_commission", DEFAULT_FEE_PARAMS["min_commission"]),
+        "slippage": float(resolve_slippage(cleaned)),
+        "auction_epsilon": _fee("auction_epsilon", 0.001),
+    }
 
 
 def default_backtest_params(strategy_cls: Any = None) -> dict[str, Any]:
