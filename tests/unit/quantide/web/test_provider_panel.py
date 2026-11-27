@@ -282,3 +282,130 @@ def test_interval_mismatch_is_rejected(tmp_path):
     finally:
         set_app_config_dir_override(previous)
     assert message.startswith("启用失败")
+
+
+def test_panel_renders_error_banner_with_registry_self_rescue():
+    """N-8: provider_panel must visibly render error + registry.json recovery hint."""
+    html = _html(
+        provider_panel(
+            {
+                "providers": [],
+                "enabled": {},
+                "skipped": [],
+                "error": "注册表损坏（registry.json）",
+            }
+        )
+    )
+    assert "registry.json" in html
+    assert "注册表损坏" in html
+    assert "data-provider-error" in html or "role=\"alert\"" in html
+
+
+def test_list_providers_isolated_caches_discovery_until_mtime_changes(tmp_path, monkeypatch):
+    """R-18: discovery subprocess results are cached across reloads while file mtimes match."""
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.service import provider_runner, provider_service
+    from quantide.service.provider_runner import IsolatedOutcome
+
+    config = tmp_path / "config"
+    directory = config / "providers"
+    directory.mkdir(parents=True)
+    provider_file = directory / "cached_st.py"
+    provider_file.write_text("VALUE = 1\n", encoding="utf-8")
+
+    previous = set_app_config_dir_override(config)
+    calls = 0
+
+    def _fake_discovery(root):
+        nonlocal calls
+        calls += 1
+        return IsolatedOutcome("succeeded", value={"directory": str(root), "providers": [], "skipped": []})
+
+    monkeypatch.setattr(provider_runner, "run_provider_discovery", _fake_discovery)
+    if hasattr(provider_service, "clear_provider_discovery_cache"):
+        provider_service.clear_provider_discovery_cache()
+    try:
+        provider_service.list_providers_isolated(directory)
+        provider_service.list_providers_isolated(directory)
+        assert calls == 1
+
+        # Modifying file invalidates cache immediately without waiting for TTL.
+        provider_file.write_text("VALUE = 2\n# updated\n", encoding="utf-8")
+        provider_service.list_providers_isolated(directory)
+        assert calls == 2
+    finally:
+        set_app_config_dir_override(previous)
+
+
+def test_list_providers_isolated_does_not_cache_discovery_failures(tmp_path, monkeypatch):
+    """R-18: failed child discovery must not poison subsequent listing calls."""
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.service import provider_runner, provider_service
+    from quantide.service.provider_runner import IsolatedOutcome
+
+    config = tmp_path / "config"
+    directory = config / "providers"
+    directory.mkdir(parents=True)
+    (directory / "err_st.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    previous = set_app_config_dir_override(config)
+    calls = 0
+
+    def _flaky_discovery(root):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return IsolatedOutcome("failed", error="boom")
+        return IsolatedOutcome("succeeded", value={"directory": str(root), "providers": [], "skipped": []})
+
+    monkeypatch.setattr(provider_runner, "run_provider_discovery", _flaky_discovery)
+    if hasattr(provider_service, "clear_provider_discovery_cache"):
+        provider_service.clear_provider_discovery_cache()
+    try:
+        first = provider_service.list_providers_isolated(directory)
+        second = provider_service.list_providers_isolated(directory)
+        assert calls == 2
+        assert first["skipped"][0]["reason"] == "DiscoveryFailed"
+        assert second["skipped"] == []
+    finally:
+        set_app_config_dir_override(previous)
+
+
+@pytest.mark.asyncio
+async def test_datasource_index_shows_error_instead_of_500_on_corrupt_registry(tmp_path, monkeypatch):
+    """N-8: /system/datasource renders visible registry recovery banner instead of 500."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from fasthtml.common import to_xml
+    from starlette.requests import Request
+
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.data.datasets.registry import registry_path
+    from quantide.web.auth.manager import AuthManager
+    from quantide.web.pages.system import datasource as ds_mod
+
+    monkeypatch.setattr(AuthManager, "get_instance", staticmethod(lambda: None))
+    cfg = tmp_path / "cfg"
+    cfg.mkdir(parents=True, exist_ok=True)
+    previous = set_app_config_dir_override(cfg)
+    registry_path().parent.mkdir(parents=True, exist_ok=True)
+    registry_path().write_text('{"providers": []}', encoding="utf-8")
+    req = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/system/datasource/",
+            "query_string": b"",
+            "headers": [],
+        }
+    )
+    req.state.user = SimpleNamespace(username="admin")
+    try:
+        with patch.object(ds_mod, "_load_datasource_config", return_value={"data_source": "tushare"}):
+            resp = await ds_mod.index(req)
+        html = to_xml(resp)
+    finally:
+        set_app_config_dir_override(previous)
+    assert "registry.json" in html
+    assert "data-provider-error" in html

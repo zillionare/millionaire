@@ -66,11 +66,13 @@ def _load_records() -> dict[str, dict[str, Any]]:
         return {}
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"因子风洞记录损坏或无法读取：{path}（{exc}）") from exc
     if not isinstance(payload, dict):
-        return {}
+        raise ValueError(f"因子风洞记录格式无效（非 JSON 对象）：{path}")
     records = payload.get("factors")
+    if records is not None and not isinstance(records, dict):
+        raise ValueError(f"因子风洞记录格式无效（factors 非对象）：{path}")
     return records if isinstance(records, dict) else {}
 
 

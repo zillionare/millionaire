@@ -1074,3 +1074,133 @@ def test_check_allows_whitelisted_sdk_dotted_provider(provider_dir, capsys):
     payload, code = _run(capsys, ["provider", "check", "sdk_dotted_good", "--json"])
     assert code == 0
     assert payload["status"] == "PASS"
+
+
+def test_cli_entry_points_handle_structurally_corrupt_registry_without_traceback(
+    sync_env, capsys, monkeypatch
+):
+    """N-8: provider CLI commands emit structured error + self-rescue hint, never traceback."""
+    from quantide.data.datasets.registry import registry_path
+
+    directory, _ = sync_env
+    _write(directory, "good_st", _GOOD)
+    registry_path().write_text('{"providers": []}', encoding="utf-8")
+    for args in (
+        ["provider", "list", "--json"],
+        ["provider", "register", "good_st", "--json"],
+        ["provider", "enable", "good_st", "--dataset", "st_status", "--market", "SH", "--json"],
+        ["provider", "sync", "good_st", "--json"],
+    ):
+        payload, code = _run(capsys, args)
+        assert code != 0
+        assert payload["ok"] is False
+        msg = " ".join(item.get("message", "") for item in payload.get("diagnostics") or [])
+        assert "registry.json" in msg
+
+
+def test_cli_sync_non_writable_is_not_reported_as_ok(sync_env, capsys):
+    """R-16: non-writable dataset (calendar) must not emit status=='OK' or ok=True."""
+    from quantide.data.datasets.samples import read_sample
+    from tests.support.provider_fixture import write_dataset_parquet
+
+    directory, _ = sync_env
+    write_dataset_parquet(directory, "calendar", read_sample("calendar"))
+    _write(
+        directory,
+        "cal_cli_st",
+        """
+import pathlib
+
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+from quantide.data.datasets.schema import exchange_for_market
+
+_HERE = pathlib.Path(__file__).resolve().parent
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    frame = pl.read_parquet(_HERE / "calendar.parquet")
+    if request.markets:
+        exchanges = [exchange_for_market(m) for m in request.markets]
+        frame = frame.filter(pl.col("exchange").is_in(exchanges))
+    return frame
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="cal_cli_st",
+    capabilities=(DatasetCapability(dataset="calendar", markets=("SH", "SZ")),),
+    read=read,
+)
+""",
+    )
+    assert _run(capsys, ["provider", "register", "cal_cli_st", "--json"])[1] == 0
+    assert (
+        _run(
+            capsys,
+            ["provider", "enable", "cal_cli_st", "--dataset", "calendar", "--market", "SH", "--json"],
+        )[1]
+        == 0
+    )
+    payload, code = _run(capsys, ["provider", "sync", "cal_cli_st", "--json"])
+    assert code != 0
+    assert payload["ok"] is False
+    assert payload["status"] != "OK"
+    diag_text = " ".join(item.get("message", "") for item in payload.get("diagnostics") or [])
+    assert "not_writable" in diag_text
+
+
+def test_cli_sync_partial_slice_failure_reports_written_and_failed_slices(
+    sync_env, capsys, monkeypatch
+):
+    """R-16: multi-slice partial failure never emits OK and lists both slice sets."""
+    directory, _ = sync_env
+    _write(
+        directory,
+        "partial_st",
+        """
+import os
+import pathlib
+
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+
+_HERE = pathlib.Path(__file__).resolve().parent
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    if os.environ.get("TEST_FAIL_SZ") == "1" and request.markets == ("SZ",):
+        raise RuntimeError("sz upstream boom")
+    frame = pl.read_parquet(_HERE / "st_status.parquet")
+    if request.markets:
+        frame = frame.filter(
+            pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
+        )
+    return frame
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="partial_st",
+    capabilities=(DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
+    read=read,
+)
+""",
+    )
+    assert _run(capsys, ["provider", "register", "partial_st", "--json"])[1] == 0
+    for mkt in ("SH", "SZ"):
+        assert (
+            _run(
+                capsys,
+                ["provider", "enable", "partial_st", "--dataset", "st_status", "--market", mkt, "--json"],
+            )[1]
+            == 0
+        )
+    monkeypatch.setenv("TEST_FAIL_SZ", "1")
+    payload, code = _run(
+        capsys,
+        ["provider", "sync", "partial_st", "--start", "2024-01-01", "--end", "2024-12-31", "--json"],
+    )
+    assert code != 0
+    assert payload["ok"] is False
+    assert payload["status"] != "OK"
+    assert len(payload["data"].get("written_slices") or []) == 1
+    assert len(payload["data"].get("failed_slices") or []) == 1

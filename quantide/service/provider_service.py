@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -573,13 +575,36 @@ def list_providers(directory: str | Path | None = None) -> dict[str, Any]:
     return _listing(ProviderMetadataDiscovery.from_discovery(discover_providers(directory)))
 
 
+_DISCOVERY_TTL_SECONDS = 5.0
+_DISCOVERY_LOCK = threading.Lock()
+_DISCOVERY_CACHE: dict[
+    str, tuple[float, tuple[tuple[str, int, int], ...], ProviderMetadataDiscovery]
+] = {}
+
+
+def clear_provider_discovery_cache() -> None:
+    """Clear the short-lived child-process provider discovery cache."""
+    with _DISCOVERY_LOCK:
+        _DISCOVERY_CACHE.clear()
+
+
+def _discovery_signature(root: Path) -> tuple[tuple[str, int, int], ...]:
+    items: list[tuple[str, int, int]] = []
+    for path in sorted(root.glob("*.py")):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        items.append((path.name, st.st_mtime_ns, st.st_size))
+    return tuple(items)
+
+
 def list_providers_isolated(directory: str | Path | None = None) -> dict[str, Any]:
     """Discover providers in a child process and return executable-free metadata.
 
-    A child that times out, exceeds memory or dies is reported as a skipped
-    diagnostic so the settings page still renders; it is never treated as a
-    provider that passed. Every call re-discovers, so a source or manifest edit
-    is visible on the next refresh without a cache to invalidate.
+    Discovery metadata is cached briefly keyed by ``(resolved_root, file_mtimes)``
+    so rapid page reloads avoid respawning workers while edits invalidate
+    immediately. Failures are never cached and ``_listing`` stays live.
     """
     from quantide.service.provider_runner import run_provider_discovery
 
@@ -595,6 +620,19 @@ def list_providers_isolated(directory: str | Path | None = None) -> dict[str, An
     if not root.is_dir() or not any(root.glob("*.py")):
         # Nothing can execute; avoid paying for a child process for an empty dir.
         return _listing(ProviderMetadataDiscovery(str(root)))
+
+    cache_key = str(root.resolve())
+    signature = _discovery_signature(root)
+    now = time.monotonic()
+    with _DISCOVERY_LOCK:
+        cached = _DISCOVERY_CACHE.get(cache_key)
+        if (
+            cached is not None
+            and cached[1] == signature
+            and (now - cached[0]) <= _DISCOVERY_TTL_SECONDS
+        ):
+            return _listing(cached[2])
+
     outcome = run_provider_discovery(root)
     if not outcome.ok:
         return _listing(
@@ -609,7 +647,14 @@ def list_providers_isolated(directory: str | Path | None = None) -> dict[str, An
                 ),
             )
         )
-    return _listing(ProviderMetadataDiscovery.from_payload(dict(outcome.value or {})))
+    discovery = ProviderMetadataDiscovery.from_payload(dict(outcome.value or {}))
+    has_failure = any(
+        entry.reason == SkippedProviderReason.DISCOVERY_FAILED for entry in discovery.skipped
+    )
+    if not has_failure:
+        with _DISCOVERY_LOCK:
+            _DISCOVERY_CACHE[cache_key] = (time.monotonic(), signature, discovery)
+    return _listing(discovery)
 
 
 def _listing(discovery: ProviderMetadataDiscovery) -> dict[str, Any]:

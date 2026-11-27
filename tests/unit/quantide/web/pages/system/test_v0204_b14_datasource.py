@@ -86,3 +86,44 @@ async def test_save_config_invalid_epoch_renders_error_message():
         out = await ds_save_config(req)
     assert out == "rendered"
     assert "保存失败" in render.call_args.kwargs["error_message"]
+
+
+@pytest.mark.asyncio
+async def test_save_config_offloads_blocking_calls_via_run_blocking():
+    """R-18: save_config must never run provider_listing or config I/O directly on event loop."""
+    req = MagicMock()
+    req.form = AsyncMock(
+        return_value={
+            "data_source": "tushare",
+            "tushare_token": "abc",
+            "epoch": "2024-01-01",
+            "history_years": "5",
+        }
+    )
+    saved_cfg = {
+        "data_source": "tushare",
+        "tushare_token": "abc",
+        "epoch": 7,
+        "history_years": 5,
+    }
+    offloaded: list[str] = []
+
+    async def _spy_run_blocking(func, *args, **kwargs):
+        offloaded.append(getattr(func, "__name__", repr(func)))
+        return func(*args, **kwargs)
+
+    with patch.object(ds_mod, "_load_datasource_config", side_effect=[{}, saved_cfg]), patch.object(
+        ds_mod, "init_wizard"
+    ) as mock_iw, patch.object(
+        ds_mod, "provider_listing", return_value={"providers": [], "skipped": [], "enabled": {}}
+    ), patch.object(
+        ds_mod, "_render_page", return_value="rendered"
+    ) as render, patch(
+        "quantide.service.background.run_blocking", side_effect=_spy_run_blocking
+    ):
+        mock_iw.save_data_init_config = MagicMock()
+        out = await ds_save_config(req)
+
+    assert out == "rendered"
+    assert any("provider_listing" in name for name in offloaded)
+    assert "listing" in render.call_args.kwargs

@@ -227,30 +227,32 @@ def _window_files(root: Path, start: dt.date, end: dt.date) -> list[Path]:
     ]
 
 
-def _read_parquet(path: Path, columns: tuple[str, ...]) -> pl.DataFrame | None:
+def _day_expr(frame: pl.DataFrame, date_column: str) -> pl.Expr:
+    dtype = frame.schema.get(date_column)
+    if isinstance(dtype, pl.Datetime) and dtype.time_zone:
+        return pl.col(date_column).dt.convert_time_zone("Asia/Shanghai").dt.date()
+    return pl.col(date_column).cast(pl.Date)
+
+
+def _with_local_day(frame: pl.DataFrame, date_column: str, alias: str = "_day") -> pl.DataFrame:
+    return frame.with_columns(_day_expr(frame, date_column).alias(alias))
+
+
+def _read_parquet_result(path: Path, columns: tuple[str, ...]) -> tuple[pl.DataFrame | None, bool]:
+    """Read requested columns from ``path`` once, returning ``(frame, is_corrupt)``."""
     if not path.is_file():
-        return None
+        return None, False
     try:
         names = set(pl.scan_parquet(str(path)).collect_schema().names())
         selected = [name for name in columns if name in names]
-        return pl.read_parquet(path, columns=selected)
+        return pl.read_parquet(path, columns=selected), False
     except Exception:
-        return None
+        return None, True
 
 
-def _unreadable_partitions(files: list[Path], columns: tuple[str, ...]) -> list[Path]:
-    """Partitions that exist but cannot be parsed (R-12: a gap, not silence)."""
-    broken: list[Path] = []
-    for path in files:
-        if not path.is_file():
-            continue
-        try:
-            names = set(pl.scan_parquet(str(path)).collect_schema().names())
-            selected = [name for name in columns if name in names]
-            pl.read_parquet(path, columns=selected)
-        except Exception:
-            broken.append(path)
-    return broken
+def _read_parquet(path: Path, columns: tuple[str, ...]) -> pl.DataFrame | None:
+    frame, _ = _read_parquet_result(path, columns)
+    return frame
 
 
 def _read_window(
@@ -258,21 +260,39 @@ def _read_window(
     columns: tuple[str, ...],
     date_column: str,
     request: CoverageRequest,
-) -> pl.DataFrame | None:
+) -> tuple[pl.DataFrame | None, list[Path]]:
     if not files:
-        return None
+        return None, []
     frames: list[pl.DataFrame] = []
+    corrupt: list[Path] = []
     for path in files:
-        frame = _read_parquet(path, (date_column, "asset", *columns))
+        frame, bad = _read_parquet_result(path, (date_column, "asset", *columns))
+        if bad:
+            corrupt.append(path)
+            continue
         if frame is None or date_column not in frame.columns or "asset" not in frame.columns:
             continue
-        frames.append(frame)
+        frames.append(_with_local_day(frame, date_column))
     if not frames:
-        return None
-    frame = pl.concat(frames, how="diagonal_relaxed")
-    return frame.with_columns(pl.col(date_column).cast(pl.Date).alias("_day")).filter(
-        pl.col("_day").is_between(request.start, request.end)
-    )
+        return None, corrupt
+    combined = pl.concat(frames, how="diagonal_relaxed")
+    return combined.filter(pl.col("_day").is_between(request.start, request.end)), corrupt
+
+
+def _corrupt_gaps(
+    dataset: DatasetId, corrupt: list[Path], request: CoverageRequest, remedy: str
+) -> list[ReadinessGap]:
+    return [
+        _gap(
+            "corrupt_partition",
+            dataset,
+            start=request.start,
+            end=request.end,
+            message=f"{dataset} 分区无法解析：{path.name}",
+            remedy=remedy,
+        )
+        for path in corrupt
+    ]
 
 
 def _filter_scope(frame: pl.DataFrame, request: CoverageRequest) -> pl.DataFrame:
@@ -284,12 +304,130 @@ def _filter_scope(frame: pl.DataFrame, request: CoverageRequest) -> pl.DataFrame
     return frame
 
 
+def _market_from_asset(asset: str) -> str | None:
+    _, _, suffix = str(asset).upper().rpartition(".")
+    return suffix or None
+
+
+def _checked_markets(request: CoverageRequest) -> tuple[str, ...]:
+    if request.markets:
+        return request.markets
+    seen: list[str] = []
+    for asset in request.assets:
+        mkt = _market_from_asset(asset)
+        if mkt and mkt not in seen:
+            seen.append(mkt)
+    return tuple(seen)
+
+
+def _weekdays_in(start: dt.date, end: dt.date) -> list[dt.date]:
+    total = (end - start).days + 1
+    return [
+        day
+        for offset in range(max(0, total))
+        if (day := start + dt.timedelta(days=offset)).weekday() < 5
+    ]
+
+
+def _calendar_open_days(home: Path, market: str, start: dt.date, end: dt.date) -> set[dt.date]:
+    frame, bad = _read_parquet_result(
+        home / LOCAL_PATHS["calendar"], ("date", "is_open", "exchange")
+    )
+    if bad or frame is None or "date" not in frame.columns:
+        return set()
+    dated = _with_local_day(frame, "date", "_cal_day").filter(
+        pl.col("_cal_day").is_between(start, end)
+    )
+    if "is_open" in dated.columns:
+        dated = dated.filter(pl.col("is_open").cast(pl.Boolean))
+    if "exchange" in dated.columns:
+        accepted = {exchange_for_market(market).upper(), market.upper()}
+        dated = dated.filter(pl.col("exchange").str.to_uppercase().is_in(list(accepted)))
+    return set(dated["_cal_day"].drop_nulls().to_list())
+
+
+def _missing_weekday_coverage(
+    actual_days: set[dt.date], start: dt.date, end: dt.date
+) -> str | None:
+    weekdays = _weekdays_in(start, end)
+    if not weekdays:
+        return None
+    if not actual_days:
+        return "窗口内没有任何交易日覆盖"
+    span = (end - start).days
+    if span <= 2:
+        return None if (actual_days & set(weekdays)) else "窗口内缺少有效交易日"
+    boundary = min(10, max(3, span // 3))
+    ordered = sorted(actual_days)
+    if (ordered[0] - weekdays[0]).days > boundary:
+        return f"起始区间缺少覆盖（最早 {ordered[0]} 晚于 {weekdays[0]}）"
+    if (weekdays[-1] - ordered[-1]).days > boundary:
+        return f"末尾区间缺少覆盖（最晚 {ordered[-1]} 早于 {weekdays[-1]}）"
+    for prev_day, next_day in zip(ordered, ordered[1:], strict=False):
+        if (next_day - prev_day).days > 14:
+            return f"窗口内存在超过 14 天的交易日断档（{prev_day}~{next_day}）"
+    density = len(actual_days & set(weekdays)) / len(weekdays)
+    if density < 0.65:
+        return f"交易日覆盖密度不足（{len(actual_days & set(weekdays))}/{len(weekdays)}）"
+    return None
+
+
+def _market_day_reason(
+    market: str, actual_days: set[dt.date], request: CoverageRequest
+) -> str | None:
+    expected_open = _calendar_open_days(request.home, market, request.start, request.end)
+    if expected_open:
+        missing = sorted(expected_open - actual_days)
+        if not missing:
+            return None
+        sample = ", ".join(day.isoformat() for day in missing[:3])
+        suffix = " 等" if len(missing) > 3 else ""
+        return f"按日历缺少 {len(missing)} 个交易日（{sample}{suffix}）"
+    return _missing_weekday_coverage(actual_days, request.start, request.end)
+
+
+def _trading_day_gaps(
+    request: CoverageRequest,
+    frame: pl.DataFrame,
+    *,
+    present_markets: set[str],
+    detail: str,
+    remedy: str,
+) -> list[ReadinessGap]:
+    if "_day" not in frame.columns or "asset" not in frame.columns:
+        return []
+    gaps: list[ReadinessGap] = []
+    with_mkt = frame.with_columns(pl.col("asset").str.slice(-2).str.to_uppercase().alias("_mkt"))
+    for market in _checked_markets(request):
+        if market not in present_markets:
+            continue
+        actual_days = set(with_mkt.filter(pl.col("_mkt") == market)["_day"].drop_nulls().to_list())
+        problem = _market_day_reason(market, actual_days, request)
+        if problem:
+            gaps.append(
+                _gap(
+                    "missing_window",
+                    request.dataset,
+                    market=market,
+                    start=request.start,
+                    end=request.end,
+                    message=(
+                        f"{request.dataset} 在 {request.start}~{request.end} 的 {market} 市场"
+                        f"{detail}不完整：{problem}"
+                    ),
+                    remedy=remedy,
+                )
+            )
+    return gaps
+
+
 def _missing_gaps(
     request: CoverageRequest,
     frame: pl.DataFrame | None,
     *,
     detail: str,
     remedy: str,
+    check_trading_days: bool = False,
 ) -> list[ReadinessGap]:
     if frame is None:
         return [
@@ -317,8 +455,9 @@ def _missing_gaps(
             )
         ]
     available = {str(asset).upper() for asset in frame["asset"].unique().to_list()}
+    gaps: list[ReadinessGap] = []
     if request.assets:
-        return [
+        gaps.extend(
             _gap(
                 "missing_asset",
                 request.dataset,
@@ -333,10 +472,10 @@ def _missing_gaps(
             )
             for asset in request.assets
             if asset.upper() not in available
-        ]
-    gaps: list[ReadinessGap] = []
+        )
+    present_markets = {mkt for asset in available if (mkt := _market_from_asset(asset)) is not None}
     for market in request.markets:
-        if not any(asset.endswith(f".{market}") for asset in available):
+        if market not in present_markets:
             gaps.append(
                 _gap(
                     "missing_market",
@@ -351,6 +490,16 @@ def _missing_gaps(
                     remedy=remedy,
                 )
             )
+    if check_trading_days and not (request.assets and gaps):
+        gaps.extend(
+            _trading_day_gaps(
+                request,
+                frame,
+                present_markets=present_markets,
+                detail=detail,
+                remedy=remedy,
+            )
+        )
     return gaps
 
 
@@ -379,26 +528,18 @@ def _bars_gaps(request: CoverageRequest, dataset: DatasetId = "bars:1d") -> list
                 remedy=remedy,
             )
         ]
-    frame = _read_window(files, ("close",), "date", request)
+    frame, corrupt = _read_window(files, ("close",), "date", request)
+    corrupt_gaps = _corrupt_gaps(dataset, corrupt, request, remedy)
+    if corrupt_gaps and frame is None:
+        return corrupt_gaps
     gaps = _missing_gaps(
         request,
         frame,
         detail="日线" if dataset == "bars:1d" else "30 分钟",
         remedy=remedy,
+        check_trading_days=True,
     )
-    # R-12: a partition that exists but cannot be parsed is a gap, not silence.
-    for path in _unreadable_partitions(files, ("date", "asset", "close")):
-        gaps.append(
-            _gap(
-                "corrupt_partition",
-                dataset,
-                start=request.start,
-                end=request.end,
-                message=f"{dataset} 分区无法解析：{path.name}",
-                remedy=remedy,
-            )
-        )
-    return gaps
+    return [*gaps, *corrupt_gaps]
 
 
 def _minute_gaps(request: CoverageRequest) -> list[ReadinessGap]:
@@ -407,8 +548,10 @@ def _minute_gaps(request: CoverageRequest) -> list[ReadinessGap]:
 
 def _calendar_gaps(request: CoverageRequest) -> list[ReadinessGap]:
     path = request.home / LOCAL_PATHS["calendar"]
-    frame = _read_parquet(path, ("date", "is_open", "exchange"))
+    frame, bad = _read_parquet_result(path, ("date", "is_open", "exchange"))
     remedy = _sync_remedy("calendar", request)
+    if bad:
+        return _corrupt_gaps("calendar", [path], request, remedy)
     if frame is None:
         return [
             _gap(
@@ -420,7 +563,9 @@ def _calendar_gaps(request: CoverageRequest) -> list[ReadinessGap]:
                 remedy=remedy,
             )
         ]
-    frame = frame.with_columns(pl.col("date").cast(pl.Date)).filter(
+    if "date" not in frame.columns:
+        return _corrupt_gaps("calendar", [path], request, remedy)
+    frame = _with_local_day(frame, "date", "date").filter(
         pl.col("date").is_between(request.start, request.end)
     )
     if frame.is_empty():
@@ -434,7 +579,10 @@ def _calendar_gaps(request: CoverageRequest) -> list[ReadinessGap]:
                 remedy=remedy,
             )
         ]
-    if "is_open" in frame.columns and not bool(frame["is_open"].cast(pl.Boolean).any()):
+    open_frame = (
+        frame.filter(pl.col("is_open").cast(pl.Boolean)) if "is_open" in frame.columns else frame
+    )
+    if open_frame.is_empty():
         return [
             _gap(
                 "missing_window",
@@ -445,28 +593,73 @@ def _calendar_gaps(request: CoverageRequest) -> list[ReadinessGap]:
                 remedy=remedy,
             )
         ]
-    if "exchange" not in frame.columns or not request.markets:
-        return []
-    exchanges = {str(value).upper() for value in frame["exchange"].drop_nulls().unique().to_list()}
-    return [
-        _gap(
-            "missing_market",
-            "calendar",
-            market=market,
-            start=request.start,
-            end=request.end,
-            message=f"calendar 在 {request.start}~{request.end} 没有 {market} 市场日历",
-            remedy=remedy,
+    if "exchange" not in open_frame.columns or not request.markets:
+        problem = _missing_weekday_coverage(
+            set(open_frame["date"].drop_nulls().to_list()), request.start, request.end
         )
-        for market in request.markets
-        if exchange_for_market(market) not in exchanges and market not in exchanges
-    ]
+        return (
+            [
+                _gap(
+                    "missing_window",
+                    "calendar",
+                    start=request.start,
+                    end=request.end,
+                    message=f"calendar 在 {request.start}~{request.end} 覆盖不完整：{problem}",
+                    remedy=remedy,
+                )
+            ]
+            if problem
+            else []
+        )
+    exchanges = {
+        str(value).upper() for value in open_frame["exchange"].drop_nulls().unique().to_list()
+    }
+    gaps: list[ReadinessGap] = []
+    for market in request.markets:
+        accepted = {exchange_for_market(market).upper(), market.upper()}
+        if not (accepted & exchanges):
+            gaps.append(
+                _gap(
+                    "missing_market",
+                    "calendar",
+                    market=market,
+                    start=request.start,
+                    end=request.end,
+                    message=f"calendar 在 {request.start}~{request.end} 没有 {market} 市场日历",
+                    remedy=remedy,
+                )
+            )
+            continue
+        mkt_days = set(
+            open_frame.filter(pl.col("exchange").str.to_uppercase().is_in(list(accepted)))["date"]
+            .drop_nulls()
+            .to_list()
+        )
+        problem = _missing_weekday_coverage(mkt_days, request.start, request.end)
+        if problem:
+            gaps.append(
+                _gap(
+                    "missing_window",
+                    "calendar",
+                    market=market,
+                    start=request.start,
+                    end=request.end,
+                    message=(
+                        f"calendar 在 {request.start}~{request.end} 的 {market} "
+                        f"覆盖不完整：{problem}"
+                    ),
+                    remedy=remedy,
+                )
+            )
+    return gaps
 
 
 def _security_list_gaps(request: CoverageRequest) -> list[ReadinessGap]:
     path = request.home / LOCAL_PATHS["security_list"]
-    frame = _read_parquet(path, ("asset",))
+    frame, bad = _read_parquet_result(path, ("asset",))
     remedy = _sync_remedy("security_list", request)
+    if bad:
+        return _corrupt_gaps("security_list", [path], request, remedy)
     if frame is None or frame.is_empty():
         return [
             _gap(
@@ -476,6 +669,8 @@ def _security_list_gaps(request: CoverageRequest) -> list[ReadinessGap]:
                 remedy=remedy,
             )
         ]
+    if "asset" not in frame.columns:
+        return _corrupt_gaps("security_list", [path], request, remedy)
     if request.assets:
         available = {str(asset).upper() for asset in frame["asset"].unique().to_list()}
         return [
@@ -505,38 +700,50 @@ def _security_list_gaps(request: CoverageRequest) -> list[ReadinessGap]:
     return []
 
 
-def _read_aux_path(path: Path, dataset: DatasetId, request: CoverageRequest) -> pl.DataFrame | None:
+def _read_aux_path(
+    path: Path, dataset: DatasetId, request: CoverageRequest
+) -> tuple[pl.DataFrame | None, list[Path]]:
     values, _ = DAILY_AUX_COLUMNS[dataset]
     aliases = {"adj_factor": ("adjust", "adj_factor")}.get(dataset, values)
     if path.is_dir():
         files = _window_files(path, request.start, request.end)
         return _read_window(files, (*aliases, "status"), "date", request)
-    frame = _read_parquet(path, ("date", "asset", *aliases, "status"))
-    if frame is None or "date" not in frame.columns or "asset" not in frame.columns:
-        return None
-    return frame.with_columns(pl.col("date").cast(pl.Date).alias("_day")).filter(
-        pl.col("_day").is_between(request.start, request.end)
+    frame, bad = _read_parquet_result(path, ("date", "asset", *aliases, "status"))
+    if bad:
+        return None, [path]
+    if frame is None:
+        return None, []
+    if "date" not in frame.columns or "asset" not in frame.columns:
+        return None, [path]
+    return (
+        _with_local_day(frame, "date").filter(
+            pl.col("_day").is_between(request.start, request.end)
+        ),
+        [],
     )
 
 
 def _aux_frames(
     request: CoverageRequest, dataset: DatasetId
-) -> tuple[pl.DataFrame | None, tuple[str, ...]]:
+) -> tuple[pl.DataFrame | None, tuple[str, ...], list[Path]]:
     values, status = DAILY_AUX_COLUMNS[dataset]
     frames: list[pl.DataFrame] = []
+    corrupt: list[Path] = []
     daily_files = _window_files(request.home / LOCAL_PATHS["bars:1d"], request.start, request.end)
-    daily = _read_window(daily_files, (*values, status), "date", request)
+    daily, daily_bad = _read_window(daily_files, (*values, status), "date", request)
+    corrupt.extend(daily_bad)
     if daily is not None:
         frames.append(daily)
     sources: tuple[str, ...] = ("daily",) if daily is not None else ()
     for relative in (LOCAL_PATHS[dataset], *EXTRA_LOCAL_PATHS.get(dataset, ())):
-        frame = _read_aux_path(request.home / relative, dataset, request)
+        frame, aux_bad = _read_aux_path(request.home / relative, dataset, request)
+        corrupt.extend(aux_bad)
         if frame is not None and not frame.is_empty():
             frames.append(frame)
             sources += (relative,)
     if not frames:
-        return None, sources
-    return pl.concat(frames, how="diagonal_relaxed"), sources
+        return None, sources, corrupt
+    return pl.concat(frames, how="diagonal_relaxed"), sources, corrupt
 
 
 def _aux_valid(frame: pl.DataFrame, dataset: DatasetId) -> pl.DataFrame:
@@ -559,15 +766,21 @@ def _aux_valid(frame: pl.DataFrame, dataset: DatasetId) -> pl.DataFrame:
 
 def _aux_gaps(request: CoverageRequest) -> list[ReadinessGap]:
     dataset = request.dataset
-    frame, sources = _aux_frames(request, dataset)
+    frame, sources, corrupt = _aux_frames(request, dataset)
+    remedy = _sync_remedy(dataset, request)
+    corrupt_gaps = _corrupt_gaps(dataset, corrupt, request, remedy)
     valid = _aux_valid(frame, dataset) if frame is not None else None
+    if corrupt_gaps and (valid is None or valid.is_empty()):
+        return corrupt_gaps
     detail = "融合日线/aux " if sources else ""
-    return _missing_gaps(
+    gaps = _missing_gaps(
         request,
         valid,
         detail=detail or "辅助",
-        remedy=_sync_remedy(dataset, request),
+        remedy=remedy,
+        check_trading_days=True,
     )
+    return [*gaps, *corrupt_gaps]
 
 
 def _security_history_gaps(request: CoverageRequest) -> list[ReadinessGap]:
@@ -576,18 +789,29 @@ def _security_history_gaps(request: CoverageRequest) -> list[ReadinessGap]:
     # the window and ``valid_to`` null is still valid, but its partition is named
     # by ``valid_from`` and would be dropped before the row filter can keep it.
     files = _all_parquet_files(root)
-    frames = []
+    remedy = _sync_remedy("security_history", request)
+    frames: list[pl.DataFrame] = []
+    corrupt: list[Path] = []
     for path in files:
-        frame = _read_parquet(path, ("asset", "valid_from", "valid_to"))
-        if frame is not None and "valid_from" in frame.columns:
+        frame, bad = _read_parquet_result(path, ("asset", "valid_from", "valid_to"))
+        if bad:
+            corrupt.append(path)
+            continue
+        if frame is not None:
+            if "valid_from" not in frame.columns or "asset" not in frame.columns:
+                corrupt.append(path)
+                continue
             frames.append(frame)
+    corrupt_gaps = _corrupt_gaps("security_history", corrupt, request, remedy)
     if not frames:
+        if corrupt_gaps:
+            return corrupt_gaps
         return [
             _gap(
                 "no_local_data",
                 "security_history",
                 message="security_history 本地没有历史证券变更数据",
-                remedy=_sync_remedy("security_history", request),
+                remedy=remedy,
             )
         ]
     frame = _filter_scope(pl.concat(frames, how="diagonal_relaxed"), request)
@@ -596,9 +820,8 @@ def _security_history_gaps(request: CoverageRequest) -> list[ReadinessGap]:
     frame = frame.filter(
         (valid_from <= request.end) & (valid_to.is_null() | (valid_to >= request.start))
     )
-    return _missing_gaps(
-        request, frame, detail="历史证券", remedy=_sync_remedy("security_history", request)
-    )
+    gaps = _missing_gaps(request, frame, detail="历史证券", remedy=remedy)
+    return [*gaps, *corrupt_gaps]
 
 
 def _all_parquet_files(root: Path) -> list[Path]:
@@ -664,7 +887,7 @@ def active_markets(
     if start is None or end is None:
         return ()
     request = CoverageRequest("bars:1d", root, (), (), start, end)
-    frame = _read_window(
+    frame, _ = _read_window(
         _window_files(root / LOCAL_PATHS["bars:1d"], start, end), ("close",), "date", request
     )
     if frame is None or frame.is_empty():

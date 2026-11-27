@@ -149,3 +149,107 @@ def test_pickle_module_is_not_used_for_results() -> None:
     assert "import pickle" not in source
     assert "pickle.load" not in source
     assert "pickle.dump" not in source
+
+
+def _forged_sidecar_worker(target_path: str) -> None:
+    """Maliciously claim a forged sidecar location inside the child."""
+    import json
+    import sys
+
+    # Locate the result path passed via process_runner's _child helper by
+    # writing directly is bypassed here; instead return an envelope via stdout/arg.
+    del target_path, sys, json
+
+
+def test_parent_rejects_forged_sidecar_paths(tmp_path) -> None:
+    """N-7: forged sidecar paths (/dev/zero or external paths) must be rejected."""
+    import json
+
+    secret = tmp_path / "outside_secret.bin"
+    secret.write_bytes(b"SECRET")
+    for forged in ("/dev/zero", str(secret), "../outside_secret.bin", ""):
+        res_file = tmp_path / "worker.result"
+        res_file.write_text(
+            json.dumps({"ok": True, "kind": "bytes", "data": forged}),
+            encoding="utf-8",
+        )
+        with pytest.raises(process_runner.ResultNotReadable):
+            _read_result(str(res_file))
+
+
+def test_parent_rejects_symlink_and_fifo_sidecars(tmp_path) -> None:
+    """N-7: symlink and FIFO sidecars must be refused before open/read."""
+    import json
+    import os
+
+    real_file = tmp_path / "real.bin"
+    real_file.write_bytes(b"ok")
+
+    res_sym = tmp_path / "sym.result"
+    (tmp_path / "sym.result.data").symlink_to(real_file)
+    res_sym.write_text(
+        json.dumps({"ok": True, "kind": "bytes", "data": f"{res_sym}.data"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(process_runner.ResultNotReadable):
+        _read_result(str(res_sym))
+
+    if hasattr(os, "mkfifo"):
+        res_fifo = tmp_path / "fifo.result"
+        os.mkfifo(f"{res_fifo}.data")
+        res_fifo.write_text(
+            json.dumps({"ok": True, "kind": "bytes", "data": f"{res_fifo}.data"}),
+            encoding="utf-8",
+        )
+        with pytest.raises(process_runner.ResultNotReadable):
+            _read_result(str(res_fifo))
+
+
+def test_parent_enforces_sidecar_size_limit_before_reading(tmp_path, monkeypatch) -> None:
+    """N-7: oversized binary/frame sidecars must fail with ResultTooLarge."""
+    monkeypatch.setattr(process_runner, "_MAX_RESULT_BYTES", 32)
+    path = tmp_path / "big.result"
+    _write_result(str(path), True, b"x" * 100)
+    with pytest.raises(process_runner.ResultTooLarge):
+        _read_result(str(path))
+
+
+def test_dataframe_sidecar_disables_memory_map(tmp_path, monkeypatch) -> None:
+    """N-7: parent deserializes DataFrame sidecars with memory_map=False."""
+    import polars as pl
+
+    seen: list[bool | None] = []
+    real_read_ipc = pl.read_ipc
+
+    def _spy(source, *args, **kwargs):
+        seen.append(kwargs.get("memory_map"))
+        return real_read_ipc(source, *args, **kwargs)
+
+    monkeypatch.setattr(pl, "read_ipc", _spy)
+    path = tmp_path / "frame.result"
+    _write_result(str(path), True, pl.DataFrame({"x": [1, 2]}))
+    ok, payload = _read_result(str(path))
+    assert ok is True
+    assert payload.height == 2
+    assert seen == [False]
+
+
+def _forge_in_child(target_data: str) -> bytes:
+    """Try to overwrite our own result file with a forged /dev/zero sidecar path."""
+    import inspect
+    import json
+
+    for frame_info in inspect.stack():
+        if frame_info.function == "_child":
+            rpath = frame_info.frame.f_locals["result_path"]
+            with open(rpath, "w", encoding="utf-8") as handle:
+                json.dump({"ok": True, "kind": "bytes", "data": target_data}, handle)
+            raise SystemExit(0)
+    return b"unreachable"
+
+
+def test_run_isolated_rejects_child_forged_dev_zero_sidecar() -> None:
+    """N-7: run_isolated rejects a child that redirects its envelope to /dev/zero."""
+    outcome = run_isolated(_forge_in_child, ("/dev/zero",), timeout=10.0)
+    assert outcome.status == "failed"
+    assert outcome.value is None

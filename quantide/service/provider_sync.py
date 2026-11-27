@@ -39,6 +39,8 @@ class SyncPlan:
     allowed: tuple[tuple[DatasetId, str], ...] = ()
     refused: tuple[dict[str, str], ...] = ()
     results: tuple[SyncResult, ...] = field(default_factory=tuple)
+    written_slices: tuple[dict[str, Any], ...] = ()
+    failed_slices: tuple[dict[str, Any], ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -46,6 +48,8 @@ class SyncPlan:
             "refused": list(self.refused),
             "results": [result.as_dict() for result in self.results],
             "rows_written": sum(result.rows_written for result in self.results),
+            "written_slices": list(self.written_slices),
+            "failed_slices": list(self.failed_slices),
         }
 
 
@@ -186,10 +190,19 @@ def _write_dataset(
     frame = _restrict(frame, capability.dataset, start, end)
     if capability.dataset in AUX_DATASETS:
         written = write_aux(capability.dataset, frame, home)
-        return SyncResult(capability.dataset, written, 0, written, refused)
+        return SyncResult(
+            capability.dataset, written, 0, written, refused, rows_received=frame.height
+        )
     # R-16: bars/calendar/security_list are not written by the provider sync path,
     # so report zero rows written (not the supplied height) and mark it clearly.
-    return SyncResult(capability.dataset, 0, 0, 0, (*refused, "not_writable"))
+    return SyncResult(
+        capability.dataset,
+        0,
+        0,
+        0,
+        (*refused, "not_writable"),
+        rows_received=frame.height,
+    )
 
 
 def _restrict_market(frame: pl.DataFrame, market: str) -> tuple[pl.DataFrame, tuple[str, ...]]:
@@ -249,8 +262,41 @@ def sync_provider(
         raise ProviderRegistryError(f"找不到 Provider：{provider_id}")
     _registered(provider)
     plan = plan_sync(provider, datasets=datasets, markets=markets)
-    results = _run_writes(provider, plan, _date_bounds(start, end), home)
-    return SyncPlan(allowed=plan.allowed, refused=plan.refused, results=tuple(results))
+    results, written_slices, failed_slices = _run_writes(
+        provider, plan, _date_bounds(start, end), home
+    )
+    return SyncPlan(
+        allowed=plan.allowed,
+        refused=plan.refused,
+        results=tuple(results),
+        written_slices=tuple(written_slices),
+        failed_slices=tuple(failed_slices),
+    )
+
+
+def _outcome_from_plan(plan: SyncPlan) -> SyncOutcome:
+    if plan.failed_slices:
+        if plan.written_slices:
+            return SyncOutcome(
+                status="partial",
+                plan=plan,
+                error=(
+                    f"部分切片失败（已写 {len(plan.written_slices)} 个，"
+                    f"失败 {len(plan.failed_slices)} 个）"
+                ),
+            )
+        return SyncOutcome(
+            status="failed",
+            plan=plan,
+            error=f"{len(plan.failed_slices)} 个切片同步失败",
+        )
+    if plan.results and all("not_writable" in item.skipped for item in plan.results):
+        return SyncOutcome(
+            status="not_writable",
+            plan=plan,
+            error="目标数据集不支持写入本地存储，仅用于验证与转发（not_writable）",
+        )
+    return SyncOutcome(status="succeeded", plan=plan)
 
 
 def sync_provider_isolated(
@@ -304,38 +350,89 @@ def _interpret_sync_payload(payload: dict[str, Any]) -> SyncOutcome:
         return SyncOutcome(status="failed", error=message)
     if state != "plan":
         return SyncOutcome(status="failed", error=f"未知子进程结果：{state or 'empty'}")
-    return SyncOutcome(status="succeeded", plan=_plan_from_payload(dict(payload.get("plan") or {})))
+    plan = _plan_from_payload(dict(payload.get("plan") or {}))
+    return _outcome_from_plan(plan)
 
 
-def _plan_from_payload(payload: dict[str, Any]) -> SyncPlan:
-    """Rebuild the child's plain plan without trusting unknown shapes."""
+def _parse_allowed_slices(raw_allowed: Any) -> tuple[tuple[DatasetId, str], ...]:
     allowed: list[tuple[DatasetId, str]] = []
-    for item in payload.get("allowed") or []:
-        text = str(item)
-        dataset, _, market = text.partition("|")
+    for item in raw_allowed or []:
+        dataset, _, market = str(item).partition("|")
         if dataset and market:
             allowed.append((cast(DatasetId, dataset), market))
-    refused = tuple(
+    return tuple(allowed)
+
+
+def _parse_refused_slices(raw_refused: Any) -> tuple[dict[str, str], ...]:
+    return tuple(
         {
             "code": str(item.get("code") or ""),
             "key": str(item.get("key") or ""),
             "message": str(item.get("message") or ""),
         }
-        for item in payload.get("refused") or []
+        for item in raw_refused or []
         if isinstance(item, dict)
     )
-    results = tuple(
+
+
+def _parse_sync_results(raw_results: Any) -> tuple[SyncResult, ...]:
+    return tuple(
         SyncResult(
             dataset=cast(DatasetId, str(item.get("dataset") or "")),
             rows_written=int(item.get("rows_written") or 0),
             rows_merged_into_daily=int(item.get("rows_merged_into_daily") or 0),
             rows_written_to_aux=int(item.get("rows_written_to_aux") or 0),
             skipped=tuple(str(value) for value in item.get("skipped") or []),
+            rows_received=int(item.get("rows_received") or 0),
         )
-        for item in payload.get("results") or []
+        for item in raw_results or []
         if isinstance(item, dict)
     )
-    return SyncPlan(allowed=tuple(allowed), refused=refused, results=results)
+
+
+def _dict_tuple(raw: Any) -> tuple[dict[str, Any], ...]:
+    return tuple(dict(item) for item in raw or [] if isinstance(item, dict))
+
+
+def _plan_from_payload(payload: dict[str, Any]) -> SyncPlan:
+    """Rebuild the child's plain plan without trusting unknown shapes."""
+    return SyncPlan(
+        allowed=_parse_allowed_slices(payload.get("allowed")),
+        refused=_parse_refused_slices(payload.get("refused")),
+        results=_parse_sync_results(payload.get("results")),
+        written_slices=_dict_tuple(payload.get("written_slices")),
+        failed_slices=_dict_tuple(payload.get("failed_slices")),
+    )
+
+
+def _execute_slice(
+    provider: LoadedProvider,
+    capability: DatasetCapability,
+    market: str,
+    bounds: tuple[dt.date | None, dt.date | None],
+    home: str | Path | None,
+    has_prior_progress: bool,
+) -> tuple[SyncResult | None, dict[str, Any] | None]:
+    key = enable_key(capability.dataset, market, capability.interval)
+    try:
+        result = _write_dataset(provider, capability, market, bounds[0], bounds[1], home)
+        return result, None
+    except SyncRefused:
+        if not has_prior_progress:
+            raise
+        return None, {
+            "key": key,
+            "dataset": capability.dataset,
+            "market": market,
+            "error": "SyncRefused",
+        }
+    except Exception as exc:
+        return None, {
+            "key": key,
+            "dataset": capability.dataset,
+            "market": market,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
 
 
 def _run_writes(
@@ -343,10 +440,28 @@ def _run_writes(
     plan: SyncPlan,
     bounds: tuple[dt.date | None, dt.date | None],
     home: str | Path | None,
-) -> list[SyncResult]:
+) -> tuple[list[SyncResult], list[dict[str, Any]], list[dict[str, Any]]]:
     results: list[SyncResult] = []
+    written_slices: list[dict[str, Any]] = []
+    failed_slices: list[dict[str, Any]] = []
     for capability in provider.capabilities:
         owned = [market for dataset, market in plan.allowed if dataset == capability.dataset]
         for market in owned:
-            results.append(_write_dataset(provider, capability, market, bounds[0], bounds[1], home))
-    return results
+            key = enable_key(capability.dataset, market, capability.interval)
+            prior = bool(written_slices or failed_slices or results)
+            result, failed = _execute_slice(provider, capability, market, bounds, home, prior)
+            if failed is not None:
+                failed_slices.append(failed)
+                continue
+            assert result is not None
+            results.append(result)
+            if result.rows_written > 0:
+                written_slices.append(
+                    {
+                        "key": key,
+                        "dataset": capability.dataset,
+                        "market": market,
+                        "rows_written": result.rows_written,
+                    }
+                )
+    return results, written_slices, failed_slices

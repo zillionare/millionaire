@@ -237,3 +237,78 @@ def test_builtin_module_uses_the_framework_version_not_a_file_hash() -> None:
 @pytest.mark.parametrize("attr", ["source_hash", "source_resolved"])
 def test_declaration_exposes_the_new_identity_fields(attr: str) -> None:
     assert hasattr(_builtin_declaration(), attr)
+
+
+def test_user_source_hash_covers_multi_import_relative_and_package_modules(tmp_path: Path) -> None:
+    """R-01: relative imports, packages/subpackages, and multi-module imports affect hash."""
+    pkg = tmp_path / "my_pkg_r01"
+    sub = pkg / "nested"
+    sub.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("PKG_VER = 1\n", encoding="utf-8")
+    (pkg / "shared.py").write_text("def shared_val():\n    return 10\n", encoding="utf-8")
+    (tmp_path / "first_r01_helper.py").write_text("A = 1\n", encoding="utf-8")
+    (tmp_path / "second_r01_helper.py").write_text("B = 2\n", encoding="utf-8")
+    (sub / "__init__.py").write_text("", encoding="utf-8")
+    (sub / "sib.py").write_text("SIB = 1\n", encoding="utf-8")
+    (sub / "leaf.py").write_text("def leaf():\n    return 3\n", encoding="utf-8")
+    entry = sub / "entry.py"
+    entry.write_text(
+        textwrap.dedent(
+            """
+            from quantide.core.strategy import BaseStrategy
+            import first_r01_helper, second_r01_helper
+            import my_pkg_r01.nested.leaf as leaf_mod
+            from . import sib
+            from ..shared import shared_val
+
+            class NestedPkgStrategy(BaseStrategy):
+                STRATEGY_ID = "NestedPkgStrategy"
+                VERSION = "1.0.0"
+                DISPLAY_NAME = "nested-pkg"
+                BAR_INTERVAL = "1d"
+
+                async def on_bar(self, tm):
+                    return shared_val() + leaf_mod.leaf() + sib.SIB + second_r01_helper.B
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    mod_name = "my_pkg_r01.nested.entry"
+    sys.path.insert(0, str(tmp_path))
+    try:
+        mod = _reimport(mod_name, entry)
+        baseline = declaration_from_class(mod.NestedPkgStrategy).source_hash
+        assert baseline.startswith("user:")
+
+        # Editing second module in `import a, b` moves hash.
+        (tmp_path / "second_r01_helper.py").write_text("B = 999\n", encoding="utf-8")
+        after_multi = declaration_from_class(mod.NestedPkgStrategy).source_hash
+        assert after_multi != baseline
+
+        # Editing relative sibling (`from . import sib`) moves hash.
+        (sub / "sib.py").write_text("SIB = 2\n", encoding="utf-8")
+        after_rel_dot = declaration_from_class(mod.NestedPkgStrategy).source_hash
+        assert after_rel_dot != after_multi
+
+        # Editing parent relative (`from ..shared import shared_val`) moves hash.
+        (pkg / "shared.py").write_text("def shared_val():\n    return 99\n", encoding="utf-8")
+        after_parent_rel = declaration_from_class(mod.NestedPkgStrategy).source_hash
+        assert after_parent_rel != after_rel_dot
+
+        # Editing dotted package module (`import my_pkg_r01.nested.leaf as leaf_mod`) moves hash.
+        (sub / "leaf.py").write_text("def leaf():\n    return 42\n", encoding="utf-8")
+        after_pkg = declaration_from_class(mod.NestedPkgStrategy).source_hash
+        assert after_pkg != after_parent_rel
+
+        # Editing package __init__.py moves hash.
+        (pkg / "__init__.py").write_text("PKG_VER = 2\n", encoding="utf-8")
+        after_init = declaration_from_class(mod.NestedPkgStrategy).source_hash
+        assert after_init != after_pkg
+    finally:
+        sys.path.remove(str(tmp_path))
+        for loaded_name in list(sys.modules):
+            if loaded_name == "my_pkg_r01" or loaded_name.startswith(
+                ("my_pkg_r01.", "first_r01_helper", "second_r01_helper")
+            ):
+                sys.modules.pop(loaded_name, None)

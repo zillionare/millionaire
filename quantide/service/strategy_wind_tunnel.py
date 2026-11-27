@@ -506,13 +506,14 @@ def _user_source_hash(strategy_class: type, resolved: bool) -> str:
 
 
 def _user_source_files(entry: Path) -> list[Path]:
-    """List the entry file plus sibling user modules it imports, framework excluded.
+    """List the entry file plus user modules/packages it imports, framework excluded.
 
-    Imports are resolved textually (no execution) against the file's directory,
-    so a helper module the strategy imports is fingerprinted while any
-    ``quantide`` import is ignored.
+    Imports are parsed with ``ast`` (no execution), covering ``import a, b``,
+    ``import pkg.sub as alias``, and relative imports (``.``, ``..``), while
+    excluding any ``quantide`` import.
     """
     entry = entry.resolve()
+    root = _strategy_package_root(entry)
     seen: set[Path] = set()
     queue = [entry]
     while queue:
@@ -520,29 +521,101 @@ def _user_source_files(entry: Path) -> list[Path]:
         if current in seen or not current.is_file():
             continue
         seen.add(current)
-        for name in _local_import_names(current):
-            candidate = current.parent / f"{name}.py"
-            if candidate.is_file() and candidate.resolve() not in seen:
-                queue.append(candidate)
+        for target in _local_import_paths(current, root):
+            resolved = target.resolve()
+            if resolved not in seen:
+                queue.append(resolved)
     return sorted(seen)
 
 
-_IMPORT_LINE = re.compile(r"^\s*(?:from\s+([.\w]+)\s+import|import\s+([.\w]+))", re.MULTILINE)
+def _strategy_package_root(entry: Path) -> Path:
+    """Return the outermost package directory containing ``entry``."""
+    root = entry.parent
+    while (root / "__init__.py").is_file():
+        parent = root.parent
+        if parent == root:
+            break
+        root = parent
+    return root
 
 
-def _local_import_names(path: Path) -> list[str]:
-    """Top-level module stems imported by ``path`` that could be local files."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
+def _module_candidates(base_dir: Path, parts: list[str]) -> list[Path]:
+    """Collect existing ``__init__.py`` and leaf ``.py`` files along ``parts``."""
+    if not parts:
         return []
-    names: list[str] = []
-    for match in _IMPORT_LINE.finditer(text):
-        module = match.group(1) or match.group(2) or ""
-        if not module or module.startswith("quantide"):
-            continue
-        names.append(module.split(".", 1)[0])
-    return names
+    targets: list[Path] = []
+    cursor = base_dir
+    for idx, part in enumerate(parts):
+        cursor = cursor / part
+        if cursor.is_dir():
+            init_file = cursor / "__init__.py"
+            if init_file.is_file():
+                targets.append(init_file)
+        if idx == len(parts) - 1:
+            py_file = cursor.with_suffix(".py")
+            if py_file.is_file():
+                targets.append(py_file)
+    return targets
+
+
+def _resolve_relative_import(
+    current: Path, root: Path, level: int, module: str, imported: list[str]
+) -> list[Path]:
+    base_dir = current.parent
+    for _ in range(level - 1):
+        base_dir = base_dir.parent
+    try:
+        base_dir.resolve().relative_to(root.resolve())
+    except ValueError:
+        return []
+    targets: list[Path] = []
+    init_file = base_dir / "__init__.py"
+    if init_file.is_file():
+        targets.append(init_file)
+    parts = [part for part in module.split(".") if part]
+    if parts:
+        targets.extend(_module_candidates(base_dir, parts))
+    for item in imported:
+        if item != "*":
+            targets.extend(_module_candidates(base_dir, [*parts, item]))
+    return targets
+
+
+def _local_import_paths(path: Path, root: Path) -> list[Path]:
+    """Resolve user-tree local imports (relative, multi-import, packages) via AST."""
+    import ast
+
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return []
+    paths: list[Path] = []
+    search_bases = (path.parent, root) if root != path.parent else (path.parent,)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                _collect_dotted(alias.name, [], search_bases, paths)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            imported = [alias.name for alias in node.names]
+            if node.level > 0:
+                paths.extend(_resolve_relative_import(path, root, node.level, module, imported))
+            else:
+                _collect_dotted(module, imported, search_bases, paths)
+    return paths
+
+
+def _collect_dotted(
+    module: str, imported: list[str], search_bases: tuple[Path, ...], paths: list[Path]
+) -> None:
+    if not module or module == "quantide" or module.startswith("quantide."):
+        return
+    parts = module.split(".")
+    for base in search_bases:
+        paths.extend(_module_candidates(base, parts))
+        for item in imported:
+            if item != "*":
+                paths.extend(_module_candidates(base, [*parts, item]))
 
 
 def real_engine_inputs(

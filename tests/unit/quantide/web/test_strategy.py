@@ -1792,6 +1792,7 @@ async def test_run_backtest_rejects_unready_datasets_before_launching(monkeypatc
     from quantide.data.datasets.readiness import DatasetNotReady
 
     class _Declared:
+        REQUIRED_DATASETS = ("bars:1d",)
         BAR_INTERVAL = "1d"
         SUPPORTS_FEATURE_SELECTION = False
 
@@ -1915,3 +1916,46 @@ def test_n1_web_backtest_modal_rejects_30m_cheat_on_close_class_without_500(monk
 
     assert response.status_code == 200
     assert "30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6" in response.text
+
+
+@pytest.mark.asyncio
+async def test_run_backtest_surfaces_corrupt_registry_without_500(tmp_path, monkeypatch):
+    """N-8: corrupt registry.json shows recovery hint in modal without HTTP 500."""
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.data.datasets.registry import registry_path
+
+    class _Declared:
+        REQUIRED_DATASETS = ("bars:1d",)
+        BAR_INTERVAL = "1d"
+        SUPPORTS_FEATURE_SELECTION = False
+
+    previous = set_app_config_dir_override(tmp_path / "cfg")
+    registry_path().parent.mkdir(parents=True, exist_ok=True)
+    registry_path().write_text('{"providers": []}', encoding="utf-8")
+    monkeypatch.setattr(
+        strategy_page.strategy_loader,
+        "load_from_cache",
+        lambda: {"DeclaredStrategy": _Declared},
+    )
+    monkeypatch.setattr(
+        "quantide.service.benchmarks.validate_benchmark_selection",
+        lambda *_a, **_k: None,
+    )
+    try:
+        form = {
+            "start_date": "2024-01-02",
+            "end_date": "2024-01-31",
+            "initial_cash": "1000000",
+            "interval": "1d",
+            "param_symbol": "600000.SH",
+        }
+        out = await strategy_page.run_backtest(FakeRequest(form), name="DeclaredStrategy")
+        from starlette.responses import Response
+
+        if isinstance(out, Response):
+            pytest.fail(f"expected error modal on corrupt registry, got redirect {out.status_code}")
+        html = to_xml(out)
+    finally:
+        set_app_config_dir_override(previous)
+    assert "回测启动失败" in html
+    assert "registry.json" in html

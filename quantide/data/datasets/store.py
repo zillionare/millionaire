@@ -52,6 +52,7 @@ class SyncResult:
     rows_merged_into_daily: int
     rows_written_to_aux: int
     skipped: tuple[str, ...] = ()
+    rows_received: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -60,6 +61,7 @@ class SyncResult:
             "rows_merged_into_daily": self.rows_merged_into_daily,
             "rows_written_to_aux": self.rows_written_to_aux,
             "skipped": list(self.skipped),
+            "rows_received": self.rows_received,
         }
 
 

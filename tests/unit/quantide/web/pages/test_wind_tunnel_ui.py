@@ -283,3 +283,99 @@ def test_backtest_wizard_disables_failed_factor_checkbox() -> None:
 
     assert "风洞未通过，已阻断" in html
     assert "disabled" in html
+
+
+def test_gate_status_polling_skips_market_scan_when_job_is_running_or_completed(
+    monkeypatch,
+) -> None:
+    """R-18: polling /gate/status while job runs or completed must not rescan the market."""
+    import json
+    from types import SimpleNamespace
+
+    from starlette.requests import Request
+
+    from quantide.service.strategy_gate_jobs import GateCheckJob
+    from quantide.web.auth.manager import AuthManager
+    from quantide.web.pages import strategy_report_views
+
+    monkeypatch.setattr(AuthManager, "get_instance", staticmethod(lambda: None))
+    run = SimpleNamespace(
+        strategy_name="DualMAStrategy",
+        config={"fill_mode": "next_open"},
+        preset_id=None,
+        start_date="2024-06-03",
+        end_date="2024-08-30",
+        initial_cash=500_000.0,
+        status="finished",
+        error="",
+    )
+    monkeypatch.setattr(
+        strategy_report_views.strategy_runtime_manager,
+        "get_backtest_run_or_resolve",
+        lambda _pid: run,
+    )
+    badge_calls = 0
+
+    def _forbidden_scan(*_a, **_k):
+        nonlocal badge_calls
+        badge_calls += 1
+        raise AssertionError("polling must not rescan whole market")
+
+    monkeypatch.setattr("quantide.service.strategy_gate.backtest_gate_badge", _forbidden_scan)
+
+    active_job = GateCheckJob(
+        job_id="j-active",
+        scope_key="s-active",
+        portfolio_id="bt-poll-r18",
+        status="running",
+        message="正在本地重放",
+    )
+    monkeypatch.setattr(strategy_report_views, "_current_gate_job", lambda _pid: active_job)
+    monkeypatch.setattr(
+        "quantide.service.strategy_gate_jobs.get_backtest_gate_job", lambda _pid: active_job
+    )
+
+    json_req = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/gate/status",
+            "query_string": b"format=json",
+            "headers": [],
+        }
+    )
+    html_req = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/gate/status",
+            "query_string": b"",
+            "headers": [],
+        }
+    )
+
+    resp_active = strategy_report_views.backtest_gate_status(json_req, "bt-poll-r18")
+    payload_active = json.loads(resp_active.body.decode("utf-8"))
+    assert payload_active["badge"] == "UNVERIFIED"
+    assert payload_active["job"]["status"] == "running"
+    _ = str(Div(strategy_report_views.backtest_gate_status(html_req, "bt-poll-r18")))
+
+    done_job = GateCheckJob(
+        job_id="j-done",
+        scope_key="s-done",
+        portfolio_id="bt-poll-r18",
+        status="completed",
+        result_status="PASS",
+        message="重检完成：PASS",
+    )
+    monkeypatch.setattr(strategy_report_views, "_current_gate_job", lambda _pid: done_job)
+    monkeypatch.setattr(
+        "quantide.service.strategy_gate_jobs.get_backtest_gate_job", lambda _pid: done_job
+    )
+    resp_done = strategy_report_views.backtest_gate_status(json_req, "bt-poll-r18")
+    payload_done = json.loads(resp_done.body.decode("utf-8"))
+    assert payload_done["badge"] == "PASS"
+    assert payload_done["paper_eligible"] is True
+    done_html = str(Div(strategy_report_views.backtest_gate_status(html_req, "bt-poll-r18")))
+    assert "PASS" in done_html or "通过" in done_html
+    assert badge_calls == 0

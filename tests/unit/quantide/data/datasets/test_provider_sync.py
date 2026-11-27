@@ -343,19 +343,33 @@ def test_calendar_window_filters_returned_rows_without_changing_the_snapshot(env
     )
     enable_provider("cal_st", dataset="calendar", market="SH")
 
+    import datetime as dt
+
+    snapshot_path = env[1] / "data" / "calendar.parquet"
+    snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+    seed_snapshot = pl.DataFrame(
+        {"exchange": ["SSE"], "date": [dt.date(2020, 1, 2)], "is_open": [True]}
+    )
+    seed_snapshot.write_parquet(snapshot_path)
+    before_bytes = snapshot_path.read_bytes()
+
     full = sync_provider("cal_st", directory=directory)
     windowed = sync_provider(
-        "cal_st", start="2024-01-01", end="2024-12-31", directory=directory
+        "cal_st", start="2024-01-01", end="2024-06-30", directory=directory
     )
     # R-16: calendar is not written by provider sync, so rows_written is 0 and the
-    # result is marked not_writable (the old code reported the supplied height).
+    # result is marked not_writable, while rows_received reflects the narrowed window.
     assert all(result.rows_written == 0 for result in full.results)
     assert all("not_writable" in result.skipped for result in windowed.results)
+    assert full.results[0].rows_received > windowed.results[0].rows_received > 0
+    assert snapshot_path.read_bytes() == before_bytes
     # The window is a view of the same snapshot, so re-running it is stable.
     again = sync_provider(
-        "cal_st", start="2024-01-01", end="2024-12-31", directory=directory
+        "cal_st", start="2024-01-01", end="2024-06-30", directory=directory
     )
     assert all(result.rows_written == 0 for result in again.results)
+    assert again.results[0].rows_received == windowed.results[0].rows_received
+    assert snapshot_path.read_bytes() == before_bytes
 
 
 def test_out_of_market_rows_are_refused_not_written(env):
@@ -390,8 +404,9 @@ PROVIDER_PLUGIN = ProviderPlugin(
     plan = sync_provider("leaky_st", start="2024-01-01", end="2024-12-31", directory=directory)
     assert any("refused_market_rows" in item for result in plan.results for item in result.skipped)
     frame = read_aux("st_status", market)
-    if not frame.is_empty():
-        assert frame.filter(pl.col("asset").str.ends_with(".SZ")).is_empty()
+    assert not frame.is_empty()
+    assert not frame.filter(pl.col("asset").str.ends_with(".SH")).is_empty()
+    assert frame.filter(pl.col("asset").str.ends_with(".SZ")).is_empty()
 
 
 def test_non_writable_dataset_reports_zero_rows(env):
@@ -427,3 +442,81 @@ PROVIDER_PLUGIN = ProviderPlugin(
     plan = sync_provider("bars_st", start="2024-01-01", end="2024-12-31", directory=directory)
     assert all(result.rows_written == 0 for result in plan.results)
     assert any("not_writable" in result.skipped for result in plan.results)
+
+    from quantide.service.provider_sync import sync_provider_isolated
+
+    outcome = sync_provider_isolated(
+        "bars_st", start="2024-01-01", end="2024-12-31", directory=directory
+    )
+    assert outcome.status == "not_writable"
+    assert outcome.ok is False
+
+
+def test_multi_slice_partial_failure_is_reported_not_succeeded(env):
+    """R-16: when one slice succeeds and a later slice raises, report partial + slices."""
+    from quantide.service.provider_sync import sync_provider_isolated
+
+    directory, market = env
+    _write(
+        directory,
+        "multi_partial_st",
+        """
+import pathlib
+
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+
+_HERE = pathlib.Path(__file__).resolve().parent
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    if request.markets == ("SZ",):
+        raise RuntimeError("sz slice failed")
+    frame = pl.read_parquet(_HERE / "st_status.parquet")
+    return frame.filter(pl.col("asset").str.ends_with(".SH"))
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="multi_partial_st",
+    capabilities=(DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
+    read=read,
+)
+""",
+    )
+    _register(provider_id="multi_partial_st")
+    from quantide.data.datasets.ports import DatasetCapability
+    from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
+
+    source_hash = _current_hash(directory, "multi_partial_st")
+    capabilities = (DatasetCapability(dataset="st_status", markets=("SH", "SZ")),)
+    record_check(
+        provider_id="multi_partial_st",
+        version="1.0.0",
+        source_hash=source_hash,
+        sample_version=SAMPLE_VERSION,
+        sample_digest=load_manifest().sample_digest,
+        checker_version=CHECKER_VERSION,
+        fingerprint=provider_fingerprint(
+            source_hash=source_hash,
+            capabilities=capabilities,
+            sample_version=SAMPLE_VERSION,
+            sample_digest=load_manifest().sample_digest,
+            checker_version=CHECKER_VERSION,
+        ),
+        status="PASS",
+        capabilities=capabilities,
+    )
+    enable_provider("multi_partial_st", dataset="st_status", market="SH")
+    enable_provider("multi_partial_st", dataset="st_status", market="SZ")
+
+    outcome = sync_provider_isolated(
+        "multi_partial_st", start="2024-01-01", end="2024-12-31", directory=directory
+    )
+    assert outcome.status == "partial"
+    assert outcome.ok is False
+    assert outcome.plan is not None
+    assert len(outcome.plan.written_slices) == 1
+    assert outcome.plan.written_slices[0]["market"] == "SH"
+    assert len(outcome.plan.failed_slices) == 1
+    assert outcome.plan.failed_slices[0]["market"] == "SZ"
+    assert not read_aux("st_status", market).is_empty()

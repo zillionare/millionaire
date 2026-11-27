@@ -217,7 +217,7 @@ async def index(req: Request) -> Any:
     """数据源页面"""
     from quantide.service.background import run_blocking
 
-    config = _load_datasource_config()
+    config = await run_blocking(_load_datasource_config)
     listing = await run_blocking(provider_listing)
     return _render_page(req, config, listing=listing)
 
@@ -233,13 +233,13 @@ async def enable_provider(req: Request) -> Any:
     market = str(form.get("market", "")).strip()
     interval = str(form.get("interval", "") or "").strip() or None
     if not provider_id or not dataset or not market:
-        config = _load_datasource_config()
+        config = await run_blocking(_load_datasource_config)
         listing = await run_blocking(provider_listing)
         return _render_page(
             req, config, error_message="启用 Provider 缺少必要参数", listing=listing
         )
     message = await run_blocking(enable_from_form, provider_id, dataset, market, interval)
-    config = _load_datasource_config()
+    config = await run_blocking(_load_datasource_config)
     listing = await run_blocking(provider_listing)
     failed = message.startswith("启用失败")
     return _render_page(
@@ -254,13 +254,15 @@ async def enable_provider(req: Request) -> Any:
 @rt("/save", methods=["POST"])
 async def save_config(req: Request) -> Any:
     """保存数据源配置"""
+    from quantide.service.background import run_blocking
+
     form = await req.form()
     data_source = str(form.get("data_source", "tushare")).strip() or "tushare"
     token = str(form.get("tushare_token", "")).strip()
     epoch_raw = str(form.get("epoch", "")).strip()
     history_years_raw = str(form.get("history_years", "3")).strip() or "3"
 
-    current = _load_datasource_config()
+    current = await run_blocking(_load_datasource_config)
     current.update(
         {
             "data_source": data_source,
@@ -273,14 +275,20 @@ async def save_config(req: Request) -> Any:
     try:
         epoch = datetime.datetime.strptime(epoch_raw, "%Y-%m-%d").date()
         history_years = max(1, int(history_years_raw))
-        init_wizard.save_data_init_config(
-            epoch=epoch,
-            tushare_token=token,
-            history_years=history_years,
-            data_source=data_source,
-        )
-        saved = _load_datasource_config()
-        return _render_page(req, saved, success_message="数据源配置已保存")
+
+        def _persist_and_reload() -> dict[str, Any]:
+            init_wizard.save_data_init_config(
+                epoch=epoch,
+                tushare_token=token,
+                history_years=history_years,
+                data_source=data_source,
+            )
+            return _load_datasource_config()
+
+        saved = await run_blocking(_persist_and_reload)
+        listing = await run_blocking(provider_listing)
+        return _render_page(req, saved, success_message="数据源配置已保存", listing=listing)
     except Exception as exc:
         logger.warning(f"保存数据源配置失败: {exc}")
-        return _render_page(req, current, error_message=f"保存失败：{exc}")
+        listing = await run_blocking(provider_listing)
+        return _render_page(req, current, error_message=f"保存失败：{exc}", listing=listing)

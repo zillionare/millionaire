@@ -249,13 +249,26 @@ def sync_provider_sample(
     if not isinstance(result, dict):
         raise AIToolError("worker_failed", "同步子进程没有返回结构化结果。")
     refused = list(result.get("refused") or [])
+    failed_slices = list(result.get("failed_slices") or [])
+    results = list(result.get("results") or [])
+    all_not_writable = bool(results) and all(
+        "not_writable" in (item.get("skipped") or []) for item in results if isinstance(item, dict)
+    )
+    diagnostics = [*refused, *failed_slices]
+    if all_not_writable:
+        diagnostics.append(
+            {
+                "code": "not_writable",
+                "message": "目标数据集仅用于验证与转发，未写入本地存储（not_writable）",
+            }
+        )
     return {
-        "ok": not refused,
+        "ok": not refused and not failed_slices and not all_not_writable,
         "provider_id": provider_id,
         "start": start.isoformat(),
         "end": end.isoformat(),
         **result,
-        "diagnostics": refused,
+        "diagnostics": diagnostics,
     }
 
 

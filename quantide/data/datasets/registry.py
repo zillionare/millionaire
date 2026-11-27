@@ -36,6 +36,8 @@ REGISTRY_NAME = "registry.json"
 class ProviderRegistryError(ValueError):
     """The registry file or an enable request is inconsistent."""
 
+    cli_diagnostic_code = "PROVIDER_REGISTRY_ERROR"
+
 
 @dataclass(frozen=True)
 class ProviderRecord:
@@ -51,9 +53,10 @@ class ProviderRecord:
     checked_at: str
     capabilities: tuple[DatasetCapability, ...] = ()
     sample_digest: str = ""
+    source_path: str = ""
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "provider_id": self.provider_id,
             "version": self.version,
             "source_hash": self.source_hash,
@@ -65,6 +68,9 @@ class ProviderRecord:
             "checked_at": self.checked_at,
             "capabilities": [capability_payload(capability) for capability in self.capabilities],
         }
+        if self.source_path:
+            payload["source_path"] = self.source_path
+        return payload
 
 
 @dataclass
@@ -147,56 +153,125 @@ def currentness_reason(
     )
 
 
-def _parse_capabilities(payload: Any) -> tuple[DatasetCapability, ...]:
-    if not isinstance(payload, list):
+_REGISTRY_RESCUE = "请检查、修复或重置注册表文件 registry.json（即 providers 配置）后重试。"
+
+
+def _registry_error(target: Path, detail: str) -> ProviderRegistryError:
+    return ProviderRegistryError(f"注册表文件损坏（{detail}）：{target}。{_REGISTRY_RESCUE}")
+
+
+def _validate_capability_entry(target: Path, entry: Any) -> DatasetCapability:
+    if not isinstance(entry, dict):
+        raise _registry_error(target, "capabilities 元素必须是 JSON 对象")
+    if "markets" in entry and not (
+        isinstance(entry["markets"], list)
+        and all(isinstance(item, str) for item in entry["markets"])
+    ):
+        raise _registry_error(target, "capability.markets 必须是字符串列表")
+    for list_field in ("sec_types", "fields"):
+        if list_field in entry and not (
+            isinstance(entry[list_field], list)
+            and all(isinstance(item, str) for item in entry[list_field])
+        ):
+            raise _registry_error(target, f"capability.{list_field} 必须是字符串列表")
+    if "units" in entry and entry["units"] is not None and not isinstance(entry["units"], dict):
+        raise _registry_error(target, "capability.units 必须是 JSON 对象")
+    capability = capability_from_payload(entry)
+    if capability is None:
+        raise _registry_error(target, f"无效的 capability 声明：{entry.get('dataset')!r}")
+    return capability
+
+
+def _parse_capabilities(payload: Any, target: Path) -> tuple[DatasetCapability, ...]:
+    if payload is None:
         return ()
-    capabilities: list[DatasetCapability] = []
-    for entry in payload:
-        capability = capability_from_payload(entry)
-        if capability is not None:
-            capabilities.append(capability)
-    return tuple(capabilities)
+    if not isinstance(payload, list):
+        raise _registry_error(target, "capabilities 必须是数组")
+    return tuple(_validate_capability_entry(target, entry) for entry in payload)
 
 
-def _parse_record(key: str, entry: dict[str, Any]) -> ProviderRecord:
+def _opt_str(entry: dict[str, Any], field_name: str, target: Path, default: str = "") -> str:
+    if field_name not in entry or entry[field_name] is None:
+        return default
+    value = entry[field_name]
+    if not isinstance(value, str):
+        raise _registry_error(target, f"{field_name} 必须是字符串")
+    return value
+
+
+def _parse_record(key: str, entry: dict[str, Any], target: Path) -> ProviderRecord:
+    provider_id = _opt_str(entry, "provider_id", target, default=key) or key
+    source_path = _opt_str(entry, "source_path", target)
+    directory = _opt_str(entry, "directory", target)
+    if not source_path and directory:
+        source_path = str(Path(directory) / f"{provider_id}.py")
+    caps_raw = entry["capabilities"] if "capabilities" in entry else None
+    if "capabilities" in entry and caps_raw is None:
+        raise _registry_error(target, "capabilities 必须是数组")
     return ProviderRecord(
-        provider_id=str(entry.get("provider_id") or key),
-        version=str(entry.get("version") or ""),
-        source_hash=str(entry.get("source_hash") or ""),
-        sample_version=str(entry.get("sample_version") or ""),
-        sample_digest=str(entry.get("sample_digest") or ""),
-        checker_version=str(entry.get("checker_version") or ""),
-        fingerprint=str(entry.get("fingerprint") or ""),
-        status=str(entry.get("status") or ""),
-        checked_at=str(entry.get("checked_at") or ""),
-        capabilities=_parse_capabilities(entry.get("capabilities")),
+        provider_id=provider_id,
+        version=_opt_str(entry, "version", target),
+        source_hash=_opt_str(entry, "source_hash", target),
+        sample_version=_opt_str(entry, "sample_version", target),
+        sample_digest=_opt_str(entry, "sample_digest", target),
+        checker_version=_opt_str(entry, "checker_version", target),
+        fingerprint=_opt_str(entry, "fingerprint", target),
+        status=_opt_str(entry, "status", target),
+        checked_at=_opt_str(entry, "checked_at", target),
+        capabilities=_parse_capabilities(caps_raw, target),
+        source_path=source_path,
     )
+
+
+def _parse_providers_section(payload: dict[str, Any], target: Path) -> dict[str, ProviderRecord]:
+    if "providers" not in payload:
+        return {}
+    providers = payload["providers"]
+    if not isinstance(providers, dict):
+        raise _registry_error(target, "providers 必须是 JSON 对象")
+    parsed: dict[str, ProviderRecord] = {}
+    for key, entry in providers.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            raise _registry_error(target, f"providers[{key!r}] 必须是 JSON 对象")
+        parsed[key] = _parse_record(key, entry, target)
+    return parsed
+
+
+def _parse_enabled_section(payload: dict[str, Any], target: Path) -> dict[str, str]:
+    if "enabled" not in payload:
+        return {}
+    enabled = payload["enabled"]
+    if not isinstance(enabled, dict):
+        raise _registry_error(target, "enabled 必须是 JSON 对象")
+    for key, value in enabled.items():
+        if not isinstance(key, str) or not isinstance(value, str) or not value:
+            raise _registry_error(target, f"enabled[{key!r}] 必须是非空字符串")
+    return dict(enabled)
+
+
+def _parse_history_section(payload: dict[str, Any], target: Path) -> list[dict[str, Any]]:
+    if "enable_history" not in payload:
+        return []
+    history = payload["enable_history"]
+    if not isinstance(history, list) or not all(isinstance(item, dict) for item in history):
+        raise _registry_error(target, "enable_history 必须是 JSON 对象数组")
+    return list(history)
 
 
 def load_registry(path: Path | None = None) -> RegistryState:
     """Read the registry, distinguishing a missing file from a corrupt one (R-13).
 
     A missing file is a fresh install (empty state).  A file that exists but
-    cannot be parsed raises :class:`ProviderRegistryError` rather than silently
-    returning ``{}``: otherwise every enabled provider disappears and readiness
-    falls back to "the built-in source can serve it", which is exactly the wrong
-    conclusion for a corrupt registry.
+    cannot be parsed or has invalid structural types raises
+    :class:`ProviderRegistryError` with recovery instructions for ``registry.json``.
     """
     target = path or registry_path()
     payload = _read_registry_payload(target)
-    state = RegistryState()
-    providers = payload.get("providers")
-    if isinstance(providers, dict):
-        for key, entry in providers.items():
-            if isinstance(entry, dict):
-                state.providers[key] = _parse_record(key, entry)
-    enabled = payload.get("enabled")
-    if isinstance(enabled, dict):
-        state.enabled = {str(key): str(value) for key, value in enabled.items()}
-    history = payload.get("enable_history")
-    if isinstance(history, list):
-        state.enable_history = [entry for entry in history if isinstance(entry, dict)]
-    return state
+    return RegistryState(
+        providers=_parse_providers_section(payload, target),
+        enabled=_parse_enabled_section(payload, target),
+        enable_history=_parse_history_section(payload, target),
+    )
 
 
 def _read_registry_payload(target: Path) -> dict[str, Any]:
@@ -206,9 +281,9 @@ def _read_registry_payload(target: Path) -> dict[str, Any]:
     try:
         payload = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise ProviderRegistryError(f"注册表文件损坏，无法解析：{target}（{exc}）") from exc
+        raise _registry_error(target, f"无法解析 JSON：{exc}") from exc
     if not isinstance(payload, dict):
-        raise ProviderRegistryError(f"注册表文件不是 JSON 对象：{target}")
+        raise _registry_error(target, "顶层结构必须是 JSON 对象")
     return payload
 
 
@@ -321,7 +396,7 @@ def record_check(
     ``expect_current_sample`` does the same for the verified sample digest and
     checker version.
     """
-    stamp = (now or dt.datetime.now(dt.UTC)).isoformat()
+    resolved_source = Path(source_path).expanduser().resolve() if source_path is not None else None
     record = ProviderRecord(
         provider_id=provider_id,
         version=version,
@@ -331,13 +406,14 @@ def record_check(
         checker_version=checker_version,
         fingerprint=fingerprint,
         status=status,
-        checked_at=stamp,
+        checked_at=(now or dt.datetime.now(dt.UTC)).isoformat(),
         capabilities=capabilities,
+        source_path=str(resolved_source) if resolved_source is not None else "",
     )
     _persist_record(
         path,
         record,
-        source_path=source_path,
+        source_path=resolved_source,
         expect_current_sample=expect_current_sample,
     )
     return record

@@ -124,9 +124,20 @@ def list_command(args: Namespace) -> tuple[dict[str, Any], int]:
     child that times out, exceeds memory or dies is reported as a structured
     diagnostic instead of an empty listing that looks like "no providers".
     """
+    from quantide.data.datasets.registry import ProviderRegistryError
     from quantide.service.provider_service import list_providers_isolated
 
-    data = list_providers_isolated(getattr(args, "dir", None))
+    try:
+        data = list_providers_isolated(getattr(args, "dir", None))
+    except ProviderRegistryError as exc:
+        payload = envelope(
+            "provider.list",
+            ok=False,
+            status="ERROR",
+            exit_code=EXIT_CONTRACT,
+            diagnostics=[{"code": "INVALID_REQUEST", "message": str(exc)}],
+        )
+        return payload, EXIT_CONTRACT
     failed = [item for item in data.get("skipped") or [] if item.get("reason") == "DiscoveryFailed"]
     if failed:
         payload = envelope(
@@ -151,26 +162,48 @@ def list_command(args: Namespace) -> tuple[dict[str, Any], int]:
 
 def check_command(args: Namespace) -> tuple[dict[str, Any], int]:
     """Run the data wind tunnel in a controlled child and emit the report."""
+    from quantide.data.datasets.registry import ProviderRegistryError
+
     try:
         outcome = check_provider(
             args.provider,
             directory=getattr(args, "dir", None),
             isolated=True,
         )
-    except ProviderError as exc:
+    except (ProviderError, ProviderRegistryError) as exc:
+        if isinstance(exc, ProviderRegistryError):
+            payload = envelope(
+                "provider.check",
+                ok=False,
+                status="ERROR",
+                exit_code=EXIT_CONTRACT,
+                diagnostics=[{"code": "INVALID_REQUEST", "message": str(exc)}],
+            )
+            return payload, EXIT_CONTRACT
         return _provider_error("provider.check", exc)
     return _report_payload("provider.check", outcome), outcome.exit_code
 
 
 def register_command(args: Namespace) -> tuple[dict[str, Any], int]:
     """Register a provider only when its current fingerprint is PASS."""
+    from quantide.data.datasets.registry import ProviderRegistryError
+
     try:
         outcome = register_provider(
             args.provider_id,
             directory=getattr(args, "dir", None),
             isolated=True,
         )
-    except ProviderError as exc:
+    except (ProviderError, ProviderRegistryError) as exc:
+        if isinstance(exc, ProviderRegistryError):
+            payload = envelope(
+                "provider.register",
+                ok=False,
+                status="ERROR",
+                exit_code=EXIT_CONTRACT,
+                diagnostics=[{"code": "INVALID_REQUEST", "message": str(exc)}],
+            )
+            return payload, EXIT_CONTRACT
         return _provider_error("provider.register", exc)
     payload = _report_payload("provider.register", outcome)
     payload["data"]["registered"] = outcome.exit_code == 0
@@ -225,6 +258,76 @@ _SYNC_FAILURES: dict[str, tuple[str, str]] = {
 }
 
 
+def _sync_failure_response(outcome: Any) -> tuple[dict[str, Any], int]:
+    if outcome.plan is not None and outcome.status == "not_writable":
+        payload = envelope(
+            "provider.sync",
+            ok=False,
+            status="NOT_WRITABLE",
+            exit_code=EXIT_CONTRACT,
+            data=outcome.plan.as_dict(),
+            diagnostics=[
+                {
+                    "code": "NOT_WRITABLE",
+                    "message": outcome.error or "未写入本地存储：仅用于验证与转发（not_writable）",
+                }
+            ],
+        )
+        return payload, EXIT_CONTRACT
+    if outcome.plan is not None and outcome.status in {"partial", "failed"}:
+        is_partial = outcome.status == "partial"
+        payload = envelope(
+            "provider.sync",
+            ok=False,
+            status="PARTIAL" if is_partial else "FAILED",
+            exit_code=EXIT_INSUFFICIENT,
+            data=outcome.plan.as_dict(),
+            diagnostics=[
+                {
+                    "code": "SYNC_PARTIAL" if is_partial else "SYNC_FAILED",
+                    "message": outcome.error,
+                }
+            ],
+        )
+        return payload, EXIT_INSUFFICIENT
+    code, message = _SYNC_FAILURES.get(
+        outcome.status,
+        ("SYNC_FAILED", "受控同步子进程未完成，未产生写入结论"),
+    )
+    if outcome.error:
+        message = f"{message}：{outcome.error}"
+    payload = envelope(
+        "provider.sync",
+        ok=False,
+        status="INCONCLUSIVE",
+        exit_code=EXIT_INSUFFICIENT,
+        diagnostics=[{"code": code, "message": message}],
+    )
+    return payload, EXIT_INSUFFICIENT
+
+
+def _sync_success_response(plan: Any) -> tuple[dict[str, Any], int]:
+    diagnostics = [{"code": item["code"], "message": item["message"]} for item in plan.refused]
+    if any("not_writable" in result.skipped for result in plan.results):
+        diagnostics.append(
+            {
+                "code": "NOT_WRITABLE",
+                "message": "部分数据集不支持写入，仅用于验证与转发（not_writable）",
+            }
+        )
+    has_failures = bool(plan.refused or plan.failed_slices)
+    exit_code = EXIT_CONTRACT if has_failures else 0
+    payload = envelope(
+        "provider.sync",
+        ok=not has_failures,
+        status="PARTIAL" if has_failures else "OK",
+        exit_code=exit_code,
+        data=plan.as_dict(),
+        diagnostics=diagnostics,
+    )
+    return payload, exit_code
+
+
 def sync_command(args: Namespace) -> tuple[dict[str, Any], int]:
     """Sync a registered PASS provider in a controlled child process."""
     from quantide.config.paths import normalize_data_home
@@ -262,32 +365,8 @@ def sync_command(args: Namespace) -> tuple[dict[str, Any], int]:
         )
         return payload, EXIT_CONTRACT
     if not outcome.ok or outcome.plan is None:
-        code, message = _SYNC_FAILURES.get(
-            outcome.status,
-            ("SYNC_FAILED", "受控同步子进程未完成，未产生写入结论"),
-        )
-        if outcome.error:
-            message = f"{message}：{outcome.error}"
-        payload = envelope(
-            "provider.sync",
-            ok=False,
-            status="INCONCLUSIVE",
-            exit_code=EXIT_INSUFFICIENT,
-            diagnostics=[{"code": code, "message": message}],
-        )
-        return payload, EXIT_INSUFFICIENT
-    plan = outcome.plan
-    diagnostics = [{"code": item["code"], "message": item["message"]} for item in plan.refused]
-    data = plan.as_dict()
-    payload = envelope(
-        "provider.sync",
-        ok=not plan.refused,
-        status="OK" if not plan.refused else "PARTIAL",
-        exit_code=0 if not plan.refused else EXIT_CONTRACT,
-        data=data,
-        diagnostics=diagnostics,
-    )
-    return payload, 0 if not plan.refused else EXIT_CONTRACT
+        return _sync_failure_response(outcome)
+    return _sync_success_response(outcome.plan)
 
 
 def sample_install_command(args: Namespace) -> tuple[dict[str, Any], int]:

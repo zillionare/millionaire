@@ -181,7 +181,8 @@ def _provider_stale_reason(provider_id: str, record: Any, sample: tuple[Any, ...
     version, digest, checker, problem = sample
     if problem is not None:
         return str(problem)
-    path = provider_dir() / f"{provider_id}.py"
+    recorded_path = str(getattr(record, "source_path", "") or "").strip()
+    path = Path(recorded_path) if recorded_path else (provider_dir() / f"{provider_id}.py")
     if not path.is_file():
         # R-14: a missing source cannot be re-fingerprinted, so it is STALE, not
         # "current" by comparing the record against itself.  Matches

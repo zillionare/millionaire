@@ -202,16 +202,13 @@ def plugin_skipped_entries() -> tuple[SkippedFactorEntry, ...]:
 
 
 def _failed_wind_tunnel_ids(candidates: Sequence[str]) -> set[str]:
-    try:
-        from quantide.service.factor_audit import factor_wind_tunnel_badge
+    from quantide.service.factor_audit import factor_wind_tunnel_badge
 
-        return {
-            factor_id
-            for factor_id in candidates
-            if factor_wind_tunnel_badge(factor_id).badge_status == "FAIL"
-        }
-    except Exception:
-        return set()
+    return {
+        factor_id
+        for factor_id in candidates
+        if factor_wind_tunnel_badge(factor_id).badge_status == "FAIL"
+    }
 
 
 def resolve_feature_selection(

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+import io
 import json
 import multiprocessing
 import os
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -308,13 +311,47 @@ def _json_default(obj: Any) -> Any:
     raise TypeError(f"non-JSON type: {type(obj).__name__}")
 
 
-def _read_result(path: str) -> tuple[bool, Any]:
+def _read_bounded_regular_file(path: str, limit: int, label: str = "worker result") -> bytes:
+    """Safely read a regular, non-symlink file up to ``limit`` bytes."""
+    if not path:
+        raise ResultNotReadable(f"{label} path is missing")
+    lst = os.lstat(path)
+    if not stat.S_ISREG(lst.st_mode):
+        raise ResultNotReadable(f"{label} is not a regular file")
+    if lst.st_size > limit:
+        raise ResultTooLarge(f"{label} is {lst.st_size} bytes (limit {limit})")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            fst = os.fstat(handle.fileno())
+            if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (
+                lst.st_dev,
+                lst.st_ino,
+            ):
+                raise ResultNotReadable(f"{label} changed during read")
+            if fst.st_size > limit:
+                raise ResultTooLarge(f"{label} is {fst.st_size} bytes (limit {limit})")
+            raw = handle.read(limit + 1)
+    except OSError as exc:
+        raise ResultNotReadable(f"{label} cannot be read: {exc}") from exc
+    if len(raw) > limit:
+        raise ResultTooLarge(f"{label} exceeded {limit} bytes")
+    return raw
+
+
+def _validated_sidecar_path(reported: Any, expected: str) -> str:
+    if not isinstance(reported, str) or not reported:
+        raise ResultNotReadable("worker sidecar path is missing")
+    if os.path.normpath(os.path.abspath(reported)) != os.path.normpath(os.path.abspath(expected)):
+        raise ResultNotReadable("worker sidecar path does not match parent path")
+    return expected
+
+
+def _read_result(path: str, *, expected_sidecar: str | None = None) -> tuple[bool, Any]:
     """Read a worker result from JSON (and its sidecar), never unpickling."""
-    size = os.path.getsize(path)
-    if size > _MAX_RESULT_BYTES:
-        raise ResultTooLarge(f"worker result is {size} bytes (limit {_MAX_RESULT_BYTES})")
-    with open(path, encoding="utf-8") as handle:
-        envelope = json.load(handle)
+    raw = _read_bounded_regular_file(path, _MAX_RESULT_BYTES, "worker result")
+    envelope = json.loads(raw.decode("utf-8"))
     if not isinstance(envelope, dict) or "ok" not in envelope:
         raise ResultNotReadable("worker result is not a JSON envelope")
     if not envelope["ok"]:
@@ -322,20 +359,21 @@ def _read_result(path: str) -> tuple[bool, Any]:
     kind = envelope.get("kind")
     if kind == "json":
         return True, envelope.get("value")
+    sidecar_target = expected_sidecar if expected_sidecar is not None else f"{path}.data"
     if kind == "frame":
-        return True, _read_frame_sidecar(str(envelope.get("data") or ""))
+        sidecar = _validated_sidecar_path(envelope.get("data"), sidecar_target)
+        return True, _read_frame_sidecar(sidecar)
     if kind == "bytes":
-        with open(str(envelope.get("data") or ""), "rb") as handle:
-            return True, handle.read()
+        sidecar = _validated_sidecar_path(envelope.get("data"), sidecar_target)
+        return True, _read_bounded_regular_file(sidecar, _MAX_RESULT_BYTES, "worker bytes sidecar")
     raise ResultNotReadable(f"unknown worker result kind: {kind!r}")
 
 
 def _read_frame_sidecar(path: str) -> Any:
     import polars as pl
 
-    if not path or not os.path.exists(path):
-        raise ResultNotReadable("worker frame sidecar is missing")
-    return pl.read_ipc(path)
+    raw = _read_bounded_regular_file(path, _MAX_RESULT_BYTES, "worker frame sidecar")
+    return pl.read_ipc(io.BytesIO(raw), memory_map=False)
 
 
 def _child(
@@ -487,7 +525,7 @@ def _ready_result(process: BaseProcess, result_path: str) -> ProcessOutcome | No
     if not os.path.exists(result_path):
         return None
     try:
-        ok, payload = _read_result(result_path)
+        ok, payload = _read_result(result_path, expected_sidecar=f"{result_path}.data")
     except (EOFError, OSError, ValueError, ResultTooLarge, ResultNotReadable):
         if process.is_alive():
             return None
@@ -532,9 +570,8 @@ def run_isolated(
 ) -> ProcessOutcome:
     """Run one picklable target in a child process and terminate it on budget expiry."""
     context = multiprocessing.get_context("spawn")
-    descriptor, result_path = tempfile.mkstemp(prefix="quantide-worker-", suffix=".result")
-    os.close(descriptor)
-    os.unlink(result_path)
+    work_dir = tempfile.mkdtemp(prefix="quantide-worker-")
+    result_path = os.path.join(work_dir, "result")
     owned_group_hint = not os.environ.get("QUANTIDE_OWNED_WORKER")
     process = context.Process(
         target=_child,
@@ -549,8 +586,4 @@ def run_isolated(
     finally:
         _terminate(process, owned_group_hint)
         _close_windows_job(job)
-        for path in (result_path, f"{result_path}.tmp", f"{result_path}.data"):
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                pass
+        shutil.rmtree(work_dir, ignore_errors=True)

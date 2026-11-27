@@ -51,14 +51,20 @@ class _Undeclared:
 
 
 def _write_daily(root: Path, assets: tuple[str, ...]) -> None:
+    days = (END - START).days + 1
+    dates = [
+        day
+        for offset in range(days)
+        if (day := START + dt.timedelta(days=offset)).weekday() < 5
+    ]
     frame = pl.DataFrame(
         [
             {
-                "date": START + dt.timedelta(days=offset),
+                "date": day,
                 "asset": asset,
                 "close": 10.0,
             }
-            for offset in range(5)
+            for day in dates
             for asset in assets
         ]
     )

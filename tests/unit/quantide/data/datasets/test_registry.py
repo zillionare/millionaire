@@ -332,3 +332,54 @@ def test_registry_lock_file_is_created(tmp_path):
     path = tmp_path / "registry.json"
     _record(path)
     assert (tmp_path / "registry.json.txn.lock").exists()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"providers": []}',
+        '{"providers": {"bad": "not-a-dict"}}',
+        '{"providers": {"bad": {"capabilities": "not-a-list"}}}',
+        '{"providers": {"bad": {"capabilities": ["not-a-dict"]}}}',
+        '{"providers": {"bad": {"capabilities": [{"dataset": "st_status", "markets": "SH"}]}}}',
+        '{"enabled": []}',
+        '{"enabled": {"st_status|SH|-": 123}}',
+        '{"enable_history": {}}',
+        '{"enable_history": ["not-a-dict"]}',
+    ],
+)
+def test_structurally_invalid_registry_json_raises_registry_error(tmp_path, payload):
+    """N-8: structural errors in registry.json must fail loudly, not degrade silently."""
+    from quantide.data.datasets.registry import ProviderRegistryError
+
+    path = tmp_path / "registry.json"
+    path.write_text(payload, encoding="utf-8")
+    with pytest.raises(ProviderRegistryError, match="registry\\.json"):
+        load_registry(path)
+
+
+def test_record_check_persists_custom_source_path(tmp_path):
+    """N-9: custom source_path persists through save/load round trip."""
+    from quantide.data.datasets.ports import DatasetCapability
+    from quantide.data.datasets.registry import source_hash_for
+
+    path = tmp_path / "registry.json"
+    custom_source = tmp_path / "custom_dir" / "my_st.py"
+    custom_source.parent.mkdir(parents=True, exist_ok=True)
+    custom_source.write_text("VALUE = 1\n", encoding="utf-8")
+    src_hash = source_hash_for(custom_source)
+    record_check(
+        provider_id="my_st",
+        version="1.0.0",
+        source_hash=src_hash,
+        source_path=custom_source,
+        sample_version="v2",
+        sample_digest="d",
+        checker_version="c",
+        fingerprint="fp",
+        status="PASS",
+        capabilities=(DatasetCapability(dataset="st_status", markets=("SH",)),),
+        path=path,
+    )
+    loaded = load_registry(path).providers["my_st"]
+    assert loaded.source_path == str(custom_source.resolve())

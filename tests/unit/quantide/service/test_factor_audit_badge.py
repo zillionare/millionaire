@@ -430,3 +430,31 @@ def test_only_fail_badges_block_default_factor_selection(monkeypatch) -> None:
 
     assert failed not in selected
     assert inconclusive in selected
+
+
+def test_failed_wind_tunnel_lookup_fails_closed_on_corrupt_or_raising_store(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """_failed_wind_tunnel_ids must fail closed instead of silently returning empty set."""
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.factors.registry import _failed_wind_tunnel_ids, resolve_feature_selection
+
+    def _boom(_factor_id: str, **_kwargs):
+        raise RuntimeError("audit backend unavailable")
+
+    monkeypatch.setattr(factor_audit, "factor_wind_tunnel_badge", _boom)
+    with pytest.raises(RuntimeError, match="audit backend unavailable"):
+        _failed_wind_tunnel_ids(["bias_5"])
+    with pytest.raises(RuntimeError, match="audit backend unavailable"):
+        resolve_feature_selection(["bias_5"], "1d")
+
+    # Corrupt wind-tunnel-records.json must also reject instead of passing candidates silently.
+    previous = set_app_config_dir_override(tmp_path / "cfg")
+    (tmp_path / "cfg").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "cfg" / "wind-tunnel-records.json").write_text("{bad json", encoding="utf-8")
+    try:
+        monkeypatch.undo()
+        with pytest.raises((ValueError, RuntimeError)):
+            _failed_wind_tunnel_ids(["bias_5"])
+    finally:
+        set_app_config_dir_override(previous)

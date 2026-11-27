@@ -94,7 +94,26 @@ def _rows(listing: dict[str, Any]) -> list[Any]:
 
 
 def provider_panel(listing: dict[str, Any]) -> Any:
-    """Render the provider table plus skipped-file diagnostics."""
+    """Render the provider table plus skipped-file and registry diagnostics."""
+    error = str(listing.get("error") or "").strip()
+    if error:
+        guidance = (
+            error
+            if "registry.json" in error
+            else f"{error}（请检查、修复或重置 registry.json 注册表文件后刷新页面）"
+        )
+        return Div(
+            H3("数据集 Provider", cls="text-lg font-semibold text-gray-900 mb-3"),
+            Div(
+                P("数据源注册表加载失败，已停止渲染可用列表：", cls="font-semibold text-red-800"),
+                P(guidance, cls="text-sm text-red-700 mt-1"),
+                cls="p-4 rounded border border-red-200 bg-red-50",
+                role="alert",
+                data_provider_error="1",
+            ),
+            cls="p-6 bg-white rounded-lg shadow",
+            data_provider_panel="1",
+        )
     rows = _rows(listing)
     skipped = listing.get("skipped") or []
     body = (

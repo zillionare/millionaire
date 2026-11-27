@@ -306,20 +306,61 @@ def _gate_card_attrs(portfolio_id: str, polling: bool) -> dict[str, Any]:
     return attrs
 
 
-def _report_strategy_gate(portfolio_id: str, *, error: str = "") -> Any:
+def _job_gate_state(portfolio_id: str, job: Any) -> tuple[Any | None, Any, str] | None:
+    """Resolve badge/reason from an active or terminal gate job without rescanning."""
+    from quantide.data.datasets.wind_tunnel import Status
+    from quantide.service.strategy_gate_jobs import ACTIVE_JOB_STATUSES
+
+    if job is None:
+        return None
+    status = str(getattr(job, "status", "") or "")
+    if status in ACTIVE_JOB_STATUSES:
+        run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
+        return run, Status.UNVERIFIED, str(getattr(job, "message", "") or "风洞重检执行中")
+    if status == "completed":
+        result = str(getattr(job, "result_status", "") or "")
+        if result:
+            run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
+            return run, Status(result), str(getattr(job, "message", "") or f"重检完成：{result}")
+    if status == "failed":
+        run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
+        err = str(getattr(job, "error", "") or getattr(job, "message", "") or "重检失败")
+        return run, Status.UNVERIFIED, err
+    return None
+
+
+def _resolve_gate_display(
+    portfolio_id: str, job: Any, *, use_job_cache: bool, error: str
+) -> tuple[Any | None, Any, str] | None:
+    from quantide.data.datasets.wind_tunnel import Status
+    from quantide.service.strategy_gate_jobs import ACTIVE_JOB_STATUSES
+
+    try:
+        use_job = job is not None and (use_job_cache or job.status in ACTIVE_JOB_STATUSES)
+        resolved = _job_gate_state(portfolio_id, job) if use_job else None
+        run, badge, reason = (
+            resolved if resolved is not None else _strategy_gate_verdict(portfolio_id)
+        )
+        if run is None and not error:
+            return None
+        return run, badge, reason
+    except Exception as exc:
+        return None, Status.UNVERIFIED, f"无法核对策略风洞：{type(exc).__name__}: {exc}"
+
+
+def _report_strategy_gate(
+    portfolio_id: str, *, error: str = "", use_job_cache: bool = False
+) -> Any:
     """Strategy wind-tunnel gate state for this backtest; informational, never blocking."""
     from quantide.data.datasets.wind_tunnel import Status
     from quantide.service.strategy_gate_jobs import ACTIVE_JOB_STATUSES
     from quantide.service.strategy_wind_tunnel import badge_label
 
-    run = None
-    try:
-        run, badge, reason = _strategy_gate_verdict(portfolio_id)
-        if run is None and not error:
-            return None
-    except Exception as exc:
-        badge, reason = Status.UNVERIFIED, f"无法核对策略风洞：{type(exc).__name__}: {exc}"
     job = _current_gate_job(portfolio_id)
+    display = _resolve_gate_display(portfolio_id, job, use_job_cache=use_job_cache, error=error)
+    if display is None:
+        return None
+    run, badge, reason = display
     run_status = str(getattr(run, "status", "finished") or "finished")
     polling = (job is not None and job.status in ACTIVE_JOB_STATUSES) or (
         run is not None and run_status in _PENDING_BACKTEST_STATUSES
@@ -495,7 +536,11 @@ def backtest_gate_status(req: Request, portfolio_id: str) -> Any:
     if req.query_params.get("format") == "json":
         job = get_backtest_gate_job(portfolio_id)
         try:
-            run, badge, reason = _strategy_gate_verdict(portfolio_id)
+            cached = _job_gate_state(portfolio_id, job)
+            if cached is not None:
+                run, badge, reason = cached
+            else:
+                run, badge, reason = _strategy_gate_verdict(portfolio_id)
         except Exception as exc:
             return JSONResponse(
                 {
@@ -518,7 +563,7 @@ def backtest_gate_status(req: Request, portfolio_id: str) -> Any:
                 "reason": reason,
             }
         )
-    return _report_strategy_gate(portfolio_id)
+    return _report_strategy_gate(portfolio_id, use_job_cache=True)
 
 
 @rt("/backtest/{portfolio_id}/audit/run", methods=["post"])
