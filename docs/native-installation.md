@@ -14,7 +14,7 @@ macOS 官方支持范围仅包含 Apple Silicon（M 系列芯片）；不提供 
 
 ## 先校验，再放行
 
-Millionaire 当前发布包没有 Apple Developer ID/公证或 Windows 发行者代码签名：macOS 内置动态库使用 ad-hoc 签名，Windows 安装器没有配置发行者证书。SHA-256 只能证明下载文件与 Release 中同名校验文件一致，不能证明发布者身份；请同时核对下载来源，不要从第三方网盘或转载站获取安装包。
+Millionaire 当前发布包没有 Apple Developer ID/公证或 Windows 发行者代码签名：macOS 内置动态库及应用包使用 ad-hoc 签名，Windows 安装器没有配置发行者证书。SHA-256 只能证明下载文件与 Release 中同名校验文件一致，不能证明发布者身份；请同时核对下载来源，不要从第三方网盘或转载站获取安装包。
 
 下载安装包和同名 `.sha256` 后，先做完整性校验：
 
@@ -112,7 +112,9 @@ if ($actual -ne $expected) { throw 'SHA256 校验失败，请重新下载' }
 
 ## 打开服务网页
 
-macOS 默认安装后直接使用菜单栏 **M** 图标；`millionaire control` 可以重新打开控件。Windows 默认使用系统托盘，快捷方式与 `millionaire control` 可重新打开；Ubuntu 桌面可从应用菜单打开窗口式控制器。关闭窗口或退出常驻控件不影响后台服务。默认浏览器地址为 `http://127.0.0.1:8130`。
+macOS 默认安装后直接使用菜单栏 **M** 图标；`millionaire control` 可以重新打开控件。Ubuntu 桌面可从应用菜单打开窗口式控制器，也可运行 `millionaire control`。Windows 原生安装不会把 `millionaire` 加入系统 `PATH`：退出托盘后，通过“开始菜单 → Millionaire Controller”、桌面快捷方式（Millionaire）或安装目录内置 Python（`& 'C:\Program Files\Millionaire\runtime\python.exe' -m quantide.cli control`）重新打开。关闭窗口或退出常驻控件不影响后台服务。默认浏览器地址为 `http://127.0.0.1:8130`。
+
+macOS / Ubuntu 后台服务管理命令如下（Windows 请在管理员 PowerShell 中用 `'C:\Program Files\Millionaire\runtime\python.exe' -m quantide.cli service ...`，详见[运维指南](operations.md)）：
 
 ```bash
 millionaire service status
@@ -126,7 +128,7 @@ macOS 默认安装到 `~/.local/share/millionaire`，CLI 链接在 `~/.local/bin
 sh "$HOME/.local/share/millionaire/uninstall.sh"
 ```
 
-新版解压目录中的 `sh uninstall.sh` 也会找到默认用户安装；系统安装使用`sudo sh uninstall.sh --system`。自定义位置设置 `MILLIONAIRE_INSTALL_ROOT`。脚本会核对安装标记及服务信息，只删除识别出的安装目录。
+新版解压目录中的 `sh uninstall.sh` 也会找到默认用户安装；系统安装使用 `sudo sh uninstall.sh --system`。自定义位置设置 `MILLIONAIRE_INSTALL_ROOT`。脚本会核对安装标记及服务信息，只删除识别出的安装目录。
 
 macOS 服务器可安装为无需登录的系统 LaunchDaemon，并指定运行账户：
 
@@ -139,8 +141,8 @@ sudo millionaire service start --system
 
 该账户必须预先存在且不能是 root。系统安装默认代码在 `/usr/local/share/millionaire`，CLI 在 `/usr/local/bin`；配置、扩展和数据在 `/Library/Application Support/Millionaire`。服务器安装不会为 root 创建登录菜单任务；有桌面时，可从 `/Applications/Millionaire.app` 打开菜单栏控件，启停系统服务会请求管理员授权。
 
-Ubuntu 默认代码位于 `/opt/millionaire`，运行用户为 `millionaire`，持久数据在`/var/lib/millionaire`。使用 `sudo apt remove millionaire` 卸载程序时保留数据；显式执行 `apt purge` 会删除该目录。系统服务管理命令需要 sudo。
+Ubuntu 默认代码位于 `/opt/millionaire`，运行用户为 `millionaire`，持久数据在 `/var/lib/millionaire`。使用 `sudo apt remove millionaire` 卸载程序时保留数据；显式执行 `apt purge` 会删除该目录。系统服务管理命令需要 sudo。
 
-Windows 默认程序目录为 `C:\Program Files\Millionaire`，持久数据位于`C:\ProgramData\Millionaire`。升级再次运行新版安装器。卸载默认保留数据；交互卸载会另行提供删除数据选项，默认回答否。非管理员启动/停止系统服务时控制器会请求 UAC。
+Windows 默认程序目录为 `C:\Program Files\Millionaire`，持久数据位于 `C:\ProgramData\Millionaire`。升级再次运行新版安装器。卸载默认保留数据；交互卸载会另行提供删除数据选项，默认回答否。非管理员启动/停止系统服务时控制器会请求 UAC。
 
 打开网页后继续[初始化](initialization.md)。日常升级、备份与恢复见[运维](operations.md)。源码安装方式见[开发者安装](installation.md)，实时行情配置见[行情扩展](quote-extensions.md)。

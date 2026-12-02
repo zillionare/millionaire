@@ -40,13 +40,13 @@ python -m pip install -e '.[ml30m]' --group dev --group quality --group test
 python -m pre_commit install
 ```
 
-Windows 激活命令为 `.venv\Scripts\Activate.ps1`。Poetry 用户可用 `poetry install --with dev,quality,test --without doc`。
+Windows 激活命令为 `.venv\Scripts\Activate.ps1`。Poetry 用户可用 `poetry install -E ml30m --with dev,quality,test --without doc`。
 
 ```bash
 # 与 CI 完全相同；非零退出码即不通过
 python -m scripts.check_quality
 
-# 验证门禁确实拒绝复杂代码、复制、大文件、长行及不合格的验收报告
+# 验证门禁确实拒绝复杂代码、复制、大文件、长行、不合格验收报告、未绑定矩阵节点与无故 skip/xfail
 python -m unittest discover -s tests/quality -v
 ```
 
@@ -60,9 +60,9 @@ python -m unittest discover -s tests/quality -v
 
 `.github/workflows/ci.yml` 是 PR、分支 push、手工及 release 共用入口：
 
-1. `quality`：安装精确版本的工具，运行门禁反例，执行完整生产质量扫描并严格构建用户文档。
+1. `quality`：安装精确版本的工具，运行门禁反例，执行完整生产质量扫描、`python -m mypy quantide` 类型检查、严格构建用户文档并执行 `python -m scripts.artifact_paths --check-layout` 根目录布局校验。
 2. `tests (ubuntu-latest)`、`tests (macos-latest)`、`tests (windows-latest)`：Python 3.13，构建 wheel/sdist 并验证 CE 内容，安装构建的 wheel 和 ML extra，在源码目录之外检查已安装 CLI/应用，再运行全部单元测试及 80% 覆盖率门禁。macOS 安装 LightGBM 所需的 OpenMP。三个平台不互相提前取消。Windows 全量单测与两条真实 CLI 旅程的 job 总预算为 45 分钟；单测 60 秒、旅程 300 秒和子 CLI 120 秒的独立期限仍分别执行。
-3. `acceptance`：运行 CE release_gate 测试，使用 `--runxfail`，把原先的 expected failure 当成真实失败；随后解析 JUnit，拒绝没有实际执行的用例、失败、错误、skip 和 xfail。
+3. `acceptance`：运行 `python -m scripts.run_v05_acceptance`，在同一命令下以 `--strict-markers --runxfail --disable-socket` 执行全部 v0.5 AC 绑定节点与 CE `release_gate` e2e 测试（`synthetic_assets_dir` 实时生成合成行情夹具，要求 0 skip），随后通过 `scripts.check_test_results` 解析 JUnit（拒绝空执行、失败、错误、skip 和 xfail）并输出 `acceptance-matrix.json` 校验 `v05` scope 共 81 项 / 79 项有效全数覆盖（`AC-5224` 撤销、`AC-5325` 延至 v0.6）且 `release_ready == True`。
 4. `installers / installer (...)`：分别构建并实际验收 `macos-arm64`、`ubuntu-amd64`、`windows-x64` 安装包。macOS 仅支持 Apple Silicon，不再构建 Intel 包。
 
 `.github/workflows/docs.yml` 在 `main`/`master` push 或手动触发时严格构建文档并部署 GitHub Pages。站点构建必须自包含，不依赖外部字体主机；分支文档未合并到默认分支前不会自动上线。

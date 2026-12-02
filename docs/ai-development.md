@@ -20,9 +20,15 @@ AI 可以帮助把公式、交易想法或券商接口转换成代码。框架�
 4. 检查成交、可用持仓、费用及失败日志，再转入仿真。
 5. 保留源码、参数、输入数据与报告 ID；更改代码后重新生成实验。
 
-## Web AI 因子工坊
+## Web AI 工坊（因子 / 数据源 / 策略）
 
-不写代码的用户可以从 `/factors/studio` 开始：先选择“理解需求 → 生成因子代码 → 风洞体检 → 检验与查重结论”的会话流程，再让 Agent 只通过白名单工具写单个 `factor_dir/*.py` 文件、运行风洞、读取 IC 与正交性结果。工具写入被限制在 `factor_dir` 直接子级；风洞 `FAIL` 时不能生成统计结论，系统最多自动修复 3 轮，也可随时停止。通过后可以一键开启每日跟踪、加入因子组合做消融回测或进入因子详情页。AI 助手配置是可选项，跳过配置仍可使用回测、因子研究和审计。
+不写代码的用户可以从 `/factors/studio` 开始（同一会话内核支持切换三种专精模式）：
+
+1. **AI 因子工坊（`/factors/studio`，默认）**：按“理解需求 → 生成因子代码 → 风洞体检 → 检验与查重结论”生成 `factor_dir` 直接子级单文件插件，开放 6 个白名单工具（`inspect_market_schema`、`search_registered_factors`、`write_factor_plugin`、`run_factor_wind_tunnel`、`run_factor_ic_study`、`save_preset_and_run_ablation`）。风洞 `FAIL` 时不能生成统计结论，系统最多自动修复 3 轮，也可随时停止；通过当前指纹 `PASS` 后可一键开启每日跟踪或保存因子组合。
+2. **AI 数据源工坊（`/factors/studio/?kind=data_provider`）**：帮助接入 `provider_dir` 规范数据集插件，开放 5 个白名单工具（`write_provider_plugin`、`run_provider_wind_tunnel`、`register_provider`、`enable_provider`、`sync_provider_sample`）；启用 `bars:1d`/`bars:30m` 时会自动附带 D-42 30m/日线一致性检查报告。
+3. **AI 策略工坊（`/factors/studio/?kind=strategy`）**：帮助生成 `strategy_dir` 策略插件，开放 3 个白名单工具（`write_strategy_plugin`、`run_strategy_wind_tunnel`、`run_strategy_backtest`）。
+
+AI 助手配置是可选项，跳过配置仍可使用回测、因子研究和审计。
 
 AI 助手使用 OpenAI 兼容的 **Chat Completions** 或 **Responses** 协议，并要求服务端支持工具调用；界面不再要求选择服务商或协议，只填写 Base URL。测试时会自动识别可用协议，模型名留空则从 `/models` 选择，成功后自动保存。自定义 LiteLLM、vLLM、One-API 等网关时，填入网关地址、模型名（可留空）和网关自己的 API Key 即可。探测和实际调用都从服务端主机发起，不是从浏览器发起。macOS 首次访问局域网端点时会弹出“本地网络”权限；服务以 `MillionaireService` 身份运行，若误点拒绝，可在“系统设置 → 隐私与安全性 → 本地网络”中重新允许。
 
@@ -42,29 +48,26 @@ AI 生成代码后，至少要求它给出以下证据，而不是只给“已�
 
 ## 官方策略 Skill 与 CLI 闭环
 
-仓库在 `.github/skills/millionaire-strategy-authoring/SKILL.md`（并在
-`skills/millionaire-strategy-authoring/SKILL.md` 提供同一技能包）给出“写策略并过策略风洞”的
-官方流程，含 A 股陷阱清单（T+1 成交时点可卖判定、`next_open` 重复挂单、forming bar、
-涨跌停不可成交、跨周期对齐、标签泄漏）：
+仓库以 `skills/millionaire-strategy-authoring/SKILL.md` 为最新规范文本（同仓另留有 `.github/skills/millionaire-strategy-authoring/SKILL.md` 镜像目录），给出“写策略并过策略风洞”的官方流程，含 A 股陷阱清单（T+1 成交时点可卖判定、`next_open` 重复挂单、forming bar、涨跌停不可成交、跨周期对齐、标签泄漏）：
 
 ```bash
+millionaire strategy check LightGBM30mStrategy --start 2024-01-01 --end 2024-12-31 --json
 millionaire strategy init my_breakout --template rule_30m --json
-millionaire strategy check my_breakout --start 2024-01-01 --end 2024-12-31 --json
+millionaire backtest run --strategy my_breakout --start 2024-01-01 --end 2024-12-31 --json
+millionaire strategy check --backtest <portfolio_id> --json
 ```
 
-只有当前指纹 `PASS` 的策略能进入仿真；回测可在非 `PASS` 下运行，但报告必须标注徽章。
-细节见[多周期机器学习策略](multi-interval-strategies.md)与[策略风洞](strategy-wind-tunnel.md)。
+注意：`strategy check <策略名>` 面向内置策略类名；自定义用户策略需先运行回测再用 `--backtest <portfolio_id>` 重检（或在 Web 回测报告页/AI 策略工坊触发）。只有当前指纹 `PASS` 的策略能进入仿真；回测可在非 `PASS` 下运行，但报告必须标注徽章。细节见[多周期机器学习策略](multi-interval-strategies.md)与[策略风洞](strategy-wind-tunnel.md)。
 
 ## 官方数据 Provider Skill 与 CLI 闭环
 
-仓库在 `.github/skills/millionaire-provider-authoring/SKILL.md`（并在
-`skills/millionaire-provider-authoring/SKILL.md` 提供同一技能包）给出“把外部数据源接成
-数据集 Provider”的官方流程。命令与实际 CLI 一致：
+仓库在 `skills/millionaire-provider-authoring/SKILL.md`（及 `.github/skills/millionaire-provider-authoring/SKILL.md` 镜像目录）给出“把外部数据源接成数据集 Provider”的官方流程。启用后再做同步（`sync` 当前写 `st_status`/`limit_price`/`adj_factor`/`security_history` 等 aux 数据集，启用 `bars:*` 时自动触发 30m/日线一致性检查）：
 
 ```bash
 millionaire provider init my_st --dataset st_status --market SH,SZ --json
 millionaire provider check my_st --json
 millionaire provider register my_st --json
+millionaire provider enable my_st --dataset st_status --market SH --json
 millionaire provider sync my_st --start 2024-01-01 --end 2024-12-31 --json
 ```
 
@@ -74,11 +77,7 @@ millionaire provider sync my_st --start 2024-01-01 --end 2024-12-31 --json
 
 ## 官方因子研究 Skill 与 CLI 闭环
 
-仓库在 `.github/skills/millionaire-factor-mining/SKILL.md`（并在
-`skills/millionaire-factor-mining/SKILL.md` 提供同一技能包）给出面向 AI
-Agent 的官方流程。Claude Code、GitHub Copilot 与 Cursor 可将该目录挂载为
-项目技能/规则来源；它们通过 `millionaire` CLI 读取同一套服务函数，不复制
-风洞或研究逻辑。
+仓库以 `skills/millionaire-factor-mining/SKILL.md` 为最新规范文本（另留有 `.github/skills/millionaire-factor-mining/SKILL.md` 镜像目录），给出面向 AI Agent 的官方流程。Agent 可挂载 `skills/`（或同步后的 `.github/skills/`）作为项目技能来源；它们通过 `millionaire` CLI 读取同一套服务函数，不复制风洞或研究逻辑。
 
 标准纪律是“生成单因子 → `factor check` 过风洞 → 查看正交性 → `factor study`
 看 IC → 进入因子组合/消融回测”。`factor check --json` 使用稳定信封与退出码

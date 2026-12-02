@@ -4,8 +4,11 @@
 
 ```python
 BAR_INTERVAL = "1M"
-short_window = 3
-long_window = 12
+PARAMS = {
+    "short_window": 3,
+    "long_window": 12,
+    # ... 含仓位、成交口径等其它默认参数
+}
 ```
 
 运行参数不能把周期改成 `1d`、`30m` 或小写 `1m`；`1M` 表示月线，`1m` 表示分钟线，二者不能混用。
@@ -24,7 +27,7 @@ long_window = 12
 
 ## 执行与恢复
 
-信号记录信号月、方向和下月首个实际交易日开盘执行时间。月末回调只持久化意图，不改变账户；`BacktestRunner` 在下一交易日 9:30 运行执行事件，Paper/柜台在目标日期行情到达后才撮合并提交。目标日期前不会产生未来成交，重启后未完成意图在下一个可用执行事件补交。`MonthlyIntentStore` 以“资产+信号日+方向”为幂等键去重；回测、Paper 和 HTTP 模拟柜台共用 `execute_intent` 提交路径，同一幂等键同时作为柜台订单身份，已提交或已完成的意图不会重复下单。`tests/e2e/three_mode/test_ce_parity.py` 在信号月末、次日开盘等边界对拍三条路径的订单、现金和持仓结果。
+信号记录信号月、方向和下月首个实际交易日开盘执行时间。月末回调只持久化意图，不改变账户；`BacktestRunner` 在下一交易日 9:30 运行执行事件，Paper/柜台在目标日期行情到达后才撮合并提交。目标日期前不会产生未来成交，重启后未完成意图在下一个可用执行事件补交。`MonthlyIntentStore` 以“命名空间（`lifecycle:account_id:strategy:version:params_hash`）+ 资产 + 信号日 + 方向”为幂等键去重；回测、Paper 和 HTTP 模拟柜台共用 `execute_intent` 提交路径，同一幂等键同时作为柜台订单身份，已提交或已完成的意图不会重复下单。`tests/e2e/three_mode/test_ce_parity.py` 在信号月末、次日开盘等边界对拍三条路径的订单、现金和持仓结果。
 
 ## 最小示例
 

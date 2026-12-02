@@ -1,6 +1,6 @@
 # LightGBM1DStrategy 决策合同
 
-`LightGBM1DStrategy` 是日线截面选股策略。每个决策日的目标组合就是当日的 `top_k` 选择：
+`LightGBM1DStrategy`（`STRATEGY_ID = "LightGBM1DStrategy"`、`BAR_INTERVAL = "1d"`、`WARMUP_SESSIONS = 80`、`ATTRIBUTION = "shap"`、`SUPPORTS_FEATURE_SELECTION = True`，依赖数据集 `REQUIRED_DATASETS = ("bars:1d", "security_list", "st_status", "limit_price", "adj_factor")`）是日线截面选股策略。每个决策日的目标组合就是当日的 `top_k` 选择：
 
 1. 仍在 `top_k` 中的持仓保留；
 2. 不在 `top_k` 中的可用持仓全部卖出并实现收益；
@@ -10,13 +10,15 @@
 
 ## 训练标签
 
-模型使用显式命名的 `future_n_trading_day_close_return` 标签：
+模型默认使用原始前瞻收益标签 `raw_return`（`future_n_trading_day_close_return`），并支持切换截面口径：
 
 ```text
-close[t + N 个交易日] / close[t] - 1
+raw_return  : close[t + N 个交易日] / close[t] - 1
+excess_mean : raw_return 减去当日合格截面均值
+cs_rank     : 同日截面平均序位归一化至 [-0.5, 0.5]（任一成员未成熟时整日剔除）
 ```
 
-标签只在模型训练内部创建。训练输入严格截断在信号日之前，因此信号日的行不能使用未来收盘价。`future_return_horizon` 控制该标签的 `N`；它是建模参数，不定义卖出或持有规则。
+若证券在退出日停牌或缺失收盘价，标签严格保持 `null`（不前向填充）。标签只在模型训练内部创建；训练输入严格截断在信号日之前，因此信号日的行不能使用未来收盘价。`future_return_horizon` 控制该标签的 `N`；它是建模参数，不定义卖出或持有规则。
 
 ## CE 打包说明
 

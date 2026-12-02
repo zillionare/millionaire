@@ -4,7 +4,7 @@
 
 ## 运行依赖
 
-LightGBM 是策略的硬运行时依赖：`lightgbm` 包不可用时，策略构造会显式报错。缺少依赖时，策略不得改用确定性分数、不得完成回测，也不得产生影子/仿真结果。运行时和回测失败会持久化，并通过运行时状态和系统风险事件界面暴露。
+LightGBM 是策略的硬运行时依赖：`lightgbm` 包在模型首次拟合（`MinuteRankModel.fit()`）时按需导入，不可用时会直接抛出 `ModuleNotFoundError`。缺少依赖时，策略不得改用确定性分数、不得完成回测，也不得产生影子/仿真结果。运行时和回测失败会持久化，并通过运行时状态和系统风险事件界面暴露。
 
 安装可选依赖 `ml30m`：
 
@@ -26,14 +26,15 @@ python -m pip install -e ".[ml30m]"
 
 ## 特征
 
+- **预设与插件驱动（`SUPPORTS_FEATURE_SELECTION = True`）**：默认组合 `DEFAULT_FEATURES` 包含 5 个内置 30m 因子与 5 个默认日线因子（`rev_5d_shrink_vol`、`ma20_slope`、`intraday_ret`、`overnight_gap`、`vol_ratio_5_20`）；也支持通过预设或配置选用任意 30m 内置/插件因子及任意 1d 内置/插件因子（通过 `compute_feature_panel` 计算，1d 列对齐为 `*_d1`）。
 - **30 分钟内置因子**：`m30_open_return`、`m30_vwap_dev`、`m30_volume_ratio`、`m30_realized_vol`、`m30_limit_distance`（`quantide/factors/minute_factors.py`）。全部按 `asset` 分组、逐 bar 只用已闭合历史；`up_limit` 缺失时 `m30_limit_distance` 为 `null`。
-- **日线因子（跨周期）**：前一交易日收盘后的日线因子值，按 as-of 规则对齐到当日所有 30 分钟 bar——d 日收盘值从 d+1 日首根 bar 起才出现，绝不当日使用。
+- **日线因子（跨周期）**：全部 8 个闭合槽位（**含 `15:00` 槽位**）均固定对齐前一已收盘交易日（`d-1`，`alignment_rule = "d-1_calendar"`，`include_forming_bar = False`）——d 日收盘值从 d+1 日全天 30 分钟槽位起才出现，绝不在当日 15:00 引入当晚日线。
 
 ## 标签与训练
 
 - 标签是 T+1 下真实可实现的收益：入场取信号 bar 的下一根 bar 开盘价，退出取**入场日的下一交易日首根 30 分钟 bar 开盘价**；退出日无 bar 时标签为 `null`，不顺延。禁止以当日内往返收益作为标签。
-- 训练只用**标签退出时点早于当前决策时点**的样本（purge），再按 bar 数切训练窗口。
-- LightGBM 固定 `deterministic=True`、`num_threads=1`、`force_row_wise=True` 与固定种子，保证同一输入逐位可复现。
+- 训练只用**标签退出时点早于当前决策时点**的样本（purge），并在传入 `MinuteRankModel.fit()` 前剔除任何跨周期 `*_d1`/`*_d1_z` 列为 null/NaN/非有限值的样本行（不以 `0` 填充）；若某一决策槽位所有跨周期列全空则跳过当槽位（`awaiting_data`），再按 bar 数切训练窗口。
+- LightGBM 固定 `deterministic=True`、`n_jobs=1`、`force_row_wise=True` 与 `random_state=42`，保证同一输入逐位可复现。
 
 ## 执行
 
@@ -47,7 +48,7 @@ python -m pip install -e ".[ml30m]"
 
 回测与运行时共用同一份 30 分钟历史库。回测提交前会按策略配置的标的与区间检查是否存在已收盘的 30 分钟 K 线：完全没有数据时任务以中文错误失败并提示补齐分钟行情，不能把空数据当成“无信号”的 0 成交成功。预检不会自动拉取全市场分钟数据，也不会用日线或未收盘 K 线伪造分钟线。
 
-进入仿真前必须通过策略风洞（S1–S5）并持有当前指纹的 `PASS`；风洞的 S2–S5 由真实回测引擎在离线样本上执行。
+进入仿真前必须通过基于本地 30m 签名行情（`local-30m:`）的策略风洞（S1–S5）并持有当前指纹与一致参数的 `PASS`（由真实回测引擎执行，含完整声明预热 `WARMUP_SESSIONS = 80` / `train_window_bars // 8 + 20`、停牌状态、日线参考帧及 PIT `index_weight` 切片；通过 `--backtest <portfolio_id>`、`--start/--end` 或 Web「在本地行情上重检」触发）。离线样本验证结果标注 `evidence: offline_sample`（`paper_eligible=False`），不可用于清除仿真门禁。此外，30m 策略详情与回测报告页面若检测到 30m/日线口径差异，会展示非阻塞黄色一致性 `WARN` 徽章（不阻断回测与仿真放行）。
 
 ## 相关
 

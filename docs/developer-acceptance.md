@@ -34,11 +34,12 @@ source .venv/bin/activate
 # 3. 安装 Poetry（如果尚未安装）
 pip install poetry
 
-# 4. 通过 Poetry 安装项目依赖
-poetry install
+# 4. 通过 Poetry（或 pip）安装包含 ML 与质量工具的完整开发依赖
+poetry install -E ml30m --with dev,quality,test --without doc
+# 或：python -m pip install -e '.[ml30m]' --group dev --group quality --group test
 ```
 
-如果当前 shell 没有激活环境，则在命令前用 `.venv/bin/` 前缀直接调用：
+如果当前 shell 没有激活环境，则在命令前用 `.venv/bin/` 前缀直接调用（运行 pytest 时建议配合 `.venv/bin/python -m scripts.artifact_paths --run` 避免在根目录生成 `.pytest_cache`）：
 
 ```bash
 .venv/bin/python -m pytest ...
@@ -97,18 +98,21 @@ QUANTIDE_ENABLE_DEV_STUBS=1 uvicorn quantide.app:app --reload
 
 ## 4. 提交前最小自动化验收
 
-### 全量 release gate
+### 全量 release gate 与 v0.5 AC 矩阵
 
 ```bash
-.venv/bin/python -m pytest -m "e2e and release_gate" tests/e2e -q
+ce_artifacts=$(.venv/bin/python -m scripts.artifact_paths)
+.venv/bin/python -m scripts.run_v05_acceptance \
+  --junit "$ce_artifacts/quality/acceptance.xml" \
+  --matrix-json "$ce_artifacts/quality/acceptance-matrix.json"
 ```
 
-用途：确认已经纳入发布态证据的 E2E 主链路没有回归。
+用途：执行已收集的 v0.5 全部验收测试节点（覆盖 `AC-50/52/53` 共 81 项、79 项有效，`AC-5224` 为编号跳空撤销、`AC-5325` 按 D-41 延至 v0.6）与 CE `release_gate` e2e 主链路（开启 `--strict-markers --runxfail --disable-socket`），并核验 JUnit 零失败/零 skip/零 xfail 及 `release_ready == True`。e2e 合成行情夹具会在 pytest 临时目录自动生成（无需手工维护 `tests/assets/synthetic/`，要求 0 skip）。
 
 ### 三模式一致性定向核查
 
 ```bash
-.venv/bin/python -m pytest tests/e2e/three_mode/test_ce_parity.py -q
+.venv/bin/python -m scripts.artifact_paths --run .venv/bin/pytest tests/e2e/three_mode/test_ce_parity.py -q
 ```
 
 用途：对同一个策略分别运行回测、Paper 和独立 HTTP 模拟柜台，比较订单、成交、持仓、现金和每日权益。柜台使用独立数据库，不依赖 QMT 或真实交易接口。用例包含零费用和非零费用的人工核算基准，以及重复提交、部分成交、撤单、柜台进程强制退出后恢复。详见[模拟柜台与一致性](simulated-counter.md)。
@@ -116,7 +120,7 @@ QUANTIDE_ENABLE_DEV_STUBS=1 uvicorn quantide.app:app --reload
 ### 开发态 stub UI 流程核查
 
 ```bash
-.venv/bin/python -m pytest tests/e2e/web/test_dev_stub_mode.py -q
+.venv/bin/python -m scripts.artifact_paths --run .venv/bin/pytest tests/e2e/web/test_dev_stub_mode.py -q
 ```
 
 用途：确认开发态 stub 不是"只能启动"，而是真能支撑策略页、回测报告、转仿真和纸面交易入口路径。
@@ -126,7 +130,7 @@ QUANTIDE_ENABLE_DEV_STUBS=1 uvicorn quantide.app:app --reload
 当改动涉及策略页、交易页、runtime 装配、gateway/tushare stub 或导航时，至少手工检查下面几项：
 
 1. 使用 `QUANTIDE_ENABLE_DEV_STUBS=1` 启动后，日志能确认本地 stub 已启动；CE 不要求配置真实 live gateway。
-2. 策略页能正常打开，已有回测报告时，"转仿真"不会被错误禁用；"转实盘" 在 CE 中应保持隐藏或不可用。
+2. 策略页能正常打开，已有已完成且采用显式 `next_open` 并通过本地策略风洞（当前指纹 `PASS`）的回测报告时，"转仿真运行"可用；未通过风洞时应被门禁明确阻止并提示重检；"转实盘"在 CE 中应保持隐藏或不可用。
 3. `/trade/simulation` 可访问。
 4. `/trade/live` 在 CE 中返回明确的不可用响应（当前为 HTTP 503）。
 5. 旧入口 `/strategy/live` 不得绕过 CE 的 live feature gate。

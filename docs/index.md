@@ -8,14 +8,14 @@ Millionaire 共有两个版本：社区版（CE，开源，即你现在看到的
 
 ## 四大差异化支柱
 
-1. **AI 因子工坊 + 确定性风洞**：Web `/factors/studio` 用自然语言生成单文件因子，风洞检查未来数据扰动、跨证券隔离、确定性、预热契约与人工样本；源码、配置或数据指纹变化后徽章降级为 `STALE`。详见[因子风洞机制](wind-tunnel.md)。
-2. **因子组合裂变 LightGBM + 单笔 SHAP**：通过检验的因子组合可保存为组合并生成基准/变体消融回测；内置日线 LightGBM 示例提供选股、调仓和单次决策的 SHAP 归因。
+1. **AI 因子工坊 + 确定性风洞**：Web `/factors/studio` 默认打开 AI 因子工坊（同页支持切换数据源 Provider 与策略工坊）生成单文件插件，风洞按指纹检查未来数据扰动、跨证券隔离、确定性、预热契约与人工样本；源码、配置或数据指纹变化后徽章降级为 `STALE`。详见[因子风洞机制](wind-tunnel.md)、[数据风洞](data-wind-tunnel.md)与[策略风洞](strategy-wind-tunnel.md)。
+2. **因子组合裂变 LightGBM + 单笔 SHAP**：内置日线 `LightGBM1DStrategy`、30 分钟 `LightGBM30mStrategy` 与月线 `LightGBM1MStrategy`；日线与 30 分钟支持保存因子组合（1M 预设延至 v0.6），日线并提供消融回测与单次决策的 SHAP 归因（30m/1M 消融与 SHAP 规划至 v0.6）。
 3. **三模式一致与开放柜台**：回测、仿真和独立 HTTP 模拟柜台复用统一 Broker 接口；用户可按契约适配自己的柜台，并用模拟柜台验证。
-4. **日线 / 30 分钟 Shadow-Run**：仿真实例按当前行情运行，影子实例按策略周期独立回放；30 分钟使用 8 个闭合槽位（10:00、10:30、11:00、11:30、13:30、14:00、14:30、15:00），forming bar 不会触发回放；记录缺口、T+1、真实 actual 事实和重启恢复，在对照页展示净值、回撤、持仓与逐 bar 明细。
+4. **日线 / 30 分钟 Shadow-Run**：进入仿真前须以本地行情通过策略风洞（`PASS`）并使用显式 `next_open` 成交口径；仿真实例按当前行情运行，影子实例按策略周期独立回放；30 分钟使用 8 个闭合槽位（10:00、10:30、11:00、11:30、13:30、14:00、14:30、15:00），forming bar 不会触发回放；记录缺口、T+1、真实 actual 事实和重启恢复，在对照页展示净值、回撤、持仓与逐 bar 明细。
 
 ## 3 分钟免 Token 起步
 
-安装并启动后，向导先在第 4 步提供可跳过的 AI 助手配置；第 5 步以 Tushare 为标准历史数据源，没有 Tushare token 或积分时可在该步选择 BaoStock 免 Token 沪深历史日线，走通数据下载、因子研究、回测与 LightGBM 链路。第 6 步可明确选择 Tushare 快照、腾讯演示、自定义扩展或暂不启用；只做研究和回测时不受影响，首次历史下载不包含分钟线。跳过 AI 助手配置仍可使用上述功能；需要自然语言写因子时再接入 OpenAI 兼容服务或本地模型。
+安装并启动后，向导先在第 4 步提供可跳过的 AI 助手配置；第 5 步以 Tushare 为标准历史数据源，没有 Tushare token 或积分时可在该步选择 BaoStock 免 Token 沪深历史日线，并选择 30 分钟线下载档位（默认 `example_pool` 在核心日线初始化后自动补充 30 只示例标的近 1 年 30 分钟线并做 30m/日线一致性检查，也可选择全部沪深后台任务或暂不下载）。第 6 步在具备 Tushare `rt_k` 权限时自动选用，否则可选暂不启用或腾讯 30 天演示（自定义扩展在向导外通过 `millionaire quote-provider enable` 启用）；跳过 AI 助手配置仍可使用回测、因子研究和审计功能。
 
 ## 核心能力
 
@@ -23,7 +23,7 @@ Millionaire 共有两个版本：社区版（CE，开源，即你现在看到的
 
 **不锁定券商** 实盘接口的门槛和接入标准始终在变。Millionaire 提供统一的 HTTP 交易接口，将柜台与策略进程分开，你可以根据券商实际开放的接口自行适配柜台；即使不熟悉编程，也可让 AI 依据接口、参考实现和验收用例协助完成。社区版提供适配边界和模拟柜台，真实账户接入由 **Millionaire pro** 或用户宿主扩展装配。详见[柜台适配指南](broker-adapters.md)。
 
-**不锁定数据源** 适配器将供应商数据转换为统一字段、时间和单位：历史数据进入标准存储，实时行情进入行情 Hub。项目内的这套数据约定称为 SQEP（标准行情交换协议）。接入新数据源从编写适配器开始，AI 也可以依据接口和样例协助完成。详见[标准行情交换协议](SQEP.md)。
+**不锁定数据源** 适配器将供应商数据转换为统一字段、时间和单位：历史数据进入标准存储，实时行情进入行情 Hub。项目内的这套数据约定称为 SQEP（标准行情交换协议）；在此之上，v0.5 提供独立的 Dataset Provider 插件与 L1/L2/L3 数据风洞验证链路，AI 也可以依据接口和样例协助完成。详见[标准行情交换协议](SQEP.md)、[数据集与 Provider](data-providers.md)与[数据风洞](data-wind-tunnel.md)。
 
 **可靠的数据底座与缺口门禁** 历史数据采集偶有中断或缺失时，框架支持断点续传并优先补齐近期数据。每次回测启动前会自动核对目标区间的数据覆盖度：一旦发现关键行情缺失就明确拦截并提示，绝不在残缺数据上静默跑出失真的净值曲线。
 
@@ -43,16 +43,16 @@ Millionaire 共有两个版本：社区版（CE，开源，即你现在看到的
 | ----------------- | -------------------------------------------------------------------------------------------------------------- |
 | 第一次使用        | [快速开始](quickstart.md) → [安装](native-installation.md) → [初始化](initialization.md)                       |
 | 验证策略想法      | [第一次回测](backtesting.md) → [成交时序和防呆](execution.md)                                                  |
-| 开发策略或因子    | [编写策略](strategies.md) → [因子与 LightGBM](factors-and-ml.md) → [因子风洞机制](wind-tunnel.md)              |
+| 开发策略或因子    | [编写策略](strategies.md) → [多周期机器学习策略](multi-interval-strategies.md) → [策略风洞](strategy-wind-tunnel.md) → [因子与 LightGBM](factors-and-ml.md) → [因子风洞机制](wind-tunnel.md) |
 | 研究和比较结果    | [因子研究](factor-analysis.md) → [参数优化](optimization.md) → [预测解释与收益归因](prediction-explanation.md) |
 | 连续运行          | [仿真](paper-trading.md) → [启停、升级与恢复](operations.md)                                                   |
-| 自行接入数据/柜台 | [行情扩展](quote-extensions.md) → [柜台适配](broker-adapters.md)                                               |
-| 核对证据与质量    | [因子风洞机制](wind-tunnel.md) → [策略与因子审计](strategy-audit.md) → [质量门禁](quality.md)                  |
+| 自行接入数据/柜台 | [数据集与 Provider](data-providers.md) → [数据风洞](data-wind-tunnel.md) → [行情扩展](quote-extensions.md) → [柜台适配](broker-adapters.md) |
+| 核对证据与质量    | [因子风洞机制](wind-tunnel.md) → [策略风洞](strategy-wind-tunnel.md) → [策略与因子审计](strategy-audit.md) → [质量门禁](quality.md) |
 | 遇到问题          | [常见问题](troubleshooting.md)                                                                                 |
 
 ## 阅读前确认
 
-Millionaire 支持 macOS Apple Silicon（ARM64）、Ubuntu x86_64 和 Windows x64；原生包自带 Python 与固定版本依赖。是否已经发布对应安装包，以 [GitHub Releases](https://github.com/zillionare/Millionaire/releases) 的实际文件为准。
+Millionaire 支持 macOS Apple Silicon（ARM64）、Ubuntu x86_64 和 Windows x64；原生包自带 Python 与固定版本依赖。是否已经发布对应安装包，以 [GitHub Releases](https://github.com/zillionare/millionaire/releases) 的实际文件为准。
 
 Millionaire 社区版已经为实盘做好架构与验证准备，但不内置真实交易下单通道；真实账户接入需通过 **Millionaire pro** 或自行适配柜台扩展完成。
 

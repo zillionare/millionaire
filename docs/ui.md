@@ -5,16 +5,18 @@
 | 入口 | 用途 | 教程 |
 | --- | --- | --- |
 | 因子 → 因子总览 | 分组浏览因子卡片、检验报告和自动跟踪 | [因子研究](factor-analysis.md) |
-| 策略 → 策略列表 | 扫描、复制示例、查看策略和运行回测 | [策略编写](strategies.md) |
-| 策略 → 回测管理 | 重新打开报告、转入仿真 | [回测](backtesting.md) |
-| 交易/仿真 | 查看模拟账户、委托、成交和资金 | [仿真](paper-trading.md) |
-| 系统维护 → 数据维护 | 交易日历、股票列表、行情数据、完整性卡片和手动补全 | [数据](SQEP.md) |
-| 系统维护 → 系统设置 | 账号、数据源、数据起始日和定时任务 | [初始化](initialization.md) |
-| 系统维护 → 账号管理 | 仿真账户、资金/持仓与账户收益归因 | [收益归因](prediction-explanation.md) |
+| 因子 → AI 写因子 | Web AI 工坊（默认因子工坊，同页可切换 `?kind=data_provider` 数据源与 `?kind=strategy` 策略工坊） | [AI 辅助开发](ai-development.md) |
+| 策略 → 策略列表 | 扫描、复制示例、查看策略（含 30m 一致性徽章）和运行回测 | [策略编写](strategies.md) |
+| 策略 → 回测报告 | 重新打开报告、策略风洞重检（仿真门禁）、30m/日线一致性提示、转入仿真 | [回测](backtesting.md) |
+| 策略 → 因子组合与消融 | 管理因子组合、基准/变体消融配置与回测对比 | [因子与 LightGBM](factors-and-ml.md) |
+| 仿真 | 切换或查看已部署仿真账户、委托、成交、Shadow-Run 对照与资金（未部署时显示“未配置仿真账户”，CE 隐藏实盘入口） | [仿真](paper-trading.md) |
+| 系统维护 → 数据维护 | 交易日历、股票列表、行情数据（覆盖状态与表浏览）和实时行情监控（epoch 缺口卡片与“手动补全”位于直接路由 `/data/market`） | [初始化](initialization.md) |
+| 系统维护 → 系统设置 | 账号管理、服务访问、工作目录、AI 助手、定时任务（“手动同步全部数据”）、数据源（含数据集 Provider 面板与 30m/日线一致性提示）与风控扩展 | [初始化](initialization.md) |
+| 系统维护 → 系统设置 → 账号管理 | 仿真账户、资金/持仓与账户收益归因 | [收益归因](prediction-explanation.md) |
 | 系统维护 → 运行保障 | 风险事件与运行时监控 | [运维](operations.md) |
 | 策略详情 → 参数优化 | 配置搜索和比较结果 | [参数优化](optimization.md) |
 | 报告 → 交易详情 → K 线面板 | 交易时点及支持策略的预测解释 | [预测解释](prediction-explanation.md) |
-| 源码命令行 | 因子/策略审计与验收证据 | [审计](strategy-audit.md) |
+| 命令行（`millionaire`） | 数据状态、因子/预设/回测/Provider/策略风洞检查、扩展启用、服务控制及离线审计 | [数据 Provider](data-providers.md) / [策略风洞](strategy-wind-tunnel.md) / [审计](strategy-audit.md) |
 
 CE 不展示可用的真实交易控制，系统中保留的 gateway 设计材料也不表示 CE 可下实盘单。前台服务控制器是独立窗口，关闭网页或控制器不停止后台服务。
 

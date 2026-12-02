@@ -8,7 +8,7 @@
 - 本地 Python 虚拟环境。
 - 能访问 Python 依赖源的网络。
 
-`pyproject.toml` 中的分发包名是 `millionaire`，运行时版本标识默认为`millionaire`。
+`pyproject.toml` 中的分发包名是 `millionaire`，运行时版本标识默认为 `millionaire`。
 
 ## 跨平台本地安装
 
@@ -24,25 +24,25 @@ Windows 如果通过 Python Launcher 安装 Python 3.13，可使用：
 py -3.13 scripts\install.py
 ```
 
-30 分钟 LightGBM 示例依赖默认不安装，需要时显式启用：
+LightGBM 策略相关依赖（`lightgbm` 与 `scikit-learn`，`LightGBM1DStrategy` / `LightGBM30mStrategy` / `LightGBM1MStrategy` 均需使用；日线策略缺失时会降级并记录告警，30m/1M 直接要求导入 `lightgbm`）默认不安装，需要时显式启用：
 
 ```bash
 python3 scripts/install.py --ml30m
 ```
 
-对应的包 extra 是 `ml30m`（`lightgbm` 与 `scikit-learn`）。如果已有激活的环境，等价的包安装方式是：
+对应的包 extra 是 `ml30m`（`lightgbm` 与 `scikit-learn`）。macOS 从源码安装后导入 `lightgbm` 还需提前通过 Homebrew 安装 OpenMP 运行时（`brew install libomp`）。如果已有激活的环境，等价的包安装方式是：
 
 ```bash
 python -m pip install -e ".[ml30m]"
 ```
 
-文档、测试和质量工具是依赖组，不是运行时 extra：
+开发、文档、测试和质量工具是依赖组（包含 `dev`、`doc`、`test`、`quality`），不是运行时 extra：
 
 ```bash
-python -m pip install --group doc --group test --group quality
+python -m pip install --group dev --group doc --group test --group quality
 ```
 
-Poetry 用户也可以使用 `poetry install --with doc,test,quality`。
+Poetry 用户也可以使用 `poetry install -E ml30m --with dev,doc,test,quality`。
 
 ## 启动研究/仿真模式
 
@@ -52,15 +52,15 @@ Poetry 用户也可以使用 `poetry install --with doc,test,quality`。
 .venv/bin/millionaire --open
 ```
 
-命令行接受 `--host`、`--port`、`--reload`、`--stub`、`--open` 和`--no-browser`。源码树也可以直接运行：
+Web 服务启动选项接受 `--host`、`--port`、`--reload`、`--stub`、`--open` 和 `--no-browser`（另有 `service`、`control`、`simulated-counter`、`web-url`、`quote-provider`、`risk-extension`、`data`、`factor`、`preset`、`backtest`、`sample`、`provider`、`strategy` 等子命令，可通过 `--help` 查看）。源码树也可以直接运行：
 
 ```bash
 .venv/bin/python scripts/serve.py --open
 ```
 
-Windows 使用 `.venv\Scripts\millionaire.exe --open` 或`.venv\Scripts\python.exe scripts\serve.py --open`。`--open` 在 Uvicorn启动后打开本机地址；环境变量 `QUANTIDE_OPEN_BROWSER=1` 有同样效果，`--no-browser` 可覆盖它。
+Windows 使用 `.venv\Scripts\millionaire.exe --open` 或 `.venv\Scripts\python.exe scripts\serve.py --open`。`--open` 在 Uvicorn 启动后打开本机地址；环境变量 `QUANTIDE_OPEN_BROWSER=1` 有同样效果，`--no-browser` 可覆盖它。
 
-源码 checkout 在没有真实行情或 gateway 时可以使用开发 stub；它依赖仓库测试fixture，不随安装 wheel 提供：
+源码 checkout 在没有真实行情或 gateway 时可以使用开发 stub（v0.5 保留 `--stub` 供源码调试，计划于 v0.6 移至独立开发启动脚本）；它依赖仓库测试 fixture，不随安装 wheel 提供：
 
 ```bash
 .venv/bin/python scripts/serve.py --stub --open
@@ -78,7 +78,7 @@ Windows 使用 `.venv\Scripts\millionaire.exe --open` 或`.venv\Scripts\python.e
 
 首次启动处于未初始化状态，会打开初始化向导。CE 不会在启动时创建管理员账户或默认密码；向导中的管理员密码步骤负责创建或更新 `admin` 账户。在该步骤完成前无法登录，系统不会生成 `admin`/`admin123` 之类的默认账户。
 
-监听地址默认是 `127.0.0.1:8130`。向导保存的地址和端口在服务重启后生效；管理员之后可在“系统维护 → 系统设置 → 服务访问”修改。显式 `--host`、`--port`或 `QUANTIDE_HOST`、`QUANTIDE_PORT` 会覆盖已保存值。
+监听地址默认是 `127.0.0.1:8130`。向导保存的地址和端口在服务重启后生效；管理员之后可在“系统维护 → 系统设置 → 服务访问”修改。显式 `--host`、`--port` 或 `QUANTIDE_HOST`、`QUANTIDE_PORT` 会覆盖已保存值。
 
 ## 后台服务
 
@@ -86,7 +86,7 @@ Windows 使用 `.venv\Scripts\millionaire.exe --open` 或`.venv\Scripts\python.e
 
 ## 发布产物检查
 
-发布前构建并检查 wheel 与 sdist：
+发布前需先安装打包工具 `build`（未包含在上述依赖组中，如 `python -m pip install build`），再构建并检查 wheel 与 sdist：
 
 ```bash
 ce_artifacts=$(python -m scripts.artifact_paths)
@@ -94,4 +94,4 @@ python -m build --outdir "$ce_artifacts/dist"
 python -m scripts.validate_release_artifacts
 ```
 
-校验会拒绝 wheel 和 sdist 中的私有风险源文件名（包括三重障碍、回撤卖出和成本止损模块）及已知私有风险 ID 标记。仓库专用测试和说明不会进入 CE sdist，但仍保留在checkout 中供开发使用。CE 产物只包含通用风险程序框架；实盘交易保持隐藏且不可用。
+校验会拒绝 wheel 和 sdist 中的私有风险源文件名（包括三重障碍、回撤卖出和成本止损模块）及已知私有风险 ID 标记。仓库专用测试和说明不会进入 CE sdist，但仍保留在 checkout 中供开发使用。CE 产物只包含通用风险程序框架；实盘交易保持隐藏且不可用。

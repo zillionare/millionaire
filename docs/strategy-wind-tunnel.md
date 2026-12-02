@@ -6,19 +6,19 @@
 
 | 检查 | 内容 | 复用 |
 | --- | --- | --- |
-| **S1 契约与静态检查** | 声明完整（`STRATEGY_ID`/`VERSION`/`DISPLAY_NAME`/`BAR_INTERVAL`/`PARAMS`/`REQUIRED_DATASETS`）；无网络、无系统时间、无越权文件读写、无直接存储访问；不使用 forming bar | 因子风洞静态检查 |
+| **S1 契约与静态检查** | 声明完整（`STRATEGY_ID`/`VERSION`/`DISPLAY_NAME`/`BAR_INTERVAL`/`REQUIRED_DATASETS`，`PARAMS` 可选若提供 `default_config()`）且源文件可解析；无网络、无系统时间、无越权文件读写、无直接存储访问；不使用 forming bar | `strategy_wind_tunnel` S1 静态扫描 |
 | **S2 冒烟回测** | 在样本区间上无异常跑完；**零成交判 `INCONCLUSIVE`** | 回测引擎 |
-| **S3 未来截断扰动** | 改动截断点之后的数据，截断点之前的信号与订单不变 | v0.4-001 `audit/future.py`、`mutations.py`、`cutoffs.py` |
-| **S4 账户守恒与交易规则** | 现金与持仓守恒；**成交时点超出可卖数量的卖单即 `FAIL`**；涨跌停、停牌不可成交意图如实记录 | v0.4-001 `audit/account.py` |
+| **S3 未来截断扰动** | 改动截断点之后的数据，截断点之前的信号与订单不变 | `audit/cutoffs.py` + `strategy_market` |
+| **S4 账户守恒与交易规则** | 现金与持仓守恒；**成交时点超出可卖数量的卖单即 `FAIL`**；涨跌停、停牌不可成交意图如实记录 | `RecordingBacktestBroker` 与现金守恒核对 |
 | **S5 确定性** | 相同数据、参数、种子两次运行结果一致 | — |
 
 S2–S5 由真实回测引擎执行（`quantide/service/strategy_engine.py`）：在隔离子进程里驱动 `BacktestRunner`/`BacktestBroker`。S4 通过注入的 `RecordingBacktestBroker` 子类记录 Broker 在**成交时点**拒绝的卖单——被拒本身就是失败证据，不允许“靠 Broker 拒单兜底”。
 
 检查分两种证据来源，绝不互相顶替：
 
-- **本地行情重检（`1d`）**：`--start/--end` 会先读取并签名本地日线（决策窗口逐日完整，外加最多 80 个交易日预热），把同一份不可变帧物化到临时目录，子进程复算签名后才回放。报告带 `local-daily:` 内容哈希，是唯一能清除仿真门禁的证据。
-- **本地行情重检（`30m`）**：读取同一窗口的已收盘 30 分钟 bar（10:00/10:30/11:00/11:30/13:30/14:00/14:30/15:00），并同时签名成交读取的日线复权/涨跌停/ST 参考帧。窗口内每个标的每个槽位缺一不可，NaN/无穷值、未闭合或非槽位时间戳直接拒绝；当前本地交易日最多接受到已过的最近闭合槽位，不会只凭标准标签认定未来 bar 已收盘。扰动按 bar 级 cutoff 截断，报告带 `local-30m:` 内容哈希。
-- **本地行情重检（`1M`）**：按策略声明的 `HISTORY_TRADING_DAYS` 签名真实日线预热、回测窗口和完整交易日历，并包含回测结束月之后的下月首个实际交易日，使月末意图的 09:30 开盘执行时点可验证。S1–S5 在隔离子进程用真实 `FrameType.MONTH` 回放；S3 的 cutoff 取实际月末交易日，只比较截断前已产生的月末意图，不让未来月份、未来日线或截面标签进入特征。回测区间结束时仍有未执行的 `next_open` 月度意图，或预热不足、残月、辅助字段/涨跌停/复权缺失、非有限值时，门禁保持 `INCONCLUSIVE`，不填充价格、不缩短预热。报告带 `local-monthly:` 内容哈希。当前只对共享月度意图执行路径的 `MonthlyMAStrategy`/`LightGBM1MStrategy` 放行；后者 30 标的默认池仍需真实行情验证。
+- **本地行情重检（`1d`）**：`--start/--end` 会先读取并签名本地日线（决策窗口逐日完整；严格校验策略或有效 `config` 声明的预热期交易日数，如 `WARMUP_SESSIONS`、`train_window + 35` 等，不足或 0 日均直接拒检而非截短预热，规则策略无 80 日硬下限），保留全生命周期（`list_date`/`delist_date`）与停牌资产，把同一份不可变帧物化到临时目录（含 `suspensions` 与针对 `index_pit` 必需且校验 200 日新鲜度的 PIT `index_weight` 切片），子进程复算签名后才回放。报告带 `local-daily:` 内容哈希，是唯一能清除仿真门禁的证据。
+- **本地行情重检（`30m`）**：读取同一窗口的已收盘 30 分钟 bar（10:00/10:30/11:00/11:30/13:30/14:00/14:30/15:00），并同时签名成交读取的日线复权/涨跌停/ST 参考帧、停牌与 PIT `index_weight` 切片及声明的 30m 预热期。系统按每只证券各自**已上市且非停牌**的时段/槽位严格校验完整性（停牌、窗口内新上市与退市资产保留进入自动池以消除幸存者偏差，对非闭合或 NaN/无穷大或非停牌缺口直接拒绝）；当前本地交易日最多接受到已过的最近闭合槽位，不会只凭标准标签认定未来 bar 已收盘。扰动按 bar 级 cutoff 截断，报告带 `local-30m:` 内容哈希。
+- **本地行情重检（`1M`）**：按策略声明的 `HISTORY_TRADING_DAYS` 签名真实日线预热、回测窗口、全生命周期/停牌状态、PIT `index_weight` 切片和完整交易日历，并包含回测结束月之后的下月首个实际交易日，使月末意图的 09:30 开盘执行时点可验证。S1–S5 在隔离子进程用真实 `FrameType.MONTH` 回放；S3 的 cutoff 取实际月末交易日，只比较截断前已产生的月末意图，不让未来月份、未来日线或截面标签进入特征。回测区间结束时仍有未执行的 `next_open` 月度意图，或预热不足、残月、辅助字段/涨跌停/复权缺失、非有限值时，门禁保持 `INCONCLUSIVE`，不填充价格、不缩短预热。报告带 `local-monthly:` 内容哈希。当前只对共享月度意图执行路径的 `MonthlyMAStrategy`/`LightGBM1MStrategy` 放行。
 - **离线样本**：省略区间时使用随仓库提交的样本集，结果标记 `evidence: offline_sample`，`paper_eligible` 恒为 `false`；样本 `PASS` 不能授权实际行情。
 
 指纹纳入样本集或本地行情的内容哈希，改一条 bar 即 `STALE`；`local-daily:`、`local-30m:`、`local-monthly:` 三种证据互不授权。
@@ -48,13 +48,14 @@ S2–S5 由真实回测引擎执行（`quantide/service/strategy_engine.py`）�
 
 ```text
 fingerprint = sha256(canonical_json({
-    source_hash, params_hash, required_datasets, data_hash, checker_version,
-    feature_ids, feature_intervals, label_spec, alignment_rules,
-    preset_id, start, end
+    source_hash, params, version, bar_interval, required_datasets,
+    feature_ids, feature_intervals, feature_source_hashes,
+    label_spec, alignment_rules, execution_spec,
+    preset_id, start, end, data_hash, checker_version, framework_version
 }))
 ```
 
-换因子、换标签、换跨周期对齐、换预设或换回测区间，都会让旧 `PASS` 失效。同一策略在两个预设或两个区间上各有独立徽章，不能互相顶替。
+其中 `source_hash` 跟踪用户策略源文件及其 AST 导入的用户目录模块（含相对导入、用户包及多模块 `import`），`feature_source_hashes` 跟踪用到的外部插件因子源码；`quantide/` 框架源码本身不进指纹，而 `framework_version` 随版本升级变化（升级后旧 `PASS` 自动降级为 `STALE`）。换因子、换标签、换跨周期对齐（如 `alignment_rule`）、换预设或换回测区间，都会让旧 `PASS` 失效。同一策略在两个预设或两个区间上各有独立徽章，不能互相顶替。`strategy_reports.json` 对每个策略的 `by_fingerprint` 保留最近 32 条指纹，裁剪时会保护已部署/运行态正在使用的指纹；服务重启时按当前代码、配置、插件与版本号快速重算指纹并与持久化的 `gate_fingerprint` + `PASS` 报告对比，不匹配、版本升级或缺少门禁指纹的旧规格会置为 `blocked` 而不自动恢复。
 
 ## 防硬编码
 
@@ -80,7 +81,7 @@ millionaire strategy check LightGBM1DStrategy --preset example:ml_stock_selectio
 ```
 
 也可直接在 Web 回测报告页的「策略风洞（仿真门禁）」卡片点击**在本地行情上重检**，
-由后台单飞作业按该次回测的实际持久化配置执行隔离 S1–S5 重检（只生成报告，不自动启动仿真）。
+由后台单飞作业按该次回测的实际持久化配置执行隔离 S1–S5 重检（只生成报告，不自动启动仿真；30m 报告上同时出现的 D-42 30m/日线一致性黄色 `WARN` 徽章是非阻塞提示，不影响仿真门禁放行）。
 
 退出码：`0` `PASS`；`2` 参数或声明错误；`3` `FAIL`；`4` `INCONCLUSIVE`/`STALE`/`UNVERIFIED`。
 
@@ -98,9 +99,7 @@ millionaire strategy check LightGBM1DStrategy --preset example:ml_stock_selectio
   风控程序与回购设置（`risk_programs`、`allow_same_bar_repurchase`）、预设 ID、
   回测起止日期、本地行情内容签名，任一变化都会 `STALE`/`UNVERIFIED`。
 - `benchmark` 与 `save_logs` 等纯展示/日志字段不参与决策、撮合或账本重放，不进入指纹。
-- 当前 `1d` 与 `30m` 仿真仅支持显式 `next_open` 成交模式对齐（下一交易日开盘 / 下一根 30m bar 开盘）；`cheat_on_close` /
-  `auction_close` 或未显式声明 `next_open` 的回测会在门禁侧显式拒绝（`INCONCLUSIVE`），
-  不能转入仿真。
+- 当前 `1d`、`30m` 与 `1M` 仿真均仅支持显式 `next_open` 成交模式对齐（下一交易日开盘 / 下一根 30m bar 开盘 / 下月首个交易日开盘；且 30m 在 v0.5 已禁用 `cheat_on_close`，计划 v0.6）；`cheat_on_close` / `auction_close` 或未显式声明 `next_open` 的回测会在门禁侧显式拒绝，不能转入仿真。
 - 若在转入弹窗中修改费用或仿真本金，使其偏离已通过重检的回测配置，转入将被拒绝；
   必须按实际修改后的配置重新完成回测与风洞重检。
 
