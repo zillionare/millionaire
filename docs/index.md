@@ -1,14 +1,15 @@
 # Millionaire 用户手册
 
-Millionaire 是**面向小白与 AI 的 A 股量化风洞工作台**。它提供数据底座、回测、撮合、仿真、独立 HTTP 模拟柜台和确定性风洞机制：用自然语言写因子，先通过风洞检查，再进入回测、仿真和持续影子对照。
+> **会说话，就能做量化。**
+> AI 帮你写因子、接数据、做策略，确定性风洞守住回测底线。
 
-Millionaire 共有两个版本：社区版（CE，开源，即你现在看到的版本）和专业版（**Millionaire pro**）。CE 提供回测、进程内仿真和独立模拟柜台；真实交易由 **Millionaire pro** 或用户宿主扩展接入。
+Millionaire 共有两个版本：开源社区版（CE，即你现在看到的版本，包名与命令均为 `millionaire`，Python 导入名为 `quantide`）和专业版（**Millionaire pro**）。CE 提供完整研究底座、回测、进程内仿真与独立 HTTP 模拟柜台；真实交易与内置三重障碍等私有风控程序属于 **Millionaire pro** 或用户宿主扩展。
 
 ![Millionaire 四大差异化支柱](assets/four-pillars.svg)
 
 ## 四大差异化支柱
 
-1. **AI 因子工坊 + 确定性风洞**：Web `/factors/studio` 默认打开 AI 因子工坊（同页支持切换数据源 Provider 与策略工坊）生成单文件插件，风洞按指纹检查未来数据扰动、跨证券隔离、确定性、预热契约与人工样本；源码、配置或数据指纹变化后徽章降级为 `STALE`。详见[因子风洞机制](wind-tunnel.md)、[数据风洞](data-wind-tunnel.md)与[策略风洞](strategy-wind-tunnel.md)。
+1. **AI 因子工坊 + 确定性风洞**：Web `/factors/studio` 默认打开 AI 因子工坊（同页支持切换数据源 Provider 与策略工坊）生成单文件插件，风洞按指纹检查未来数据扰动、跨证券隔离、确定性、预热契约与人工样本；源码、配置或数据指纹变化后徽章降级为 `STALE`。详见[AI 辅助上手指南](ai-development.md)、[因子风洞机制](wind-tunnel.md)、[数据风洞](data-wind-tunnel.md)与[策略风洞](strategy-wind-tunnel.md)。
 2. **因子组合裂变 LightGBM + 单笔 SHAP**：内置日线 `LightGBM1DStrategy`、30 分钟 `LightGBM30mStrategy` 与月线 `LightGBM1MStrategy`；日线与 30 分钟支持保存因子组合（1M 预设延至 v0.6），日线并提供消融回测与单次决策的 SHAP 归因（30m/1M 消融与 SHAP 规划至 v0.6）。
 3. **三模式一致与开放柜台**：回测、仿真和独立 HTTP 模拟柜台复用统一 Broker 接口；用户可按契约适配自己的柜台，并用模拟柜台验证。
 4. **日线 / 30 分钟 Shadow-Run**：进入仿真前须以本地行情通过策略风洞（`PASS`）并使用显式 `next_open` 成交口径；仿真实例按当前行情运行，影子实例按策略周期独立回放；30 分钟使用 8 个闭合槽位（10:00、10:30、11:00、11:30、13:30、14:00、14:30、15:00），forming bar 不会触发回放；记录缺口、T+1、真实 actual 事实和重启恢复，在对照页展示净值、回撤、持仓与逐 bar 明细。
@@ -31,7 +32,7 @@ Millionaire 共有两个版本：社区版（CE，开源，即你现在看到的
 
 **完备的投研与决策归因闭环** Millionaire 打通了因子检验、模型训练、选股调仓、参数优化、风控叠加、离线审计与归因分析的完整投研链路，并内置基于 LightGBM 的多因子机器学习参考流程。除了常规的账户收益归因，框架还提供一般量化框架少见的 **SHAP 预测解释（决策归因）**，让黑盒模型每一次选股和调仓都能追查到具体的因子贡献。详见[因子研究](factor-analysis.md)、[因子与 LightGBM](factors-and-ml.md)、[策略与因子审计](strategy-audit.md)与[预测解释与收益归因](prediction-explanation.md)。
 
-**主策略与风控策略独立设计** 风控程序只需创建一次，就可以与多个主策略叠加。Millionaire 提供风险程序注册、兼容性检查、优先级及回测/仿真生命周期；用户注册适配器后，即可选择自己的风控程序。**Millionaire pro** 内置多个风控程序，包括基于三重障碍法的止盈止损风控。详见[风险扩展契约](design/risk_program_selection.md)。
+**主策略与风控策略独立设计** 风控程序只需创建一次，就可以与多个主策略叠加。Millionaire 提供风险程序注册、兼容性检查、优先级及回测/仿真生命周期；用户注册适配器后，即可选择自己的风控程序。**Millionaire pro** 内置多个风控程序，包括基于三重障碍法的止盈止损风控。详见[风险扩展契约](design/risk_program_selection.md)与[用户风控扩展](risk-extensions.md)。
 
 **尾盘竞价模式** 对日线策略，Millionaire 支持 Cheat-on-Close 模型：回测按当日收盘模型撮合，仿真在收盘前依据当时可见行情计算并提交委托。模型前提见[成交时序](execution.md)。
 
@@ -42,6 +43,7 @@ Millionaire 共有两个版本：社区版（CE，开源，即你现在看到的
 | 你现在要做什么    | 入口                                                                                                           |
 | ----------------- | -------------------------------------------------------------------------------------------------------------- |
 | 第一次使用        | [快速开始](quickstart.md) → [安装](native-installation.md) → [初始化](initialization.md)                       |
+| 用 AI 写因子/数据源/策略 | [AI 辅助上手指南](ai-development.md)（1 分钟配好模型 + 3 条手把手路径 + 提示词模板）                     |
 | 验证策略想法      | [第一次回测](backtesting.md) → [成交时序和防呆](execution.md)                                                  |
 | 开发策略或因子    | [编写策略](strategies.md) → [多周期机器学习策略](multi-interval-strategies.md) → [策略风洞](strategy-wind-tunnel.md) → [因子与 LightGBM](factors-and-ml.md) → [因子风洞机制](wind-tunnel.md) |
 | 研究和比较结果    | [因子研究](factor-analysis.md) → [参数优化](optimization.md) → [预测解释与收益归因](prediction-explanation.md) |

@@ -1,67 +1,125 @@
-# 用 AI 辅助编写因子和策略
+# 用 AI 辅助编写因子、数据源和策略
 
-AI 可以帮助把公式、交易想法或券商接口转换成代码。框架提供统一数据、固定周期、策略模板与交易边界，让生成代码有明确约束；结果仍需要可复现的小样本验证。
+不会写 Python，也可以用自然语言指挥 AI 完成“写代码 → 过风洞验证 → 跑回测/研究”的完整工作流。Millionaire 在框架底层接管了数据时间窗、复权口径、预热窗口、T+1 与涨跌停边界，并给 AI 配备了受控工具沙箱和三座确定性风洞：**只放行经过验证的代码，把未来函数与作弊实现挡在门外**。
 
-## 把需求写成可检验的合同
+---
 
-向 AI 提供目标公式、输入字段及单位、周期、预热长度、何时可用、缺失值规则、证券池、信号和成交时序，以及几组手算输入输出。一次只增加一个因子或一项交易规则，先保留其他条件形成对照。
+## 能力全景：AI 能帮你写什么？
 
-例如研究三日动量：
+在网页端顶部导航点击 **因子 → AI 写因子**（地址 `/factors/studio`）即可打开 **Web AI 三工坊**；同一个工作台通过右侧新建按钮即可切换三种能力：
 
-> 为 Millionaire 写一个日线因子，输入为按证券和交易日排序的原始日线及累计复权因子。输出后复权收盘价的三交易日收益，前 3 行为空。不得跨证券 shift，不得用未来回填。给出两只股票的小样本和预期值，再说明如何接入当前因子 catalog。复用已有 LightGBM 训练与调仓，不增加三重障碍，也不要把策略周期改成 30 分钟。
+| 能力 | 网页入口（右侧栏按钮） | 生成目录与产物 | 自动验证门禁 | 通过（`PASS`）后可直接做什么 |
+| --- | --- | --- | --- | --- |
+| **AI 写因子** | **＋ 新建会话**（默认，`/factors/studio`） | `factor_dir` 下的单文件因子插件 | 烟雾预检 + 五步**因子风洞** + 正交性查重 | 查看 1/3/5 日 RankIC 与十分位收益、一键**开启每日自动跟踪**、**加入因子组合做消融回测** |
+| **AI 写数据源** | **＋ 新建数据源会话**（`/factors/studio/?kind=data_provider`） | `provider_dir` 下的单文件 Dataset Provider | AST 模块白名单 + L1–L3 **数据风洞** | 注册并启用自定义数据源（含 D-42 30m/日线一致性检查），自动同步样本覆盖 |
+| **AI 写策略** | **＋ 新建策略会话**（`/factors/studio/?kind=strategy`） | `strategy_dir` 下的策略文件 | S1–S5 **策略风洞** | 在工作台查看回测结果与门禁状态，到回测报告页用本地行情重检通过后转入仿真 |
 
-对应实际接入步骤见[因子与 LightGBM](factors-and-ml.md)。自定义策略可先使用[双均线子类示例](strategies.md)，避免让 AI 重新实现资金、持仓或券商连接。
+![Web AI 工坊与风洞证据卡片](assets/ui-ai-studio.png)
 
-## 本版可以怎样验证
+> **可选配置**：跳过 AI 配置完全不影响手工编写、传统回测、内置因子研究与审计功能；需要对话生成能力时再花 1 分钟接入大模型即可。
 
-1. 独立核对手算样本，检查日期排序、证券分组、空值与复权；不要只看 AI 自己生成的断言。
-2. 检查计算只依赖决策时可得信息，固定策略周期和成交时序。
-3. 用同一数据/费用运行基准，再只改变一个因子或参数做对照。
-4. 检查成交、可用持仓、费用及失败日志，再转入仿真。
-5. 保留源码、参数、输入数据与报告 ID；更改代码后重新生成实验。
+---
 
-## Web AI 工坊（因子 / 数据源 / 策略）
+## 第一步：1 分钟配置大模型
 
-不写代码的用户可以从 `/factors/studio` 开始（同一会话内核支持切换三种专精模式）：
+任选下面三个入口之一填写大模型连接信息（仅需配置一次，全局复用）：
 
-1. **AI 因子工坊（`/factors/studio`，默认）**：按“理解需求 → 生成因子代码 → 风洞体检 → 检验与查重结论”生成 `factor_dir` 直接子级单文件插件，开放 6 个白名单工具（`inspect_market_schema`、`search_registered_factors`、`write_factor_plugin`、`run_factor_wind_tunnel`、`run_factor_ic_study`、`save_preset_and_run_ablation`）。风洞 `FAIL` 时不能生成统计结论，系统最多自动修复 3 轮，也可随时停止；通过当前指纹 `PASS` 后可一键开启每日跟踪或保存因子组合。
-2. **AI 数据源工坊（`/factors/studio/?kind=data_provider`）**：帮助接入 `provider_dir` 规范数据集插件，开放 5 个白名单工具（`write_provider_plugin`、`run_provider_wind_tunnel`、`register_provider`、`enable_provider`、`sync_provider_sample`）；启用 `bars:1d`/`bars:30m` 时会自动附带 D-42 30m/日线一致性检查报告。
-3. **AI 策略工坊（`/factors/studio/?kind=strategy`）**：帮助生成 `strategy_dir` 策略插件，开放 3 个白名单工具（`write_strategy_plugin`、`run_strategy_wind_tunnel`、`run_strategy_backtest`）。
+1. **首次初始化向导**：安装启动后在向导第 4 步填写；当时点跳过也没关系，随时可补配。
+2. **首次打开 Web 工坊**：点击 **因子 → AI 写因子**（`/factors/studio`），未配置时页面会直接显示内置配置卡。
+3. **系统设置页**：顶部/侧栏进入 **系统维护 → 系统设置 → AI 助手**（`/system/ai`）。
 
-AI 助手配置是可选项，跳过配置仍可使用回测、因子研究和审计。
+### 填写与连接要点
 
-AI 助手使用 OpenAI 兼容的 **Chat Completions** 或 **Responses** 协议，并要求服务端支持工具调用；界面不再要求选择服务商或协议，只填写 Base URL。测试时会自动识别可用协议，模型名留空则从 `/models` 选择，成功后自动保存。自定义 LiteLLM、vLLM、One-API 等网关时，填入网关地址、模型名（可留空）和网关自己的 API Key 即可。探测和实际调用都从服务端主机发起，不是从浏览器发起。macOS 首次访问局域网端点时会弹出“本地网络”权限；服务以 `MillionaireService` 身份运行，若误点拒绝，可在“系统设置 → 隐私与安全性 → 本地网络”中重新允许。
+- **支持哪些模型服务**：支持任何 OpenAI 兼容端点——包括 **DeepSeek**、**通义千问 DashScope**、**OpenAI**、**本地 Ollama**，或 **LiteLLM / vLLM / One-API** 等自建网关（要求服务端支持函数/工具调用，即 Tool Calling）。
+- **只需填 Base URL + API Key**：界面不再要求手工区分 Chat Completions 还是 Responses 协议——系统会自动探测可用协议；Base URL 与 API Key 就绪后会自动拉取 `/models` 列表供下拉选择（也可以手动输入模型名）。
+- **测试并保存**：点击 **「测试连接并保存」**（向导/工坊内还提供 **「保存并开始」**）；探活通过后会自动保存，所有页面、日志与导出内容中的 API Key 都会脱敏显示。
+- **macOS 局域网提示**：如果你把 Base URL 指向局域网内的 Ollama/vLLM 机器，探测与请求都由服务端进程 `MillionaireService` 发起而非浏览器。首次弹出 macOS“本地网络”权限询问时请点允许；若误点拒绝，可到 **“系统设置 → 隐私与安全性 → 本地网络”** 重新开启。
 
-源码树提供离线审计入口，但它不是“任意策略自动审计器”。当前入口覆盖注册因子管线、未来数据扰动、随机/置换对照、人工 oracle、账户不变量和关键变异；具体命令与边界见[策略与因子审计](strategy-audit.md)，因子风洞的五项检查、正交性查重与五态徽章见[因子风洞机制](wind-tunnel.md)。原生安装包是否包含同一入口，以 Release 产物和实际命令为准。
+---
 
-AI 生成代码后，至少要求它给出以下证据，而不是只给“已通过”：
+## 第二步：三条手把手上手路径
 
-1. 手算样本与独立断言，包含预热、空值、复权和缺失证券。
-2. 未来扰动或截断对照，证明决策时刻之后的数据没有进入特征或信号。
-3. 人工账户或独立实现的对拍结果，覆盖费用、T+1、拒单和重复提交。
-4. 数据、源码、配置和报告指纹；修改后旧结论失效。
-5. 失败时首个差异的日期、证券、输入、预期值和实际值。
+下面每一步都给出了系统中的**真实按钮名称**与**可直接复制粘贴的示例提示词**。
 
-运行成功、SHAP 面板可见或回测赚钱都不能替代正确性证据。审计不能证明任意代码毫无错误，也不能保证有利润；正确但没有预测能力的策略，应该能通过正确性检查，同时在收益评估中显示表现不佳。
+### 场景 1：AI 写因子（推荐新人从这里开始）
 
-单次模型请求的 HTTP 超时与工具工作流预算分别计算。缩短模型连接的等待时间，不会缩短正常因子研究可用的计算时间；工具步数、修复轮次和各次计算仍有独立上限。每次请求模型前，系统还会检查本轮时间预算，超出时受控结束。
+从想法到拿到通过检验的新因子，只需要 3 分钟：
 
-## 官方策略 Skill 与 CLI 闭环
+1. **打开会话**：进入 **因子 → AI 写因子**，点击右侧 **「＋ 新建会话」**。
+2. **复制输入示例提示词**（支持 `Shift+Enter` 发送、`Enter` 换行）：
 
-仓库以 `skills/millionaire-strategy-authoring/SKILL.md` 为最新规范文本（同仓另留有 `.github/skills/millionaire-strategy-authoring/SKILL.md` 镜像目录），给出“写策略并过策略风洞”的官方流程，含 A 股陷阱清单（T+1 成交时点可卖判定、`next_open` 重复挂单、forming bar、涨跌停不可成交、跨周期对齐、标签泄漏）：
+   > 写一个 20 日缩量反转因子（vol_shrink_rev_20d）：近 20 个交易日跌幅越大、且最近 5 日平均成交量相对 20 日平均成交量越萎缩的股票，因子值越高。严格按证券分组计算（禁止跨股票泄露），前 20 个交易日输出 null 预热，不得出现 NaN 或 Inf，跑通因子风洞并计算 1/3/5 日 RankIC。
 
-```bash
-millionaire strategy check LightGBM30mStrategy --start 2024-01-01 --end 2024-12-31 --json
-millionaire strategy init my_breakout --template rule_30m --json
-millionaire backtest run --strategy my_breakout --start 2024-01-01 --end 2024-12-31 --json
-millionaire strategy check --backtest <portfolio_id> --json
-```
+3. **看懂实时卡片结果**：AI 会调用受控工具链依次推进，界面按步骤吐出结构化卡片（无需自己翻日志）：
+   - **理解因子想法**：确认字段、周期与预期输出；
+   - **生成插件并烟雾预检**：写入 `factor_dir` 并自动运行隔离预检；代码默认放在 **「查看生成代码（默认折叠）」** 中，新手不必展开也能先看结论；
+   - **因子确定性风洞体检**：检查未来数据扰动、跨证券隔离、确定性与预热。若显示绿色 **`PASS`**，代表代码通过反作弊体检，下方会附上**「最高相关现有因子」**的查重提示，避免重复造轮子；若 **`FAIL`**，卡片会直接指出**「首次差异」**（具体日期、证券、期望与实际值），系统最多自动修复 **3 轮**；如果 3 轮后仍未全过，页面会出现 **「继续自动修复（再试 N 轮）」** 与 **「重试本轮」** 按钮，可一键接着修，不必重写需求。
+   - **前瞻收益 IC 与十分位检验**：仅当风洞为当前指纹 `PASS` 时，工坊才允许运行研究，展示 `RankIC`、`ICIR`、`D1-D10` 十分位多空收益差与 **「证券池与数据质量」** 摘要。
+4. **一键把好因子用起来**：`wind_tunnel` 卡片下方提供三个现成按钮：
+   - **「开启每日自动跟踪」**：每天行情维护后自动刷新最新 RankIC 与分组表现；
+   - **「加入因子组合做消融回测」**：基于预设自动做 LightGBM 基准 vs 加入新因子的对比回测，直接给出年化超额、换手变化与 **SHAP** 贡献排名；
+   - **「查看因子详情页 →」**：跳转到完整图表页查看 RankIC 时序、D1–D10 柱状图与持有期衰减。
 
-注意：`strategy check <策略名>` 面向内置策略类名；自定义用户策略需先运行回测再用 `--backtest <portfolio_id>` 重检（或在 Web 回测报告页/AI 策略工坊触发）。只有当前指纹 `PASS` 的策略能进入仿真；回测可在非 `PASS` 下运行，但报告必须标注徽章。细节见[多周期机器学习策略](multi-interval-strategies.md)与[策略风洞](strategy-wind-tunnel.md)。
+---
 
-## 官方数据 Provider Skill 与 CLI 闭环
+### 场景 2：AI 写数据源（把自有数据接进平台）
 
-仓库在 `skills/millionaire-provider-authoring/SKILL.md`（及 `.github/skills/millionaire-provider-authoring/SKILL.md` 镜像目录）给出“把外部数据源接成数据集 Provider”的官方流程。启用后再做同步（`sync` 当前写 `st_status`/`limit_price`/`adj_factor`/`security_history` 等 aux 数据集，启用 `bars:*` 时自动触发 30m/日线一致性检查）：
+如果你手头有本地 CSV、内部数据库或第三方扩展字段（如财务评分、事件状态、行情补充列），不用自己研究框架存储格式，让 AI 接成规范 Dataset Provider 即可：
+
+1. **打开数据源专用会话**：在 `/factors/studio` 右侧栏点击 **「＋ 新建数据源会话」**（对应地址 `/factors/studio/?kind=data_provider`）。
+2. **复制输入示例提示词**（示例：把本地 `st_status` 数据接入平台）：
+
+   > 把本地 `/path/to/my_st_archive.csv`（包含 date、asset、is_st 三列）接入为自定义数据源插件，只提供 `st_status` 数据集，过滤非沪深标的并把当日变更统一对齐到收盘前可用，通过数据风洞与静态扫描后注册启用。
+
+3. **5 工具自动闭环**：AI 数据源工坊只开放 `write_provider_plugin`、`run_provider_wind_tunnel`、`register_provider`、`enable_provider`、`sync_provider_sample` 五个受控工具。它会自动检查：
+   - **AST 模块白名单静态扫描**：禁止插件绕道读取框架内部路径或样本答案；
+   - **L1–L3 数据风洞**：在样本与日期边界上核对字段类型、时间对齐（禁止未来可见）、缺口与重复；
+   - **一致性与样本同步**：注册并启用后，若涉及 `bars:1d`/`bars:30m` 会自动附带 D-42 30m/日线一致性检查报告。完成后可到 **系统维护 → 系统设置 → 数据源** 页面统一查看状态与同步范围。
+
+---
+
+### 场景 3：AI 写策略（从规则想法到策略风洞 PASS）
+
+有清晰的择时或选股规则想验证？可以让 AI 直接写成可运行的规范策略并先过一轮离线规则排查：
+
+1. **打开策略专用会话**：在 `/factors/studio` 右侧栏点击 **「＋ 新建策略会话」**（对应地址 `/factors/studio/?kind=strategy`）。
+2. **复制输入示例提示词**（示例：30 分钟放量突破策略）：
+
+   > 写一个 30 分钟放量突破策略：只在已闭合的 30 分钟 bar 上计算信号（不得读取形成中的 bar），当标的收盘价创近 20 根 bar 新高且当前 bar 成交量大于前 20 根均量的 1.5 倍时按 next_open 口径等权买入，最多持有 5 只，单只持仓不低于 2 个交易日再轮出，通过策略风洞并运行一次回测。
+
+3. **3 工具自动闭环与进入仿真**：
+   - AI 策略工坊通过 `write_strategy_plugin`、`run_strategy_wind_tunnel`、`run_strategy_backtest` 生成代码到 `strategy_dir`，跑通策略风洞（S1–S5：烟雾预检、未来截断一致性、人工小样本账户对拍等）并运行回测。
+   - **从研究走向仿真（重要）**：AI 策略工坊先使用离线样本完成验证；真正要把策略投入**仿真交易**，还请前往 **策略 → 回测报告**，在本地已下载行情上执行一次 **「在本地行情上重检」** 拿到当前指纹 `PASS`，系统才会开放转入仿真入口。
+
+---
+
+## 第三步：如何给 AI 提更稳的需求（通用小技巧）
+
+AI 写因子和策略偶尔卡在“猜参数”或“漏掉交易约束”，养成下面 4 个习惯能大幅减少反复修改：
+
+1. **把边界说清楚**：尽量注明**输入字段及复权/单位**（如后复权收盘价）、**周期**（`1d` / `30m` / `1M`）、**预热长度**（前 N 行填 null）、**何时可用**与**缺失/停牌处理**。如果已经有手算例子，直接贴 2 只股票几行数字效果最好。
+2. **一次只改一件事**：先保持基准参数与周期不动，每次只新增一个因子或修改一条规则，再用同一时间区间做对照，这样消融回测与 SHAP 归因才看得清真实增量。
+3. **养成检查“证据”而不是只看“已通过”的习惯**：不要只因为回测曲线赚钱、模型跑通或 SHAP 有图就当成没问题。学会看这 5 项证据：
+   - 预热期是否全为 `null`、跨证券有没有串数；
+   - 未来扰动/截断测试有没有通过（确保决策时刻之后的行情没泄露进计算）；
+   - 人工小样本账户对拍是否核对过费用、T+1、涨跌停与重复委托；
+   - 源码/配置/行情改动后指纹徽章是否已重新验成 `PASS`（而非拿着旧的 `STALE` 结果）；
+   - 失败时优先看卡片给出的**首次差异（日期、证券、期望值、实际值）**。
+4. **随时停下与超时机制**：Web 工坊在发送新消息时会创建独立轮次代际，即使上一轮慢返回结果更晚回来也会自动丢弃，不会污染当前对话；生成或计算过久时点 **「停止」** 即可取消模型请求和受控子进程。单次模型请求的 HTTP 超时与风洞/研究子进程预算分开计算，调小模型等待超时不会误伤正常的因子回测计算。
+
+---
+
+## 进阶：接入外部 Coding Agent 与 CLI 闭环
+
+习惯在 IDE 或终端中使用 **Claude Code、Cursor、GitHub Copilot** 等外部 Coding Agent 的用户，可以把仓库根目录的 `skills/` 目录（或同内容的 `.github/skills/` 镜像）挂载为项目技能。外部 Agent 会直接调用本地 `millionaire` CLI（底层复用与 Web 工坊同一套确定性服务），并按硬性工程纪律输出机器可核验的 `--json` 证据包：
+
+### 1. 官方因子研究闭环（`skills/millionaire-factor-mining/SKILL.md`）
+
+标准流程为：**写单文件因子插件 → `factor check` 过风洞 → 查正交性 → `factor study` 看 IC → 消融对比**。`factor check --json` 具有稳定退出码：`0` 成功（`PASS`）、`2` 参数/契约错误、`3` 风洞 `FAIL`、`4` 数据/证据不足。外部 Agent 不得修改风洞阈值或截断点来绕过 `FAIL`，且研究 CLI 不会影响运行中的仿真账户指针。
+
+### 2. 官方数据源接入闭环（`skills/millionaire-provider-authoring/SKILL.md`）
+
+标准流程如下（`sync` 当前支持写 `st_status`、`limit_price`、`adj_factor`、`security_history` 等扩展数据集；启用 `bars:*` 时会自动触发 D-42 30m/日线一致性检查）：
 
 ```bash
 millionaire provider init my_st --dataset st_status --market SH,SZ --json
@@ -71,24 +129,17 @@ millionaire provider enable my_st --dataset st_status --market SH --json
 millionaire provider sync my_st --start 2024-01-01 --end 2024-12-31 --json
 ```
 
-纪律与因子 Skill 相同：不得修改检验阈值、容差或样本集；`FAIL` 时先读第一条差异再修复；
-声明覆盖必须与实际一致；改动代码即 `STALE` 需重检。字段、单位、时间与缺失语义清单见
-[数据集与 Provider](data-providers.md)，检验细节见[数据风洞](data-wind-tunnel.md)。
+字段语义与时间对齐规则见[数据集与 Provider](data-providers.md)，校验细则见[数据风洞](data-wind-tunnel.md)。
 
-## 官方因子研究 Skill 与 CLI 闭环
+### 3. 官方策略编写与风洞闭环（`skills/millionaire-strategy-authoring/SKILL.md`）
 
-仓库以 `skills/millionaire-factor-mining/SKILL.md` 为最新规范文本（另留有 `.github/skills/millionaire-factor-mining/SKILL.md` 镜像目录），给出面向 AI Agent 的官方流程。Agent 可挂载 `skills/`（或同步后的 `.github/skills/`）作为项目技能来源；它们通过 `millionaire` CLI 读取同一套服务函数，不复制风洞或研究逻辑。
+内置 A 股防踩坑清单（T+1 可卖时点、`next_open` 防重复挂单、禁止读取未闭合 forming bar、涨跌停拒单、跨周期对齐、防标签泄漏），标准命令序列为：
 
-标准纪律是“生成单因子 → `factor check` 过风洞 → 查看正交性 → `factor study`
-看 IC → 进入因子组合/消融回测”。`factor check --json` 使用稳定信封与退出码
-（`0` 成功、`2` 参数/契约错误、`3` 风洞 `FAIL`、`4` 证据或数据不足）。
-Agent 不得修改风洞阈值、种子、截断点或审计代码来绕过 `FAIL`；源码、配置或
-数据指纹变化后，Web 徽章会降级为 `STALE`，必须重跑。普通研究与因子组合入口只阻断
-`FAIL`，但 AI 工坊生成统计结论、保存因子组合和运行消融必须取得当前源码指纹的 `PASS`；
-`STALE`、`INCONCLUSIVE`、`UNVERIFIED` 都不能由 AI 当作通过。研究 CLI 不启停仿真、
-不改仿真持仓，也不提供实盘下单入口；研究/消融产生的不可变模型引用不会推进
-Paper 的正式 `latest` 指针，也不会改变运行中仿真下一次决策加载的模型。
+```bash
+millionaire strategy check LightGBM30mStrategy --start 2024-01-01 --end 2024-12-31 --json
+millionaire strategy init my_breakout --template rule_30m --json
+millionaire backtest run --strategy my_breakout --start 2024-01-01 --end 2024-12-31 --json
+millionaire strategy check --backtest <portfolio_id> --json
+```
 
-Web 工坊使用独立的轮次代际标识。用户启动新一轮时，旧轮的模型响应、自动 IC、
-工具卡片和最终状态都不能覆盖新轮次；即使旧轮次在新轮次完成后才返回，也必须
-被丢弃。停止按钮会取消模型请求和受控子进程，并在真实超时内结束。
+> 说明：`strategy check <策略名>` 面向内置策略类名；自定义用户策略需先运行回测再用 `--backtest <portfolio_id>` 重检。具体检查项、源码离线审计扩展与多周期对照规则详见[多周期机器学习策略](multi-interval-strategies.md)、[策略风洞](strategy-wind-tunnel.md)与[策略与因子审计](strategy-audit.md)。
