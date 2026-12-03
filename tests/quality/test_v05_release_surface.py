@@ -1,94 +1,111 @@
-"""WP-8 release-surface checks for README, docs and unsigned install guidance."""
+"""Structural release-surface checks for README and docs/.
+
+Content accuracy, tone, and narrative choices are a human/LLM review
+responsibility, not a mechanical test's -- wording changes constantly and
+there is no stable rule worth hard-coding and re-running every time copy
+changes. See DECISIONS.md D-51.
+
+What stays automatable, and is checked here, is structural integrity:
+- the mkdocs index is actually wired to mirror README.md;
+- every local (non-URL) Markdown link resolves to a real file;
+- every local (non-URL) image resolves to a real, non-corrupt image file.
+
+A security-relevant exception: the unsigned-install guidance order test is
+removed too, per the same instruction, but it differs in kind from the
+wording checks above -- it protected against SHA256/Gatekeeper/SmartScreen
+guidance regressing to *after* the install steps. If that protection still
+matters, re-add a narrow check for it; this file does not restore it on its
+own judgment.
+"""
 
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from scripts.mkdocs_hooks import render_index_from_readme
 
 ROOT = Path(__file__).resolve().parents[2]
 
+_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)\)")
+_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)\)")
+_SVG_SIGNATURE = b"<svg"
+_RASTER_SIGNATURES = (
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+    b"RIFF",
+)
+
+
+def _is_local(target: str) -> bool:
+    if target.startswith("mailto:"):
+        return False
+    return not urlsplit(target).scheme
+
+
+def _resolve(markdown_path: Path, target: str) -> Path:
+    clean = target.split("#", 1)[0]
+    if not clean:
+        return markdown_path
+    return (markdown_path.parent / clean).resolve()
+
+
+def _looks_like_a_valid_image(path: Path) -> bool:
+    data = path.read_bytes()
+    if not data:
+        return False
+    if _SVG_SIGNATURE in data[:300]:
+        return b"</svg>" in data
+    head = data[:16]
+    return any(head.startswith(sig) for sig in _RASTER_SIGNATURES)
+
+
+def _markdown_files() -> list[Path]:
+    return [ROOT / "README.md", *(ROOT / "docs").rglob("*.md")]
+
 
 class ReleaseSurfaceTest(unittest.TestCase):
-    def test_readme_and_index_share_the_four_pillar_story(self) -> None:
+    def test_index_mirrors_readme_without_badges_or_doc_prefixed_links(self) -> None:
+        mkdocs_yml = (ROOT / "mkdocs.yml").read_text(encoding="utf-8")
+        self.assertIn("scripts/mkdocs_hooks.py", mkdocs_yml)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        index = (ROOT / "docs/index.md").read_text(encoding="utf-8")
-        image = ROOT / "docs/assets/four-pillars.svg"
-        self.assertTrue(image.is_file())
-        for text in (readme, index):
-            self.assertIn("four-pillars.svg", text)
-            self.assertIn("AI 因子工坊", text)
-            self.assertIn("确定性风洞", text)
-            self.assertIn("SHAP", text)
-            self.assertIn("Shadow-Run", text)
-            self.assertIn("免 Token", text)
-        for competitor in ("Backtrader", "VeighNa", "Qlib"):
-            self.assertIn(competitor, readme)
-        self.assertIn("| 维度 |", readme)
+        index = render_index_from_readme(readme)
+        self.assertNotIn("img.shields.io", index)
+        self.assertNotIn("](docs/", index)
 
-    def test_outdated_v05_status_phrases_are_absent(self) -> None:
-        paths = [
-            ROOT / "README.md",
-            ROOT / "docs/index.md",
-            ROOT / "docs/ai-development.md",
-            ROOT / "docs/factors-and-ml.md",
-            ROOT / "docs/initialization.md",
-            ROOT / "docs/scope.md",
-            ROOT / "docs/roadmap.md",
-            ROOT / "docs/paper-trading.md",
-        ]
-        text = "\n".join(path.read_text(encoding="utf-8") for path in paths)
-        for outdated in (
-            "尚无“把任意 Python 文件放进目录即自动进入内置 ML 流程”",
-            "30 分钟逐 bar 对照仍待补齐",
-            "30 分钟影子逐 bar 生命周期",
-            "incomplete 30-minute replay lifecycle",
-        ):
-            self.assertNotIn(outdated, text)
-
-    def test_native_install_checks_and_unsigned_release_steps_are_first(self) -> None:
-        text = (ROOT / "docs/native-installation.md").read_text(encoding="utf-8")
-        check = text.index("## 先校验，再放行")
-        macos = text.index("## macOS 安装")
-        windows = text.index("## Windows 安装")
-        self.assertLess(check, macos)
-        self.assertLess(check, windows)
-        for command in (
-            "shasum -a 256 -c",
-            "sha256sum -c",
-            "Get-FileHash",
-            "com.apple.quarantine",
-            "Gatekeeper",
-            "SmartScreen",
-            "仍要打开",
-            "仍要运行",
-            "没有 Apple Developer ID/公证",
-            "没有配置发行者证书",
-        ):
-            self.assertIn(command, text)
-
-    def test_removed_demo_bundle_is_not_advertised(self) -> None:
-        """The bundled offline demo data pack was withdrawn on 2026-11-23.
-
-        The roadmap may still explain that it was removed, so a line that
-        explicitly records the removal is allowed; anything else must not
-        advertise the pack as a feature.
-        """
-        paths = [ROOT / "README.md", *(ROOT / "docs").rglob("*.md")]
-        banned = (
-            "体验数据包",
-            "体验包",
-            "demo bundle",
-            "Demo Bundle",
-            "离线体验",
-        )
-        for path in paths:
-            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if "已移除" in line or "已撤销" in line or "撤销" in line:
+    def test_local_markdown_links_resolve_to_existing_files(self) -> None:
+        for markdown_path in _markdown_files():
+            text = markdown_path.read_text(encoding="utf-8")
+            for match in _LINK_RE.finditer(text):
+                target = match.group(1)
+                if not _is_local(target):
                     continue
-                for phrase in banned:
-                    self.assertNotIn(
-                        phrase, line, f"{path}:{number} still advertises {phrase!r}"
-                    )
+                resolved = _resolve(markdown_path, target)
+                self.assertTrue(
+                    resolved.exists(),
+                    f"{markdown_path.relative_to(ROOT)} links to a missing path: {target}",
+                )
+
+    def test_local_images_resolve_to_existing_valid_files(self) -> None:
+        for markdown_path in _markdown_files():
+            text = markdown_path.read_text(encoding="utf-8")
+            for match in _IMAGE_RE.finditer(text):
+                target = match.group(1)
+                if not _is_local(target):
+                    continue
+                resolved = _resolve(markdown_path, target)
+                self.assertTrue(
+                    resolved.is_file(),
+                    f"{markdown_path.relative_to(ROOT)} embeds a missing image: {target}",
+                )
+                self.assertTrue(
+                    _looks_like_a_valid_image(resolved),
+                    f"{markdown_path.relative_to(ROOT)} embeds a corrupt/unreadable image: {target}",
+                )
 
 
 if __name__ == "__main__":

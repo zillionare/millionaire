@@ -31,7 +31,7 @@
 | AC-5225 | FR-5215 | 内置 Tushare/BaoStock Provider 经 `ProviderDatasetPorts` 暴露并声明真实覆盖；离线录制夹具跑完整 L1/L2/L3 得 `PASS`；BaoStock 不声明 `limit_price`、被请求时 `NOT_SUPPORTED`；Tushare 声明六项核心并真实覆盖沪深北。真实源证据只在 `tests/live`。**v0.5 已知限制（D-37）**：内置 Tushare 适配器在**仅北交所** `bars:1d` 上无法产出 `suspended`/`resumed`（Tushare `daily` 停牌日无行，BaoStock 无北交所覆盖），该格判 `INCONCLUSIVE` 属预期，本条在 BJ-only 上不成立；沪深与 `SH+SZ`/`SH+SZ+BJ` 组合仍须完整 `PASS`。 |
 | AC-5226 | FR-5211 | 九类错误各自映射到固定 `diagnostics[].code` 与退出码：`not_supported`→2、`schema_mismatch`→3、其余→4（小输入 `timeout`→3）；`no_permission` 不表现为空数据，`empty_response` 不表现为 `PASS`；密钥信息脱敏。 |
 | AC-5227 | FR-5206 | `provider sync` 拒绝未注册或非当前 `PASS` 的 Provider（退出码 4）；`--dataset`/`--market` 限定时不覆盖其它 Provider 启用的键（输出 `not_enabled`）；`security_list`/`calendar` 的 `--start/--end` 只过滤返回行，不改变全量快照语义。 |
-| AC-5228 | FR-5213 | 新增文档 `docs/data-providers.md` 与 `docs/data-wind-tunnel.md`，`mkdocs.yml` 收录，`mkdocs build --strict` 零警告；文档区分“已实现/计划”，CLI 示例与实际命令一致；`docs/SQEP.md` 的 30 分钟列与缺失语义说明已同步。 |
+| AC-5228 | FR-5213 | 新增文档 `docs/data-providers.md` 与 `docs/data-wind-tunnel.md`，`mkdocs.yml` 收录；文档区分“已实现/计划”，CLI 示例与实际命令一致；`docs/SQEP.md` 的 30 分钟列与缺失语义说明已同步。**测试覆盖口径说明（D-51，2026-12-03）**：现有测试证据仅机械检测本地死链/破图（`tests/quality/test_v05_release_surface.py`），`mkdocs build --strict` 零警告、CLI 示例一致性、“已实现/计划”区分等语义性要求目前没有被任何自动化测试真正断言——这是沿用已久的覆盖缺口，不是本次改动引入的，但本次顺带记录以免被误读为已自动化保障。 |
 | AC-5222 | FR-5212 | “系统设置 → 数据源”按（数据集, 市场, 周期）展示当前启用 Provider 与五态徽章；启用/替换与 CLI 共享同一服务函数并写同一份 `registry.json`；非当前 `PASS` 的 Provider 不可启用；页面不显示 token、不提供编辑源码。 |
 | AC-5223 | NFR-5201～5206 | 全量离线测试通过；风洞、注册、同步、样本安装不依赖网络；`python -m scripts.check_quality`、`python -m mypy quantide`、`python -m scripts.artifact_paths --check-layout` 与 `git diff --check` 通过；无新增 `noqa`/`type: ignore`/`pragma: no cover`，未改阈值。 |
 

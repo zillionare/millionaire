@@ -160,7 +160,7 @@ _V05_003_EVIDENCE: dict[str, tuple[str, ...]] = {
     )
     + _nodes(
         f"{_Q}/test_v05_release_surface.py",
-        "ReleaseSurfaceTest::test_outdated_v05_status_phrases_are_absent",
+        "ReleaseSurfaceTest::test_index_mirrors_readme_without_badges_or_doc_prefixed_links",
     ),
     "AC-5322": _nodes(
         f"{_S}/test_strategy_timing_budget.py",

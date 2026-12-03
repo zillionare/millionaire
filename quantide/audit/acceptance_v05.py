@@ -130,8 +130,7 @@ _V05_EVIDENCE: dict[str, tuple[str, ...]] = {
     ),
     "AC-5014": _nodes(
         "tests/quality/test_v05_release_surface.py",
-        "ReleaseSurfaceTest::test_readme_and_index_share_the_four_pillar_story",
-        "ReleaseSurfaceTest::test_outdated_v05_status_phrases_are_absent",
+        "ReleaseSurfaceTest::test_index_mirrors_readme_without_badges_or_doc_prefixed_links",
     ),
     "AC-5015": _nodes(
         f"{_U}/data/fetchers/test_baostock_daily.py",
@@ -229,8 +228,8 @@ _V05_EVIDENCE: dict[str, tuple[str, ...]] = {
     ),
     "AC-5021": _nodes(
         "tests/quality/test_v05_release_surface.py",
-        "ReleaseSurfaceTest::test_native_install_checks_and_unsigned_release_steps_are_first",
-        "ReleaseSurfaceTest::test_outdated_v05_status_phrases_are_absent",
+        "ReleaseSurfaceTest::test_local_markdown_links_resolve_to_existing_files",
+        "ReleaseSurfaceTest::test_local_images_resolve_to_existing_valid_files",
     ),
     "AC-5022": _nodes(
         "tests/quality/test_v05_edition_boundary.py",

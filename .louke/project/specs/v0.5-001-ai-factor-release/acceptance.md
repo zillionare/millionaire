@@ -20,14 +20,14 @@
 | AC-5011 | FR-5006 | `millionaire` 新增的 `data status`、`factor list/init/check/study`、`preset list/save`、`backtest run` 命令在 `--json` 模式下均输出合法标准 JSON（无 `NaN`/`Infinity`、无未脱敏 Token），退出码严格符合 `0/2/3/4` 语义约定。 |
 | AC-5012 | FR-5006 | 仓库包含官方 Agent `SKILL.md` 及 `docs/ai-development.md` 挂载说明；按 Skill 指引驱动端到端测试脚本（创建插件 → 风洞拦截坏实现 → 修复重检 `PASS` → 查正交性 → 保存预设并消融回测）闭环通过，且研究 CLI 不修改任何运行中仿真账户状态。 |
 | AC-5013 | FR-5007 | Web「因子详情页」与「策略回测报告页」准确渲染五态风洞体检徽章（`PASS` / `FAIL` / `INCONCLUSIVE` / `STALE` / `UNVERIFIED`）；篡改已通过因子的源码或底层行情文件后刷新页面，徽章立即由 `PASS` 变为 `STALE`。 |
-| AC-5014 | FR-5008 | 根目录 `README.md` 与 `docs/index.md` 叙事一致，包含免 Token（BaoStock 在线日线）快速起步指引、四大核心能力视觉图示与客观竞品能力对照表；`mkdocs build --strict` 零警告通过。 |
+| AC-5014 | FR-5008 | 根目录 `README.md` 与 `docs/index.md` 结构完好：本地 Markdown 链接无死链、本地图片无破损；`mkdocs build --strict` 零警告通过。叙事内容（快速起步指引、核心能力图示、竞品对照表等）的准确性由人工/LLM review 把关，不再通过硬编码关键词/文件名机械比对（D-51，维护者裁决 2026-12-03）。 |
 | AC-5015 | FR-5009 | 未配置 Tushare Token 时，选择免积分历史日线源（BaoStock 日线适配器）可拉取并落库符合 SQEP 口径的日线 OHLCV、复权因子、交易日历与证券列表；缺少市值列时选池自动按配置降级为成交额流动性截断并显式标注，不伪造零市值。 |
 | AC-5016 | FR-5009 | PIT 股票池过滤严格使用信号日 `t0` 当时已知的上市天数、当日停牌、当日历史 ST 状态与当日收盘涨跌停状态；对“2022 年正常交易、2024 年才被 ST 或退市”的测试样本，回测 2022 年时绝不将其误剔除；若数据源缺失历史 ST 表则明确输出 `st_history_unavailable` 警告。 |
 | AC-5017 | FR-5010 | 内置日线 ML 策略支持 `raw_return`、`excess_mean`、`cs_rank` 三种训练标签，在 3×10 手算面板上与独立公式计算结果逐位一致；未成熟交易日整日不进入截面均值或截面秩计算；切换 `label_kind` 会生成独立的 `model_key` 且 SHAP 解释可准确复现。 |
 | AC-5018 | FR-5011 | 全新启动 CE 服务时，`risk_program_registry` 默认仍为空列表；执行 `millionaire risk-extension enable --copy-example` 后，`example.single_asset_weight_cap` 在回测叠加层和 Paper 仿真中均生效且单标的买入市值不超过设定权益比例上限。 |
 | AC-5019 | FR-5012 | `BAR_INTERVAL = "30m"` 的策略转入仿真后，每个闭合 30m bar 的历史数据就绪时影子账户准确回放一次，未闭合 forming bar 绝不提前触发；`/tracking/<账户ID>` 展示 30m 逐 bar 对照净值、持仓与缺口状态。 |
 | AC-5020 | FR-5012 | 30 分钟 Shadow-Run 在午休跨段、跨交易日 T+1 解锁、历史分钟缺口延迟回补以及进程强杀重启场景下，与独立人工分钟账本对拍一致，无重复下单、无漏算已闭合 bar。 |
-| AC-5021 | FR-5012 | `docs/native-installation.md` 首屏显著包含三平台安装包 SHA256 校验命令及 macOS Gatekeeper / Windows SmartScreen 未签名放行步骤，`docs/index.md`、`docs/scope.md`、`docs/roadmap.md`、`docs/paper-trading.md`、`docs/initialization.md`、`docs/ai-development.md` 中的向导、AI 工坊与 30m Shadow-Run 状态说明与实际实现完全同步。 |
+| AC-5021 | FR-5012 | `docs/native-installation.md` 及相关文档（`docs/index.md`、`docs/scope.md`、`docs/roadmap.md`、`docs/paper-trading.md`、`docs/initialization.md`、`docs/ai-development.md`）本地链接无死链、本地图片无破损。具体的 SHA256 校验命令、Gatekeeper/SmartScreen 放行步骤文字与顺序、以及各文档叙事与实现的同步程度，不再通过硬编码字符串/顺序机械比对，由人工/LLM review 把关（D-51，维护者裁决 2026-12-03）；如仍需要自动化保护"校验步骤必须先于安装步骤"，应另加一条窄范围检查。 |
 | AC-5022 | 版本边界与开放扩展 | 双重验证“官方不预置，扩展不封堵”：① CE 官方内置代码未捆绑 **millionaire pro** 专属模块（官方 `DailyBasic` 采集维持 `total_mv`/`circ_mv` 而不预置拉取 `pe_ttm`/`pb`/`turnover_rate`，不内置申万行业库与中性化开关，内置 ML 示例不预置 `hold_buffer`/`buffer_k`，不内置三重障碍/回撤卖出/成本止损私有风控，`supports_live_trading()` 实盘隔离完好）；② 用户/AI 在外部目录中自定义带附加列（如自定义换手率/估值/行业列）的数据面板与因子插件、在 `strategy_dir` 自定义带持仓缓冲带的策略子类、在用户扩展中自定义风控程序，均可顺畅加载并运行，无任何字段黑名单或人为限制。 |
 | AC-5023 | 范围控制红线 | 确认未新增已裁定暂缓的柜台 OpenAPI 靶场 CLI 与异常告警 UI 联动工程，避免非计划范围膨胀。 |
 | AC-5024 | NFR-5004 / NFR-5006 | 全量单元与验收测试离线通过，新增关键变异 100% 被目标断言杀死，满足 `docs/quality.md` 全部代码质量（含 Web Agent 与 CLI 零重复业务逻辑 `R0801`）与覆盖率门禁，且 `python -m scripts.artifact_paths --check-layout` 通过。 |

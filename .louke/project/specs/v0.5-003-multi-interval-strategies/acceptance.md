@@ -33,7 +33,7 @@
 | AC-5325 | FR-5309 / FR-5310 | 30 分钟策略使用前一交易日日线因子、月线策略使用月末采样日线因子，二者都在预设中记录来源周期，并可对同一策略做跨周期因子子集的消融对比；SHAP 解释在含跨周期因子的模型上可复现。**2026-11-26 维护者修订，见 D-41**：跨周期因子子集消融对比与含跨周期因子的 SHAP 可复现记为 v0.6；“在预设中记录来源周期”由 D-40 在 v0.5 完成。 |
 | AC-5326 | story §3.2.6 / §3.2.8 | 三个内置策略在默认配置下策略风洞 `PASS`，并各有一份 Shadow-Run 对照证据；30 分钟 Shadow-Run 在进程强杀重启后从最近已闭合 bar 恢复，不重发委托、不漏算窗口。 |
 | AC-5327 | FR-5305 | 30 分钟策略的 PIT 排雷、涨跌停不可成交、停牌不可成交、手续费/印花税/滑点在回测与仿真中按同一规则建模；同一区间回测与仿真的成交价与费用逐笔一致。 |
-| AC-5321 | NFR-5301～5305 | 全量离线测试通过；`python -m scripts.check_quality`、`python -m mypy quantide`、`--check-layout` 与 `git diff --check` 通过；无新增 `noqa`/`type: ignore`/`pragma: no cover`，未改阈值。 |
+| AC-5321 | NFR-5301～5305 | 全量离线测试通过；`python -m scripts.check_quality`、`python -m mypy quantide`、`--check-layout` 与 `git diff --check` 通过；无新增 `noqa`/`type: ignore`/`pragma: no cover`，未改阈值。**测试覆盖口径说明（D-51，2026-12-03）**：本条绑定的 release-surface 测试片段已收窄为本地死链/破图结构性检查；过期状态短语等语义性检测不再通过字符串比对断言，由人工/LLM review 把关。 |
 
 ## 2. 阻断判定原则
 

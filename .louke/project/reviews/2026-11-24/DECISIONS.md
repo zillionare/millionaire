@@ -301,3 +301,14 @@
 - 选择：**v0.5 不动 stub 相关代码**。v0.6 改为独立的开发启动脚本（放 `scripts/` 或 `tests/` 下），启动前打补丁，效果不变；`quantide/` 里不再出现 `dev_stubs_enabled()` 分支，`--stub` CLI 参数随之移除或改为调用该脚本。v0.5 只在 RELEASE-NOTES 的“已知限制/计划”里写明。
 - 理由：改动面横跨 7 个文件且与 v0.5 发布目标无关；v0.6 一次性移出更干净。
 - 可逆性：高。补丁脚本与原分支等价。
+
+## D-51 文档发布面测试收窄为仅检测死链与破图（维护者裁决 2026-12-03）
+
+- 背景：`tests/quality/test_v05_release_surface.py` 原有 4 个测试方法，除检查 mkdocs 索引构建外，还对 README/docs 的具体措辞（"AI 因子工坊""确定性风洞""SHAP""Shadow-Run""免 Token"、竞品对照名单、首图文件名 `four-pillars.svg`）、过期状态短语、`docs/native-installation.md` 的校验步骤顺序与具体命令文字、已撤销体验包的禁用词，做硬编码字符串/顺序机械比对。
+- 维护者裁决：文档内容主要给人看，或给"聪明的大模型"看；语义/措辞层面没有值得反复复用的机械规则，这类判断应交给人工或 LLM review，而不是用会随文案演进而频繁碎掉的字符串匹配固化。
+- 选择：`test_v05_release_surface.py` 收窄为只做结构性检查——mkdocs 索引确实由 README 渲染而来（无 badge、无 `docs/` 前缀残留）、README 与 `docs/**/*.md` 中所有本地（非 URL）Markdown 链接都能解析到真实文件、所有本地图片都能解析到真实且未损坏的文件。原有 4 个方法整合为 3 个新方法：`test_index_mirrors_readme_without_badges_or_doc_prefixed_links`、`test_local_markdown_links_resolve_to_existing_files`、`test_local_images_resolve_to_existing_valid_files`。
+- 受影响的验收条款：AC-5014、AC-5021（均在 v0.5-001 `acceptance.md`）、AC-5228（v0.5-002）、AC-5321（v0.5-003）的证据绑定改指向上述新方法；四条验收文字已同步改写，说明语义/措辞准确性不再由测试断言，改为 review 职责。`quantide/audit/acceptance.py`、`acceptance_v05.py`、`acceptance_v05_002.py`、`acceptance_v05_003.py` 的证据绑定与说明文字同步更新。
+- 例外说明（不属于本裁决自动一并移除）：`test_native_install_checks_and_unsigned_release_steps_are_first` 检查的是"校验步骤必须排在安装步骤之前"这一安全相关的文档结构，与纯措辞/营销文案性质不同；本裁决仍将其移除以满足"只留死链/破图检测"的明确指示，但如果这条安全性保护仍有价值，应补一条范围更窄、只检测步骤顺序（不锁具体命令文字）的测试，而不是假定它已被结构性检查覆盖。
+- 理由：机械字符串/文件名锁定在文案迭代（如本次改 slogan、换首图）时必然碎掉，维护成本高且不产生实质保障；死链与破图是少数能稳定复用、机器判断优于人工巡检的结构性规则，值得保留。
+- 可逆性：高。测试文件与证据绑定均可随时再细化或恢复。
+- 已知限制：本次改动未能在当前环境中实际运行 `pytest`（沙箱无法启动子进程/`.venv`），`acceptance.py` 的 `collect_manifest()` 校验（新证据选择器是否被真实收集到）尚未在真实测试环境中确认，需要维护者或 Claude Code 在能跑测试的环境里验证一遍再提交。

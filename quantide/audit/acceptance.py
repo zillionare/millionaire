@@ -268,7 +268,8 @@ ENTRIES: tuple[AcceptanceEntry, ...] = (
     AcceptanceEntry(
         "AC-5014",
         "FR-5008",
-        "README/index four-pillar story and no-token quick start",
+        "README/index structural integrity (no dead links, no broken images); "
+        "narrative content is reviewed by a human/LLM, not asserted by string match (D-51)",
         ("tests/quality/test_v05_release_surface.py",),
     ),
     AcceptanceEntry(
@@ -566,7 +567,14 @@ ENTRIES: tuple[AcceptanceEntry, ...] = (
                 "mapped",
                 "",
             ),
-            ("AC-5228", "FR-5213", "docs build passes the release surface", (), "mapped", ""),
+            (
+                "AC-5228",
+                "FR-5213",
+                "docs build passes the release surface",
+                (),
+                "mapped",
+                "D-51",
+            ),
         )
     ),
     # v0.5-003 (D-45): multi-interval strategies and the strategy workshop.
@@ -614,7 +622,14 @@ ENTRIES: tuple[AcceptanceEntry, ...] = (
             ("AC-5318", "FR-5311", "paper gate requires a current PASS", (), "mapped", ""),
             ("AC-5319", "FR-5312", "strategy workbench reuses session core", (), "mapped", ""),
             ("AC-5320", "FR-5313", "CLI JSON, exit codes, Skill, docs", (), "mapped", ""),
-            ("AC-5321", "NFR-5301～5305", "offline tests and gates pass", (), "mapped", ""),
+            (
+                "AC-5321",
+                "NFR-5301～5305",
+                "offline tests and gates pass",
+                (),
+                "mapped",
+                "D-51",
+            ),
             ("AC-5322", "FR-5302", "default pool and timing budget", (), "mapped", ""),
             (
                 "AC-5323",
