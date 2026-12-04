@@ -1,10 +1,4 @@
-"""Versioned SQLite migration kernel (batch 1: registry, schema, transaction).
-
-This batch exposes the immutable registry, read-only planning and the
-lock-guarded transactional applier, plus the frozen v1 production schema. The
-startup guard, profile initializer, manifests, pairing, backup and restore
-layers arrive in later batches.
-"""
+"""Versioned storage, profile manifests and read-only compatibility checks."""
 
 from quantide.migrations.baseline import (
     BASELINE_CHECKSUM,
@@ -17,6 +11,30 @@ from quantide.migrations.baseline import (
     BaselineError,
     create_v1_database,
     verify_v1_schema,
+)
+from quantide.migrations.manifests import (
+    CONFIG_MANIFEST_NAME,
+    CONFIG_STORES,
+    DATA_MANIFEST_NAME,
+    DATA_STORES,
+    PROFILE_ID_KEY,
+    ManifestError,
+    ManifestStore,
+    build_config_manifest,
+    build_data_manifest,
+    create_config_manifest,
+    create_data_manifest,
+    inspect_config_payload,
+    inspect_data_payload,
+    is_valid_profile_id,
+    new_profile_id,
+    verify_config_manifest,
+    verify_data_manifest,
+)
+from quantide.migrations.profile import (
+    ProfileError,
+    inspect_production_profile,
+    require_current_profile,
 )
 from quantide.migrations.registry import (
     MIGRATION_CHECKSUM_PREFIX,
@@ -44,7 +62,13 @@ __all__ = [
     "BASELINE_TABLES",
     "BASELINE_VERSION",
     "BaselineError",
+    "CONFIG_MANIFEST_NAME",
+    "CONFIG_STORES",
+    "DATA_MANIFEST_NAME",
+    "DATA_STORES",
     "MIGRATION_CHECKSUM_PREFIX",
+    "ManifestError",
+    "ManifestStore",
     "Migration",
     "MigrationContext",
     "MigrationError",
@@ -54,10 +78,24 @@ __all__ = [
     "MigrationResult",
     "MigrationStep",
     "PRODUCTION_REGISTRY",
+    "PROFILE_ID_KEY",
+    "ProfileError",
     "RunnerState",
     "apply_migrations",
+    "build_config_manifest",
+    "build_data_manifest",
     "compute_checksum",
+    "create_config_manifest",
+    "create_data_manifest",
     "create_v1_database",
+    "inspect_config_payload",
+    "inspect_data_payload",
+    "inspect_production_profile",
+    "is_valid_profile_id",
+    "new_profile_id",
     "plan_migrations",
+    "require_current_profile",
+    "verify_config_manifest",
+    "verify_data_manifest",
     "verify_v1_schema",
 ]
