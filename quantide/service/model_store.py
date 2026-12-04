@@ -17,6 +17,48 @@ from loguru import logger
 from quantide.config.output_paths import external_runtime_path
 from quantide.config.paths import get_model_store_dir
 from quantide.core.atomic_files import write_json
+from quantide.storage_versions import MODEL_FORMAT_VERSION
+
+
+class ModelIncompatibleError(RuntimeError):
+    """A stored ``model_format_version`` cannot be decoded by this runtime."""
+
+    def __init__(
+        self,
+        *,
+        model_key: str,
+        model_format_version: object,
+        supported_version: int,
+        layer: str = "",
+        detail: str = "",
+    ) -> None:
+        self.model_key = model_key
+        self.model_format_version = model_format_version
+        self.supported_version = supported_version
+        self.layer = layer
+        self.detail = detail
+        super().__init__(self.message())
+
+    def message(self) -> str:
+        where = f"[{self.layer}] " if self.layer else ""
+        return (
+            f"{where}模型 {self.model_key or '?'} 的 model_format_version="
+            f"{self.model_format_version!r} 不受支持（当前支持 {self.supported_version}）；"
+            "已拒绝加载，未反序列化" + (f"：{self.detail}" if self.detail else "")
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        """Consumable structured diagnostic (doctor / CLI friendly)."""
+        return {
+            "reason": "IncompatibleModelFormat",
+            "layer": self.layer,
+            "model_key": self.model_key,
+            "model_format_version": self.model_format_version,
+            "supported_version": self.supported_version,
+            "detail": self.detail,
+            "message": self.message(),
+        }
+
 
 MODEL_CONFIG_KEYS = (
     "train_window",
@@ -79,6 +121,7 @@ class ModelArtifact:
         default_factory=lambda: datetime.datetime.now().isoformat(timespec="seconds")
     )
     extra: dict[str, Any] = field(default_factory=dict)
+    model_format_version: int = MODEL_FORMAT_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -87,6 +130,56 @@ class ModelArtifact:
     def from_dict(cls, data: dict[str, Any]) -> ModelArtifact:
         fields = set(cls.__dataclass_fields__)
         return cls(**{key: value for key, value in data.items() if key in fields})
+
+    @staticmethod
+    def _format_version_of(data: dict[str, Any]) -> object:
+        """Return the declared format version, or ``MODEL_FORMAT_VERSION`` if absent.
+
+        A missing key is the legacy v1 default so old artifacts keep loading.
+        """
+        if "model_format_version" not in data:
+            return MODEL_FORMAT_VERSION
+        return data.get("model_format_version")
+
+    @classmethod
+    def _require_compatible(cls, data: dict[str, Any], *, layer: str) -> None:
+        """Reject an incompatible stored format BEFORE any deserialisation."""
+        value = cls._format_version_of(data)
+        model_key = str(data.get("model_key") or "")
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ModelIncompatibleError(
+                model_key=model_key,
+                model_format_version=value,
+                supported_version=MODEL_FORMAT_VERSION,
+                layer=layer,
+                detail="model_format_version 必须是整数",
+            )
+        if value != MODEL_FORMAT_VERSION:
+            raise ModelIncompatibleError(
+                model_key=model_key,
+                model_format_version=value,
+                supported_version=MODEL_FORMAT_VERSION,
+                layer=layer,
+            )
+
+    def check_compatible(self, *, layer: str = "artifact") -> None:
+        """Raise :class:`ModelIncompatibleError` for an already-parsed artifact."""
+        value = self.model_format_version
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ModelIncompatibleError(
+                model_key=self.model_key,
+                model_format_version=value,
+                supported_version=MODEL_FORMAT_VERSION,
+                layer=layer,
+                detail="model_format_version 必须是整数",
+            )
+        if value != MODEL_FORMAT_VERSION:
+            raise ModelIncompatibleError(
+                model_key=self.model_key,
+                model_format_version=value,
+                supported_version=MODEL_FORMAT_VERSION,
+                layer=layer,
+            )
 
 
 class ModelStore:
@@ -151,8 +244,13 @@ class ModelStore:
             data = json.loads(meta_path.read_text(encoding="utf-8"))
             if (data.get("extra") or {}).get("model_ref"):
                 return
+            # Reject an incompatible format before decoding the legacy model bytes.
+            ModelArtifact._require_compatible(data, layer="latest")
             model = pickle.loads(model_path.read_bytes())
             metadata = ModelArtifact.from_dict(data)
+        except ModelIncompatibleError:
+            logger.warning("旧模型 {} 的 model_format_version 不受支持，跳过转存", model_path)
+            return
         except Exception:
             return
         artifact_hash = self._artifact_hash(model, metadata)
@@ -275,6 +373,12 @@ class ModelStore:
             meta_path = model_path.with_suffix(".json")
             try:
                 data = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.warning("加载不可变模型元数据失败 {}: {}", meta_path, exc)
+                continue
+            # Reject an incompatible format before decoding the model bytes.
+            ModelArtifact._require_compatible(data, layer="version")
+            try:
                 metadata = ModelArtifact.from_dict(data)
                 with open(model_path, "rb") as handle:
                     return pickle.load(handle), metadata
@@ -299,8 +403,12 @@ class ModelStore:
         meta = self.metadata(key)
         if meta is None:
             return None, None
+        # Validate latest's own metadata BEFORE following any ref, so a bad
+        # latest can never fall through to a still-compatible version artifact.
+        meta.check_compatible(layer="latest")
         ref = str((meta.extra or {}).get("model_ref") or "")
         if ref:
+            # load_ref independently validates the version metadata it decodes.
             return self.load_ref(ref)
         if not model_path.exists():
             return None, meta

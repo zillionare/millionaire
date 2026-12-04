@@ -666,3 +666,75 @@ def test_thirty_minute_strategy_may_select_daily_factors() -> None:
     assert allowed_factor_intervals("1d") == {"1d"}
     assert "ma20_slope" in resolve_feature_selection(None, "30m")
     assert "ma20_slope" in resolve_feature_selection(["ma20_slope"], "1M")
+
+
+# ------------------------------------------------- AC-5112 plugin api_version
+
+
+def _api_plugin(factor_id: str, api_version_repr: str) -> str:
+    return f"""
+from quantide.factors.plugins import FactorPlugin
+
+FACTOR_PLUGIN = FactorPlugin(
+    factor_id="{factor_id}",
+    display_name="{factor_id}",
+    compute=lambda panel: panel["close"] / panel["open"],
+    required_columns=("open", "close"),
+    api_version={api_version_repr},
+)
+"""
+
+
+def test_plugin_api_version_defaults_to_one() -> None:
+    """§10.1: omitting api_version is compatible (defaults to 1)."""
+    from quantide.storage_versions import PLUGIN_API_VERSION
+
+    plugin = plugins.FactorPlugin(
+        factor_id="ai_default_api",
+        display_name="d",
+        compute=lambda panel: panel["close"],
+        required_columns=("close",),
+    )
+    assert plugin.api_version == 1
+    assert PLUGIN_API_VERSION == 1
+
+
+def test_incompatible_plugin_api_version_is_quarantined(tmp_path: Path) -> None:
+    """api_version > PLUGIN_API_VERSION -> INCOMPATIBLE skip; neighbours survive; bytes kept."""
+    _write(tmp_path, "good.py", _api_plugin("ai_good", "1"))
+    _write(tmp_path, "future.py", _api_plugin("ai_future", "999"))
+
+    before = {p.name: p.read_bytes() for p in sorted(tmp_path.glob("*.py"))}
+    result = plugins.discover_factor_plugins(tmp_path)
+    after = {p.name: p.read_bytes() for p in sorted(tmp_path.glob("*.py"))}
+
+    assert {plugin.factor_id for plugin in result.plugins} == {"ai_good"}
+    skipped = {Path(item.file_path).name: item for item in result.skipped}
+    assert skipped["future.py"].reason is plugins.SkippedFactorReason.INCOMPATIBLE
+    assert "999" in skipped["future.py"].detail
+    assert before == after  # user source is never rewritten
+
+
+def test_plugin_api_version_type_is_strict(tmp_path: Path) -> None:
+    """A non-int (or bool) api_version is invalid metadata, never coerced."""
+    _write(tmp_path, "str.py", _api_plugin("ai_str", '"2"'))
+    _write(tmp_path, "bool.py", _api_plugin("ai_bool", "True"))
+
+    result = plugins.discover_factor_plugins(tmp_path)
+
+    assert result.plugins == ()
+    reasons = {Path(item.file_path).name: item.reason for item in result.skipped}
+    assert reasons["str.py"] is plugins.SkippedFactorReason.INVALID_METADATA
+    assert reasons["bool.py"] is plugins.SkippedFactorReason.INVALID_METADATA
+
+
+def test_bad_api_plugin_does_not_poison_builtins_or_neighbours(tmp_path: Path) -> None:
+    """One incompatible plugin leaves built-ins and a valid neighbour usable."""
+    _write(tmp_path, "good.py", _api_plugin("ai_good", "1"))
+    _write(tmp_path, "future.py", _api_plugin("ai_future", "999"))
+    _write(tmp_path, "syntax.py", "def broken(:\n    pass\n")
+
+    result = plugins.discover_factor_plugins(tmp_path)
+
+    assert {plugin.factor_id for plugin in result.plugins} == {"ai_good"}
+    assert "ma20_slope" in resolve_feature_selection(["ma20_slope"], "1d")

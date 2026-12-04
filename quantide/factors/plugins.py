@@ -21,6 +21,7 @@ from loguru import logger
 from quantide.config.output_paths import external_runtime_path
 from quantide.core.bar_schema import STANDARD_BAR_COLUMNS
 from quantide.factors.alpha import FEATURE_COLS
+from quantide.storage_versions import PLUGIN_API_VERSION
 
 _FACTOR_ID = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
 _INTERVALS = {"1d", "30m", "1M"}
@@ -47,6 +48,7 @@ class SkippedFactorReason(StrEnum):
     BUILTIN_ID_CONFLICT = "BuiltinIdConflict"
     DUPLICATE_PLUGIN_ID = "DuplicatePluginId"
     SOURCE_CHECKOUT_REJECTED = "SourceCheckoutRejected"
+    INCOMPATIBLE = "Incompatible"
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,7 @@ class FactorPlugin:
     golden_cases: tuple[GoldenCase, ...] = ()
     source_path: str = ""
     source_hash: str = ""
+    api_version: int = 1
 
 
 @dataclass(frozen=True)
@@ -441,6 +444,16 @@ def _load_module(path: Path, source_hash: str, raw: bytes) -> ModuleType:
     return module
 
 
+def _validate_api_version(api_version: object) -> None:
+    if isinstance(api_version, bool) or not isinstance(api_version, int):
+        raise _PluginLoadError(SkippedFactorReason.INVALID_METADATA, "api_version 必须是整数")
+    if api_version > PLUGIN_API_VERSION:
+        raise _PluginLoadError(
+            SkippedFactorReason.INCOMPATIBLE,
+            f"插件 api_version={api_version} 高于运行时支持的 {PLUGIN_API_VERSION}",
+        )
+
+
 def _validate_metadata(plugin: object) -> None:
     required = ("factor_id", "display_name", "compute", "group")
     missing = [field for field in required if not getattr(plugin, field, None)]
@@ -462,6 +475,7 @@ def _validate_metadata(plugin: object) -> None:
         raise _PluginLoadError(SkippedFactorReason.INVALID_METADATA, "availability 不受支持")
     if str(getattr(plugin, "direction", "positive")) not in _DIRECTIONS:
         raise _PluginLoadError(SkippedFactorReason.INVALID_METADATA, "direction 不受支持")
+    _validate_api_version(getattr(plugin, "api_version", 1))
     columns = getattr(plugin, "required_columns", ())
     if (
         not isinstance(columns, tuple)
