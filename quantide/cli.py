@@ -204,7 +204,7 @@ def _add_research_parsers(commands: argparse._SubParsersAction[argparse.Argument
 
 
 def _add_upgrade_parsers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """Register storage diagnostics and the official Skill export command."""
+    """Register diagnostics, explicit-output cold backup, and official Skill export."""
     skill = commands.add_parser("skill", help="export the official Agent skill")
     install = skill.add_subparsers(dest="skill_command", required=True).add_parser(
         "install", help="copy the official skill into an Agent skill root"
@@ -219,6 +219,28 @@ def _add_upgrade_parsers(commands: argparse._SubParsersAction[argparse.ArgumentP
     migrate_commands = migrate.add_subparsers(dest="migrate_command")
     check = migrate_commands.add_parser("check", help="report pending migrations without writing")
     check.add_argument("--json", action="store_true")
+    backup = commands.add_parser(
+        "backup",
+        help="create and verify a candidate profile bundle (default scope only)",
+    )
+    backup.add_argument("--output", metavar="PATH")
+    backup.add_argument("--json", action="store_true")
+    backup.add_argument(
+        "--include-data",
+        dest="include_data",
+        action="store_true",
+        help="unsupported: full market data is not implemented and is refused",
+    )
+    backup_commands = backup.add_subparsers(dest="backup_command")
+    verify = backup_commands.add_parser(
+        "verify", help="re-verify an existing candidate bundle read-only"
+    )
+    verify.add_argument("--bundle", metavar="PATH")
+    verify.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    activity = backup_commands.add_parser(
+        "activity", help="report whether the explicit profile is stopped (read-only)"
+    )
+    activity.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
 
 def _params_json(value: str | None) -> dict[str, Any]:
@@ -411,6 +433,24 @@ def _migrate_check_command(args: argparse.Namespace) -> tuple[dict[str, Any], in
     return migrate_check_payload()
 
 
+def _backup_create_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.backup_cli import backup_create
+
+    return backup_create(args)
+
+
+def _backup_verify_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.backup_cli import backup_verify
+
+    return backup_verify(args)
+
+
+def _backup_activity_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.backup_cli import activity_payload
+
+    return activity_payload(args)
+
+
 _COMMANDS = {
     ("data", "status"): _data_status_command,
     ("factor", "list"): _factor_list_command,
@@ -425,6 +465,9 @@ _COMMANDS = {
     ("risk-extension", "status"): _risk_extension_command,
     ("doctor", ""): _doctor_command,
     ("migrate", "check"): _migrate_check_command,
+    ("backup", ""): _backup_create_command,
+    ("backup", "verify"): _backup_verify_command,
+    ("backup", "activity"): _backup_activity_command,
 }
 
 
@@ -480,13 +523,13 @@ def _error_payload(command: str, exc: Exception) -> tuple[dict[str, Any], int]:
 
 
 def _run_upgrade(args: argparse.Namespace) -> int:
-    """Run the read-only storage diagnostics before any research-runtime import.
+    """Run storage diagnostics and cold backup before research-runtime imports.
 
-    Only ``doctor`` and ``migrate check`` are wired here. They never open a
-    writable SQLite connection, never import the Skill/backup/apply paths, and
-    never touch a service manager.
+    ``doctor``/``migrate check`` include read-only Skill diagnostics. The backup
+    branch remains independent of restore/apply, and no branch starts a service
+    manager.
     """
-    subcommand = getattr(args, "migrate_command", None)
+    subcommand = getattr(args, "migrate_command", None) or getattr(args, "backup_command", None)
     key = (str(args.command), str(subcommand or ""))
     handler = _COMMANDS.get(key)
     if handler is None:
@@ -513,6 +556,11 @@ def _run_upgrade(args: argparse.Namespace) -> int:
         exit_code = 5
     if getattr(args, "json", False):
         _emit(payload, True)
+        return exit_code
+    if key[0] == "backup":
+        from quantide.service.backup_cli import render_text
+
+        print(render_text(payload))
         return exit_code
     from quantide.service.upgrade_cli import render_text
 
@@ -624,9 +672,10 @@ def main(argv: list[str] | None = None) -> int:
     _add_research_parsers(commands)
     args = parser.parse_args(argv)
 
-    # Read-only diagnostics must run before the research runtime, Web imports or
-    # any SQLite initialization. They never open a writable source connection.
-    if args.command in {"doctor", "migrate"}:
+    # Storage diagnostics and cold backup must run before the research runtime,
+    # Web imports or any SQLite initialization. They never open a writable
+    # source connection.
+    if args.command in {"doctor", "migrate", "backup"}:
         return _run_upgrade(args)
     if args.command in {
         "data",
