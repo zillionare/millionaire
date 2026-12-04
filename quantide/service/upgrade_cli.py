@@ -424,8 +424,18 @@ def doctor_payload(
     registry: MigrationRegistry = PRODUCTION_REGISTRY,
 ) -> tuple[dict[str, Any], int]:
     """Build the read-only ``doctor`` envelope without touching the profile."""
+    from quantide.service.skill_cli import skill_diagnostics
+
     diagnosis = diagnose(config_home, registry=registry)
-    return _payload("doctor", diagnosis, get_version_info()), diagnosis.exit_code
+    return (
+        _payload(
+            "doctor",
+            diagnosis,
+            get_version_info(),
+            diagnostics=skill_diagnostics(config_home),
+        ),
+        diagnosis.exit_code,
+    )
 
 
 def migrate_check_payload(
@@ -434,8 +444,18 @@ def migrate_check_payload(
     registry: MigrationRegistry = PRODUCTION_REGISTRY,
 ) -> tuple[dict[str, Any], int]:
     """Build the read-only ``migrate check`` envelope."""
+    from quantide.service.skill_cli import skill_diagnostics
+
     diagnosis = diagnose(config_home, registry=registry)
-    return _payload("migrate.check", diagnosis, get_version_info()), diagnosis.exit_code
+    return (
+        _payload(
+            "migrate.check",
+            diagnosis,
+            get_version_info(),
+            diagnostics=skill_diagnostics(config_home),
+        ),
+        diagnosis.exit_code,
+    )
 
 
 def _header_lines(payload: dict[str, Any]) -> list[str]:
