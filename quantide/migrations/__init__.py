@@ -73,6 +73,11 @@ from quantide.migrations.runner import (
     apply_migrations,
     plan_migrations,
 )
+from quantide.migrations.startup import (
+    StartupProfile,
+    StartupStorageError,
+    inspect_startup_profile,
+)
 
 __all__ = [
     "BASELINE_CHECKSUM",
@@ -107,6 +112,8 @@ __all__ = [
     "ProfileInitError",
     "InitializedProfile",
     "RunnerState",
+    "StartupProfile",
+    "StartupStorageError",
     "apply_migrations",
     "build_config_manifest",
     "build_data_manifest",
@@ -118,6 +125,7 @@ __all__ = [
     "inspect_config_payload",
     "inspect_data_payload",
     "inspect_production_profile",
+    "inspect_startup_profile",
     "is_valid_profile_id",
     "new_profile_id",
     "pair_new_data_home",
