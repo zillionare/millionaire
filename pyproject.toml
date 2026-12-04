@@ -2,7 +2,7 @@
 
 [tool.poetry]
 name = "millionaire"
-version = "0.3.1"
+version = "0.6.0"
 homepage = "https://github.com/zillionare/millionaire"
 description = "Millionaire quantitative trading platform."
 authors = ["Aaron Yang <aaron_yang@jieyu.ai>"]
