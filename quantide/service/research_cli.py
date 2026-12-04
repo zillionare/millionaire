@@ -5,11 +5,10 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
-import math
 import re
 import textwrap
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from quantide.config.paths import normalize_factor_dir
 from quantide.config.settings import get_data_home, get_data_source, get_settings
@@ -21,6 +20,7 @@ from quantide.factors.plugins import (
     load_factor_plugin,
 )
 from quantide.factors.registry import all_factor_ids, factor_metadata, factor_version
+from quantide.service.cli_envelope import envelope, envelope_json, json_safe
 from quantide.service.factor_audit import factor_wind_tunnel_badge
 from quantide.service.factor_study import run_custom_study
 from quantide.service.factor_wind_tunnel import (
@@ -31,47 +31,6 @@ from quantide.service.factor_wind_tunnel import (
 )
 
 _FACTOR_ID = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
-
-
-def json_safe(value: Any) -> Any:
-    """Convert runtime values into strict JSON without NaN or Infinity."""
-    if isinstance(value, dict):
-        return {str(key): json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [json_safe(item) for item in value]
-    if isinstance(value, (dt.date, dt.datetime)):
-        return value.isoformat()
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    return value
-
-
-def envelope(
-    command: str,
-    *,
-    ok: bool,
-    status: str,
-    exit_code: int,
-    data: Any = None,
-    fingerprints: dict[str, Any] | None = None,
-    diagnostics: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Build the stable JSON envelope shared by every research subcommand."""
-    payload = {
-        "schema_version": "1.0",
-        "command": command,
-        "ok": ok,
-        "status": status,
-        "exit_code": exit_code,
-        "fingerprints": fingerprints or {},
-        "data": data if data is not None else {},
-        "diagnostics": diagnostics or [],
-    }
-    return cast(dict[str, Any], json_safe(payload))
-
-
-def envelope_json(payload: dict[str, Any], *, ensure_ascii: bool = False) -> str:
-    return json.dumps(payload, ensure_ascii=ensure_ascii, indent=2, allow_nan=False)
 
 
 def _ensure_data() -> None:
