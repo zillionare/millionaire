@@ -204,12 +204,13 @@ def _add_research_parsers(commands: argparse._SubParsersAction[argparse.Argument
 
 
 def _add_upgrade_parsers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """Register the read-only ``doctor`` and ``migrate check`` diagnostics.
-
-    This slice intentionally registers only the two read-only commands. Backup,
-    restore, migrate apply and Skill export are owned by separate changes and are
-    not wired here, so this CLI never reaches their handlers.
-    """
+    """Register storage diagnostics and the official Skill export command."""
+    skill = commands.add_parser("skill", help="export the official Agent skill")
+    install = skill.add_subparsers(dest="skill_command", required=True).add_parser(
+        "install", help="copy the official skill into an Agent skill root"
+    )
+    install.add_argument("--target", metavar="PATH")
+    install.add_argument("--json", action="store_true")
     doctor = commands.add_parser("doctor", help="run read-only application and storage checks")
     doctor.add_argument("--json", action="store_true")
     migrate = commands.add_parser(
@@ -560,6 +561,17 @@ def _run_research(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _run_skill_install(args: argparse.Namespace) -> int:
+    from quantide.service.skill_cli import install_skill, render_install_text
+
+    payload, exit_code = install_skill(args.target)
+    if args.json:
+        _emit(payload, True)
+    else:
+        print(render_install_text(payload))
+    return exit_code
+
+
 def main(argv: list[str] | None = None) -> int:
     """Start Uvicorn and optionally open the local app in a browser."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -636,6 +648,8 @@ def main(argv: list[str] | None = None) -> int:
         from quantide.providers.extensions import manage_quote_provider
 
         return manage_quote_provider(args.action)
+    if args.command == "skill" and args.skill_command == "install":
+        return _run_skill_install(args)
     if args.command == "service":
         from quantide.service.host_service import manage_service
 
