@@ -203,6 +203,23 @@ def _add_research_parsers(commands: argparse._SubParsersAction[argparse.Argument
     _add_strategy_parsers(commands)
 
 
+def _add_upgrade_parsers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Register the read-only ``doctor`` and ``migrate check`` diagnostics.
+
+    This slice intentionally registers only the two read-only commands. Backup,
+    restore, migrate apply and Skill export are owned by separate changes and are
+    not wired here, so this CLI never reaches their handlers.
+    """
+    doctor = commands.add_parser("doctor", help="run read-only application and storage checks")
+    doctor.add_argument("--json", action="store_true")
+    migrate = commands.add_parser(
+        "migrate", help="inspect versioned storage migrations (read-only)"
+    )
+    migrate_commands = migrate.add_subparsers(dest="migrate_command")
+    check = migrate_commands.add_parser("check", help="report pending migrations without writing")
+    check.add_argument("--json", action="store_true")
+
+
 def _params_json(value: str | None) -> dict[str, Any]:
     if value is None:
         return {}
@@ -381,6 +398,18 @@ def _backtest_run_command(args: argparse.Namespace) -> tuple[dict[str, Any], int
     return envelope("backtest.run", ok=True, status="OK", exit_code=0, data=data), 0
 
 
+def _doctor_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.upgrade_cli import doctor_payload
+
+    return doctor_payload()
+
+
+def _migrate_check_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.upgrade_cli import migrate_check_payload
+
+    return migrate_check_payload()
+
+
 _COMMANDS = {
     ("data", "status"): _data_status_command,
     ("factor", "list"): _factor_list_command,
@@ -393,6 +422,8 @@ _COMMANDS = {
     ("risk-extension", "enable"): _risk_extension_command,
     ("risk-extension", "disable"): _risk_extension_command,
     ("risk-extension", "status"): _risk_extension_command,
+    ("doctor", ""): _doctor_command,
+    ("migrate", "check"): _migrate_check_command,
 }
 
 
@@ -445,6 +476,47 @@ def _error_payload(command: str, exc: Exception) -> tuple[dict[str, Any], int]:
         ],
     )
     return payload, exit_code
+
+
+def _run_upgrade(args: argparse.Namespace) -> int:
+    """Run the read-only storage diagnostics before any research-runtime import.
+
+    Only ``doctor`` and ``migrate check`` are wired here. They never open a
+    writable SQLite connection, never import the Skill/backup/apply paths, and
+    never touch a service manager.
+    """
+    subcommand = getattr(args, "migrate_command", None)
+    key = (str(args.command), str(subcommand or ""))
+    handler = _COMMANDS.get(key)
+    if handler is None:
+        print("缺少子命令", file=sys.stderr)
+        return 2
+    try:
+        payload, exit_code = handler(args)
+    except Exception as error:
+        # Keep the JSON contract even when a lower-level read fails. The type
+        # name is safe; exception text may contain absolute paths or secrets.
+        command = key[0] if not key[1] else f"{key[0]}.{key[1]}"
+        payload = envelope(
+            command,
+            ok=False,
+            status="ERROR",
+            exit_code=5,
+            diagnostics=[
+                {
+                    "code": "EXECUTION_FAILED",
+                    "message": (f"命令执行失败；错误类型：{type(error).__name__}"),
+                }
+            ],
+        )
+        exit_code = 5
+    if getattr(args, "json", False):
+        _emit(payload, True)
+        return exit_code
+    from quantide.service.upgrade_cli import render_text
+
+    print(render_text(payload))
+    return exit_code
 
 
 def _run_research(args: argparse.Namespace) -> int:
@@ -536,9 +608,14 @@ def main(argv: list[str] | None = None) -> int:
         "quote-provider", help="enable a persistent user quote extension"
     )
     provider.add_argument("action", choices=["enable", "disable", "status"])
+    _add_upgrade_parsers(commands)
     _add_research_parsers(commands)
     args = parser.parse_args(argv)
 
+    # Read-only diagnostics must run before the research runtime, Web imports or
+    # any SQLite initialization. They never open a writable source connection.
+    if args.command in {"doctor", "migrate"}:
+        return _run_upgrade(args)
     if args.command in {
         "data",
         "factor",
