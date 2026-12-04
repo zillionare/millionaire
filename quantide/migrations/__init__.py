@@ -1,4 +1,11 @@
-"""Versioned storage, profile manifests and read-only compatibility checks."""
+"""Versioned SQLite migration kernel (batches 1-2).
+
+Batch 1 exposes the immutable registry, read-only planning and the lock-guarded
+transactional applier, plus the frozen v1 production schema. Batch 2 adds the v1
+manifest primitives, the strict production-profile inspector, the explicit v1
+profile initializer and the first-install data-home pairing. The startup guard,
+backup, restore, rehearsal and installer wiring arrive later.
+"""
 
 from quantide.migrations.baseline import (
     BASELINE_CHECKSUM,
@@ -11,6 +18,13 @@ from quantide.migrations.baseline import (
     BaselineError,
     create_v1_database,
     verify_v1_schema,
+)
+from quantide.migrations.initialize import (
+    DATABASE_FILE_NAME,
+    PROFILE_LOCK_NAME,
+    InitializedProfile,
+    ProfileInitError,
+    initialize_v1_profile,
 )
 from quantide.migrations.manifests import (
     CONFIG_MANIFEST_NAME,
@@ -30,6 +44,12 @@ from quantide.migrations.manifests import (
     new_profile_id,
     verify_config_manifest,
     verify_data_manifest,
+)
+from quantide.migrations.pairing import (
+    DataPairingError,
+    PairedDataHome,
+    pair_new_data_home,
+    preflight_data_home,
 )
 from quantide.migrations.profile import (
     ProfileError,
@@ -66,6 +86,8 @@ __all__ = [
     "CONFIG_STORES",
     "DATA_MANIFEST_NAME",
     "DATA_STORES",
+    "DATABASE_FILE_NAME",
+    "DataPairingError",
     "MIGRATION_CHECKSUM_PREFIX",
     "ManifestError",
     "ManifestStore",
@@ -79,7 +101,11 @@ __all__ = [
     "MigrationStep",
     "PRODUCTION_REGISTRY",
     "PROFILE_ID_KEY",
+    "PROFILE_LOCK_NAME",
+    "PairedDataHome",
     "ProfileError",
+    "ProfileInitError",
+    "InitializedProfile",
     "RunnerState",
     "apply_migrations",
     "build_config_manifest",
@@ -88,12 +114,15 @@ __all__ = [
     "create_config_manifest",
     "create_data_manifest",
     "create_v1_database",
+    "initialize_v1_profile",
     "inspect_config_payload",
     "inspect_data_payload",
     "inspect_production_profile",
     "is_valid_profile_id",
     "new_profile_id",
+    "pair_new_data_home",
     "plan_migrations",
+    "preflight_data_home",
     "require_current_profile",
     "verify_config_manifest",
     "verify_data_manifest",
