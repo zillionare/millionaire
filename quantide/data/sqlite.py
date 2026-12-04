@@ -86,6 +86,7 @@ class SQLiteDB:
         self._connections: set[sqlite3.Connection] = set()
         self.db_path: str = ""
         self._initialized = False
+        self._read_write_only = False
 
     @property
     def is_ready(self) -> bool:
@@ -99,9 +100,20 @@ class SQLiteDB:
         return self._initialized and self.db_path == next_path and next_path != ":memory:"
 
     def init(self, db_path: str | Path) -> None:
+        self._bind(db_path, create_schema=True)
+
+    def open_existing(self, db_path: str | Path) -> None:
+        """Open an already validated v1 database without schema DDL."""
+        self._bind(db_path, create_schema=False)
+
+    def _bind(self, db_path: str | Path, *, create_schema: bool) -> None:
         next_path = (
             ":memory:" if str(db_path) == ":memory:" else str(external_runtime_path(db_path))
         )
+        # ``mode=rw`` never creates a database, but check first so a missing
+        # file is reported as a startup concern rather than silently created.
+        if not create_schema and next_path != ":memory:" and not Path(next_path).is_file():
+            raise FileNotFoundError(f"数据库不存在，拒绝隐式创建：{next_path}")
         with self._lock:
             if self.is_initialized_for(next_path):
                 return
@@ -116,27 +128,33 @@ class SQLiteDB:
 
             # 初始化数据库连接
             self.db_path = next_path
+            self._read_write_only = not create_schema and self.db_path != ":memory:"
 
             self._connection_uri = (
                 f"file:quantide-{uuid.uuid4().hex}?mode=memory&cache=shared"
                 if self.db_path == ":memory:"
                 else self.db_path
             )
-            conn = self._open_connection()
-            db = self._initialize_connection(conn, db_path)
+            conn = self._open_connection(read_write_only=self._read_write_only)
+            db = self._initialize_connection(conn, db_path, create_schema=create_schema)
             self._thread_local.conn = conn
             self._thread_local.db = db
             self._thread_local.generation = self._connection_generation
             self._initialized = True
 
     def _initialize_connection(
-        self, connection: sqlite3.Connection, db_path: str | Path
+        self,
+        connection: sqlite3.Connection,
+        db_path: str | Path,
+        *,
+        create_schema: bool,
     ) -> su.Database:
         try:
             database = su.Database(connection)
             if db_path != ":memory:":
                 database.enable_wal()  # type: ignore[no-untyped-call]
-            self._init_tables(database)
+            if create_schema:
+                self._init_tables(database)
             connection.commit()
             connection.execute("PRAGMA foreign_keys = ON")
             return database
@@ -184,7 +202,7 @@ class SQLiteDB:
             # Rebind stale thread-local state instead of allowing a connection
             # from a previous app/config generation to leak into the request.
             self._close_thread_connection()
-            conn = self._open_connection()
+            conn = self._open_connection(read_write_only=self._read_write_only)
 
             # 启用外键约束
             conn.execute("PRAGMA foreign_keys = ON")
@@ -204,10 +222,13 @@ class SQLiteDB:
             return False
         return True
 
-    def _open_connection(self) -> sqlite3.Connection:
+    def _open_connection(self, *, read_write_only: bool = False) -> sqlite3.Connection:
+        uri = self._connection_uri
+        if read_write_only:
+            uri = f"{Path(self.db_path).resolve().as_uri()}?mode=rw"
         connection = sqlite3.connect(
-            self._connection_uri,
-            uri=self.db_path == ":memory:",
+            uri,
+            uri=self.db_path == ":memory:" or read_write_only,
             timeout=30,
             check_same_thread=False,
         )
