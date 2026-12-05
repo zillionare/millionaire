@@ -68,3 +68,6 @@ plugins:
       lang:
         - zh
         - en
+
+hooks:
+  - scripts/mkdocs_hooks.py
