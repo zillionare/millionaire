@@ -1,0 +1,51 @@
+{
+  "by_fingerprint": {
+    "fp-review-0001": {
+      "checks": [
+        {
+          "check_id": "S1.contract",
+          "details": {},
+          "first_difference": null,
+          "message": "",
+          "required": true,
+          "status": "PASS"
+        }
+      ],
+      "data_hash": "sample:review-0001",
+      "end": "2024-01-31",
+      "fingerprint": "fp-review-0001",
+      "first_difference": null,
+      "generated_at": "2026-12-03T00:00:00+09:00",
+      "preset_id": null,
+      "run_id": "run-review-0001",
+      "start": "2024-01-01",
+      "status": "PASS",
+      "strategy_id": "review_strategy"
+    }
+  },
+  "reports": {
+    "review_strategy|-|2024-01-01|2024-01-31": {
+      "checks": [
+        {
+          "check_id": "S1.contract",
+          "details": {},
+          "first_difference": null,
+          "message": "",
+          "required": true,
+          "status": "PASS"
+        }
+      ],
+      "data_hash": "sample:review-0001",
+      "end": "2024-01-31",
+      "fingerprint": "fp-review-0001",
+      "first_difference": null,
+      "generated_at": "2026-12-03T00:00:00+09:00",
+      "preset_id": null,
+      "run_id": "run-review-0001",
+      "start": "2024-01-01",
+      "status": "PASS",
+      "strategy_id": "review_strategy"
+    }
+  },
+  "schema_version": "1.0"
+}

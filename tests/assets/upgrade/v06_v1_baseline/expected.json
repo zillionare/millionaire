@@ -1,0 +1,168 @@
+{
+  "admin": {
+    "password": "review-pass",
+    "role": "admin",
+    "username": "review-admin"
+  },
+  "app_version": "0.6.0",
+  "asset": [
+    "review-acct",
+    "2024-01-02",
+    1000.0,
+    440.75,
+    0.0,
+    562.5,
+    1003.25
+  ],
+  "backtest_log": [
+    "evt-1",
+    "review-acct",
+    "2024-01-02T15:00:00",
+    "info",
+    "fixture",
+    "backtest finished",
+    ""
+  ],
+  "calendar_sha256": "3b03ecdc3ad6bd3619b7404dbea6588a73600f0f09bfba4e029a4bf1db80c7a4",
+  "config_manifest_sha256": "39a33474af61b3f3d3122d6c99ed8f759d4803521b2494077ef8b66de7ecbcf9",
+  "daily_bars_sha256": "bc35c796531e6875a4a8a7b53c0c0c8ed7cb1bc140cd319acf7eb134071fc096",
+  "data_manifest_sha256": "5992baf7b0192fa41abe9460ef5b1da39c90a4d3dccf179049e2e0898331f5d4",
+  "database_sha256": "0cb629398fc799ce6ef1bca8f79bcb3c1ade49b3708533997fbd5f270ea8e617",
+  "factor_sha256": "7963abf7bff38199438465ede8d0b37450aef952f0e6ba428e3cc63ab8ee075f",
+  "fixture_version": 1,
+  "ledger_v1": [
+    [
+      "acc-1",
+      "Alice",
+      100,
+      1050,
+      "new"
+    ],
+    [
+      "acc-2",
+      "Bob",
+      200,
+      880,
+      "filled"
+    ],
+    [
+      "acc-3",
+      "Carol",
+      50,
+      1500,
+      "filled"
+    ]
+  ],
+  "ledger_v2": [
+    [
+      "acc-1",
+      "Alice",
+      100,
+      1050,
+      "new",
+      0,
+      105000
+    ],
+    [
+      "acc-2",
+      "Bob",
+      200,
+      880,
+      "filled",
+      1,
+      176000
+    ],
+    [
+      "acc-3",
+      "Carol",
+      50,
+      1500,
+      "filled",
+      1,
+      75000
+    ]
+  ],
+  "migration_history_v1": [
+    [
+      1,
+      "v1_baseline",
+      "sha256:21bf0ceb97f6b30490e96e3052440c6e88a692adf7b08bdf27819b7795185bca",
+      "2026-12-03T00:00:00+09:00",
+      "0.6.0"
+    ]
+  ],
+  "model_ref": "review_key/deadbeefcafe0001",
+  "model_weights": {
+    "bias": 0.1,
+    "weights": [
+      0.25,
+      0.5,
+      0.75
+    ]
+  },
+  "order": [
+    "review-acct",
+    "000001.SZ",
+    1,
+    50.0,
+    0,
+    "2024-01-02T09:30:00",
+    11.25,
+    50.0,
+    null,
+    null,
+    56,
+    "",
+    "o1",
+    "",
+    ""
+  ],
+  "portfolio": [
+    "review-acct",
+    "sim",
+    "2024-01-02",
+    "review_strategy",
+    "",
+    null,
+    1
+  ],
+  "position": [
+    "review-acct",
+    "2024-01-02",
+    "000001.SZ",
+    50.0,
+    40.0,
+    11.25,
+    0.0,
+    562.5
+  ],
+  "profile_id": "profile-00000000000000000000000000000001",
+  "strategy_fingerprint": "fp-review-0001",
+  "strategy_id": "review_strategy",
+  "strategy_info": [
+    "strat-1",
+    "ReviewStrategy",
+    "review_strategy",
+    "/fixture/review_strategy.py",
+    "fixture strategy",
+    "1.0.0",
+    "{}",
+    "/fixture",
+    "2024-01-02T00:00:00",
+    "independent"
+  ],
+  "trade": [
+    "review-acct",
+    "t1",
+    "o1",
+    null,
+    "000001.SZ",
+    50.0,
+    11.25,
+    562.5,
+    "2024-01-02T09:31:00",
+    1,
+    null,
+    1.5
+  ]
+}

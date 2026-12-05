@@ -1,0 +1,20 @@
+{
+  "config_hash": "cfg-review-0001",
+  "created_at": "2026-12-03T00:00:00+09:00",
+  "data_fingerprint": "data-review-0001",
+  "effective_from": "2024-01-02",
+  "engine": "fixture",
+  "extra": {
+    "artifact_hash": "deadbeefcafe0001",
+    "model_ref": "review_key/deadbeefcafe0001"
+  },
+  "feature_version": "1",
+  "metrics": {
+    "accuracy": 0.5
+  },
+  "model_hash": "deadbeefcafe0001",
+  "model_key": "review_key",
+  "pipeline_version": "1",
+  "strategy_name": "review_strategy",
+  "train_end": "2024-01-01"
+}

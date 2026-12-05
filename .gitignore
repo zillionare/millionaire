@@ -129,6 +129,7 @@ agents
 .DS_Store
 quantide.db-wal
 quantide.db
+!/tests/assets/upgrade/v06_v1_baseline/quantide.db
 quantide.db-shm
 
 .specforge/

@@ -1,3 +1,6 @@
 * text=auto eol=lf
 quantide/assets/demo_bundle/*.parquet binary
 quantide/assets/demo_bundle/manifest.json text eol=lf
+tests/assets/upgrade/**/*.db binary
+tests/assets/upgrade/**/*.pkl binary
+tests/assets/upgrade/**/*.parquet binary
