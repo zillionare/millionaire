@@ -781,3 +781,167 @@ def test_upgrade_installer_keeps_external_copies_untouched(tmp_path):
     assert embedded.read_bytes() == SOURCE_SKILL.read_bytes()
     assert _snapshot(external) == before
     assert not (install_root / "current" / "skills").is_symlink()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX chmod 000 unreadability check")
+def test_skill_install_never_reads_unreadable_sibling_third_party_skills(
+    tmp_path, agent_home, monkeypatch
+):
+    """AC-5120: sibling third-party skills in --target are never read or modified."""
+    root = agent_home / ".claude" / "skills"
+    root.mkdir(parents=True)
+    sibling_file = root / "third-party-notes.md"
+    sibling_dir = root / "other-agent-skill"
+    sibling_nested = sibling_dir / SKILL_FILE_NAME
+    sibling_dir.mkdir(parents=True)
+    sibling_file_bytes = b"private third-party skill notes\n"
+    sibling_nested_bytes = b"---\nname: other-agent-skill\n---\nbody\n"
+    sibling_file.write_bytes(sibling_file_bytes)
+    sibling_nested.write_bytes(sibling_nested_bytes)
+    file_mtime_before = sibling_file.stat().st_mtime_ns
+    nested_mtime_before = sibling_nested.stat().st_mtime_ns
+
+    config_home = tmp_path / "config-home"
+    data_home = tmp_path / "data-home"
+    _profile(config_home, data_home, monkeypatch)
+
+    sibling_file.chmod(0o000)
+    sibling_nested.chmod(0o000)
+    try:
+        cli = _cli_runner(tmp_path, config_home, data_home)
+        completed = cli("skill", "install", "--target", str(root), "--json")
+        assert completed.returncode == 0, completed.stderr
+        payload = json.loads(completed.stdout)
+        assert payload["status"] == "INSTALLED"
+        assert (root / SKILL_ID / SKILL_FILE_NAME).read_bytes() == SOURCE_SKILL.read_bytes()
+    finally:
+        sibling_file.chmod(0o600)
+        sibling_nested.chmod(0o600)
+
+    assert sibling_file.read_bytes() == sibling_file_bytes
+    assert sibling_nested.read_bytes() == sibling_nested_bytes
+    assert sibling_file.stat().st_mtime_ns == file_mtime_before
+    assert sibling_nested.stat().st_mtime_ns == nested_mtime_before
+
+
+def test_outdated_exported_skill_warns_without_blocking_cold_start(
+    tmp_path, agent_home, monkeypatch
+):
+    """AC-5121(a): SKILL_OUTDATED warns in doctor (rc=0, ok=true) and allows cold start."""
+    root = agent_home / ".claude" / "skills"
+    config_home = tmp_path / "config-home"
+    data_home = tmp_path / "data-home"
+    _profile(config_home, data_home, monkeypatch)
+
+    cli = _cli_runner(tmp_path, config_home, data_home)
+    installed = cli("skill", "install", "--target", str(root), "--json")
+    assert installed.returncode == 0, installed.stderr
+
+    copy = root / SKILL_ID / SKILL_FILE_NAME
+    copy.write_bytes(_old_skill("0.5.0"))
+
+    doc = cli("doctor", "--json")
+    assert doc.returncode == 0, doc.stderr
+    doc_payload = json.loads(doc.stdout)
+    assert doc_payload["ok"] is True
+    _assert_outdated(doc_payload, "0.5.0", root)
+
+    result_path = tmp_path / "cold-start.json"
+    worker = Path(__file__).resolve().parent / "support" / "cold_start_worker.py"
+    cold_env = _cli_environment(tmp_path, config_home=config_home, data_home=data_home)
+    cold = subprocess.run(
+        [sys.executable, str(worker), str(config_home), str(result_path)],
+        cwd=tmp_path,
+        env=cold_env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert cold.returncode == 0, cold.stdout + cold.stderr
+    assert result_path.is_file()
+    report = json.loads(result_path.read_text(encoding="utf-8"))
+    assert report["startup_error"] == "", report
+    assert report["health_status"] == 200, report
+
+
+@pytest.mark.skipif(os.name == "nt", reason="macOS/Linux use the POSIX shell installer")
+def test_upgrade_current_switch_updates_embedded_skill_without_touching_external_copy(
+    tmp_path, monkeypatch
+):
+    """AC-5121(b): upgrading old->new current switches embedded skill, keeps external untouched."""
+    config_home = tmp_path / "config-home"
+    data_home = tmp_path / "data-home"
+    _profile(config_home, data_home, monkeypatch)
+
+    install_root = tmp_path / "installed"
+    old_version = install_root / "versions" / "0.5.0"
+    (old_version / "skills" / SKILL_ID).mkdir(parents=True)
+    (old_version / "skills" / SKILL_ID / SKILL_FILE_NAME).write_bytes(_old_skill("0.5.0"))
+    fake_runner = (
+        "#!/bin/sh\n"
+        'case " $* " in\n'
+        '  *" -m quantide.service.installer_apply_receipt "*) exec "$TEST_PYTHON" "$@";;\n'
+        '  *" -c "*) exec "$TEST_PYTHON" "$@";;\n'
+        '  *" migrate check --json "*) exec "$TEST_PYTHON" -m quantide.cli migrate check --json;;\n'
+        '  *" doctor --json "*) exec "$TEST_PYTHON" -m quantide.cli doctor --json;;\n'
+        "esac\n"
+        "exit 0\n"
+    )
+    (old_version / "millionaire").write_text(fake_runner, encoding="utf-8")
+    (old_version / "millionaire").chmod(0o755)
+    (install_root / "current").symlink_to(old_version)
+    (install_root / ".millionaire-install").write_text("fixture\n", encoding="utf-8")
+
+    archive = tmp_path / "archive"
+    (archive / "runtime" / "bin").mkdir(parents=True)
+    (archive / "runtime" / "bin" / "python3.13").write_text(fake_runner, encoding="utf-8")
+    (archive / "runtime" / "bin" / "python3.13").chmod(0o755)
+    (archive / "millionaire").write_text(fake_runner, encoding="utf-8")
+    (archive / "millionaire").chmod(0o755)
+    (archive / "VERSION").write_text("0.6.0\n", encoding="utf-8")
+    (archive / "wait-for-service.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
+    shutil.copytree(ROOT / "skills", archive / "skills")
+    shutil.copy2(ROOT / "scripts/packaging/install.sh", archive / "install.sh")
+    shutil.copy2(ROOT / "scripts/packaging/uninstall.sh", archive / "uninstall.sh")
+
+    home = tmp_path / "home"
+    home.mkdir()
+    external = home / ".claude" / "skills"
+    external_copy = external / SKILL_ID / SKILL_FILE_NAME
+    external_copy.parent.mkdir(parents=True)
+    external_bytes = _old_skill("0.4.0")
+    external_copy.write_bytes(external_bytes)
+    mtime_before = external_copy.stat().st_mtime_ns
+    before = _snapshot(external)
+
+    environment = {
+        "HOME": str(home),
+        "PATH": os.defpath,
+        "TEST_PYTHON": sys.executable,
+        "PYTHONPATH": str(ROOT),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "QUANTIDE_CONFIG_HOME": str(config_home),
+        "QUANTIDE_DATA_HOME": str(data_home),
+        "MILLIONAIRE_INSTALL_ROOT": str(install_root),
+        "MILLIONAIRE_BIN_DIR": str(home / ".local" / "bin"),
+    }
+    completed = subprocess.run(
+        ["sh", str(archive / "install.sh")],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    switched = (install_root / "current").resolve()
+    assert switched != old_version.resolve()
+    assert switched.parent == (install_root / "versions").resolve()
+    assert switched.name.startswith("0.6.0")
+    embedded = install_root / "current" / "skills" / SKILL_ID / SKILL_FILE_NAME
+    assert embedded.read_bytes() == SOURCE_SKILL.read_bytes()
+    assert external_copy.read_bytes() == external_bytes
+    assert external_copy.stat().st_mtime_ns == mtime_before
+    assert _snapshot(external) == before
