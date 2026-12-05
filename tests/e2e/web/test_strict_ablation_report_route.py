@@ -223,6 +223,9 @@ def test_real_strict_cli_report_is_readable_from_the_existing_route(
     monkeypatch.setenv("QUANTIDE_DATA_HOME", str(market))
     monkeypatch.setenv("QUANTIDE_LOG_HOME", str(logs))
 
+    from quantide.migrations import initialize_v1_profile
+
+    initialize_v1_profile(config, data_home=market)
     _seed_store(market)
     db.init(config / "quantide.db")
     _save_app_state(market)
@@ -330,14 +333,18 @@ def test_real_strict_cli_report_is_readable_from_the_existing_route(
     # Another profile that merely holds a copy of this binding must not surface
     # the association for a record it does not own.
     other_config = tmp_path / "config-other"
+    other_market = tmp_path / "market-other"
     other_config.mkdir()
+    other_market.mkdir()
+    initialize_v1_profile(other_config, data_home=other_market)
     shutil.copy2(
         config / "backtest-audit-bindings.json", other_config / "backtest-audit-bindings.json"
     )
-    _pin_profile(other_config, market, logs)
+    _pin_profile(other_config, other_market, logs)
     monkeypatch.setenv("QUANTIDE_CONFIG_HOME", str(other_config))
+    monkeypatch.setenv("QUANTIDE_DATA_HOME", str(other_market))
     db.init(other_config / "quantide.db")
-    _save_app_state(market)
+    _save_app_state(other_market)
     with open_system_settings_client(other_config) as client:
         cross = _page(client, baseline_id)
         assert "严格源周期消融归因" not in cross

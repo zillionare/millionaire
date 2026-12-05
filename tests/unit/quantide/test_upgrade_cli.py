@@ -40,6 +40,8 @@ def _snapshot(directory: Path) -> dict[str, bytes]:
 @pytest.fixture()
 def profile(tmp_path, monkeypatch):
     """Create a real paired profile outside the checkout and select it."""
+    from quantide.config.paths import set_app_config_dir_override
+
     config_home = tmp_path / "config-home"
     data_home = tmp_path / "data-home"
     config_home.mkdir(parents=True)
@@ -47,7 +49,11 @@ def profile(tmp_path, monkeypatch):
     initialize_v1_profile(config_home, data_home=data_home)
     monkeypatch.setenv("QUANTIDE_CONFIG_HOME", str(config_home))
     monkeypatch.setenv("QUANTIDE_DATA_HOME", str(data_home))
-    return config_home, data_home
+    previous_override = set_app_config_dir_override(None)
+    try:
+        yield config_home, data_home
+    finally:
+        set_app_config_dir_override(previous_override)
 
 
 def _test_v2_registry() -> MigrationRegistry:

@@ -488,7 +488,7 @@ def test_upgraded_fixture_still_authenticates_and_loads_its_artifacts(
     assert metadata.model_key == "review_key"
 
     discovery = plugins.discover_factor_plugins(profile / "factors")
-    assert [item.factor_id for item in discovery.plugins] == ["review_close_open"]
+    assert [item.factor_id for item in discovery.external_plugins] == ["review_close_open"]
     assert discovery.skipped == ()
 
     report = load_report(
