@@ -21,6 +21,16 @@ os.environ["QUANTIDE_DATA_HOME"] = str(_test_profile / "market")
 from quantide.config.paths import normalize_data_home
 from quantide.config.settings import DEFAULT_TIMEZONE
 from quantide.data.sqlite import db as _db
+from quantide.migrations import initialize_v1_profile
+
+# The suite-wide config home is a real v1 profile. Web app factory tests that
+# call create_app() without an explicit override therefore exercise the
+# accepted-CURRENT startup path instead of accidentally building a legacy
+# database in a shared directory. Individual tests still isolate their own
+# config directories where the contract requires it.
+_test_config_home = Path(os.environ["QUANTIDE_CONFIG_HOME"])
+_test_config_home.mkdir(parents=True, exist_ok=True)
+initialize_v1_profile(_test_config_home)
 
 
 @pytest.fixture(scope="session")
