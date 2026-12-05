@@ -54,22 +54,6 @@ def _independent_strategy(strategy_cls: type[Strategy]) -> type[BaseStrategy]:
     return cast(type[BaseStrategy], strategy_cls)
 
 
-def _runtime_row_block(
-    self: "StrategyRuntimeManager", account_key: str, runtime: StrategyRuntime
-) -> tuple[str, str]:
-    """Runtime row block."""
-    account_block = self._blocked_accounts.get(account_key)
-    strategy_block = (
-        self._blocked_strategies.get(runtime.runtime_id) if runtime.strategy_id else None
-    )
-    blocked_scope = ""
-    block_reason = ""
-    block_reason, blocked_scope = _runtime_block_reason(
-        account_block, block_reason, blocked_scope, strategy_block
-    )
-    return blocked_scope, block_reason
-
-
 def _validate_runtime_start(
     self: "StrategyRuntimeManager",
     strategy_name: str,
@@ -78,6 +62,8 @@ def _validate_runtime_start(
     mode: str,
     portfolio_id: str,
     runtime_id: str,
+    *,
+    plan: Any | None = None,
 ) -> None:
     """Validate runtime start."""
     strategy_cls = strategy_loader.load_from_cache().get(strategy_name)
@@ -85,7 +71,8 @@ def _validate_runtime_start(
         from quantide.service.runner import BacktestRunner
 
         BacktestRunner.validate_strategy_interval(strategy_cls, config, interval)
-    resolve_execution_for_interval(config, strategy_cls, interval)
+    if plan is None:
+        resolve_execution_for_interval(config, strategy_cls, interval)
     account_key = self._account_key(mode, portfolio_id)
     account_block = self._blocked_accounts.get(account_key)
     if account_block is not None:
@@ -117,7 +104,7 @@ def _runtime_block_reason(
     blocked_scope: str,
     strategy_block: dict[str, Any] | None,
 ) -> tuple[str, str]:
-    """Runtime block reason."""
+    """Resolve the effective block scope and reason for one runtime row."""
     if account_block is not None:
         blocked_scope = "account"
         block_reason = str(account_block.get("reason") or "")
@@ -125,6 +112,29 @@ def _runtime_block_reason(
         blocked_scope = "strategy"
         block_reason = str(strategy_block.get("reason") or "")
     return block_reason, blocked_scope
+
+
+def _runtime_account_totals(portfolio_id: str) -> tuple[float, float, float, int, int]:
+    """Read one runtime row's account numbers, defaulting to zero on any gap."""
+    cash = mv = total = 0.0
+    positions = orders = 0
+    try:
+        asset = db.get_asset(portfolio_id=portfolio_id)
+        if asset is not None:
+            cash = float(asset.cash)
+            mv = float(asset.market_value)
+            total = float(asset.total)
+    except Exception:
+        pass
+    try:
+        positions = db.get_positions(portfolio_id=portfolio_id).height
+    except Exception:
+        positions = 0
+    try:
+        orders = db.get_orders(portfolio_id=portfolio_id).height
+    except Exception:
+        orders = 0
+    return cash, mv, total, positions, orders
 
 
 class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, RuntimeIntentExecution):
@@ -522,31 +532,13 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         return None
 
     def _runtime_to_row(self, runtime: StrategyRuntime) -> dict[str, Any]:
-        cash = 0.0
-        mv = 0.0
-        total = 0.0
-        positions = 0
-        orders = 0
-        try:
-            asset = db.get_asset(portfolio_id=runtime.portfolio_id)
-            if asset is not None:
-                cash = float(asset.cash)
-                mv = float(asset.market_value)
-                total = float(asset.total)
-        except Exception:
-            pass
-        try:
-            pos_df = db.get_positions(portfolio_id=runtime.portfolio_id)
-            positions = pos_df.height
-        except Exception:
-            positions = 0
-        try:
-            ord_df = db.get_orders(portfolio_id=runtime.portfolio_id)
-            orders = ord_df.height
-        except Exception:
-            orders = 0
+        cash, mv, total, positions, orders = _runtime_account_totals(runtime.portfolio_id)
         account_key = self._account_key_for_runtime(runtime)
-        blocked_scope, block_reason = _runtime_row_block(self, account_key, runtime)
+        account_block = self._blocked_accounts.get(account_key)
+        strategy_block = (
+            self._blocked_strategies.get(runtime.runtime_id) if runtime.strategy_id else None
+        )
+        block_reason, blocked_scope = _runtime_block_reason(account_block, "", "", strategy_block)
         status = "blocked" if blocked_scope else runtime.status
         return {
             "runtime_id": runtime.runtime_id,
@@ -705,6 +697,8 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         gate_meta: dict[str, Any],
         **params: Any,
     ) -> StrategyRuntime:
+        from quantide.service.paper_admission import trusted_runtime_plan
+
         if not gate_meta.get("gate_verified"):
             self._require_restart_gate(
                 params["mode"],
@@ -723,6 +717,12 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         runtime_id = (
             params.get("runtime_id") or f"{params['mode']}:{params['portfolio_id']}:{strategy_id}"
         )
+        plan = trusted_runtime_plan(
+            params["mode"],
+            params["strategy_name"],
+            params["config"],
+            params["interval"],
+        )
         _validate_runtime_start(
             self,
             params["strategy_name"],
@@ -731,6 +731,7 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             params["mode"],
             params["portfolio_id"],
             runtime_id,
+            plan=plan,
         )
         runtime = StrategyRuntime(
             runtime_id=runtime_id,
@@ -747,6 +748,7 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             principal=params["principal"],
             stop_event=threading.Event(),
             broker=params["broker"],
+            execution_plan=plan,
         )
         runtime.thread = threading.Thread(
             target=self._run_strategy_loop,
@@ -775,14 +777,19 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         否则把 cheat_on_close=True 类属性策略强制改成 deferred-order 路径, 违反 #46 契约.
         """
         config = runtime.config or {}
-        from quantide.service.backtest_options import resolve_execution
+        from quantide.service.backtest_options import ExecutionPlan, resolve_execution
 
-        strategy_cls = None
-        try:
-            strategy_cls = strategy_loader.load_from_cache().get(runtime.strategy_name)
-        except Exception:
+        # Prefer the carried, already-resolved plan every other surface reads, so
+        # an admitted 30m close plan is not re-resolved through the public guard
+        # (which refuses it for every caller).  A non-plan falls back unchanged.
+        plan = getattr(runtime, "execution_plan", None)
+        if not isinstance(plan, ExecutionPlan):
             strategy_cls = None
-        plan = resolve_execution(config, strategy_cls)
+            try:
+                strategy_cls = strategy_loader.load_from_cache().get(runtime.strategy_name)
+            except Exception:
+                strategy_cls = None
+            plan = resolve_execution(config, strategy_cls)
         # Every order that reaches the gateway is already at its executable
         # moment: next-open orders are held by the runtime's durable intent
         # queue, and cheat-on-close orders are submitted inside the close
@@ -801,6 +808,10 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         )
 
     def _prepare_session(self, runtime: StrategyRuntime, interval: str) -> "StrategySession":
+        from quantide.service.paper_admission import (
+            build_runtime_strategy,
+            runtime_execution_plan,
+        )
         from quantide.service.strategy_session import StrategySession, fill_timing
 
         strategy_cls = strategy_loader.load_from_cache().get(runtime.strategy_name)
@@ -816,7 +827,8 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         broker = runtime.broker
         if runtime.mode == "live":
             broker = StrategyBrokerProxy(broker, runtime.strategy_id)
-        strategy = strategy_cls(broker, runtime.config)
+        plan = runtime_execution_plan(runtime)
+        strategy = build_runtime_strategy(strategy_cls, broker, runtime.config, plan)
         frame = {
             "30m": FrameType.MIN30,
             "1M": FrameType.MONTH,
@@ -832,7 +844,7 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             risks,
             broker,
             interval,
-            fill_timing(strategy_cls, runtime.config),
+            plan.variant if plan is not None else fill_timing(strategy_cls, runtime.config),
             (NextOpenBrokerProxy, NextOpenBarBrokerProxy),
         )
 

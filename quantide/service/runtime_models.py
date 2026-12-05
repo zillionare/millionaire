@@ -28,6 +28,11 @@ class StrategyRuntime:
     stop_event: threading.Event | None = None
     thread: threading.Thread | None = None
     broker: Any = None
+    #: The one validated execution plan this runtime was started with.  Paper
+    #: runtimes use it for strategy construction, session timing and scheduler
+    #: tasks so all ends read the same contract; ``None`` keeps the public
+    #: resolver path.
+    execution_plan: Any = None
 
 
 @dataclass

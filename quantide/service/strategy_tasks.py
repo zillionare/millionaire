@@ -112,9 +112,18 @@ def _runtime_strategy_class(runtime: StrategyRuntime) -> type[Any]:
 
 
 def _execution_plan(runtime: StrategyRuntime, config: dict[str, Any] | None = None) -> Any:
-    """Resolve the shared execution contract for this runtime."""
+    """Resolve the shared execution contract for this runtime.
+
+    A paper runtime started through the trusted entry carries its validated
+    plan; scheduling and shadow work must read that same object instead of
+    re-resolving through the public guard.  Every other runtime keeps the public
+    resolver.
+    """
     from quantide.service.backtest_options import resolve_execution
 
+    plan = getattr(runtime, "execution_plan", None)
+    if plan is not None:
+        return plan
     return resolve_execution(
         config if config is not None else (runtime.config or {}),
         _runtime_strategy_class(runtime),
@@ -125,6 +134,9 @@ def _attach_execution_plan(runtime: StrategyRuntime) -> Any:
     """Resolve scheduling execution plan on attach, tolerating test stubs without class."""
     from quantide.service.backtest_options import resolve_execution
 
+    plan = getattr(runtime, "execution_plan", None)
+    if plan is not None:
+        return plan
     try:
         strategy_cls: type[Any] | None = _runtime_strategy_class(runtime)
     except Exception:

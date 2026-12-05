@@ -125,12 +125,14 @@ class _ThirtyMinuteStrategy:
     BAR_INTERVAL = "30m"
 
 
-def test_thirty_minute_cheat_on_close_is_rejected_regardless_of_lead_minutes(monkeypatch) -> None:
-    """N-1: 30m rejects cheat_on_close for any lead_minutes value (no 1..29 special cap)."""
+def test_thirty_minute_cheat_on_close_keeps_unsupported_guard_for_in_range_lead(
+    monkeypatch,
+) -> None:
+    """AC-6002 slice: 1/3/29 pass the 30m range check, then the v0.6 guard still fires."""
     import quantide.service.backtest_options as options
 
     monkeypatch.setattr(options, "get_cheat_on_close_lead_minutes", lambda: 3)
-    for lead in (3, 29, 30):
+    for lead in (1, 3, 29):
         with pytest.raises(
             ValueError, match="30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6"
         ):
@@ -138,6 +140,21 @@ def test_thirty_minute_cheat_on_close_is_rejected_regardless_of_lead_minutes(mon
                 {"fill_mode": "cheat_on_close", "cheat_on_close_lead_minutes": lead},
                 _ThirtyMinuteStrategy,
             )
+
+
+@pytest.mark.parametrize("lead", [0, 30])
+def test_thirty_minute_explicit_out_of_range_lead_reports_the_1_to_29_window(
+    monkeypatch, lead
+) -> None:
+    """AC-6002 slice: explicit 0/30 are out of the last-slot window (14:30, 15:00)."""
+    import quantide.service.backtest_options as options
+
+    monkeypatch.setattr(options, "get_cheat_on_close_lead_minutes", lambda: 3)
+    with pytest.raises(ValueError, match=r"1\.\.29"):
+        _plan(
+            {"fill_mode": "cheat_on_close", "cheat_on_close_lead_minutes": lead},
+            _ThirtyMinuteStrategy,
+        )
 
 
 def test_lead_minutes_precedence_config_over_class_over_defaults(monkeypatch) -> None:
