@@ -83,7 +83,7 @@ def _cutoffs(frame: pl.DataFrame) -> tuple[dt.date, ...]:
 
 def _plugin(tmp_path: Path, compute: str):
     _write_plugin(tmp_path, compute)
-    return plugins.discover_factor_plugins(tmp_path).plugins[0]
+    return plugins.discover_factor_plugins(tmp_path).external_plugins[0]
 
 
 def test_good_plugin_passes_wind_tunnel(tmp_path: Path) -> None:
@@ -162,7 +162,7 @@ def test_stateful_global_cache_cannot_hide_future_dependency(tmp_path: Path) -> 
         encoding="utf-8",
     )
     plugins.clear_plugin_cache()
-    plugin = plugins.discover_factor_plugins(tmp_path).plugins[0]
+    plugin = plugins.discover_factor_plugins(tmp_path).external_plugins[0]
     frame = _frame()
 
     report = audit_factor_plugin(plugin, frame, cutoffs=_cutoffs(frame))

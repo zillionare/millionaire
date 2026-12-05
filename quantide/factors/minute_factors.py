@@ -15,9 +15,13 @@ date and its first bar is the day's open anchor.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import hashlib
+from collections.abc import Callable, Iterable
+from pathlib import Path
 
 import polars as pl
+
+from quantide.factors.plugins import FactorPlugin
 
 #: IDs in the order the strategy declares them.
 MINUTE_FACTOR_IDS: tuple[str, ...] = (
@@ -31,6 +35,16 @@ MINUTE_FACTOR_IDS: tuple[str, ...] = (
 VOLUME_RATIO_WINDOW = 8
 #: Minimum closed bars before ``m30_realized_vol`` is defined.
 REALIZED_VOL_WARMUP = 1
+#: Group name shared with the factor catalog.
+MINUTE_FACTOR_GROUP = "30分钟内置"
+#: Display name, formula and data requirement for each built-in factor.
+MINUTE_FACTOR_META: dict[str, tuple[str, str, str]] = {
+    "m30_open_return": ("30 分钟开盘收益", "close / 当日首根 open − 1", "当日已闭合 bar"),
+    "m30_vwap_dev": ("30 分钟 VWAP 偏离", "close / 当日累计 VWAP − 1", "当日已闭合 bar"),
+    "m30_volume_ratio": ("30 分钟量比", "本根 volume / 近 N 根均值", "近 N 根已闭合 bar"),
+    "m30_realized_vol": ("30 分钟已实现波动", "当日已闭合 bar 对数收益标准差", "当日已闭合 bar"),
+    "m30_limit_distance": ("30 分钟涨停距离", "(up_limit − close) / close", "up_limit"),
+}
 
 
 def _sorted(frame: pl.DataFrame) -> pl.DataFrame:
@@ -111,13 +125,80 @@ def m30_limit_distance(frame: pl.DataFrame) -> pl.Series:
     ).to_series()
 
 
-_COMPUTERS = {
+_COMPUTERS: dict[str, Callable[[pl.DataFrame], pl.Series]] = {
     "m30_open_return": m30_open_return,
     "m30_vwap_dev": m30_vwap_dev,
     "m30_volume_ratio": m30_volume_ratio,
     "m30_realized_vol": m30_realized_vol,
     "m30_limit_distance": m30_limit_distance,
 }
+
+#: Columns each built-in factor reads.  ``m30_limit_distance`` needs the
+#: authoritative limit price; the other four only need OHLCV inputs.
+_PLUGIN_COLUMNS: dict[str, tuple[str, ...]] = {
+    "m30_open_return": ("open", "close"),
+    "m30_vwap_dev": ("close", "volume", "amount"),
+    "m30_volume_ratio": ("volume",),
+    "m30_realized_vol": ("close",),
+    "m30_limit_distance": ("close", "up_limit"),
+}
+#: Bars that are always null before the factor is defined, per asset.
+_PLUGIN_WARMUP: dict[str, int] = {
+    "m30_open_return": 0,
+    "m30_vwap_dev": 0,
+    "m30_volume_ratio": VOLUME_RATIO_WINDOW,
+    "m30_realized_vol": 2,
+    "m30_limit_distance": 0,
+}
+_MODULE_FINGERPRINT = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+
+
+def minute_factor_source_hash(factor_id: str) -> str:
+    """Return a deterministic fingerprint tied to this module's source bytes."""
+    return hashlib.sha256(f"{_MODULE_FINGERPRINT}:{factor_id}".encode()).hexdigest()[:16]
+
+
+def _plugin_compute(
+    computer: Callable[[pl.DataFrame], pl.Series],
+) -> Callable[[pl.DataFrame], pl.Series]:
+    """Adapt a 30m plugin frame (keyed by ``dt``) to the built-in bar frame."""
+
+    def compute(frame: pl.DataFrame) -> pl.Series:
+        data = frame
+        if "date" not in data.columns and "dt" in data.columns:
+            data = data.with_columns(pl.col("dt").alias("date"))
+        return computer(data)
+
+    return compute
+
+
+def _plugin_declarations() -> tuple[FactorPlugin, ...]:
+    declarations = []
+    for factor_id in MINUTE_FACTOR_IDS:
+        display, formula, _requirements = MINUTE_FACTOR_META[factor_id]
+        declarations.append(
+            FactorPlugin(
+                factor_id=factor_id,
+                display_name=display,
+                compute=_plugin_compute(_COMPUTERS[factor_id]),
+                group=MINUTE_FACTOR_GROUP,
+                bar_interval="30m",
+                price_adjustment="raw",
+                required_columns=_PLUGIN_COLUMNS[factor_id],
+                warmup_bars=_PLUGIN_WARMUP[factor_id],
+                direction="positive",
+                principle=display,
+                formula=formula,
+                caveats="up_limit 缺失时为 null" if factor_id == "m30_limit_distance" else "",
+                source_hash=minute_factor_source_hash(factor_id),
+                builtin=True,
+            )
+        )
+    return tuple(declarations)
+
+
+#: Built-in 30m factors exposed through the ``FactorPlugin`` contract.
+MINUTE_FACTOR_PLUGINS: tuple[FactorPlugin, ...] = _plugin_declarations()
 
 
 def compute_minute_features(
@@ -145,7 +226,10 @@ def compute_minute_features(
 
 
 __all__ = [
+    "MINUTE_FACTOR_GROUP",
     "MINUTE_FACTOR_IDS",
+    "MINUTE_FACTOR_META",
+    "MINUTE_FACTOR_PLUGINS",
     "REALIZED_VOL_WARMUP",
     "VOLUME_RATIO_WINDOW",
     "compute_minute_features",
@@ -154,4 +238,5 @@ __all__ = [
     "m30_realized_vol",
     "m30_vwap_dev",
     "m30_volume_ratio",
+    "minute_factor_source_hash",
 ]

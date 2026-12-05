@@ -20,7 +20,12 @@ from quantide.factors.orthogonality import (
     FactorOrthogonalitySummary,
     orthogonality_summary,
 )
-from quantide.factors.plugins import FactorPlugin, compute_plugin, discover_factor_plugins
+from quantide.factors.plugins import (
+    FactorPlugin,
+    compute_plugin,
+    discover_factor_plugins,
+    external_plugins,
+)
 from quantide.factors.registry import compute_feature_panel
 from quantide.service.factor_audit import (
     WindTunnelBadgeView,
@@ -243,7 +248,7 @@ def _monthly_orthogonality(
     )
     peers = [
         item
-        for item in discover_factor_plugins().plugins
+        for item in external_plugins(discover_factor_plugins())
         if item.factor_id != factor_id and item.bar_interval == "1M"
     ]
     for peer in peers:

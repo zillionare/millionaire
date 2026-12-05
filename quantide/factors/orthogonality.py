@@ -140,7 +140,10 @@ def orthogonality_summary(
 
 
 def is_external_factor(factor_id: str) -> bool:
-    return factor_plugin(factor_id) is not None
+    from quantide.factors.plugins import is_builtin_plugin
+
+    plugin = factor_plugin(factor_id)
+    return plugin is not None and not is_builtin_plugin(plugin)
 
 
 __all__ = [

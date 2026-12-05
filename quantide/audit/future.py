@@ -59,8 +59,19 @@ class PerturbationResult:
 
 
 def frame_digest(frame: pl.DataFrame) -> str:
+    """Return a content digest that ignores buffer layout, not just values.
+
+    Two frames can compare equal (``DataFrame.equals``) yet serialize to
+    different IPC bytes when one keeps a source validity bitmap or a multi-chunk
+    layout — e.g. a filtered prefix of a column that had nulls later on.  The
+    future-invariance check compares digests, so hashing raw bytes would report a
+    spurious leak (the built-in ``m30_limit_distance`` hit exactly that).  Gather
+    into one fresh, tightly packed copy first; it is content-preserving and
+    leaves genuinely different frames different.
+    """
+    canonical = frame.gather(pl.arange(frame.height, eager=True)) if frame.height else frame
     buffer = io.BytesIO()
-    frame.write_ipc(buffer, compression="uncompressed")
+    canonical.write_ipc(buffer, compression="uncompressed")
     return hashlib.sha256(buffer.getvalue()).hexdigest()
 
 

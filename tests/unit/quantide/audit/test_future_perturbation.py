@@ -47,6 +47,28 @@ def test_frame_digest_is_stable() -> None:
     assert frame_digest(_frame()) != frame_digest(_frame().filter(pl.col("asset") == "000001"))
 
 
+def test_frame_digest_ignores_a_retained_all_valid_bitmap() -> None:
+    """Equal content must hash equally, whatever the source buffer layout.
+
+    Filtering a column with nulls can keep the source validity bitmap even when
+    the kept prefix has no nulls.  Hashing the raw IPC bytes then reports a
+    difference between two logically equal frames, which the future-invariance
+    check misreads as a leak (seen on the built-in ``m30_limit_distance``).
+    """
+    full = pl.DataFrame(
+        {
+            "asset": ["000001"] * 4 + ["000002"] * 4,
+            "x": [1.0, None, None, None, 1.0, None, None, None],
+        }
+    )
+    prefix = full.filter(pl.col("x").is_not_null())
+    fresh = pl.DataFrame({"asset": ["000001", "000002"], "x": [1.0, 1.0]})
+
+    assert prefix.equals(fresh)
+    assert prefix["x"].to_arrow().buffers()[0] is not None
+    assert frame_digest(prefix) == frame_digest(fresh)
+
+
 def test_perturbation_only_changes_future_rows() -> None:
     frame = _frame()
     cutoff = dt.date(2024, 1, 3)
