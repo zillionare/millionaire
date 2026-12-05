@@ -9,11 +9,6 @@ from unittest.mock import patch
 
 import pytest
 
-from quantide.config.dev_stubs import (
-    DEV_STUB_TUSHARE_TOKEN,
-    DEV_STUBS_ENV_VAR,
-    reset_dev_stub_runtime_for_tests,
-)
 from quantide.service.init_wizard import init_wizard
 from tests.e2e.support.init_wizard_session import init_wizard_e2e_session
 
@@ -129,75 +124,6 @@ def test_init_wizard_download_validation_stays_on_data_setup():
 
 
 @pytest.mark.e2e
-def test_init_wizard_dev_stub_step_four_imports_samples_without_download_dialog(monkeypatch):
-    monkeypatch.setenv(DEV_STUBS_ENV_VAR, "1")
-    reset_dev_stub_runtime_for_tests()
-
-    try:
-        with init_wizard_e2e_session() as session:
-            response = session.client.get("/init-wizard/", follow_redirects=False)
-            assert response.status_code == 200
-            assert "导入开发 Stub 内置样本数据。" in response.text
-
-            response = _next_step(session.client, 2, 1)
-            assert response.status_code == 200
-
-            response = _next_step(
-                session.client,
-                3,
-                2,
-                app_home=str(session.market_home),
-                app_port="9130",
-                app_prefix="/quantide",
-                localhost_only="true",
-            )
-            assert response.status_code == 200
-
-            response = _next_step(
-                session.client,
-                4,
-                3,
-                admin_password="StrongPass!123",
-                admin_password_confirm="StrongPass!123",
-            )
-            assert response.status_code == 200
-            assert "要使用 AI 助手，您需要配置大模型提供商。" in response.text
-
-            response = _next_step(session.client, 5, 4)
-            assert response.status_code == 200
-            assert "当前进程已启用开发 Stub 模式" in response.text
-            assert "Tushare 访问密钥" not in response.text
-            assert "/init-wizard/download" not in response.text
-            assert "/init-wizard/step/6" in response.text
-
-            response = _next_step(session.client, 6, 5, epoch="2024-01-01")
-            assert response.status_code == 200
-            assert "配置已保存，您可以立即进入系统开始使用。" in response.text
-            assert "sync-progress-bar" not in response.text
-
-            state = init_wizard.get_state(force_refresh=True)
-            assert state.tushare_token == DEV_STUB_TUSHARE_TOKEN
-            assert state.history_years == 1
-
-            complete_response = session.client.post("/init-wizard/complete")
-            assert complete_response.status_code == 200
-            assert "window.location.href = '/'" in complete_response.text
-
-            login_response = session.client.post(
-                "/auth/login",
-                data={"username": "admin", "password": "StrongPass!123"},
-                follow_redirects=False,
-            )
-            assert login_response.status_code == 303
-
-            live_response = session.client.get("/trade/live/", follow_redirects=False)
-            assert live_response.status_code == 503
-            assert "CE edition 暂不支持实盘交易" in live_response.text
-    finally:
-        reset_dev_stub_runtime_for_tests()
-
-
-@pytest.mark.e2e
 @pytest.mark.release_gate
 def test_init_wizard_download_success_reports_completed_progress():
     stages = []
@@ -271,3 +197,34 @@ def test_init_wizard_download_success_reports_completed_progress():
         complete_response = session.client.post("/init-wizard/complete")
         assert complete_response.status_code == 200
         assert "window.location.href = '/'" in complete_response.text
+
+
+@pytest.mark.e2e
+@pytest.mark.release_gate
+def test_legacy_stub_switch_cannot_enable_fixtures_on_the_wizard(monkeypatch):
+    """AC-6008: the retired env switch must not change the wizard's real path."""
+    from quantide.config.dev_stubs import DEV_STUBS_ENV_VAR, reset_dev_stub_runtime_for_tests
+
+    monkeypatch.setenv(DEV_STUBS_ENV_VAR, "1")
+    reset_dev_stub_runtime_for_tests()
+    try:
+        with init_wizard_e2e_session() as session:
+            response = session.client.get("/init-wizard/", follow_redirects=False)
+            assert response.status_code == 200
+            assert "配置数据源并检查账号权限" in response.text
+            assert "开发 Stub" not in response.text
+
+            _advance_to_runtime_step(session.client, session.market_home)
+            data_step = session.client.get("/init-wizard/step/5")
+            assert data_step.status_code == 200
+            assert "Tushare 访问密钥" in data_step.text
+            assert "当前进程已启用开发 Stub 模式" not in data_step.text
+            assert "/init-wizard/download" not in data_step.text
+            assert "/init-wizard/step/6" in data_step.text
+
+            refused = session.client.post("/init-wizard/complete")
+            assert refused.status_code == 200
+            assert "请先完成历史数据下载" in refused.text
+            assert not init_wizard.get_state(force_refresh=True).init_completed
+    finally:
+        reset_dev_stub_runtime_for_tests()

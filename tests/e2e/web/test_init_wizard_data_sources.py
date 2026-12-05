@@ -1,7 +1,14 @@
 """Configure first, conditionally offer demo data, then explicitly start history import."""
 
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 import pytest
 from bs4 import BeautifulSoup
 
@@ -13,6 +20,8 @@ from tests.e2e.web.test_init_wizard_flow import _advance_to_runtime_step, _next_
 from tests.init_access_support import AccessClient
 
 pytestmark = [pytest.mark.e2e, pytest.mark.release_gate]
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _configure(session):
@@ -168,3 +177,169 @@ def test_damaged_realtime_choice_does_not_make_next_silently_do_nothing():
         assert _step(response) == "7"
         assert realtime_source() == "tencent"
         assert trial_status().enabled
+
+
+def test_provider_registry_corruption_is_reported_on_the_source_step():
+    """AC-6009: the wizard's data-source step must *show* the corrupt registry.
+
+    The wizard only reads ``providers/registry.json``; a structurally corrupt
+    file must render the same ``provider_registry_corrupt`` diagnostic the
+    readiness gate and data-source page use, with a user-actionable remedy,
+    while the file stays byte-identical and the raw JSON is never echoed.
+    """
+    with init_wizard_e2e_session() as session:
+        registry = session.app_config_dir / "providers" / "registry.json"
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        raw = '{"enabled": []}'
+        registry.write_text(raw, encoding="utf-8")
+        before = registry.read_bytes()
+
+        _advance_to_runtime_step(session.client, session.market_home)
+
+        entered = session.client.get("/init-wizard/step/5")
+        assert entered.status_code == 200
+        _assert_registry_diagnostic(entered.text)
+
+        nexted = _next_step(session.client, 5, 4)
+        assert nexted.status_code == 200
+        _assert_registry_diagnostic(nexted.text)
+
+        switched = session.client.post(
+            "/init-wizard/update-data-source",
+            data={"_current_step": "5", "data_source": "baostock"},
+        )
+        assert switched.status_code == 200
+        _assert_registry_diagnostic(switched.text)
+        assert "BaoStock 免积分历史日线" in switched.text
+
+        assert registry.read_bytes() == before
+        for body in (entered.text, nexted.text, switched.text):
+            assert raw not in body
+            assert str(registry) not in body
+
+
+def test_healthy_provider_registry_shows_no_diagnostic_on_the_source_step():
+    """AC-6009: a missing or valid registry must not raise a false alarm."""
+    with init_wizard_e2e_session() as session:
+        _advance_to_runtime_step(session.client, session.market_home)
+        response = _next_step(session.client, 5, 4)
+        assert response.status_code == 200
+        assert "data-provider-registry-error" not in response.text
+
+        registry = session.app_config_dir / "providers" / "registry.json"
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        registry.write_text(
+            '{"providers": {}, "enabled": {}, "enable_history": []}', encoding="utf-8"
+        )
+        healthy = registry.read_bytes()
+
+        switched = session.client.post(
+            "/init-wizard/update-data-source",
+            data={"_current_step": "5", "data_source": "baostock"},
+        )
+        assert switched.status_code == 200
+        assert "data-provider-registry-error" not in switched.text
+        assert registry.read_bytes() == healthy
+
+
+def _assert_registry_diagnostic(body: str) -> None:
+    soup = BeautifulSoup(body, "html.parser")
+    alert = soup.select_one('[data-provider-registry-error="provider_registry_corrupt"]')
+    assert alert is not None, body
+    assert alert.get("role") == "alert"
+    text = alert.get_text(" ", strip=True)
+    assert "provider_registry_corrupt" in text
+    assert "registry.json" in text
+    assert "检查、修复或重置" in text
+
+
+_SERVE_SCRIPT = """
+import sys
+
+sys.path.insert(0, sys.argv[3])
+
+import uvicorn
+
+from quantide.app_factory import create_app
+
+uvicorn.run(
+    create_app(app_config_dir=sys.argv[1], enforce_single_instance=False),
+    host="127.0.0.1",
+    port=int(sys.argv[2]),
+    log_level="error",
+)
+"""
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def _wait_for_health(base: str, process: subprocess.Popen) -> None:
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        assert process.poll() is None, "server exited during startup"
+        try:
+            httpx.get(base + "/api/health", timeout=1.0)
+            return
+        except httpx.HTTPError:
+            time.sleep(0.1)
+    raise AssertionError("server did not answer /api/health")
+
+
+@pytest.mark.timeout(240)
+def test_provider_registry_corruption_is_reported_by_a_real_server_process(tmp_path):
+    """AC-6009: a real out-of-checkout profile and a real server process.
+
+    The in-process client shares the interpreter with the test; this drives the
+    same wizard routes over TCP against ``{"enabled": []}`` written before boot,
+    so the diagnostic cannot come from a patched loader.
+    """
+    config_home = tmp_path / "config-home"
+    registry = config_home / "providers" / "registry.json"
+    registry.parent.mkdir(parents=True)
+    raw = '{"enabled": []}'
+    registry.write_text(raw, encoding="utf-8")
+    before = registry.read_bytes()
+
+    port = _free_port()
+    base = f"http://127.0.0.1:{port}"
+    env = {
+        **os.environ,
+        "QUANTIDE_CONFIG_HOME": str(config_home),
+        "QUANTIDE_DATA_HOME": str(tmp_path / "market-data"),
+        "QUANTIDE_LOG_HOME": str(tmp_path / "logs"),
+        "PYTHONPATH": str(REPO_ROOT),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    process = subprocess.Popen(
+        [sys.executable, "-c", _SERVE_SCRIPT, str(config_home), str(port), str(REPO_ROOT)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+    )
+    try:
+        _wait_for_health(base, process)
+        with httpx.Client(base_url=base, timeout=60.0, trust_env=False) as client:
+            entered = client.get("/init-wizard/step/5")
+            assert entered.status_code == 200
+            _assert_registry_diagnostic(entered.text)
+
+            switched = client.post(
+                "/init-wizard/update-data-source",
+                data={"_current_step": "5", "data_source": "baostock"},
+            )
+            assert switched.status_code == 200
+            _assert_registry_diagnostic(switched.text)
+            assert "BaoStock 免积分历史日线" in switched.text
+
+            for body in (entered.text, switched.text):
+                assert raw not in body
+                assert str(registry) not in body
+    finally:
+        process.kill()
+        process.wait(timeout=30)
+
+    assert registry.read_bytes() == before
