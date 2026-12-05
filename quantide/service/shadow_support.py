@@ -52,6 +52,19 @@ def position_snapshots(broker: Any) -> list[dict[str, Any]]:
     ]
 
 
+def _shadow_instance(
+    runtime: StrategyRuntime, strategy_cls: Any, broker: Any, config: dict[str, Any]
+) -> Any:
+    """Build the shadow instance with the runtime's admitted plan when it has one."""
+    from quantide.service.backtest_options import accepts_trusted_paper_plan
+
+    merged = {**config, "_shadow_mode": True}
+    plan = getattr(runtime, "execution_plan", None)
+    if plan is not None and accepts_trusted_paper_plan(strategy_cls):
+        return strategy_cls(broker, merged, execution=plan)
+    return strategy_cls(broker, merged)
+
+
 def build_shadow_strategy(
     runtime: StrategyRuntime, broker: Any, day: Any, config: dict[str, Any]
 ) -> Any | None:
@@ -62,7 +75,7 @@ def build_shadow_strategy(
     if strategy_cls is None:
         logger.warning("dry-run 策略不存在: {}", runtime.strategy_name)
         return None
-    strategy: Any = strategy_cls(broker, {**config, "_shadow_mode": True})
+    strategy: Any = _shadow_instance(runtime, strategy_cls, broker, config)
     try:
         asyncio.run(strategy.init())
         if hasattr(strategy, "_load_model_from_store"):

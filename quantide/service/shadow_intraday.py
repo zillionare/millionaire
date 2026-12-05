@@ -363,6 +363,7 @@ class IntradayShadowRunner:
             bar_frame=frame,
             minute_model=self.minute_model,
             strategy_cls=resolved_cls,
+            execution_plan=getattr(runtime, "execution_plan", None),
         )
         if self._new_session(state, bar_slot):
             broker.settle_t1()
@@ -379,7 +380,10 @@ class IntradayShadowRunner:
         try:
             from quantide.service.backtest_options import resolve_execution
 
-            if resolve_execution(config, type(strategy)).queued:
+            plan = getattr(runtime, "execution_plan", None) or resolve_execution(
+                config, type(strategy)
+            )
+            if plan.queued:
                 from quantide.service.runtime_proxies import NextOpenBarBrokerProxy
 
                 strategy.broker = NextOpenBarBrokerProxy(
@@ -468,7 +472,11 @@ class IntradayShadowRunner:
                 continue
             try:
                 kwargs = dict(row.get("kwargs") or {})
-                kwargs["order_time"] = bar_slot
+                # The intent's target bar is the instant the order becomes
+                # executable (the bucket open).  Using the replay label would
+                # book the fill half an hour late, at the bucket's close.
+                target_bar = parse_bar_slot(str(row.get("target_bar") or ""))
+                kwargs["order_time"] = target_bar or bar_slot
                 method = getattr(broker, str(row["method"]))
                 asyncio.run(method(*(row.get("args") or []), **kwargs))
                 processed.append(str(row["intent_id"]))

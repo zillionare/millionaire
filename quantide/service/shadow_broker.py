@@ -40,6 +40,11 @@ def _frame_rows(bar_frame: pl.DataFrame | None) -> dict[str, dict[str, Any]]:
 class ShadowBroker:
     """只用于 dry-run 的轻量回测撮合账户。"""
 
+    #: FR-6001: the historical replay reads the closed bucket's final close.
+    #: The paper instance keeps the forming snapshot; a replay must never
+    #: borrow that convention, so the two surfaces carry different markers.
+    _close_data_source = "final_close"
+
     def __init__(
         self,
         *,
@@ -55,6 +60,7 @@ class ShadowBroker:
         bar_frame: pl.DataFrame | None = None,
         minute_model: Any | None = None,
         strategy_cls: type[Any] | None = None,
+        execution_plan: Any | None = None,
     ) -> None:
         self.portfolio_id = portfolio_id
         self.portfolio_name = portfolio_name
@@ -65,6 +71,10 @@ class ShadowBroker:
         self._trade_date = trade_date
         self._config = dict(config or {})
         self._strategy_cls = strategy_cls
+        #: The trusted plan the runtime was admitted with.  A shadow replay of
+        #: an admitted paper instance must read the same contract; when absent
+        #: the public resolver stays authoritative.
+        self._execution_plan = execution_plan
         self._positions = self._load_positions(portfolio_id, trade_date, positions)
         self._price_cache: dict[str, float] = {}
         self._open_cache: dict[str, float] = {}
@@ -251,6 +261,8 @@ class ShadowBroker:
         )
 
     def _execution_queued(self) -> bool:
+        if self._execution_plan is not None:
+            return bool(self._execution_plan.queued)
         return resolve_execution_for_interval(
             self._config, self._strategy_cls, interval=self._bar_interval
         ).queued
@@ -319,6 +331,7 @@ class ShadowBroker:
         shares: int,
         price: float,
         fee: float,
+        tm: datetime.datetime | None = None,
     ) -> Trade:
         from quantide.service.execution_clock import session_close_time
 
@@ -334,7 +347,7 @@ class ShadowBroker:
             shares=shares,
             price=price,
             amount=price * shares,
-            tm=self._bar_time or default_tm,
+            tm=tm or self._bar_time or default_tm,
             side=side,
             cid="shadow",
             fee=fee,
@@ -342,6 +355,7 @@ class ShadowBroker:
         self.trades.append(
             {
                 "date": self._trade_date.isoformat(),
+                "tm": trade.tm.replace(tzinfo=None).isoformat(timespec="seconds"),
                 "asset": asset,
                 "side": side.value,
                 "shares": shares,
@@ -391,7 +405,7 @@ class ShadowBroker:
         )
         position.shares = total_shares
         position.mv = total_shares * fill
-        trade = self._record_trade(asset, OrderSide.BUY, shares, fill, fee)
+        trade = self._record_trade(asset, OrderSide.BUY, shares, fill, fee, tm=order_time)
         return ExecutionResult(qt_oid=uuid.uuid4().hex, trades=[trade])
 
     async def sell(
@@ -418,7 +432,7 @@ class ShadowBroker:
         position.mv = max(0.0, position.shares * fill)
         if position.shares <= 0:
             self._positions.pop(asset, None)
-        trade = self._record_trade(asset, OrderSide.SELL, shares, fill, fee)
+        trade = self._record_trade(asset, OrderSide.SELL, shares, fill, fee, tm=order_time)
         return ExecutionResult(qt_oid=uuid.uuid4().hex, trades=[trade])
 
     async def buy_amount(

@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import polars as pl
+import pytest
 
 from quantide.service.shadow_intraday import IntradayShadowRunner, load_closed_bar_frame
 from quantide.service.strategy_tracking import TrackingStore, bar_slot_text
@@ -440,6 +441,130 @@ def test_shadow_signal_record_does_not_change_the_bar_ledger(tmp_path) -> None:
 
     assert store.get_bar("paper:p1", bar_slot_text(slot), source="dry_run") is None
     assert store.get_bar("paper:p1", bar_slot_text(slot), source="actual") is None
+
+
+def test_30m_shadow_next_open_records_the_open_instant_and_price(tmp_path, monkeypatch):
+    """Shadow lunch fills persist the bucket open instant and price."""
+    store = TrackingStore(tmp_path / "shadow-open-clock.db")
+    slot = _slot(27, 11, 30)
+    store.ensure_run(
+        "paper:p1",
+        "p1",
+        start_date=slot.date(),
+        fill_timing="next_open",
+        bar_interval="30m",
+        start_slot=bar_slot_text(slot),
+    )
+    store.save_shadow_state("paper:p1", "p1", cash=100000, positions=[])
+    runtime = _runtime()
+    slots = [_slot(27, 11, 30), _slot(27, 13, 30)]
+    opens = {_slot(27, 11, 30): 10.0, _slot(27, 13, 30): 10.4}
+    boundaries = [*slots, _slot(27, 14, 0)]
+
+    def _open_frame(item):
+        price = opens[item]
+        return pl.DataFrame(
+            {
+                "date": [item],
+                "asset": ["000001.SZ"],
+                "open": [price],
+                "high": [price + 0.2],
+                "low": [price - 0.2],
+                "close": [price + 0.05],
+                "volume": [100000.0],
+                "amount": [1_000_000.0],
+                "is_st": [False],
+                "up_limit": [price * 1.1],
+                "down_limit": [price * 0.9],
+            }
+        )
+
+    frames = {item: _open_frame(item) for item in slots}
+    import quantide.service.shadow_intraday as shadow_module
+
+    next_by_slot = dict(zip(boundaries, boundaries[1:], strict=False))
+    monkeypatch.setattr(shadow_module.calendar, "is_trade_day", lambda _: True)
+    monkeypatch.setattr(shadow_module.calendar, "floor", lambda now, _: now)
+    monkeypatch.setattr(shadow_module.calendar, "shift", lambda item, *_: next_by_slot[item])
+    runner = IntradayShadowRunner(store)
+    runner.frame = lambda item, runtime: frames.get(item)  # type: ignore[method-assign]
+
+    class _Strategy:
+        def __init__(self, broker, config):
+            self.broker = broker
+            self._decision = None
+
+        async def init(self):
+            return None
+
+        async def on_bar(self, bar):
+            self._decision = None
+            if bar == _slot(27, 11, 30):
+                await self.broker.buy_amount("000001.SZ", 10000)
+
+    class _Loader:
+        @staticmethod
+        def load_from_cache():
+            return {"Dummy30m": _Strategy}
+
+    monkeypatch.setattr("quantide.service.discovery.strategy_loader", _Loader())
+
+    for item in slots:
+        assert runner.run(runtime, item) == 1
+    bars = {bar["bar_slot"]: bar for bar in store.list_bars("paper:p1", "p1", bar_interval="30m")}
+    lunch = bars[bar_slot_text(_slot(27, 13, 30))]["trades"]
+    assert lunch and lunch[0]["tm"] == _slot(27, 13, 0).isoformat(timespec="seconds")
+    assert lunch[0]["price"] == pytest.approx(opens[_slot(27, 13, 30)])
+
+
+def test_30m_shadow_missing_target_open_bucket_does_not_fill_from_previous(tmp_path, monkeypatch):
+    """A missing target bucket must not price a shadow fill from the prior bucket."""
+    store = TrackingStore(tmp_path / "shadow-missing-open.db")
+    slot = _slot(27, 11, 30)
+    store.ensure_run(
+        "paper:p1",
+        "p1",
+        start_date=slot.date(),
+        fill_timing="next_open",
+        bar_interval="30m",
+        start_slot=bar_slot_text(slot),
+    )
+    store.save_shadow_state("paper:p1", "p1", cash=100000, positions=[])
+    runtime = _runtime()
+    slots = [_slot(27, 11, 30), _slot(27, 13, 30)]
+    frames = {_slot(27, 11, 30): _frame(_slot(27, 11, 30), 10.0)}
+    import quantide.service.shadow_intraday as shadow_module
+
+    next_by_slot = dict(zip(slots, slots[1:], strict=False))
+    monkeypatch.setattr(shadow_module.calendar, "is_trade_day", lambda _: True)
+    monkeypatch.setattr(shadow_module.calendar, "floor", lambda now, _: now)
+    monkeypatch.setattr(shadow_module.calendar, "shift", lambda item, *_: next_by_slot[item])
+    runner = IntradayShadowRunner(store)
+    runner.frame = lambda item, runtime: frames.get(item)  # type: ignore[method-assign]
+
+    class _Strategy:
+        def __init__(self, broker, config):
+            self.broker = broker
+            self._decision = None
+
+        async def init(self):
+            return None
+
+        async def on_bar(self, bar):
+            self._decision = None
+            if bar == _slot(27, 11, 30):
+                await self.broker.buy_amount("000001.SZ", 10000)
+
+    class _Loader:
+        @staticmethod
+        def load_from_cache():
+            return {"Dummy30m": _Strategy}
+
+    monkeypatch.setattr("quantide.service.discovery.strategy_loader", _Loader())
+
+    assert runner.run(runtime, _slot(27, 11, 30)) == 1
+    assert runner.run(runtime, _slot(27, 13, 30)) == 0
+    assert store.get_bar("paper:p1", bar_slot_text(_slot(27, 13, 30)), source="dry_run") is None
 
 
 def test_30m_shadow_reads_fill_mode_for_next_open(tmp_path, monkeypatch):
