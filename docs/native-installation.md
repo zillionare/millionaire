@@ -20,15 +20,15 @@ Millionaire 当前发布包没有 Apple Developer ID/公证或 Windows 发行者
 
 ```bash
 # macOS
-shasum -a 256 -c millionaire-0.3.1-macos-arm64.tar.gz.sha256
+shasum -a 256 -c millionaire-0.6.0-macos-arm64.tar.gz.sha256
 
 # Ubuntu
-sha256sum -c millionaire-0.3.1-ubuntu-amd64.deb.sha256
+sha256sum -c millionaire-0.6.0-ubuntu-amd64.deb.sha256
 ```
 
 ```powershell
 # Windows PowerShell
-$package = 'millionaire-0.3.1-windows-x64.exe'
+$package = 'millionaire-0.6.0-windows-x64.exe'
 $expected = ((Get-Content "$package.sha256" -Raw).Trim() -split '\s+')[0]
 $actual = (Get-FileHash $package -Algorithm SHA256).Hash
 if ($actual -ne $expected) { throw 'SHA256 校验失败，请重新下载' }
@@ -36,20 +36,20 @@ if ($actual -ne $expected) { throw 'SHA256 校验失败，请重新下载' }
 
 校验失败时不要继续安装，删除文件并从 Release 重新下载。校验通过后仍需处理未签名提示：
 
-- **macOS Gatekeeper**：若打开安装包或已安装的 `Millionaire.app` 时提示无法验证开发者，先在 Finder 中右键选择“打开”，或进入“系统设置 → 隐私与安全性”，在安全提示下选择“仍要打开”。必要时可在确认校验值后移除该下载文件的隔离标记：`xattr -d com.apple.quarantine millionaire-0.3.1-macos-arm64.tar.gz`；若应用仍被拦截，再对应用执行 `xattr -dr com.apple.quarantine "$HOME/Applications/Millionaire.app"`。不要全局关闭 Gatekeeper。
-- **Windows SmartScreen**：若出现“Windows 已保护你的电脑”，点击“更多信息”，核对文件名与 SHA-256 后选择“仍要运行”。可在 PowerShell 中对已校验文件执行 `Unblock-File .\millionaire-0.3.1-windows-x64.exe`；不要关闭 Defender 或系统级安全功能。
+- **macOS Gatekeeper**：若打开安装包或已安装的 `Millionaire.app` 时提示无法验证开发者，先在 Finder 中右键选择“打开”，或进入“系统设置 → 隐私与安全性”，在安全提示下选择“仍要打开”。必要时可在确认校验值后移除该下载文件的隔离标记：`xattr -d com.apple.quarantine millionaire-0.6.0-macos-arm64.tar.gz`；若应用仍被拦截，再对应用执行 `xattr -dr com.apple.quarantine "$HOME/Applications/Millionaire.app"`。不要全局关闭 Gatekeeper。
+- **Windows SmartScreen**：若出现“Windows 已保护你的电脑”，点击“更多信息”，核对文件名与 SHA-256 后选择“仍要运行”。可在 PowerShell 中对已校验文件执行 `Unblock-File .\millionaire-0.6.0-windows-x64.exe`；不要关闭 Defender 或系统级安全功能。
 
 这些步骤只用于显式放行本次已校验的安装包。若校验值、文件名、发布页或系统提示与本文不一致，停止安装并保留证据，先向发布方确认。
 
 ## 下载与校验
 
-打开 [GitHub Releases](https://github.com/zillionare/millionaire/releases)，选择明确包含本手册对应原生包的版本，同时下载安装包和同名 `.sha256` 文件。以下以 `0.3.1` 为例；只有 Release 实际列出这些文件时才使用，不要拿旧版本或其他架构的包代替。
+打开 [GitHub Releases](https://github.com/zillionare/millionaire/releases)，选择明确包含本手册对应原生包的版本，同时下载安装包和同名 `.sha256` 文件。以下以 `0.6.0` 为例；只有 Release 实际列出这些文件时才使用，不要拿旧版本或其他架构的包代替。
 
 | 平台 | 文件名 |
 | --- | --- |
-| macOS ARM64 | `millionaire-0.3.1-macos-arm64.tar.gz` |
-| Ubuntu x86_64 | `millionaire-0.3.1-ubuntu-amd64.deb` |
-| Windows x64 | `millionaire-0.3.1-windows-x64.exe` |
+| macOS ARM64 | `millionaire-0.6.0-macos-arm64.tar.gz` |
+| Ubuntu x86_64 | `millionaire-0.6.0-ubuntu-amd64.deb` |
+| Windows x64 | `millionaire-0.6.0-windows-x64.exe` |
 
 ## macOS 安装
 
@@ -57,9 +57,9 @@ if ($actual -ne $expected) { throw 'SHA256 校验失败，请重新下载' }
 
 ```bash
 uname -m
-shasum -a 256 -c millionaire-0.3.1-macos-arm64.tar.gz.sha256
-tar -xzf millionaire-0.3.1-macos-arm64.tar.gz
-cd millionaire-0.3.1-macos-arm64
+shasum -a 256 -c millionaire-0.6.0-macos-arm64.tar.gz.sha256
+tar -xzf millionaire-0.6.0-macos-arm64.tar.gz
+cd millionaire-0.6.0-macos-arm64
 sh install.sh
 ```
 
@@ -80,8 +80,8 @@ sh install.sh
 ## Ubuntu 安装
 
 ```bash
-sha256sum -c millionaire-0.3.1-ubuntu-amd64.deb.sha256
-sudo apt install ./millionaire-0.3.1-ubuntu-amd64.deb
+sha256sum -c millionaire-0.6.0-ubuntu-amd64.deb.sha256
+sudo apt install ./millionaire-0.6.0-ubuntu-amd64.deb
 sudo millionaire service status
 ```
 
@@ -98,7 +98,7 @@ ssh -L 18130:127.0.0.1:8130 your-user@your-server
 在 PowerShell 中进入下载目录，核对校验值：
 
 ```powershell
-$package = 'millionaire-0.3.1-windows-x64.exe'
+$package = 'millionaire-0.6.0-windows-x64.exe'
 $expected = ((Get-Content "$package.sha256" -Raw).Trim() -split '\s+')[0]
 $actual = (Get-FileHash $package -Algorithm SHA256).Hash
 if ($actual -ne $expected) { throw 'SHA256 校验失败，请重新下载' }
@@ -143,6 +143,6 @@ sudo millionaire service start --system
 
 Ubuntu 默认代码位于 `/opt/millionaire`，运行用户为 `millionaire`，持久数据在 `/var/lib/millionaire`。使用 `sudo apt remove millionaire` 卸载程序时保留数据；显式执行 `apt purge` 会删除该目录。系统服务管理命令需要 sudo。
 
-Windows 默认程序目录为 `C:\Program Files\Millionaire`，持久数据位于 `C:\ProgramData\Millionaire`。升级再次运行新版安装器。卸载默认保留数据；交互卸载会另行提供删除数据选项，默认回答否。非管理员启动/停止系统服务时控制器会请求 UAC。
+Windows 默认程序目录为 `C:\Program Files\Millionaire`，持久数据位于 `C:\ProgramData\Millionaire`。升级再次运行新版安装器：安装器先把候选运行时暂存到临时目录，在退出托盘、停止服务或覆盖任何文件之前，用**候选版本**对现有服务实际使用的 profile（从 `millionaire-service.xml` 读取的配置/数据根，而非固定默认路径）做只读迁移检查；配置根与数据根必须经 profile 配对证明属于同一 profile，交叉配对会被受控拒绝。预检成功后会写下一份本轮升级交接记录（已核验的 config/data 根、profile 标识、候选版本与预检时 XML 的摘要）。安装/启动新服务时，重新注册会核对当前 `millionaire-service.xml` 仍与预检时字节一致且解析出同一对根，只有该记录授权的这一对根会被登记；预检后 XML 被替换、记录缺失或无关环境变量指向另一套根都会被拒绝并保留原文件，不会被当作全新安装覆盖。旧版本对当前数据库看似 `CURRENT`，但新版本可能需要迁移；这种需要原地迁移或无法证明兼容的情况会被受控拒绝，保留旧程序、托盘与数据不变，并在安装日志中说明。只有确认无需迁移才继续停止旧服务并安装；安装/启动新服务后还会执行严格版本感知健康检查，端口可达但版本不符不算成功。卸载默认保留数据；交互卸载会另行提供删除数据选项，默认回答否。非管理员启动/停止系统服务时控制器会请求 UAC。
 
 打开网页后继续[初始化](initialization.md)。日常升级、备份与恢复见[运维](operations.md)。源码安装方式见[开发者安装](installation.md)，实时行情配置见[行情扩展](quote-extensions.md)。

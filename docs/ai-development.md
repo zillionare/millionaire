@@ -143,3 +143,22 @@ millionaire strategy check --backtest <portfolio_id> --json
 ```
 
 > 说明：`strategy check <策略名>` 面向内置策略类名；自定义用户策略需先运行回测再用 `--backtest <portfolio_id>` 重检。具体检查项、源码离线审计扩展与多周期对照规则详见[多周期机器学习策略](multi-interval-strategies.md)、[策略风洞](strategy-wind-tunnel.md)与[策略与因子审计](strategy-audit.md)。
+
+### 4. 导出官方技能到外部 Agent 目录
+
+官方因子研究技能随程序内嵌（只读），并声明 `skill_version`（等于当前应用版本）与 `plugin_api_version`（该技能依赖的插件契约版本）。仓库根目录的 `skills/millionaire-factor-mining/SKILL.md` 与 `.github/skills/` 镜像字节一致，可直接挂载；也可以让程序把同一份内容导出到指定 Agent 技能根目录：
+
+```bash
+# 导出到项目级默认目录（./.github/skills/millionaire-factor-mining/）
+millionaire skill install --json
+
+# 导出到指定 Agent 技能根目录（其下创建 millionaire-factor-mining/）
+millionaire skill install --target ~/.claude/skills --json
+millionaire skill install --target ~/.config/opencode/skills --json
+```
+
+`status` 为 `INSTALLED`（首次写入）、`UNCHANGED`（已存在且已满足当前 `skill_version` 与 `plugin_api_version` 契约，不重写）或 `UPDATED`（覆盖旧版本，并在 `previous_skill_version` 报告被替换的版本）；目录不可写时为 `TARGET_UNAVAILABLE` 且退出码 `5`。`skill_version` 已是最新但 `plugin_api_version` 落后（或缺失）的副本判定为过期，会被重写为 `UPDATED`，因此按诊断给出的下一步命令重跑一次即可清除告警；已满足契约或比随包版本更新的副本保持 `UNCHANGED`，不会被降级。只写 `millionaire-factor-mining/` 子目录，同目录下的其它第三方技能不会被读取、覆盖或删除；也不允许导出到 Millionaire 源码目录。目标路径（含祖先目录）出现用户可控符号链接、或目标 `SKILL.md` 不是普通文件（FIFO、设备、叶子链接）时拒绝读写并返回 `SKILL_TARGET_NOT_OWNED`；只放行操作系统自身的根别名（如 macOS 的 `/tmp`、`/var`）。
+
+升级后，程序内嵌技能随 `current` 一起更新，但外部副本不会由安装器改写。`millionaire doctor` / `millionaire migrate check` 会比对已导出副本的 `skill_version` 与 `plugin_api_version`，落后时输出 `SKILL_OUTDATED` 警告与可直接执行的下一步命令 `millionaire skill install --target <path>`。该命令按当前平台的 shell 引用路径（POSIX 使用 `shlex.quote`，Windows 建议 PowerShell 单引号），因此带空格、引号或 shell 元字符的目录会作为单个参数传递。该警告不影响 `ok`、不改变退出码、不阻断服务启动；诊断只读取已登记根目录与随包技能，遇到符号链接或非普通文件时不下结论、不读取。
+
+导出成功后，程序会在已初始化的配置目录记录一份 `skill-targets.json`：它是**本机 Agent 导出目的地登记**（只保存导出根目录字符串），不包含任何技能内容，供上述诊断扫描使用。登记发生在任何一次成功的显式导出之后，包括 `UNCHANGED`：恢复到新 profile 后，即使外部副本已是最新，重跑一次 `skill install --target <path>` 即可重新登记该根；已登记且内容相同的根不会重复改写。配置目录尚未初始化时不写任何文件。登记使用独占创建的临时文件原子替换，不会删除或覆盖未证明属于本次调用的临时文件。
