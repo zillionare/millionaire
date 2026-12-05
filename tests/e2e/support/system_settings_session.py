@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,6 +71,9 @@ def _reset_global_state() -> None:
     init_wizard_page._sync_status = dict(_SYNC_STATUS_TEMPLATE)
     init_wizard_page._set_download_error(None)
     init_wizard_page._set_reconfigure_mode(False)
+    jobs_module = sys.modules.get("quantide.web.pages.system.jobs")
+    if jobs_module is not None:
+        jobs_module._job_enabled_state.clear()
     _reset_broker_registry()
     _reset_market_data_hub()
 
