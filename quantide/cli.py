@@ -15,18 +15,7 @@ from typing import Any, cast
 
 import uvicorn
 
-from quantide.service.research_cli import (
-    backtest_run_payload,
-    check_factor,
-    data_status,
-    envelope,
-    envelope_json,
-    init_factor,
-    list_factors,
-    preset_list_payload,
-    preset_save_payload,
-    run_study,
-)
+from quantide.service.cli_envelope import envelope, envelope_json
 
 
 def _truthy(value: str | None) -> bool:
@@ -204,13 +193,6 @@ def _add_research_parsers(commands: argparse._SubParsersAction[argparse.Argument
 
 
 def _add_upgrade_parsers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """Register diagnostics, explicit-output cold backup, and official Skill export."""
-    skill = commands.add_parser("skill", help="export the official Agent skill")
-    install = skill.add_subparsers(dest="skill_command", required=True).add_parser(
-        "install", help="copy the official skill into an Agent skill root"
-    )
-    install.add_argument("--target", metavar="PATH")
-    install.add_argument("--json", action="store_true")
     doctor = commands.add_parser("doctor", help="run read-only application and storage checks")
     doctor.add_argument("--json", action="store_true")
     migrate = commands.add_parser(
@@ -219,6 +201,12 @@ def _add_upgrade_parsers(commands: argparse._SubParsersAction[argparse.ArgumentP
     migrate_commands = migrate.add_subparsers(dest="migrate_command")
     check = migrate_commands.add_parser("check", help="report pending migrations without writing")
     check.add_argument("--json", action="store_true")
+    apply = migrate_commands.add_parser(
+        "apply",
+        help="report apply readiness; writes stay refused until verified backups are wired",
+    )
+    apply.add_argument("--backup-dir", metavar="PATH")
+    apply.add_argument("--json", action="store_true")
     backup = commands.add_parser(
         "backup",
         help="create and verify a candidate profile bundle (default scope only)",
@@ -241,6 +229,22 @@ def _add_upgrade_parsers(commands: argparse._SubParsersAction[argparse.ArgumentP
         "activity", help="report whether the explicit profile is stopped (read-only)"
     )
     activity.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    restore = commands.add_parser(
+        "restore",
+        help="restore a verified candidate bundle into a new empty directory",
+    )
+    restore.add_argument("--bundle", metavar="PATH")
+    restore.add_argument("--target", metavar="PATH")
+    restore.add_argument("--json", action="store_true")
+    skill = commands.add_parser(
+        "skill", help="export the official Agent skill to an Agent directory"
+    )
+    skill_commands = skill.add_subparsers(dest="skill_command")
+    install = skill_commands.add_parser(
+        "install", help="copy the official skill into an Agent skill root"
+    )
+    install.add_argument("--target", metavar="PATH")
+    install.add_argument("--json", action="store_true")
 
 
 def _params_json(value: str | None) -> dict[str, Any]:
@@ -323,6 +327,8 @@ def _command_name(args: argparse.Namespace) -> str:
 
 
 def _data_status_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.research_cli import data_status
+
     return (
         envelope(
             "data.status",
@@ -336,15 +342,21 @@ def _data_status_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]
 
 
 def _factor_list_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.research_cli import list_factors
+
     return envelope("factor.list", ok=True, status="OK", exit_code=0, data=list_factors()), 0
 
 
 def _factor_init_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.research_cli import init_factor
+
     data = init_factor(args.factor_id, group=args.group, directory=args.dir)
     return envelope("factor.init", ok=True, status="OK", exit_code=0, data=data), 0
 
 
 def _factor_check_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.research_cli import check_factor
+
     cutoffs = [value for value in map(_date, args.cutoff) if value is not None]
     return check_factor(
         args.target,
@@ -355,6 +367,8 @@ def _factor_check_command(args: argparse.Namespace) -> tuple[dict[str, Any], int
 
 
 def _factor_study_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.research_cli import run_study
+
     return run_study(
         args.factor_id,
         start=_date(args.start) or dt.date.today(),
@@ -365,10 +379,14 @@ def _factor_study_command(args: argparse.Namespace) -> tuple[dict[str, Any], int
 
 
 def _preset_list_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.research_cli import preset_list_payload
+
     return envelope("preset.list", ok=True, status="OK", exit_code=0, data=preset_list_payload()), 0
 
 
 def _preset_save_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.research_cli import preset_save_payload
+
     features = [item.strip() for item in args.features.split(",") if item.strip()]
     data = preset_save_payload(
         args.preset_id,
@@ -404,6 +422,8 @@ def _risk_extension_command(args: argparse.Namespace) -> tuple[dict[str, Any], i
 
 
 def _backtest_run_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.research_cli import backtest_run_payload
+
     start = _date(args.start)
     end = _date(args.end)
     if start is None or end is None:
@@ -433,6 +453,18 @@ def _migrate_check_command(args: argparse.Namespace) -> tuple[dict[str, Any], in
     return migrate_check_payload()
 
 
+def _migrate_apply_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.upgrade_cli import migrate_apply_payload
+
+    return migrate_apply_payload(backup_dir=getattr(args, "backup_dir", None))
+
+
+def _skill_install_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.skill_cli import install_skill
+
+    return install_skill(getattr(args, "target", None))
+
+
 def _backup_create_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     from quantide.service.backup_cli import backup_create
 
@@ -451,6 +483,12 @@ def _backup_activity_command(args: argparse.Namespace) -> tuple[dict[str, Any], 
     return activity_payload(args)
 
 
+def _restore_command(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    from quantide.service.restore_cli import restore_bundle
+
+    return restore_bundle(args)
+
+
 _COMMANDS = {
     ("data", "status"): _data_status_command,
     ("factor", "list"): _factor_list_command,
@@ -465,9 +503,12 @@ _COMMANDS = {
     ("risk-extension", "status"): _risk_extension_command,
     ("doctor", ""): _doctor_command,
     ("migrate", "check"): _migrate_check_command,
+    ("migrate", "apply"): _migrate_apply_command,
     ("backup", ""): _backup_create_command,
     ("backup", "verify"): _backup_verify_command,
     ("backup", "activity"): _backup_activity_command,
+    ("restore", ""): _restore_command,
+    ("skill", "install"): _skill_install_command,
 }
 
 
@@ -523,13 +564,12 @@ def _error_payload(command: str, exc: Exception) -> tuple[dict[str, Any], int]:
 
 
 def _run_upgrade(args: argparse.Namespace) -> int:
-    """Run storage diagnostics and cold backup before research-runtime imports.
-
-    ``doctor``/``migrate check`` include read-only Skill diagnostics. The backup
-    branch remains independent of restore/apply, and no branch starts a service
-    manager.
-    """
-    subcommand = getattr(args, "migrate_command", None) or getattr(args, "backup_command", None)
+    """Run storage/backup commands before any research-runtime import."""
+    subcommand = (
+        getattr(args, "migrate_command", None)
+        or getattr(args, "skill_command", None)
+        or getattr(args, "backup_command", None)
+    )
     key = (str(args.command), str(subcommand or ""))
     handler = _COMMANDS.get(key)
     if handler is None:
@@ -561,6 +601,16 @@ def _run_upgrade(args: argparse.Namespace) -> int:
         from quantide.service.backup_cli import render_text
 
         print(render_text(payload))
+        return exit_code
+    if key[0] == "restore":
+        from quantide.service.restore_cli import render_text
+
+        print(render_text(payload))
+        return exit_code
+    if key[0] == "skill":
+        from quantide.service.skill_cli import render_install_text
+
+        print(render_install_text(payload))
         return exit_code
     from quantide.service.upgrade_cli import render_text
 
@@ -606,17 +656,6 @@ def _run_research(args: argparse.Namespace) -> int:
             raise
         payload, exit_code = _error_payload(command, exc)
     _emit(payload, getattr(args, "json", False))
-    return exit_code
-
-
-def _run_skill_install(args: argparse.Namespace) -> int:
-    from quantide.service.skill_cli import install_skill, render_install_text
-
-    payload, exit_code = install_skill(args.target)
-    if args.json:
-        _emit(payload, True)
-    else:
-        print(render_install_text(payload))
     return exit_code
 
 
@@ -672,10 +711,10 @@ def main(argv: list[str] | None = None) -> int:
     _add_research_parsers(commands)
     args = parser.parse_args(argv)
 
-    # Storage diagnostics and cold backup must run before the research runtime,
-    # Web imports or any SQLite initialization. They never open a writable
-    # source connection.
-    if args.command in {"doctor", "migrate", "backup"}:
+    # Read-only diagnostics and backup commands must run before the research
+    # runtime, Web imports or any SQLite initialization. They never open a
+    # writable connection to the source profile.
+    if args.command in {"doctor", "migrate", "skill", "backup", "restore"}:
         return _run_upgrade(args)
     if args.command in {
         "data",
@@ -697,8 +736,6 @@ def main(argv: list[str] | None = None) -> int:
         from quantide.providers.extensions import manage_quote_provider
 
         return manage_quote_provider(args.action)
-    if args.command == "skill" and args.skill_command == "install":
-        return _run_skill_install(args)
     if args.command == "service":
         from quantide.service.host_service import manage_service
 

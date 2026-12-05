@@ -5,9 +5,9 @@ initialization and every write path. They reuse the same strict startup profile
 locator and full production profile inspection that the web factory uses, then
 plan migrations against the frozen production registry.
 
-This module is the read-only slice only: it does not import the Skill CLI, the
-backup CLI or the migrate-apply path. ``doctor``/``migrate check`` therefore
-never open a writable connection to the source profile.
+No production successor migration exists yet, so a current v1 profile always
+has an empty pending list. A test-only registry may be injected into the service
+functions below; the CLI itself always uses :data:`PRODUCTION_REGISTRY`.
 
 Exit codes follow the v0.6 upgrade contract:
 
@@ -71,8 +71,7 @@ _NEXT_STEP = {
         "本检查不会创建数据库或清单，也不会执行迁移。"
     ),
     StorageState.MIGRATION_REQUIRED: (
-        "数据库需要迁移。请先停止服务并运行 millionaire backup --output PATH 生成候选包"
-        "（PATH 为仓外、父目录已存在且尚不存在的新目标），"
+        "数据库需要迁移。请先停止服务并运行 millionaire backup 生成候选包，"
         "再运行 millionaire migrate apply --backup-dir PATH。apply 会独立核验"
         "该包属于当前 profile、版本与业务状态，并持有停服/迁移锁后才写入；"
         "备份不合格或锁被占用时拒绝且不修改数据库。"
@@ -374,7 +373,7 @@ def _payload(
     command: str,
     diagnosis: UpgradeDiagnosis,
     versions: VersionInfo,
-    diagnostics: list[dict[str, Any]] | None = None,
+    skill_diagnostics: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     config_version, data_layout_version = _profile_versions(diagnosis.inspection)
     pending = [
@@ -415,7 +414,7 @@ def _payload(
         status=diagnosis.state.value,
         exit_code=diagnosis.exit_code,
         data=data,
-        diagnostics=[*_diagnostic(diagnosis), *(diagnostics or [])],
+        diagnostics=[*_diagnostic(diagnosis), *(skill_diagnostics or [])],
     )
 
 
@@ -433,7 +432,7 @@ def doctor_payload(
             "doctor",
             diagnosis,
             get_version_info(),
-            diagnostics=skill_diagnostics(config_home),
+            skill_diagnostics(config_home),
         ),
         diagnosis.exit_code,
     )
@@ -453,10 +452,213 @@ def migrate_check_payload(
             "migrate.check",
             diagnosis,
             get_version_info(),
-            diagnostics=skill_diagnostics(config_home),
+            skill_diagnostics(config_home),
         ),
         diagnosis.exit_code,
     )
+
+
+_APPLY_MISSING_BACKUP = (
+    "migrate apply 需要 --backup-dir PATH，且该目录必须是已核验的迁前备份；"
+    "没有备份就不执行迁移。数据库未改动，也未创建备份目录。"
+)
+
+
+def _apply_extra(diagnosis: UpgradeDiagnosis, backup_dir: str | None) -> dict[str, Any]:
+    version = _current_db_version(diagnosis.inspection)
+    return {
+        "from_version": version,
+        "to_version": version,
+        "applied": [],
+        "backup_dir": backup_dir,
+        "backup_created": False,
+        "backup_verified": False,
+        "source_modified": False,
+        "lock_acquired": False,
+    }
+
+
+def _resolve_homes(
+    config_home: str | Path | None,
+) -> tuple[Path, Path] | None:
+    """Resolve the stopped profile's config and data roots, or ``None``."""
+    try:
+        home = Path(config_home) if config_home is not None else get_app_config_dir()
+        profile = inspect_startup_profile(home, db_path=home / DATABASE_FILE_NAME)
+    except (OSError, ValueError, StartupStorageError):
+        return None
+    if profile.data_home is None:
+        return None
+    return profile.config_home, profile.data_home
+
+
+def _remaining_pending(
+    config_home: str | Path | None, registry: MigrationRegistry
+) -> list[dict[str, Any]]:
+    """Return the pending steps left after a write, using the same registry."""
+    from quantide.migrations.runner import MigrationError, plan_migrations
+
+    if config_home is None:
+        return []
+    try:
+        plan = plan_migrations(Path(config_home) / DATABASE_FILE_NAME, registry=registry)
+    except MigrationError:
+        return []
+    return [
+        {
+            "version": migration.version,
+            "name": migration.name,
+            "checksum": migration.checksum,
+        }
+        for migration in plan.pending
+    ]
+
+
+def _apply_success(
+    payload: dict[str, Any],
+    outcome: Any,
+    *,
+    config_home: str | Path | None,
+    registry: MigrationRegistry,
+) -> tuple[dict[str, Any], int]:
+    data = payload["data"]
+    data.update(
+        {
+            "db_schema": outcome.to_version,
+            "target_db_schema": outcome.to_version,
+            "from_version": outcome.from_version,
+            "to_version": outcome.to_version,
+            "applied": list(outcome.applied),
+            "backup_verified": outcome.backup is not None,
+            "source_modified": outcome.source_modified,
+            "lock_acquired": bool(outcome.applied),
+            "duration_ms": outcome.duration_ms,
+        }
+    )
+    # Re-plan against the same registry after the write so ``pending`` and the
+    # rendered text describe what is actually left, not the pre-migration plan.
+    # The production startup guard only knows v1, so a test registry's post-write
+    # state is read straight from the migration plan instead of that guard.
+    pending = _remaining_pending(config_home, registry)
+    data["pending"] = pending
+    data["backup_required"] = bool(pending)
+    if pending:
+        payload["diagnostics"] = [
+            {
+                "code": "MIGRATION_REQUIRED",
+                "message": "仍有待执行迁移步骤；本次已提交的步骤见 applied。",
+            }
+        ]
+    else:
+        payload["diagnostics"] = []
+    payload["status"] = "MIGRATED"
+    payload["ok"] = True
+    payload["exit_code"] = EXIT_CURRENT
+    return payload, EXIT_CURRENT
+
+
+def _apply_refusal(
+    payload: dict[str, Any],
+    refusal: Any,
+    *,
+    config_home: str | Path | None,
+    registry: MigrationRegistry,
+) -> tuple[dict[str, Any], int]:
+    status = {
+        "LOCKED": "LOCKED",
+        "MIGRATION_FAILED": "FAILED",
+        "ACTIVITY_UNKNOWN": "UNKNOWN",
+    }.get(refusal.code, "MIGRATION_REQUIRED")
+    payload["status"] = status
+    payload["ok"] = False
+    payload["exit_code"] = refusal.exit_code
+    data = payload["data"]
+    data.update(
+        {
+            "from_version": refusal.from_version,
+            "to_version": refusal.stored_version,
+            "db_schema": refusal.stored_version,
+            "applied": list(refusal.applied),
+            "backup_verified": refusal.backup_verified,
+            "source_modified": refusal.source_modified,
+            "lock_acquired": refusal.lock_acquired,
+            "rolled_back": refusal.rolled_back,
+            "failed_stage": refusal.stage,
+        }
+    )
+    # After a partial commit, report only the steps that are actually left.
+    if refusal.applied:
+        pending = _remaining_pending(config_home, registry)
+        data["pending"] = pending
+        data["backup_required"] = bool(pending)
+    payload["diagnostics"] = [{"code": refusal.code, "message": refusal.detail}]
+    return payload, refusal.exit_code
+
+
+def migrate_apply_payload(
+    *,
+    config_home: str | Path | None = None,
+    registry: MigrationRegistry = PRODUCTION_REGISTRY,
+    backup_dir: str | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Build the ``migrate apply`` envelope and, when eligible, really apply.
+
+    ``CURRENT`` is a real no-op: the pending list is empty, nothing is created
+    or rewritten, and the caller-supplied ``--backup-dir`` is echoed but never
+    created. ``MIGRATION_REQUIRED`` only writes when all of the following hold:
+    ``--backup-dir`` is supplied, the bundle is independently proven to belong
+    to this profile at the plan's current version and current business state,
+    and the profile stop locks plus the canonical migration lock are held. On
+    success the status is ``MIGRATED`` with the real ``from``/``to`` versions
+    and ``applied`` names. Any refusal (missing/invalid/mismatched backup,
+    held lock, activity unknown, or a failed migration that rolled back) keeps
+    the source untouched and reports why. No registry injection is exposed
+    through the CLI; the production registry is the only one used there.
+    """
+    diagnosis = diagnose(config_home, registry=registry)
+    payload = _payload("migrate.apply", diagnosis, get_version_info())
+    payload["data"].update(_apply_extra(diagnosis, backup_dir))
+    if diagnosis.state is StorageState.CURRENT:
+        payload["status"] = "CURRENT"
+        payload["ok"] = True
+        payload["exit_code"] = EXIT_CURRENT
+        return payload, EXIT_CURRENT
+    if diagnosis.state is not StorageState.MIGRATION_REQUIRED:
+        return payload, diagnosis.exit_code
+    if not backup_dir:
+        payload["status"] = "MIGRATION_REQUIRED"
+        payload["ok"] = False
+        payload["exit_code"] = EXIT_REQUEST
+        payload["diagnostics"] = [{"code": "MISSING_BACKUP_DIR", "message": _APPLY_MISSING_BACKUP}]
+        return payload, EXIT_REQUEST
+
+    homes = _resolve_homes(config_home)
+    if homes is None:
+        payload["status"] = "MIGRATION_REQUIRED"
+        payload["ok"] = False
+        payload["exit_code"] = EXIT_INCOMPATIBLE
+        payload["diagnostics"] = [
+            {
+                "code": "PROFILE_UNRESOLVED",
+                "message": "无法确定该 profile 的配置/数据目录，拒绝执行迁移，数据库未改动。",
+            }
+        ]
+        return payload, EXIT_INCOMPATIBLE
+
+    from quantide.service.migrate_apply import ApplyRefused, apply_pending_migrations
+
+    config, data = homes
+    try:
+        outcome = apply_pending_migrations(
+            config_home=config,
+            data_home=data,
+            database=config / DATABASE_FILE_NAME,
+            backup_dir=Path(backup_dir),
+            registry=registry,
+        )
+    except ApplyRefused as refusal:
+        return _apply_refusal(payload, refusal, config_home=config, registry=registry)
+    return _apply_success(payload, outcome, config_home=config, registry=registry)
 
 
 def _header_lines(payload: dict[str, Any]) -> list[str]:
@@ -507,6 +709,22 @@ def _pending_lines(data: dict[str, Any], status: str) -> list[str]:
     return lines
 
 
+def _applied_lines(data: dict[str, Any], status: str) -> list[str]:
+    applied = data.get("applied") or []
+    if not applied:
+        return []
+    lines = ["本次已提交迁移:"]
+    for name in applied:
+        lines.append(f"- {name}")
+    if status == "FAILED":
+        lines.append(
+            "注意: 仅失败步骤回滚，上面已提交的步骤保留；当前数据库版本 v{}。".format(
+                data.get("db_schema")
+            )
+        )
+    return lines
+
+
 def _diagnostic_lines(diagnostics: list[dict[str, Any]]) -> list[str]:
     if not diagnostics:
         return []
@@ -524,6 +742,7 @@ def render_text(payload: dict[str, Any]) -> str:
     lines = [
         *_header_lines(payload),
         *_pending_lines(data, status),
+        *_applied_lines(data, status),
         *_diagnostic_lines(diagnostics),
     ]
     return "\n".join(lines)
@@ -538,6 +757,7 @@ __all__ = [
     "UpgradeDiagnosis",
     "diagnose",
     "doctor_payload",
+    "migrate_apply_payload",
     "migrate_check_payload",
     "render_text",
 ]
