@@ -25,8 +25,6 @@ from tests.e2e.support.auth_fixture import ensure_test_admin
 from tests.e2e.support.market_seed import seed_market_data
 from tests.e2e.support.sqlite_state import capture_sqlite_state, restore_sqlite_state
 
-
-
 _SYNC_STATUS_TEMPLATE = {
     "is_running": False,
     "current_task": "",
@@ -113,7 +111,11 @@ def offline_startup_maintenance():
 def open_system_settings_client(app_config_dir: Path, market_home: Path | None = None):
     """Open an authenticated client against an existing app config dir."""
     if market_home is not None:
-        _seed_market_data(market_home)
+        # A first-install market root is an empty external directory. Pair it
+        # with the config profile before seeding files, exactly like the real
+        # onboarding save. Pairing after seeding would (correctly) refuse an
+        # existing unpaired market directory.
+        market_home.mkdir(parents=True, exist_ok=True)
     with offline_startup_maintenance():
         app = create_app(
             app_config_dir=app_config_dir,
@@ -121,6 +123,10 @@ def open_system_settings_client(app_config_dir: Path, market_home: Path | None =
         )
         ensure_test_admin()
         if market_home is not None:
+            from quantide.migrations.pairing import pair_new_data_home
+
+            pair_new_data_home(app_config_dir, market_home)
+            _seed_market_data(market_home)
             _seed_initialized_state(market_home)
             # The app was created before the seeded state existed, so its own
             # bootstrap skipped ``init_data``.  Bind the data layer to the

@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import pytest
 
 import quantide.service.init_wizard as init_wizard_module
-from quantide.config.paths import DEFAULT_DATA_HOME
 from quantide.core.init_wizard_steps import WIZARD_FINAL_STEP, WIZARD_TOTAL_STEPS
 from quantide.data.models.app_state import AppState
 from quantide.service.init_wizard import InitWizardService
@@ -305,8 +304,10 @@ def test_save_runtime_config_keeps_auth_on_fixed_config_db(db, monkeypatch, tmp_
     assert rebound["db_path"] == str((tmp_path / "config" / "quantide.db").resolve())
 
 
-def test_save_runtime_config_defaults_blank_home_and_expands_user(db, monkeypatch):
+def test_save_runtime_config_defaults_blank_home_and_expands_user(db, monkeypatch, tmp_path):
     monkeypatch.delenv("QUANTIDE_DATA_HOME", raising=False)
+    blank_home = tmp_path / "blank-market"
+    monkeypatch.setenv("QUANTIDE_DATA_HOME", str(blank_home))
     service = InitWizardService()
 
     service.save_runtime_config(
@@ -317,7 +318,8 @@ def test_save_runtime_config_defaults_blank_home_and_expands_user(db, monkeypatc
     )
 
     state = service.get_state(force_refresh=True)
-    assert state.app_home == str(Path(DEFAULT_DATA_HOME).expanduser())
+    assert state.app_home == str(blank_home)
+    assert (blank_home / "data_manifest.json").is_file()
 
 
 def test_save_data_init_config_requires_tushare_token(db):

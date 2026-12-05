@@ -1,10 +1,29 @@
-"""Versioned SQLite migration kernel (batches 1-2).
+"""Versioned SQLite migration kernel.
 
-Batch 1 exposes the immutable registry, read-only planning and the lock-guarded
-transactional applier, plus the frozen v1 production schema. Batch 2 adds the v1
-manifest primitives, the strict production-profile inspector, the explicit v1
-profile initializer and the first-install data-home pairing. The startup guard,
-backup, restore, rehearsal and installer wiring arrive later.
+Exposes the immutable registry, read-only planning and the lock-guarded
+transactional applier, plus the read-only startup guard and profile
+initializer. The read-only ``doctor`` / ``migrate check`` commands live in
+``quantide.service.upgrade_cli``. The cold single-database snapshot and its
+strict manifest live in ``quantide.migrations.backup`` and
+``quantide.migrations.backup_manifest``; the three-file profile backup
+directory lives in ``quantide.migrations.profile_backup``; the read-only
+inventory plan for a future complete backup lives in
+``quantide.migrations.backup_inventory`` and can optionally include an explicit
+read-only market-data plan from ``quantide.migrations.market_data_inventory``;
+controlled staging of the planned
+non-core user files lives in ``quantide.migrations.user_staging``; and the
+candidate bundle assembler plus its offline read-only verifier live in
+``quantide.migrations.backup_bundle`` (scope ``profile_bundle_candidate``, still
+``complete_backup=false`` / ``restore_ready=false``); the read-only restore
+preflight lives in ``quantide.migrations.restore_preflight`` and only plans an
+isolated target mapping. The rehearsal-only selection cutover lives in
+``quantide.migrations.rehearsal_cutover``: it only switches a dedicated marker
+inside a brand-new private rehearsal root, never the installer ``current``
+pointer or a production profile. The user-facing ``millionaire backup`` and
+``millionaire restore`` commands live in ``quantide.service.backup_cli`` and
+``quantide.service.restore_cli``; restore only rebuilds a verified candidate
+into a new empty directory and never overwrites an existing profile. Installer
+integration arrives in a later package.
 """
 
 from quantide.migrations.baseline import (

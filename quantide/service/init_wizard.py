@@ -7,13 +7,15 @@ import datetime
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
 from quantide.config.dev_stubs import dev_stubs_enabled, ensure_dev_stubs_started
 from quantide.config.features import supports_live_trading
-from quantide.config.paths import get_app_db_path, normalize_data_home
+from quantide.config.paths import get_app_config_dir, get_app_db_path, normalize_data_home
 from quantide.config.settings import (
     get_data_source,
     get_dingtalk_access_token,
@@ -33,7 +35,10 @@ from quantide.core.init_wizard_steps import (
 from quantide.data.fetchers.registry import register_builtin_fetchers
 from quantide.data.models.app_state import AppState
 from quantide.data.sqlite import db
-from quantide.service.workspace_dirs import normalize_workspace_directories
+from quantide.service.workspace_dirs import (
+    WorkspaceDirectories,
+    normalize_workspace_directories,
+)
 from quantide.web.auth.manager import AuthManager
 
 
@@ -286,26 +291,53 @@ class InitWizardService:
             prefix: 服务前缀。
             factor_dir: 用户因子目录；None 表示保留当前值。
             strategy_dir: 用户策略目录；None 表示保留当前值。
+
+        The first onboarding save (``init_completed`` is false) may select a new
+        external data home. That home is paired with the config profile's
+        ``profile_id`` before ``AppState.app_home`` is persisted. A completed
+        profile only accepts the path it already uses in this slice: changing a
+        configured root requires an explicit move/migration in a later package
+        and is refused here without creating a manifest or touching files.
         """
         from quantide.config.server_address import validate_address
+        from quantide.migrations.pairing import DataPairingError
 
         host, port = validate_address(host, port)
         state = self.get_state()
-        directories = normalize_workspace_directories(
-            normalize_data_home(home),
-            factor_dir if factor_dir is not None else state.factor_dir,
-            strategy_dir if strategy_dir is not None else state.strategy_dir,
-        )
-        factor_changed = state.factor_dir != directories.factor_dir
+        normalized_home = normalize_data_home(home)
 
-        state.app_home = directories.data_home
-        state.factor_dir = directories.factor_dir
-        state.strategy_dir = directories.strategy_dir
-        state.app_host = host.strip()
-        state.app_port = int(port)
-        state.app_prefix = prefix.strip() or "/"
-        self.save_state(state)
-        if factor_changed:
+        if state.init_completed:
+            self._refuse_completed_root_change(state, normalized_home)
+        try:
+            directories = self._paired_workspace_directories(
+                state,
+                normalized_home,
+                factor_dir,
+                strategy_dir,
+            )
+        except DataPairingError as error:
+            raise ValueError(str(error)) from error
+
+        updated = replace(
+            state,
+            app_home=directories.data_home,
+            factor_dir=directories.factor_dir,
+            strategy_dir=directories.strategy_dir,
+            app_host=host.strip(),
+            app_port=int(port),
+            app_prefix=prefix.strip() or "/",
+        )
+        try:
+            self.save_state(updated)
+        except Exception:
+            # The in-memory cache must not lead the persisted row to a new root.
+            self._state = state
+            raise
+        self._after_runtime_saved(state, directories)
+
+    def _after_runtime_saved(self, previous: AppState, directories: WorkspaceDirectories) -> None:
+        """Refresh factor plugins and auth binding after the saved row moved."""
+        if previous.factor_dir != directories.factor_dir:
             from quantide.factors.plugins import clear_plugin_cache
 
             clear_plugin_cache()
@@ -315,6 +347,41 @@ class InitWizardService:
             if getattr(auth.auth_db, "db_path", None) != db_path:
                 auth.rebind_database(db_path)
         logger.info("运行环境配置已保存")
+
+    @staticmethod
+    def _refuse_completed_root_change(state: AppState, normalized_home: str) -> None:
+        """Refuse a completed profile root change unless the root is unchanged."""
+        current = Path(normalize_data_home(state.app_home)).resolve()
+        chosen = Path(normalized_home).resolve()
+        if current != chosen:
+            raise ValueError(
+                "初始化已完成，暂不支持在设置页自动更换数据目录；"
+                "现有数据不会迁移。请继续使用当前目录，或使用后续版本提供的迁移流程。"
+            )
+
+    def _paired_workspace_directories(
+        self,
+        state: AppState,
+        normalized_home: str,
+        factor_dir: str | None,
+        strategy_dir: str | None,
+    ) -> WorkspaceDirectories:
+        """Create/probe the three dirs and pair a new onboarding data root."""
+        from quantide.migrations.pairing import pair_new_data_home, preflight_data_home
+
+        config_home = get_app_config_dir()
+        if not state.init_completed:
+            # Refuse an unsafe target before the write probe creates or touches
+            # anything in it. A missing directory is allowed and created below.
+            preflight_data_home(config_home, normalized_home)
+        directories = normalize_workspace_directories(
+            normalized_home,
+            factor_dir if factor_dir is not None else state.factor_dir,
+            strategy_dir if strategy_dir is not None else state.strategy_dir,
+        )
+        if not state.init_completed:
+            pair_new_data_home(config_home, directories.data_home, allow_create=True)
+        return directories
 
     def save_gateway_config(
         self,
