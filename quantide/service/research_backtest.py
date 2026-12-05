@@ -596,6 +596,14 @@ class AblationStudySpec:
     seed: int = 42
     strategy_id: str = ""
     universe_filter: dict[str, Any] = field(default_factory=dict)
+    #: AC-6004 strict contract: non-empty turns on the comparable ablation below.
+    removed_source_interval: str = ""
+    #: Local store the signed snapshot is read from; empty uses the configured home.
+    data_home: str = ""
+    #: Optional caller-pinned snapshot digest; a different signed content is rejected.
+    expected_snapshot: str = ""
+    #: Shared parameter overrides applied to both runs (still part of the contract).
+    params: dict[str, Any] = field(default_factory=dict)
 
     def fixed_config(self) -> dict[str, Any]:
         return {
@@ -608,7 +616,12 @@ class AblationStudySpec:
         }
 
     def __post_init__(self) -> None:
-        if not 1 <= len(self.variant_preset_ids) <= 5:
+        if self.removed_source_interval:
+            if len(self.variant_preset_ids) > 1:
+                raise ValueError("严格源周期消融一次只接受一个 Variant（可省略以内存派生）")
+            if any(str(key) == "features" for key in self.params):
+                raise ValueError("严格来源周期消融的共享参数不能覆盖 features")
+        elif not 1 <= len(self.variant_preset_ids) <= 5:
             raise ValueError("消融对比需要 1~5 个 Variant 组合")
         if len(set(self.variant_preset_ids)) != len(self.variant_preset_ids):
             raise ValueError("Variant 组合不能重复")
@@ -624,6 +637,20 @@ def _variant_shap(baseline: dict[str, Any], variant: dict[str, Any]) -> list[dic
     if not changed:
         return features
     return [item for item in features if item.get("feature") in changed]
+
+
+def _shared_fixed(
+    spec: AblationStudySpec, baseline_config: dict[str, Any], strategy_cls: Any
+) -> dict[str, Any]:
+    """Return the execution/fee values every run in one ablation must share."""
+    baseline_contract = _effective_contract(baseline_config, strategy_cls)
+    fixed = {**baseline_contract}
+    fixed.update(spec.fixed_config())
+    if not spec.universe_filter:
+        fixed["universe_filter"] = _canonical_filter(baseline_config)
+    if baseline_contract.get("symbols"):
+        fixed["symbols"] = list(baseline_contract["symbols"])
+    return fixed
 
 
 def _comparison(baseline: dict[str, Any], variant: dict[str, Any]) -> dict[str, Any]:
@@ -651,8 +678,30 @@ def _comparison(baseline: dict[str, Any], variant: dict[str, Any]) -> dict[str, 
     }
 
 
+def _spec_payload(spec: AblationStudySpec) -> dict[str, Any]:
+    """Return the immutable comparison window shared by every ablation report."""
+    return {
+        "baseline_preset_id": spec.baseline_preset_id,
+        "variant_preset_ids": list(spec.variant_preset_ids),
+        "start": spec.start.isoformat(),
+        "end": spec.end.isoformat(),
+        "principal": spec.principal,
+        "commission": spec.commission,
+        "stamp_tax": spec.stamp_tax,
+        "transfer_fee": spec.transfer_fee,
+        "min_commission": spec.min_commission,
+        "seed": spec.seed,
+        "universe_filter": spec.universe_filter,
+    }
+
+
 def run_ablation(spec: AblationStudySpec) -> dict[str, Any]:
     """Run baseline and variants sequentially under identical fixed conditions."""
+    if spec.removed_source_interval:
+        from quantide.service.ablation_strict import run_strict_ablation
+
+        return run_strict_ablation(spec)
+
     from quantide.service.research_cli import _ensure_data
 
     _ensure_data()
@@ -674,12 +723,7 @@ def run_ablation(spec: AblationStudySpec) -> dict[str, Any]:
             raise ValueError(
                 "Variant 必须保持与 Baseline 相同的有效选池/执行合同: " + ", ".join(conflicts)
             )
-    fixed = {**baseline_contract}
-    fixed.update(spec.fixed_config())
-    if not spec.universe_filter:
-        fixed["universe_filter"] = _canonical_filter(baseline_config)
-    if baseline_contract.get("symbols"):
-        fixed["symbols"] = list(baseline_contract["symbols"])
+    fixed = _shared_fixed(spec, baseline_config, strategy_cls)
     baseline = run_single_backtest(
         strategy_id,
         start=spec.start,
@@ -700,19 +744,7 @@ def run_ablation(spec: AblationStudySpec) -> dict[str, Any]:
         for preset in variants
     ]
     return {
-        "spec": {
-            "baseline_preset_id": spec.baseline_preset_id,
-            "variant_preset_ids": list(spec.variant_preset_ids),
-            "start": spec.start.isoformat(),
-            "end": spec.end.isoformat(),
-            "principal": spec.principal,
-            "commission": spec.commission,
-            "stamp_tax": spec.stamp_tax,
-            "transfer_fee": spec.transfer_fee,
-            "min_commission": spec.min_commission,
-            "seed": spec.seed,
-            "universe_filter": spec.universe_filter,
-        },
+        "spec": _spec_payload(spec),
         "strategy_id": strategy_id,
         "baseline": baseline,
         "variants": [_comparison(baseline, run) for run in runs],

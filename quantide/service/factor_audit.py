@@ -675,6 +675,118 @@ def bind_backtest_audit_records(portfolio_id: str) -> dict[str, Any] | None:
     return backtest_audit_binding(portfolio_id)
 
 
+#: Association key written only by the strict source-interval ablation runner.
+STRICT_ATTRIBUTION_KEY = "strict_attribution"
+
+
+def record_strict_attribution(
+    portfolio_id: str,
+    *,
+    experiment_id: str,
+    role: str,
+    attribution: dict[str, Any],
+    runs: dict[str, dict[str, Any]],
+) -> bool:
+    """Attach one completed strict report's verified attribution to a run.
+
+    This reuses the existing per-portfolio audit binding (the same immutable
+    record ``_freeze_experiment_binding`` already writes) instead of adding a
+    parallel store.  Only the strict runner calls it, after the report passed
+    its own contract validation, so a reader can trust the association without
+    re-running the ablation.  Returns ``False`` when the run has no binding, so
+    a caller cannot manufacture an association for an arbitrary portfolio.
+    """
+    binding = backtest_audit_binding(portfolio_id)
+    if not isinstance(binding, dict):
+        return False
+    association = {
+        "experiment_id": str(experiment_id or ""),
+        "role": str(role or ""),
+        "attribution": _json_value(attribution),
+        "runs": {
+            str(label): {
+                "portfolio_id": str((payload or {}).get("portfolio_id") or ""),
+                "preset_id": str((payload or {}).get("preset_id") or ""),
+                "model_ref": str((payload or {}).get("model_ref") or ""),
+            }
+            for label, payload in runs.items()
+        },
+    }
+    updated = {**binding, STRICT_ATTRIBUTION_KEY: association}
+    _persist_updated_binding(portfolio_id, updated)
+    return True
+
+
+def _owned_by_profile(portfolio_id: str, binding: dict[str, Any]) -> bool:
+    """Require the binding's frozen run id and a local record for this profile."""
+    if str(binding.get("run_id") or "") != portfolio_id:
+        return False
+    try:
+        from quantide.data.sqlite import db
+
+        return db.get_portfolio(portfolio_id) is not None
+    except Exception:
+        return False
+
+
+def _side_run_ids(runs: Any) -> dict[str, str] | None:
+    """Return both non-empty, distinct side run ids, or ``None``."""
+    if not isinstance(runs, dict):
+        return None
+    run_ids: dict[str, str] = {}
+    for label in ("baseline", "variant"):
+        run = runs.get(label)
+        if not isinstance(run, dict):
+            return None
+        run_id = str(run.get("portfolio_id") or "")
+        if not run_id:
+            return None
+        run_ids[label] = run_id
+    return None if run_ids["baseline"] == run_ids["variant"] else run_ids
+
+
+def _complete_association(association: Any, portfolio_id: str) -> bool:
+    """Accept only a structurally complete, role-consistent association.
+
+    The opened record must be the run its declared ``role`` points at, and the
+    two side run ids must be non-empty and distinct, so flipping ``role`` or
+    reusing one id for both sides cannot relabel a record.  Every nested value
+    the renderer will read (``sides.baseline``/``sides.variant``) must be a
+    mapping; a hand-edited scalar is rejected here instead of reaching the page.
+    """
+    if not isinstance(association, dict):
+        return False
+    role = str(association.get("role") or "")
+    if role not in {"baseline", "variant"}:
+        return False
+    attribution = association.get("attribution")
+    if not str(association.get("experiment_id") or "") or not isinstance(attribution, dict):
+        return False
+    sides = attribution.get("sides")
+    if not isinstance(sides, dict):
+        return False
+    if not all(isinstance(sides.get(label), dict) for label in ("baseline", "variant")):
+        return False
+    run_ids = _side_run_ids(association.get("runs"))
+    return run_ids is not None and run_ids[role] == portfolio_id
+
+
+def strict_attribution_binding(portfolio_id: str) -> dict[str, Any] | None:
+    """Return the trusted strict-ablation association for one backtest.
+
+    The reader only accepts a structurally complete association: an experiment
+    id, a role, a verified ``attribution`` block with per-side status, and the
+    two run portfolio ids the strict runner actually executed.  Anything else
+    (a legacy run, a wrong id, a hand-edited partial dict) reads as ``None`` so
+    the report route stays silent instead of showing unverified numbers.
+    """
+    binding = backtest_audit_binding(portfolio_id)
+    if not isinstance(binding, dict) or not _owned_by_profile(portfolio_id, binding):
+        return None
+    association = binding.get(STRICT_ATTRIBUTION_KEY)
+    return association if _complete_association(association, portfolio_id) else None
+
+
 def _backtest_features(portfolio_id: str) -> list[str] | None:
     _, config = _backtest_run_context(portfolio_id)
     features = config.get("features")
@@ -852,7 +964,9 @@ __all__ = [
     "factor_wind_tunnel_badge",
     "feature_audit_binding",
     "record_backtest_audit_binding",
+    "record_strict_attribution",
     "latest_report_payload",
     "remember_factor_audit",
     "report_markdown",
+    "strict_attribution_binding",
 ]

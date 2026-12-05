@@ -33,11 +33,15 @@ from quantide.data.datasets.schema import DatasetId
 from quantide.strategies.example._ml_intraday import (
     DEFAULT_DAILY_FEATURES,
     MINUTE_LABEL_SPEC,
+    DecisionExplanationContext,
+    ExplanationUnavailable,
     InsufficientMinuteTrainingData,
     MinuteRankModel,
+    bind_feature_columns,
     build_minute_panel,
     cross_interval_missing,
-    rank_slot,
+    explain_slot,
+    rank_cross_section,
     standardize_panel,
     training_rows,
 )
@@ -74,6 +78,15 @@ class LightGBM30mStrategy(BaseStrategy):
     WARMUP_SESSIONS = WARMUP_SESSIONS
     #: D-40: accept preset-selected factors (30m + daily), like the 1d strategy.
     SUPPORTS_FEATURE_SELECTION = True
+    #: Narrow reproducible TreeSHAP interface (actual run model + frozen slot).
+    #: Strict source-interval ablation captures these explanations at decision
+    #: time through ``quantide.service.decision_attribution``; the legacy
+    #: date-based report path still has no slot and stays ``decision_slot_only``.
+    DECISION_ATTRIBUTION = "treeshap"
+    #: How many recent decision slots keep their model instance and frozen input
+    #: for the interactive ``explain_decision`` interface.  The ablation collector
+    #: is separate and bounded by its own explicit record cap.
+    EXPLANATION_SLOT_LIMIT = 32
     DEFAULT_FEATURES: tuple[str, ...] = (
         "m30_open_return",
         "m30_vwap_dev",
@@ -120,15 +133,20 @@ class LightGBM30mStrategy(BaseStrategy):
         self.retrain_bars = max(1, int(merged["retrain_bars"]))
         self.min_history_bars = max(2, int(merged["min_history_bars"]))
         self._minute_features, self._daily_features = self._split_feature_ids(merged)
-        self.feature_ids = (
-            *self._minute_features,
-            *(f"{name}_d1" for name in self._daily_features),
+        self._bindings = bind_feature_columns(self._minute_features, self._daily_features)
+        self.feature_ids = tuple(binding.input_column for binding in self._bindings)
+        self._cross_interval_columns = tuple(
+            binding.input_column for binding in self._bindings if binding.cross_interval
         )
         self._model = model
         self._panel: pl.DataFrame | None = None
         self._last_retrain_slot: datetime.datetime | None = None
         self._retrain_reason = ""
         self._decision: dict[str, Any] | None = None
+        # Bounded in-memory capture of the model instance and the exact frozen
+        # input used for recent slots.  Models are never persisted, so a later
+        # slot can still be explained without a replayed look-alike.
+        self._decision_contexts: dict[str, DecisionExplanationContext] = {}
         self._data_missing = False
         self._panel_enabled = True
 
@@ -162,9 +180,9 @@ class LightGBM30mStrategy(BaseStrategy):
 
     @staticmethod
     def _resolve_feature_ids(config: dict[str, Any]) -> tuple[str, ...]:
-        """Resolve model feature columns (30m IDs + ``*_d1`` daily IDs)."""
+        """Resolve model input columns (30m IDs + ``*_d1`` daily panel columns)."""
         minute, daily = LightGBM30mStrategy._split_feature_ids(config)
-        return (*minute, *(f"{name}_d1" for name in daily))
+        return tuple(binding.input_column for binding in bind_feature_columns(minute, daily))
 
     # --------------------------------------------------------------- data
     def _session_start(self, tm: datetime.datetime) -> datetime.datetime:
@@ -263,9 +281,10 @@ class LightGBM30mStrategy(BaseStrategy):
             tm,
             train_window_bars=self.train_window_bars,
             feature_ids=self.feature_ids,
+            cross_interval_columns=self._cross_interval_columns,
         )
         try:
-            self._model = MinuteRankModel(feature_ids=self.feature_ids).fit(rows)
+            self._model = MinuteRankModel(bindings=self._bindings).fit(rows)
         except InsufficientMinuteTrainingData as exc:
             self._retrain_reason = str(exc)
             self.log(f"暂不训练：{exc}", level="WARNING")
@@ -301,10 +320,64 @@ class LightGBM30mStrategy(BaseStrategy):
         if self._model is None:
             self._publish(tm, "awaiting_data", [], reason=self._retrain_reason or "模型尚未就绪")
             return
-        ranked = rank_slot(self._model, panel, tm)
+        # Score the exact frozen slot frame and remember the model instance that
+        # produced it, so an explanation can never substitute a retrained model.
+        scores = self._model.score(slot)
+        self._remember_decision_context(tm, slot)
+        ranked = rank_cross_section(slot, scores)
         targets = [row["asset"] for row in ranked[: self.top_k]]
         self._publish(tm, "ready" if ranked else "empty", ranked, targets=targets)
+        # Capture from this exact model + frozen slot at decision time.  The
+        # collector is bounded and independent of EXPLANATION_SLOT_LIMIT, so a
+        # long run is never silently reduced to its last 32 slots.
+        from quantide.service.decision_attribution import capture_decision
+
+        capture_decision(self._model, slot, _naive(tm), targets)
         await self._rebalance(ranked, set(targets), tm)
+
+    def _remember_decision_context(self, tm: datetime.datetime, slot: pl.DataFrame) -> None:
+        """Bind this slot to its actual model instance and frozen input."""
+        if self._model is None:
+            return
+        key = _naive(tm).isoformat()
+        self._decision_contexts[key] = DecisionExplanationContext(
+            slot=_naive(tm),
+            model=self._model,
+            cross_section=slot.clone(),
+        )
+        while len(self._decision_contexts) > self.EXPLANATION_SLOT_LIMIT:
+            self._decision_contexts.pop(next(iter(self._decision_contexts)))
+
+    def explain_decision(
+        self, asset: str, slot: datetime.datetime | str | None = None
+    ) -> dict[str, Any]:
+        """Explain one asset using the actual model that scored ``slot``.
+
+        This is the narrow interface for the reproducible TreeSHAP slice: it
+        only ever reads a context captured during this run.  When the model is
+        untrained or the slot/input cannot be matched it raises
+        :class:`ExplanationUnavailable` — it never retrains, never uses a linear
+        stand-in and never invents a ``model_ref``.
+        """
+        if not self._decision_contexts:
+            raise ExplanationUnavailable("no_decision", "本次运行尚未产生可解释的槽位")
+        if slot is None:
+            key = max(self._decision_contexts)
+        else:
+            requested = (
+                _naive(slot)
+                if isinstance(slot, datetime.datetime)
+                else _naive(datetime.datetime.fromisoformat(str(slot)))
+            )
+            key = requested.isoformat()
+        context = self._decision_contexts.get(key)
+        if context is None:
+            raise ExplanationUnavailable("slot_mismatch", f"槽位 {key} 未被本次运行的同一模型捕获")
+        return explain_slot(context.model, context.cross_section, asset, slot=context.slot)
+
+    def explanation_slots(self) -> tuple[str, ...]:
+        """Slots currently captured for the narrow explanation interface."""
+        return tuple(sorted(self._decision_contexts))
 
     def _retrain_due(self, tm: datetime.datetime) -> bool:
         if self._model is None or self._last_retrain_slot is None:
