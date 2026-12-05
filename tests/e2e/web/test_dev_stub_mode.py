@@ -9,6 +9,8 @@ hidden environment toggle.
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from quantide.core.runtime.gateway_broker import GatewayBrokerAdapter
@@ -128,17 +130,33 @@ def test_explicit_dev_doubles_back_gateway_and_tushare() -> None:
         _clear_runtimes()
 
 
+def _stop_workers(workers: list[object]) -> None:
+    for runtime in workers:
+        stop_event = getattr(runtime, "stop_event", None)
+        if stop_event is not None:
+            stop_event.set()
+    current = threading.current_thread()
+    for runtime in workers:
+        thread = getattr(runtime, "thread", None)
+        if thread is not None and thread is not current:
+            thread.join(timeout=5.0)
+
+
 def _drop_runtime(portfolio_id: str) -> None:
     """Remove one demo runtime and any paper runtime it produced."""
     with strategy_runtime_manager._lock:
-        paper_portfolio_ids = [
-            runtime.portfolio_id
+        matching = [
+            runtime
             for runtime in strategy_runtime_manager._strategy_runtimes.values()
-            if runtime.source_backtest_portfolio_id == portfolio_id and runtime.mode == "paper"
+            if runtime.source_backtest_portfolio_id == portfolio_id
         ]
-        for runtime in list(strategy_runtime_manager._strategy_runtimes.values()):
-            if runtime.source_backtest_portfolio_id == portfolio_id:
-                strategy_runtime_manager._strategy_runtimes.pop(runtime.runtime_id, None)
+        paper_portfolio_ids = [
+            runtime.portfolio_id for runtime in matching if runtime.mode == "paper"
+        ]
+    _stop_workers(matching)
+    with strategy_runtime_manager._lock:
+        for runtime in matching:
+            strategy_runtime_manager._strategy_runtimes.pop(runtime.runtime_id, None)
         strategy_runtime_manager._backtest_history.pop(portfolio_id, None)
         strategy_runtime_manager._backtest_runtimes.pop(portfolio_id, None)
     for paper_portfolio_id in paper_portfolio_ids:
@@ -153,6 +171,10 @@ def _drop_runtime(portfolio_id: str) -> None:
 def _clear_runtimes() -> None:
     """Clear all runtime-manager state touched by this journey."""
     with strategy_runtime_manager._lock:
+        workers = list(strategy_runtime_manager._strategy_runtimes.values())
+    _stop_workers(workers)
+    with strategy_runtime_manager._lock:
+        strategy_runtime_manager._shutting_down = False
         strategy_runtime_manager._strategy_runtimes.clear()
         strategy_runtime_manager._account_runtimes.clear()
         strategy_runtime_manager._backtest_runtimes.clear()

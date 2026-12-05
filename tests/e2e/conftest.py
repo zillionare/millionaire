@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -67,8 +68,24 @@ def _isolate_committed_assets(tmp_path_factory: pytest.TempPathFactory) -> Itera
         yield
 
 
+def _stop_runtime_threads(workers: list[object]) -> None:
+    for runtime in workers:
+        stop_event = getattr(runtime, "stop_event", None)
+        if stop_event is not None:
+            stop_event.set()
+    current = threading.current_thread()
+    for runtime in workers:
+        thread = getattr(runtime, "thread", None)
+        if thread is not None and thread is not current:
+            thread.join(timeout=5.0)
+
+
 def _clear_runtime_manager() -> None:
     with strategy_runtime_manager._lock:
+        workers = list(strategy_runtime_manager._strategy_runtimes.values())
+    _stop_runtime_threads(workers)
+    with strategy_runtime_manager._lock:
+        strategy_runtime_manager._shutting_down = False
         strategy_runtime_manager._strategy_runtimes.clear()
         strategy_runtime_manager._account_runtimes.clear()
         strategy_runtime_manager._backtest_runtimes.clear()
