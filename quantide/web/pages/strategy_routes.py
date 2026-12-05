@@ -111,12 +111,17 @@ BACKTEST_WIZARD_SCRIPT = """
         var host = el ? el.closest('[data-bt-step]') : null;
         return host ? Number(host.getAttribute('data-bt-step')) : 0;
     }
+    function factorDefaultsAllowed() {
+        var el = picker();
+        return Boolean(el && el.closest('[data-bt-features-optional="1"]'));
+    }
     function showStep(step) {
         var fStep = factorStepNumber();
         if (
             fStep > 0 &&
             Number(step) > fStep &&
             picker() &&
+            !factorDefaultsAllowed() &&
             !window.qFactorPickerValidate(picker())
         ) {
             return;
@@ -143,7 +148,9 @@ BACKTEST_WIZARD_SCRIPT = """
         syncUniverseParams();
     }
     window.backtestSubmit = function (button) {
-        if (picker() && !window.qFactorPickerValidate(picker())) { return false; }
+        if (picker() && !factorDefaultsAllowed() && !window.qFactorPickerValidate(picker())) {
+            return false;
+        }
         button.disabled = true;
         button.setAttribute('aria-busy', 'true');
         button.textContent = '启动中...';

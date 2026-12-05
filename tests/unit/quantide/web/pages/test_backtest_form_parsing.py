@@ -292,3 +292,46 @@ def test_lightgbm_30m_wizard_defaults_preserve_minute_and_daily_factors(monkeypa
         _Form({"interval": "30m", "param_features": checked_values}),
     )
     assert set(config["features"]) == expected
+
+
+def test_lightgbm_1m_wizard_allows_the_documented_monthly_default(monkeypatch):
+    """FR-6002: the 1M default features are monthly, not picker factors.
+
+    With no preset and no checkbox selection the wizard must keep the strategy
+    default instead of rejecting the run; a second factor-selecting strategy
+    whose defaults *are* catalog factors still requires an explicit selection.
+    """
+    from quantide.strategies.example.lightgbm_1m import LightGBM1MStrategy
+    from quantide.web.pages import strategy as strategy_mod
+
+    monkeypatch.setattr(
+        strategy_mod.strategy_loader,
+        "load_from_cache",
+        lambda: {"LightGBM1MStrategy": LightGBM1MStrategy},
+    )
+    html = to_xml(strategy_mod.backtest_modal("LightGBM1MStrategy"))
+
+    assert '<div data-bt-features-optional="1">' in html
+
+    _, config, interval = strategy_mod._backtest_form_strategy(
+        "LightGBM1MStrategy", _Form({"interval": "1M"})
+    )
+    assert interval == "1M"
+    assert "features" not in config
+
+
+def test_a_strategy_with_catalog_defaults_still_requires_a_selection(monkeypatch):
+    from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
+    from quantide.web.pages import strategy as strategy_mod
+
+    monkeypatch.setattr(
+        strategy_mod.strategy_loader,
+        "load_from_cache",
+        lambda: {"LightGBM30mStrategy": LightGBM30mStrategy},
+    )
+    html = to_xml(strategy_mod.backtest_modal("LightGBM30mStrategy"))
+
+    assert '<div data-bt-features-optional="1">' not in html
+
+    with pytest.raises(ValueError, match="请选择一个因子组合，或至少勾选一个因子"):
+        strategy_mod._backtest_form_strategy("LightGBM30mStrategy", _Form({"interval": "30m"}))

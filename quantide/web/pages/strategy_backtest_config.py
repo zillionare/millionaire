@@ -259,6 +259,55 @@ def _default_wizard_features(
     return tuple(str(item) for item in defaults) if defaults else ()
 
 
+def default_features_outside_catalog(strategy_cls: Any, interval: str) -> bool:
+    """Whether a strategy's default model features are not pickable factors.
+
+    ``LightGBM1MStrategy`` derives its defaults from monthly bars
+    (``momentum``/``volatility``/``last_return``); the factor picker only lists
+    catalog factors, so an empty picker selection means "keep the documented
+    default" rather than "no factors chosen".  A strategy without declared
+    defaults, or whose defaults are all pickable, still requires a selection.
+    """
+    defaults = tuple(str(item) for item in getattr(strategy_cls, "DEFAULT_FEATURES", ()) or ())
+    if not defaults:
+        return False
+    from quantide.factors.registry import allowed_factor_intervals, feature_groups
+
+    catalog = {
+        name
+        for current in allowed_factor_intervals(interval)
+        for names in feature_groups(current).values()
+        for name in names
+    }
+    return any(name not in catalog for name in defaults)
+
+
+def apply_backtest_features(
+    config: dict[str, Any],
+    form: Mapping[str, Any],
+    strategy_cls: Any,
+    interval: str,
+) -> None:
+    """Resolve a submitted preset/manual feature set, or keep a declared default.
+
+    Every feature-selecting strategy must submit a combination or check at least
+    one factor, except when its ``DEFAULT_FEATURES`` are not catalog factors
+    (the 1M monthly features): then an empty selection keeps that default.
+    """
+    import importlib
+
+    presets = importlib.import_module("quantide.service.factor_presets")
+    presets.apply_backtest_combination(
+        config, form.get("preset_id"), interval, supports_features=True
+    )
+    if config.get("features"):
+        return
+    if default_features_outside_catalog(strategy_cls, interval):
+        config.pop("features", None)
+        return
+    raise ValueError("请选择一个因子组合，或至少勾选一个因子。")
+
+
 def _deployment_risk_config(
     form: Mapping[str, Any],
     base_config: dict[str, Any],

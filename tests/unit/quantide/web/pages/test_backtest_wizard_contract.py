@@ -167,6 +167,15 @@ def test_factor_picker_sits_in_step_three_of_the_ml_wizard(monkeypatch) -> None:
     assert 'data-bt-step="4"' in html
 
 
+def test_wizard_allows_empty_selection_only_for_an_optional_default() -> None:
+    """1M 月度默认特征不在因子目录中，向导必须放行空选择并提示沿用默认。"""
+    from quantide.web.pages.strategy_routes import BACKTEST_WIZARD_SCRIPT
+
+    assert "function factorDefaultsAllowed()" in BACKTEST_WIZARD_SCRIPT
+    assert "[data-bt-features-optional=\"1\"]" in BACKTEST_WIZARD_SCRIPT
+    assert "!factorDefaultsAllowed()" in BACKTEST_WIZARD_SCRIPT
+
+
 def test_factor_picker_error_clearing_is_shared_by_wizard_and_combination_dialog() -> None:
     """回测向导和因子组合弹窗都必须复用同一份选择器校验脚本。"""
     from quantide.web.pages.strategy_presets import _WIZARD_SCRIPT

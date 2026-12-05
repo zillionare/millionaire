@@ -128,12 +128,25 @@ def _feature_interval(factor_id: str) -> str:
     return factor_interval(factor_id)
 
 
+def _supports_feature_selection(strategy_id: str) -> bool:
+    """Return whether the strategy class accepts a preset feature list.
+
+    An unresolvable strategy keeps the legacy load behaviour: the interval
+    check below (for labelled presets) still rejects it, while an old
+    factor-only record is not newly invalidated by this capability check.
+    """
+    try:
+        cls = _strategy_class(strategy_id)
+    except ValueError:
+        return True
+    return bool(getattr(cls, "SUPPORTS_FEATURE_SELECTION", False))
+
+
 def _validate_features(features: list[str], bar_interval: str) -> tuple[str, ...]:
     """Validate a preset's factors under the cross-interval rule (D-40).
 
-    A preset for a ``30m`` strategy may include ``1d`` factors (aligned by D-39);
-    a finer factor for a coarser strategy is rejected.
-    1M preset factors deferred to v0.6 (pending maintainer confirmation).
+    A preset for a ``30m`` or ``1M`` strategy may include ``1d`` factors
+    (aligned by D-39); a finer factor for a coarser strategy is rejected.
     """
     from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
     from quantide.factors.registry import allowed_factor_intervals
@@ -267,6 +280,8 @@ def _feature_intervals(features: tuple[str, ...]) -> dict[str, str]:
 def validate_preset(preset: FactorPreset) -> FactorPreset:
     if not _PRESET_ID.fullmatch(preset.preset_id):
         raise ValueError("preset_id 必须匹配 ^[a-z0-9][a-z0-9_-]{1,63}$")
+    if preset.features and not _supports_feature_selection(preset.strategy_id):
+        raise ValueError(f"{preset.strategy_id} 不支持自选因子，预设无法保存特征列表")
     if preset.label_kind is not None:
         if preset.label_kind not in LABEL_KINDS:
             raise ValueError(f"不支持的 label_kind: {preset.label_kind}")

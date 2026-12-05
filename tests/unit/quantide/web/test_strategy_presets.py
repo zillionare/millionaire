@@ -6,6 +6,7 @@ import asyncio
 import datetime as dt
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import pytest
 from fasthtml.common import to_xml
@@ -100,6 +101,49 @@ def test_ablation_route_runs_calculation_in_worker_thread(
     assert called[0].start == dt.date(2024, 1, 2)
     assert "variant" in html
     assert "2.00%" in html
+
+
+def test_ablation_route_refuses_strict_removal_until_subprocess_isolation(
+    preset_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    save_preset(
+        "m30_full",
+        "30m full",
+        ["m30_vwap_dev", "ma20_slope"],
+        strategy_id="LightGBM30mStrategy",
+        strategy_params={"pool": [f"{i:06d}.SZ" for i in range(20)]},
+    )
+    called: list[Any] = []
+
+    def fake_ablation(spec: Any) -> dict[str, Any]:
+        called.append(spec)
+        return {}
+
+    monkeypatch.setattr(strategy_presets, "run_ablation", fake_ablation)
+    form = FormData(
+        [
+            ("baseline", "m30_full"),
+            ("start", "2024-01-02"),
+            ("end", "2024-01-31"),
+            ("principal", "1000000"),
+            ("remove_source_interval", "1d"),
+        ]
+    )
+
+    response = asyncio.run(strategy_presets.preset_ablation_run(_FakeRequest(form)))
+
+    assert called == []
+    assert response.status_code == 303
+    assert response.headers["location"].startswith("/strategy/presets?error=")
+    message = unquote(response.headers["location"].split("error=", 1)[1])
+    assert "严格源周期消融" in message
+    assert "process_runner" in message
+    assert "spawn" in message
+    assert "--remove-source-interval" in message
+
+    html = to_xml(strategy_presets.preset_index(_FakeRequest(FormData()), {"auth": "admin"}))
+    assert "严格源周期消融" in html
+    assert 'name="remove_source_interval"' not in html
 
 
 def test_preset_selector_lists_examples_and_user_combinations(preset_home: Path) -> None:

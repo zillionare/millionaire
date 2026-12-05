@@ -68,6 +68,7 @@ from quantide.web.pages.strategy_backtest_config import (
     _form_to_config,
     _parse_params,
     _parse_risk_program_selection,
+    apply_backtest_features,
 )
 from quantide.web.pages.strategy_backtest_config import (
     _split_backtest_params as _split_backtest_params,
@@ -976,17 +977,7 @@ def _backtest_form_strategy(
     submitted_interval = form.get("interval")
     interval = normalize_interval(submitted_interval or expected_interval)
     if getattr(strategy_cls, "SUPPORTS_FEATURE_SELECTION", False):
-        import importlib
-
-        presets = importlib.import_module("quantide.service.factor_presets")
-        presets.apply_backtest_combination(
-            config,
-            form.get("preset_id"),
-            str(interval),
-            supports_features=True,
-        )
-        if not config.get("features"):
-            raise ValueError("请选择一个因子组合，或至少勾选一个因子。")
+        apply_backtest_features(config, form, strategy_cls, str(interval))
     BacktestRunner.validate_strategy_interval(strategy_cls, config, interval)
 
     if form.get("risk_selection_present"):
