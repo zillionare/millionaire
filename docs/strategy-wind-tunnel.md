@@ -55,7 +55,7 @@ fingerprint = sha256(canonical_json({
 }))
 ```
 
-其中 `source_hash` 跟踪用户策略源文件及其 AST 导入的用户目录模块（含相对导入、用户包及多模块 `import`），`feature_source_hashes` 跟踪用到的外部插件因子源码；`quantide/` 框架源码本身不进指纹，而 `framework_version` 随版本升级变化（升级后旧 `PASS` 自动降级为 `STALE`）。换因子、换标签、换跨周期对齐（如 `alignment_rule`）、换预设或换回测区间，都会让旧 `PASS` 失效。同一策略在两个预设或两个区间上各有独立徽章，不能互相顶替。`strategy_reports.json` 对每个策略的 `by_fingerprint` 保留最近 32 条指纹，裁剪时会保护已部署/运行态正在使用的指纹；服务重启时按当前代码、配置、插件与版本号快速重算指纹并与持久化的 `gate_fingerprint` + `PASS` 报告对比，不匹配、版本升级或缺少门禁指纹的旧规格会置为 `blocked` 而不自动恢复。
+其中 `source_hash` 跟踪用户策略源文件及其 AST 导入的用户目录模块（含相对导入、用户包及多模块 `import`），`feature_source_hashes` 跟踪用到的外部插件因子源码；`quantide/` 框架源码本身不进指纹，而 `framework_version` 随版本升级变化（升级后旧 `PASS` 自动降级为 `STALE`）。换因子、换标签、换跨周期对齐（如 `alignment_rule`）、换预设或换回测区间，都会让旧 `PASS` 失效。同一策略在两个预设或两个区间上各有独立徽章，不能互相顶替。`strategy_reports.json` 对每个策略的 `by_fingerprint` 保留最近 32 条指纹，裁剪时会保护已部署/运行态正在使用的指纹；若运行态指纹枚举失败（非可选组件缺失）、已存在的 `strategy_runtimes.json` 无法读取/解析，或其中参与保护集合的已知字段（`strategy_runtimes`/`runtime_specs`/`backtest_history` 及其元素、`gate_snapshot`）结构不合法，本次不裁剪、保留全部已存指纹并记录警告（不回显文件内容、不改写该文件），避免把仍在使用的报告误删；状态文件修复后按有效保护集合恢复裁剪；服务重启时按当前代码、配置、插件与版本号快速重算指纹并与持久化的 `gate_fingerprint` + `PASS` 报告对比，不匹配、版本升级或缺少门禁指纹的旧规格会置为 `blocked` 而不自动恢复。
 
 ## 防硬编码
 
