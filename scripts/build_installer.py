@@ -115,6 +115,18 @@ def windows_wrapper(payload):
         raise ValueError("WinSW checksum mismatch")
 
 
+def stage_skills(payload):
+    """Copy the official Agent skill into the payload as a read-only resource."""
+    source = ROOT / "skills" / "millionaire-factor-mining" / "SKILL.md"
+    if not source.is_file():
+        raise ValueError("Missing official Agent skill source")
+    destination = payload / "skills" / "millionaire-factor-mining" / "SKILL.md"
+    destination.parent.mkdir(parents=True)
+    shutil.copy2(source, destination)
+    destination.chmod(0o444)
+    destination.parent.chmod(0o755)
+
+
 def build_deb(payload, version, output):
     """Produce a systemd package; persistent data is outside /opt."""
     root = payload.parent / "deb"
@@ -187,6 +199,7 @@ def build_installer(wheel, work, output):
     payload = work.resolve() / "payload"
     payload.mkdir(parents=True)
     python = stage_runtime(payload, wheel.resolve())
+    stage_skills(payload)
     if sys.platform == "darwin":
         bundle_openmp(payload)
         build_menu_app(payload)
