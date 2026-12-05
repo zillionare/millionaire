@@ -4,14 +4,15 @@ import json
 import threading
 import uuid
 from collections.abc import Iterable
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, cast
 
 import polars as pl
 from loguru import logger
 
 from quantide.config.settings import get_cheat_on_close_lead_minutes
 from quantide.core.enums import FrameType
-from quantide.core.errors import RiskStrategyNotBacktestable
+from quantide.core.errors import NoDataForMatch, RiskStrategyNotBacktestable
 from quantide.core.intervals import normalize_interval
 from quantide.core.order_execution import BROKER_ORDER_METHODS
 from quantide.core.ports import ClockPort
@@ -63,7 +64,20 @@ class _BacktestNextOpenBrokerProxy:
             return queued
         return object.__getattribute__(self, item)
 
-    async def flush(self, order_time: datetime.datetime) -> None:
+    async def flush(
+        self,
+        order_time: datetime.datetime,
+        *,
+        match_time: datetime.datetime | None = None,
+    ) -> None:
+        """Submit queued orders at ``order_time``.
+
+        ``order_time`` is the instant the order becomes executable (the open of
+        the following bar).  ``match_time`` is the *closing label* of the bar
+        whose open supplies the fill price; the two differ by one bucket for
+        30m frames, and reading the price with ``order_time`` would select the
+        previous bucket's close instead of the new bucket's open.
+        """
         pending = list(self.pending)
         self.pending.clear()
         for method_name, args, kwargs in pending:
@@ -73,7 +87,36 @@ class _BacktestNextOpenBrokerProxy:
             # signal fill (close) from the following bar's open fill.
             if object.__getattribute__(self, "_mark_next_open"):
                 call_kwargs["fill_timing"] = "next_open"
-            await getattr(self._broker, method_name)(*args, **call_kwargs)
+            if match_time is not None and match_time != order_time:
+                call_kwargs["match_time"] = match_time
+            try:
+                await getattr(self._broker, method_name)(*args, **call_kwargs)
+            except NoDataForMatch:
+                # A 30m next-open order whose target bucket has no valid open is
+                # a non-fill, not a replay-stopping error.  It must not be
+                # matched from an earlier bucket or another period, so the order
+                # is dropped and the run continues.
+                if not object.__getattribute__(self, "_mark_next_open"):
+                    raise
+                self._broker._log(
+                    "WARNING",
+                    f"30m next_open 目标桶缺失，放弃该笔委托: {method_name}",
+                    dt=order_time,
+                )
+
+
+@dataclass(frozen=True)
+class _PreparedBacktest:
+    """One trusted run's resolved plan plus its fully initialised components."""
+
+    plan: Any
+    config: dict[str, Any]
+    start_date: datetime.date
+    end_date: datetime.date
+    benchmark: str
+    portfolio_id: str
+    broker: BacktestBroker
+    strategy: BaseStrategy
 
 
 class BacktestRunner:
@@ -270,6 +313,8 @@ class BacktestRunner:
         db_path: str | None,
         save_logs: bool,
         benchmark: str = "",
+        *,
+        plan: Any | None = None,
     ) -> tuple[str, BacktestBroker, BaseStrategy]:
         """初始化回测环境，包括 Broker、Strategy 和数据库。
 
@@ -341,13 +386,32 @@ class BacktestRunner:
         )
 
         # 2. Init Strategy
-        strategy = strategy_cls(broker, config)
+        strategy = self._build_strategy(strategy_cls, broker, config, plan)
         strategy.interval = frame_type.value
         # Risk overlays need the same immutable interval as the host strategy;
         # they must not infer 30m from the broker's daily accounting feed.
         broker.interval = frame_type.value
 
         return portfolio_id, broker, strategy
+
+    @staticmethod
+    def _build_strategy(
+        strategy_cls: type[BaseStrategy],
+        broker: BacktestBroker,
+        config: dict[str, Any],
+        plan: Any | None,
+    ) -> BaseStrategy:
+        """Construct the strategy, passing the trusted plan only where accepted.
+
+        ``LightGBM30mStrategy`` takes an ``execution=`` plan so construction and
+        frame replay read one contract.  Other classes must keep their original
+        signature, so the keyword is never sent to them.
+        """
+        from quantide.service.backtest_options import accepts_trusted_backtest_plan
+
+        if plan is not None and accepts_trusted_backtest_plan(strategy_cls):
+            return cast(BaseStrategy, cast(Any, strategy_cls)(broker, config, execution=plan))
+        return strategy_cls(broker, config)
 
     async def _handle_day_switch(
         self,
@@ -466,6 +530,8 @@ class BacktestRunner:
         end_date: datetime.date,
         frame_type: FrameType,
         benchmark: str | None,
+        *,
+        plan: Any | None = None,
     ) -> tuple[dict[str, Any], datetime.date, datetime.date, str]:
         from quantide.service.backtest_params import normalize_fee_keys
         from quantide.service.benchmarks import normalize_benchmark
@@ -478,7 +544,7 @@ class BacktestRunner:
         resolved = normalize_benchmark(
             raw_config.pop("benchmark", "") if benchmark is None else benchmark
         )
-        normalized = self._normalized_run_config(strategy_cls, raw_config, frame_type)
+        normalized = self._normalized_run_config(strategy_cls, raw_config, frame_type, plan=plan)
         start_date, end_date = self._align_backtest_dates(start_date, end_date, frame_type)
         validate_backtest_coverage(start_date, end_date, config=normalized)
         if frame_type == FrameType.MIN30:
@@ -499,8 +565,88 @@ class BacktestRunner:
         benchmark: str | None = None,
     ) -> dict[str, Any]:
         """Run the strategy through setup, clock replay, closing and metrics calculation."""
+        prepared = self._prepare_backtest_run(
+            strategy_cls,
+            config,
+            start_date,
+            end_date,
+            frame_type,
+            initial_cash,
+            portfolio_id,
+            db_path,
+            save_logs,
+            benchmark,
+        )
+        try:
+            await prepared.strategy.init()
+            await prepared.strategy.on_start()
+            await self._run_clock_frames(
+                prepared.strategy,
+                prepared.broker,
+                strategy_cls,
+                prepared.config,
+                prepared.start_date,
+                prepared.end_date,
+                frame_type,
+                plan=prepared.plan,
+            )
+            await prepared.broker.stop_backtest()
+        except Exception as exc:
+            self.logger.exception("Backtest failed: {}", exc)
+            self._record_run_log(
+                prepared.portfolio_id,
+                prepared.strategy,
+                prepared.broker,
+                "ERROR",
+                f"回测失败：{exc}",
+                save_logs,
+            )
+            raise
+        finally:
+            await prepared.strategy.on_stop()
+        self.logger.info(f"Backtest finished: {prepared.portfolio_id}")
+        self._record_run_log(
+            prepared.portfolio_id,
+            prepared.strategy,
+            prepared.broker,
+            "INFO",
+            f"回测结束：portfolio_id={prepared.portfolio_id}",
+            save_logs,
+        )
+        metrics = self._run_metrics(
+            prepared.portfolio_id,
+            prepared.config,
+            prepared.start_date,
+            prepared.end_date,
+            benchmark=prepared.benchmark,
+        )
+        metrics["universe_diagnostics"] = getattr(prepared.strategy, "_universe_diagnostics", {})
+        metrics["model_ref"] = str(getattr(prepared.strategy, "_model_ref", "") or "")
+        return metrics
+
+    def _prepare_backtest_run(
+        self,
+        strategy_cls: type[BaseStrategy],
+        config: dict[str, Any],
+        start_date: datetime.date,
+        end_date: datetime.date,
+        frame_type: FrameType,
+        initial_cash: float,
+        portfolio_id: str | None,
+        db_path: str | None,
+        save_logs: bool,
+        benchmark: str | None,
+    ) -> _PreparedBacktest:
+        """Resolve the one trusted plan, then prepare and initialise the run."""
+        from quantide.service.backtest_options import resolve_backtest_execution
+
+        # The trusted backtest entry resolves one plan and hands it to both
+        # strategy construction and the frame replay.  Only the exact built-in
+        # 30m strategy can receive a close plan here; every other caller still
+        # goes through ``resolve_execution``'s public guard.
+        plan = resolve_backtest_execution(config, strategy_cls, frame_type.value)
         config, start_date, end_date, benchmark = self._prepare_run_inputs(
-            strategy_cls, config, start_date, end_date, frame_type, benchmark
+            strategy_cls, config, start_date, end_date, frame_type, benchmark, plan=plan
         )
         portfolio_id, broker, strategy = self._init_backtest(
             strategy_cls,
@@ -513,45 +659,36 @@ class BacktestRunner:
             db_path,
             save_logs,
             benchmark=benchmark,
+            plan=plan,
         )
-        try:
-            await strategy.init()
-            await strategy.on_start()
-            await self._run_clock_frames(
-                strategy, broker, strategy_cls, config, start_date, end_date, frame_type
-            )
-            await broker.stop_backtest()
-        except Exception as exc:
-            self.logger.exception("Backtest failed: {}", exc)
-            self._record_run_log(
-                portfolio_id, strategy, broker, "ERROR", f"回测失败：{exc}", save_logs
-            )
-            raise
-        finally:
-            await strategy.on_stop()
-        self.logger.info(f"Backtest finished: {portfolio_id}")
-        self._record_run_log(
-            portfolio_id,
-            strategy,
-            broker,
-            "INFO",
-            f"回测结束：portfolio_id={portfolio_id}",
-            save_logs,
+        return _PreparedBacktest(
+            plan=plan,
+            config=config,
+            start_date=start_date,
+            end_date=end_date,
+            benchmark=benchmark,
+            portfolio_id=portfolio_id,
+            broker=broker,
+            strategy=strategy,
         )
-        metrics = self._run_metrics(portfolio_id, config, start_date, end_date, benchmark=benchmark)
-        metrics["universe_diagnostics"] = getattr(strategy, "_universe_diagnostics", {})
-        metrics["model_ref"] = str(getattr(strategy, "_model_ref", "") or "")
-        return metrics
 
     def _normalized_run_config(
-        self, strategy_cls: type[BaseStrategy], config: dict[str, Any], frame_type: FrameType
+        self,
+        strategy_cls: type[BaseStrategy],
+        config: dict[str, Any],
+        frame_type: FrameType,
+        *,
+        plan: Any | None = None,
     ) -> dict[str, Any]:
         from quantide.service.backtest_options import resolve_execution_for_interval
 
         if inspect.isclass(strategy_cls) and issubclass(strategy_cls, RiskStrategy):
             raise RiskStrategyNotBacktestable(getattr(strategy_cls, "__name__", ""))
         self.validate_strategy_interval(strategy_cls, config, frame_type)
-        resolve_execution_for_interval(config, strategy_cls, frame_type.value)
+        if plan is None:
+            # Only the trusted ``run`` entry may hand in the admitted plan; a
+            # direct helper call still goes through the public guard.
+            resolve_execution_for_interval(config, strategy_cls, frame_type.value)
         if RISK_PROGRAMS_KEY in config:
             config = dict(config)
             config[RISK_PROGRAMS_KEY] = normalize_risk_programs(
@@ -601,10 +738,11 @@ class BacktestRunner:
         config: dict[str, Any],
         frame_type: FrameType,
         broker: BacktestBroker,
+        plan: Any | None = None,
     ) -> tuple[_BacktestNextOpenBrokerProxy | None, tuple[int, int]]:
         from quantide.service.backtest_options import resolve_execution
 
-        plan = resolve_execution(config, strategy_cls)
+        plan = plan or resolve_execution(config, strategy_cls)
         enabled = frame_type in {FrameType.DAY, FrameType.MIN30} and plan.queued and plan.explicit
         proxy = (
             _BacktestNextOpenBrokerProxy(broker, mark_next_open=frame_type == FrameType.MIN30)
@@ -645,11 +783,12 @@ class BacktestRunner:
         start_date: datetime.date,
         end_date: datetime.date,
         frame_type: FrameType,
+        plan: Any | None = None,
     ) -> None:
         from quantide.service.backtest_options import resolve_execution
 
-        plan = resolve_execution(config, strategy_cls)
-        proxy = self._next_open_settings(strategy_cls, config, frame_type, broker)[0]
+        plan = plan or resolve_execution(config, strategy_cls)
+        proxy = self._next_open_settings(strategy_cls, config, frame_type, broker, plan)[0]
         strategy.interval = frame_type.value
         last_trade_day = None
         if frame_type == FrameType.MONTH:
@@ -743,12 +882,20 @@ class BacktestRunner:
         proxy: _BacktestNextOpenBrokerProxy | None,
     ) -> None:
         if proxy is not None:
-            await proxy.flush(bar_tm)
-            if frame_type == FrameType.DAY:
-                from quantide.service.execution_clock import session_close_time
+            if frame_type == FrameType.MIN30:
+                # Calendar minute frames are bar-end labels.  The queued order
+                # becomes executable at the *open* of this bucket (label minus
+                # one interval), while the price must be read from the bucket
+                # carrying this label.  Passing the label as ``order_time``
+                # would book every next-open order half an hour late.
+                await proxy.flush(bar_tm - datetime.timedelta(minutes=30), match_time=bar_tm)
+            else:
+                await proxy.flush(bar_tm)
+                if frame_type == FrameType.DAY:
+                    from quantide.service.execution_clock import session_close_time
 
-                close_tm = session_close_time(calendar, current_date)
-                bar_tm = calendar.replace_time(current_date, close_tm.hour, close_tm.minute)
+                    close_tm = session_close_time(calendar, current_date)
+                    bar_tm = calendar.replace_time(current_date, close_tm.hour, close_tm.minute)
         self._set_strategy_time(strategy, broker, bar_tm)
         self._get_bar_quote(broker, current_date, bar_tm, config, frame_type)
         overlay = frame_type in {FrameType.DAY, FrameType.MIN30}

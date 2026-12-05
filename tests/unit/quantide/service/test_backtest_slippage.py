@@ -112,7 +112,7 @@ def test_slippage_applies_to_close_fill_buy_and_sell(calendar) -> None:
     feed.match_data = _daily_bars(day)
 
     buy = asyncio.run(broker.buy("000001.SZ", 100, 0, _dt(day, 14, 57)))
-    assert buy.trades[0].price == pytest.approx(10.5 * 1.002)
+    assert buy.trades[0].price == 10.53
 
     broker._positions["000001.SZ"] = Position(
         portfolio_id="slip-close",
@@ -125,7 +125,7 @@ def test_slippage_applies_to_close_fill_buy_and_sell(calendar) -> None:
         profit=0.0,
     )
     sell = asyncio.run(broker.sell("000001.SZ", 100, 0, _dt(day, 14, 57)))
-    assert sell.trades[0].price == pytest.approx(10.5 * 0.998)
+    assert sell.trades[0].price == 10.47
 
 
 def test_zero_slippage_keeps_raw_fill_price(calendar) -> None:
@@ -203,16 +203,16 @@ def test_fixed_limit_sell_never_fills_below_its_own_limit(calendar) -> None:
 
 
 def test_auction_limit_covers_slippage_larger_than_epsilon(calendar) -> None:
-    """The auction protective limit is at least ``max(epsilon, slippage)``."""
+    """The auction protective limit is the tick-rounded ``max(epsilon, slippage)`` bound."""
     broker, feed = _broker(calendar, "auction-limit", slippage=0.003)
     day = datetime.date(2024, 1, 2)
     feed.match_data = _daily_bars(day)
 
     trade = asyncio.run(broker.buy("000001.SZ", 100, 0, _dt(day, 14, 57))).trades[0]
 
-    limit = 10.5 * (1.0 + 0.003)
-    assert trade.price == pytest.approx(limit)
-    assert trade.price <= limit + 1e-9
+    # 10.50 × 1.003 = 10.5315 → the buy bound rounds up to 10.54, matching the fill.
+    assert trade.price == 10.54
+    assert trade.price <= 10.54
 
 
 def test_minute_fill_rejects_a_slipped_price_at_the_daily_limit(calendar) -> None:

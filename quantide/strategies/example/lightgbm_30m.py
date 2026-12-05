@@ -30,6 +30,12 @@ from quantide.core.ports.broker import StrategyBroker
 from quantide.core.strategy import BaseStrategy
 from quantide.data.datasets.example_pool import EXAMPLE_POOL_30M
 from quantide.data.datasets.schema import DatasetId
+from quantide.service.close_decision import (
+    CloseDecision,
+    close_data_cutoff,
+    order_time,
+    resolve_close_decision,
+)
 from quantide.strategies.example._ml_intraday import (
     DEFAULT_DAILY_FEATURES,
     MINUTE_LABEL_SPEC,
@@ -117,11 +123,17 @@ class LightGBM30mStrategy(BaseStrategy):
         config: dict[str, Any] | None = None,
         *,
         model: MinuteRankModel | None = None,
+        execution: Any | None = None,
     ) -> None:
         merged = {**self.default_config(), **(config or {})}
         super().__init__(broker, merged)
         if config and str(config.get("bar_interval", "30m")) != "30m":
             raise ValueError("LightGBM30mStrategy only supports the 30m interval")
+        #: The shared execution contract.  ``execution`` is injectable so the
+        #: close-decision timing can be tested before the 30m cheat_on_close
+        #: guard is lifted; production construction still resolves (and is
+        #: rejected by) the same guard.
+        self.execution = execution or _resolve_execution(self.config, type(self))
         self.pool = tuple(dict.fromkeys(str(asset) for asset in merged["pool"]))
         if not POOL_MIN <= len(self.pool) <= POOL_MAX:
             raise ValueError(
@@ -194,12 +206,21 @@ class LightGBM30mStrategy(BaseStrategy):
         days = max(2, self.train_window_bars // 8 + self.min_history_bars // 8 + 2)
         return tm - datetime.timedelta(days=days)
 
-    def load_pool_bars(self, tm: datetime.datetime) -> pl.DataFrame:
-        """Read every pool asset's closed 30m bars up to ``tm`` in one pass.
+    def load_pool_bars(
+        self,
+        tm: datetime.datetime,
+        *,
+        include_forming_bar: bool = False,
+        data_bar: datetime.datetime | None = None,
+    ) -> pl.DataFrame:
+        """Read every pool asset's closed 30m bars up to the decision's data bar.
 
-        Uses the broker's range view when available (a single scan in the
-        backtest), and always ``include_forming_bar=False`` so a decision can
-        never see the bar that is still forming.
+        ``include_forming_bar`` is true only for the paper/live last-slot
+        ``cheat_on_close`` decision: the view then appends the bucket that is
+        still forming at ``tm`` (14:57), labelled with its would-be close
+        (15:00).  ``data_bar`` is that bucket label; a backtest instead reads
+        the stored final bar.  The previous closed bucket (14:30) is never
+        returned as a substitute for either.
         """
         frames = []
         for asset in self.pool:
@@ -208,7 +229,7 @@ class LightGBM30mStrategy(BaseStrategy):
                 count=self.train_window_bars,
                 end_dt=tm,
                 frame_type=FrameType.MIN30,
-                include_forming_bar=False,
+                include_forming_bar=include_forming_bar,
             )
             if history is not None and not history.is_empty():
                 frames.append(history.with_columns(pl.lit(asset).alias("asset")))
@@ -219,7 +240,8 @@ class LightGBM30mStrategy(BaseStrategy):
         # so the T+1 label can address "this bar" explicitly.
         if frame.schema["date"] == pl.Date:
             frame = frame.with_columns(pl.col("date").cast(pl.Datetime("ms")))
-        return frame.filter(pl.col("date") <= _naive(tm)).sort(["date", "asset"])
+        cutoff = _naive(data_bar) if data_bar is not None else _naive(tm)
+        return frame.filter(pl.col("date") <= cutoff).sort(["date", "asset"])
 
     def load_daily_bars(
         self, tm: datetime.datetime, *, include_forming_bar: bool = False
@@ -241,13 +263,35 @@ class LightGBM30mStrategy(BaseStrategy):
         return pl.DataFrame()
 
     # --------------------------------------------------------------- model
+    def _close_decision(self, tm: datetime.datetime) -> CloseDecision:
+        """Resolve this callback's decision instant, data bar and source."""
+        marker = getattr(self.broker, "_close_data_source", None)
+        # Shadow historical replay marks itself ``final_close``; the paper
+        # instance carries no marker and reads the forming bucket.  A backtest
+        # broker is historical by construction (``_bt_start``).
+        historical = marker == "final_close" or (
+            marker != "forming" and getattr(self.broker, "_bt_start", None) is not None
+        )
+        return resolve_close_decision(
+            tm,
+            interval="30m",
+            execution_mode=self.execution.mode,
+            lead_minutes=self.execution.lead_minutes,
+            backtest=historical,
+            calendar=_calendar(),
+        )
+
     def rebuild_panel(self, tm: datetime.datetime) -> pl.DataFrame:
         """Rebuild the minute panel plus daily factors for the current slot."""
-        minutes = self.load_pool_bars(tm)
+        decision = self._close_decision(tm)
+        minutes = self.load_pool_bars(
+            tm,
+            include_forming_bar=decision.source == "forming",
+            data_bar=decision.data_bar,
+        )
         if minutes.is_empty():
             self._data_missing = True
             return pl.DataFrame()
-        plan = _resolve_execution(self.config, type(self))
         daily = (
             self.load_daily_bars(tm, include_forming_bar=False)
             if self._daily_features
@@ -258,7 +302,7 @@ class LightGBM30mStrategy(BaseStrategy):
             daily,
             feature_ids=self._minute_features,
             daily_features=self._daily_features,
-            execution_mode=plan.mode,
+            execution_mode=self.execution.mode,
             calendar=_calendar(),
             adjusted_minutes=True,
         )
@@ -295,45 +339,66 @@ class LightGBM30mStrategy(BaseStrategy):
 
     # -------------------------------------------------------------- trading
     async def on_bar(self, tm: datetime.datetime) -> None:
-        """Decide once per closed 30m slot; forming bars never reach here."""
+        """Decide once per closed slot (backtest) or at close − n (paper/live).
+
+        The shared :func:`resolve_close_decision` contract decides which bucket
+        the model reads: the final close of the last slot in a backtest, the
+        forming last slot on paper/live, and the closed signal bar for
+        ``next_open``.  The previous closed bucket is never substituted.
+        """
         self._decision = None
         self._data_missing = False
         if not self._panel_enabled:
             return
+        decision = self._close_decision(tm)
+        if decision.missed_window:
+            # The close window is gone: never back-date a read, substitute the
+            # previous closed bucket, or send a post-close catch-up order.
+            self.log(
+                f"收盘前决策窗口已错过（计划 {decision.planned_time:%H:%M}），本次不补发",
+                level="WARNING",
+            )
+            return
+        if not decision.decides_now:
+            # A cheat_on_close backtest is replayed at every closed bucket; only
+            # the final boundary carries the final close this contract reads.
+            return
         panel = self.rebuild_panel(tm)
         if panel.is_empty():
-            self._publish(tm, "awaiting_data", [], reason="本次槽位没有可用的 30 分钟行情")
+            self._publish(decision, "awaiting_data", [], reason="本次槽位没有可用的 30 分钟行情")
             return
-        slot = panel.filter(pl.col("date") == _naive(tm))
+        slot = panel.filter(pl.col("date") == decision.data_bar)
         if slot.is_empty():
-            # The feed handed us a bar that is not a closed slot; do not trade.
-            self._publish(tm, "awaiting_data", [], reason="该时点不是已闭合槽位")
+            # The feed did not provide the bar this decision must read.
+            self._publish(decision, "awaiting_data", [], reason="决策所需槽位没有行情")
             return
         if self._daily_features and cross_interval_missing(slot, self._daily_features):
             # D-39: all daily factors null is a data gap, never a zero score.
             self._data_missing = True
             self.log("跨周期日线因子缺失，本槽位不决策", level="WARNING")
-            self._publish(tm, "awaiting_data", [], reason="跨周期日线因子缺失")
+            self._publish(decision, "awaiting_data", [], reason="跨周期日线因子缺失")
             return
-        if self._model is None or self._retrain_due(tm):
-            self.maybe_retrain(tm, 0)
+        if self._model is None or self._retrain_due(decision.data_bar):
+            self.maybe_retrain(decision.data_bar, 0)
         if self._model is None:
-            self._publish(tm, "awaiting_data", [], reason=self._retrain_reason or "模型尚未就绪")
+            self._publish(
+                decision, "awaiting_data", [], reason=self._retrain_reason or "模型尚未就绪"
+            )
             return
         # Score the exact frozen slot frame and remember the model instance that
         # produced it, so an explanation can never substitute a retrained model.
         scores = self._model.score(slot)
-        self._remember_decision_context(tm, slot)
+        self._remember_decision_context(decision.data_bar, slot)
         ranked = rank_cross_section(slot, scores)
         targets = [row["asset"] for row in ranked[: self.top_k]]
-        self._publish(tm, "ready" if ranked else "empty", ranked, targets=targets)
+        self._publish(decision, "ready" if ranked else "empty", ranked, targets=targets)
         # Capture from this exact model + frozen slot at decision time.  The
         # collector is bounded and independent of EXPLANATION_SLOT_LIMIT, so a
         # long run is never silently reduced to its last 32 slots.
         from quantide.service.decision_attribution import capture_decision
 
-        capture_decision(self._model, slot, _naive(tm), targets)
-        await self._rebalance(ranked, set(targets), tm)
+        capture_decision(self._model, slot, _naive(decision.data_bar), targets)
+        await self._rebalance(ranked, set(targets), order_time(decision))
 
     def _remember_decision_context(self, tm: datetime.datetime, slot: pl.DataFrame) -> None:
         """Bind this slot to its actual model instance and frozen input."""
@@ -386,7 +451,7 @@ class LightGBM30mStrategy(BaseStrategy):
 
     def _publish(
         self,
-        tm: datetime.datetime,
+        decision: CloseDecision,
         status: str,
         ranked: list[dict[str, Any]],
         *,
@@ -394,8 +459,11 @@ class LightGBM30mStrategy(BaseStrategy):
         reason: str = "",
     ) -> None:
         self._decision = {
-            "signal_date": tm.date().isoformat(),
-            "slot": tm.isoformat(),
+            "signal_date": decision.data_bar.date().isoformat(),
+            "slot": decision.data_bar.isoformat(),
+            "planned_time": decision.planned_time.isoformat(),
+            "callback_time": decision.callback_time.isoformat(),
+            "data_source": decision.source,
             "status": status,
             "candidates": [
                 {"asset": row["asset"], "score": row["score"], "rank": row["rank"]}
@@ -404,7 +472,8 @@ class LightGBM30mStrategy(BaseStrategy):
             "targets": (
                 targets if targets is not None else [row["asset"] for row in ranked[: self.top_k]]
             ),
-            "data_cutoff": tm.isoformat(),
+            "data_cutoff": close_data_cutoff(decision).isoformat(),
+            "order_time": order_time(decision).isoformat(),
             "engine": "LightGBM",
             "model_ref": "",
             "waiting_on": reason,

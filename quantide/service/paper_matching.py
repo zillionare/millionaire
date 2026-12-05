@@ -16,6 +16,7 @@ from quantide.core.enums import (
 from quantide.core.ports.broker import ExecutionResult
 from quantide.data.models import Asset, Order, Position, Trade
 from quantide.data.sqlite import db
+from quantide.service.fill_pricing import clamp_fill_to_limit, slipped_fill_price
 
 
 class PaperMatching:
@@ -239,12 +240,24 @@ class PaperMatching:
             return 0.0, None
         if not self._auction_order_eligible(order, last_price):
             return 0.0, None
-        direction = 1 if order.side == OrderSide.BUY else -1
+
         match_price = (
-            round(last_price * (1.0 + self._slippage * direction), 4)
+            slipped_fill_price(last_price, order.side, self._slippage)
             if self._slippage > 0
             else last_price
         )
+        # A slipped price that strictly crosses the known valid daily band is not
+        # a printable fill, so this quote must not book a trade.  The order stays
+        # live for later legal quotes; only this matching attempt is skipped.
+        if self._slipped_crosses_daily_band(order, match_price):
+            logger.warning(
+                "资产 {} 滑点后价格 {} 越过日价格带，跳过本次撮合", order.asset, match_price
+            )
+            return 0.0, None
+        # A fixed-limit fill must not print past the order's own limit, even
+        # when tick rounding pushes the slipped price beyond it.  This is the
+        # same clamp the backtest applies, so the two ends persist one price.
+        match_price = clamp_fill_to_limit(order, match_price, order.side)
         matched = min(order.shares - order.filled, available_shares_limit)
         if matched <= 0:
             return 0.0, None
@@ -263,6 +276,26 @@ class PaperMatching:
             fee=self._calculate_fee(match_price * matched, order.side),
         )
         return matched, trade
+
+    def _slipped_crosses_daily_band(self, order: Order, match_price: float) -> bool:
+        """Whether a slipped price strictly crosses this side's known limit.
+
+        Only a *strict* crossing is rejected, matching the backtest minute rule:
+        a fill exactly at the limit is legitimate (the bar traded there).
+
+        The check is per side, not "either limit unknown disables it": a buy is
+        bounded only by ``up_limit`` and a sell only by ``down_limit``.  The
+        opposite limit is irrelevant to the fill direction and is not consulted.
+        If *this side's* limit is unknown (``<= 0``) that side is not enforceable
+        and the quote falls through to the ordinary eligibility check — so a buy
+        with a known ``up_limit`` but no ``down_limit`` is still capped at
+        ``up_limit`` (and vice versa for a sell).  Only when the relevant limit
+        is missing does behaviour match the pre-existing no-limit path.
+        """
+        down, up = self._get_price_limits(order.asset)
+        if order.side == OrderSide.BUY:
+            return up > 0 and match_price > up
+        return down > 0 and match_price < down
 
     def _order_price_eligible(self, order: Order, price: float) -> bool:
         down, up = self._get_price_limits(order.asset)

@@ -347,8 +347,9 @@ async def test_dual_ma_default_slippage_001_and_fill_modes_match_exact_prices(
     }
 
     # 1. Default next_open with default 0.001 slippage (omitted in config):
-    #    buy signal on 01-05 fills on 01-08 open (8.0 * 1.001 = 8.008),
-    #    sell signal on 01-08 fills on 01-09 open (7.0 * 0.999 = 6.993).
+    #    buy signal on 01-05 fills on 01-08 open (8.0 * 1.001 = 8.008 → tick
+    #    rounds a buy up to 8.01), sell signal on 01-08 fills on 01-09 open
+    #    (7.0 * 0.999 = 6.993 → a sell rounds down to 6.99).  AC-6013.
     await BacktestRunner().run(
         DualMAStrategy,
         {**base_cfg, "fill_mode": "next_open"},
@@ -363,10 +364,11 @@ async def test_dual_ma_default_slippage_001_and_fill_modes_match_exact_prices(
         datetime.datetime(2024, 1, 8, 9, 30),
         datetime.datetime(2024, 1, 9, 9, 30),
     ]
-    assert next_open_trades["price"].to_list() == [8.008, 6.993]
+    assert next_open_trades["price"].to_list() == [8.01, 6.99]
 
     # 2. cheat_on_close with default 0.001 slippage fills on the signal day close:
-    #    01-05 close (12.0 * 1.001 = 12.012), 01-08 close (8.0 * 0.999 = 7.992).
+    #    01-05 close (12.0 * 1.001 = 12.012 → 12.02), 01-08 close
+    #    (8.0 * 0.999 = 7.992 → 7.99).  AC-6013.
     await BacktestRunner().run(
         DualMAStrategy,
         {**base_cfg, "fill_mode": "cheat_on_close"},
@@ -381,4 +383,4 @@ async def test_dual_ma_default_slippage_001_and_fill_modes_match_exact_prices(
         datetime.date(2024, 1, 5),
         datetime.date(2024, 1, 8),
     ]
-    assert close_trades["price"].to_list() == [12.012, 7.992]
+    assert close_trades["price"].to_list() == [12.02, 7.99]

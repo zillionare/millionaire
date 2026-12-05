@@ -1893,6 +1893,77 @@ def test_n1_web_backtest_run_rejects_30m_cheat_on_close_with_visible_error(monke
     assert "30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6" in response.text
 
 
+def test_ac6002_web_form_reports_the_30m_lead_range_before_the_guard(monkeypatch):
+    """AC-6002 slice: an explicit out-of-window lead is explained on the real form route."""
+    from quantide.strategies.templates.rule_30m import Rule30mStrategy
+
+    monkeypatch.setattr(
+        strategy_page.strategy_loader,
+        "load_from_cache",
+        lambda: {"Rule30mStrategy": Rule30mStrategy},
+    )
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_backtest_coverage", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_minute_backtest_coverage",
+        lambda *args, **kwargs: None,
+    )
+    with system_settings_e2e_session() as session:
+        response = session.client.post(
+            "/strategy/Rule30mStrategy/backtest/run",
+            data={
+                "start_date": "2024-01-02",
+                "end_date": "2024-01-10",
+                "initial_cash": "1000000",
+                "interval": "30m",
+                "param_symbols": "000001.SZ",
+                "param_fill_mode": "cheat_on_close",
+                "param_cheat_on_close_lead_minutes": "30",
+            },
+        )
+
+    assert response.status_code == 200
+    assert "回测启动失败" in response.text
+    assert "1..29" in response.text
+    assert "30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6" not in response.text
+
+
+def test_ac6002_web_form_keeps_the_guard_for_an_in_range_lead(monkeypatch):
+    """AC-6002 slice: an in-window lead still cannot start a 30m cheat_on_close run."""
+    from quantide.strategies.templates.rule_30m import Rule30mStrategy
+
+    monkeypatch.setattr(
+        strategy_page.strategy_loader,
+        "load_from_cache",
+        lambda: {"Rule30mStrategy": Rule30mStrategy},
+    )
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_backtest_coverage", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_minute_backtest_coverage",
+        lambda *args, **kwargs: None,
+    )
+    with system_settings_e2e_session() as session:
+        response = session.client.post(
+            "/strategy/Rule30mStrategy/backtest/run",
+            data={
+                "start_date": "2024-01-02",
+                "end_date": "2024-01-10",
+                "initial_cash": "1000000",
+                "interval": "30m",
+                "param_symbols": "000001.SZ",
+                "param_fill_mode": "cheat_on_close",
+                "param_cheat_on_close_lead_minutes": "3",
+            },
+        )
+
+    assert response.status_code == 200
+    assert "30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6" in response.text
+    assert "1..29" not in response.text
+
+
 def test_n1_web_backtest_modal_rejects_30m_cheat_on_close_class_without_500(monkeypatch):
     """N-1: Opening wizard modal for a 30m cheat_on_close class returns visible error, not 500."""
     from quantide.core.strategy import BaseStrategy

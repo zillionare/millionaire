@@ -12,9 +12,18 @@ from __future__ import annotations
 import datetime
 from typing import Any
 
-from quantide.core.enums import BidType, OrderSide
+from quantide.core.enums import OrderSide
 from quantide.core.errors import LimitPrice, TradingHaltedError
 from quantide.data.models import Order
+from quantide.service.fill_pricing import clamp_fill_to_limit
+
+__all__ = [
+    "clamp_fill_to_limit",
+    "day_fill_prices",
+    "ensure_bar_tradable",
+    "minute_fill_price",
+    "select_match_bars",
+]
 
 
 def ensure_bar_tradable(asset: str, row: dict[str, Any]) -> None:
@@ -26,19 +35,6 @@ def ensure_bar_tradable(asset: str, row: dict[str, Any]) -> None:
         raise TradingHaltedError(asset)
     if row.get("close") is None:
         raise TradingHaltedError(asset)
-
-
-def clamp_fill_to_limit(order: Order, price: float, side: OrderSide) -> float:
-    """Keep a limit order from filling worse than its own limit price.
-
-    Market orders (``BidType.MARKET``) keep the slipped price because their
-    ``order.price`` is only a protective bound.
-    """
-    if order.bid_type is not BidType.FIXED or order.price <= 0:
-        return price
-    if side == OrderSide.BUY:
-        return min(price, float(order.price))
-    return max(price, float(order.price))
 
 
 def day_fill_prices(
@@ -63,7 +59,7 @@ def day_fill_prices(
             dt=order.tm,
         )
         raise LimitPrice(order.asset, base_price)
-    if (is_buy and match_price >= limit) or (not is_buy and match_price <= limit):
+    if (is_buy and match_price > limit) or (not is_buy and match_price < limit):
         broker._log(
             "WARNING",
             (f"资产 {order.asset} 滑点后价格 {match_price} 超过{label}停价 {limit}，无法成交"),
@@ -87,9 +83,26 @@ def minute_fill_price(
     minute path must do the same instead of silently filling through the limit
     and then clamping to the order price.
     """
+    # The matching reference represents the visible bar price.  Board
+    # eligibility is decided from it before modeled slippage is applied.
+    if side == OrderSide.BUY and up_limit > 0 and mean_price >= up_limit:
+        broker._log(
+            "WARNING",
+            f"资产 {order.asset} 当前撮合参考价 {mean_price} 已到涨停价 {up_limit}，无法成交",
+            dt=order.tm,
+        )
+        raise LimitPrice(order.asset, mean_price)
+    if side == OrderSide.SELL and down_limit > 0 and mean_price <= down_limit:
+        broker._log(
+            "WARNING",
+            f"资产 {order.asset} 当前撮合参考价 {mean_price} 已到跌停价 {down_limit}，无法成交",
+            dt=order.tm,
+        )
+        raise LimitPrice(order.asset, mean_price)
+
     slipped = broker._apply_slippage(mean_price, side)
-    # Filling *at* the limit is legitimate (the bar traded there); a slipped
-    # price strictly beyond the limit is not a printable price at all.
+    # A slipped price may equal the band when the visible market reference was
+    # inside it; only a strict post-slippage cross is an invalid fill.
     if side == OrderSide.BUY and up_limit > 0 and slipped > up_limit:
         broker._log(
             "WARNING",
@@ -105,3 +118,27 @@ def minute_fill_price(
         )
         raise LimitPrice(order.asset, slipped)
     return clamp_fill_to_limit(order, slipped, side)
+
+
+def select_match_bars(
+    broker: Any,
+    asset: str,
+    order_time: datetime.datetime,
+    kwargs: dict[str, Any],
+) -> Any:
+    """Read the matching bars, separating the fill instant from the price bucket.
+
+    A queued next-open order is executable at ``order_time`` but its price comes
+    from the bucket whose closing label is ``match_time``; only that separated
+    path records ``order_time`` as the trade instant.  A normal closed-bar fill
+    keeps the matched bucket label on the trade.
+    """
+    match_time = kwargs.get("match_time")
+    match_time = match_time if isinstance(match_time, datetime.datetime) else None
+    return broker._price_for_match(
+        asset,
+        order_time,
+        str(kwargs.get("fill_timing", "")).lower(),
+        match_time=match_time,
+        trade_time=order_time if match_time is not None else None,
+    )

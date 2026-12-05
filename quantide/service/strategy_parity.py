@@ -207,8 +207,9 @@ class _RecordingShadowBroker(ShadowBroker):
         shares: int,
         price: float,
         fee: float,
+        tm: dt.datetime | None = None,
     ) -> Any:
-        trade = super()._record_trade(asset, side, shares, price, fee)
+        trade = super()._record_trade(asset, side, shares, price, fee, tm=tm)
         self.fill_log.append(
             {
                 "asset": str(asset),

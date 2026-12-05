@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, replace
+from types import FunctionType
 from typing import Any, Literal, Self
 
 from quantide.config.settings import (
@@ -231,6 +232,44 @@ def _validate_lead_minutes(lead: int) -> int:
     return lead
 
 
+#: The 30m last slot spans 14:30–15:00; the decision must fall strictly inside.
+_MIN_30M_CHEAT_ON_CLOSE_LEAD_MINUTES = 1
+_MAX_30M_CHEAT_ON_CLOSE_LEAD_MINUTES = 29
+
+
+def _explicit_lead_minutes(
+    config: Mapping[str, Any] | None, strategy_cls: type[Any] | None
+) -> int | None:
+    """Return ``n`` when this run's config or strategy class declares it.
+
+    ``config["cheat_on_close_lead_minutes"]`` and a class attribute are
+    declarations by the caller/strategy.  ``default_config()`` and the persisted
+    global setting are inherited fallbacks: a 30m run that merely inherits a
+    value keeps the existing "unsupported" message instead of being blamed for a
+    lead it never chose.  Non-integer explicit values raise the shared type
+    error, so 30m and 1d report it identically.
+    """
+    raw = (config or {}).get("cheat_on_close_lead_minutes")
+    if raw is None:
+        raw = getattr(strategy_cls, "cheat_on_close_lead_minutes", None)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        parse_cheat_on_close_lead_minutes(raw)
+    return int(raw)
+
+
+def _validate_30m_lead_minutes(lead: int) -> int:
+    """Check an explicit 30m lead against the last-slot window (1..29)."""
+    if not _MIN_30M_CHEAT_ON_CLOSE_LEAD_MINUTES <= lead <= (_MAX_30M_CHEAT_ON_CLOSE_LEAD_MINUTES):
+        raise ValueError(
+            "30 分钟策略的 cheat_on_close_lead_minutes 必须在 1..29 之间"
+            "（决策时点必须严格落在最后一个 30 分钟槛位内部，常态为 14:30–15:00），"
+            f"当前 {lead}"
+        )
+    return lead
+
+
 def _decision_tuple(lead: int) -> tuple[int, int]:
     moment = cheat_on_close_decision_time(lead)
     return (moment.hour, moment.minute)
@@ -244,11 +283,16 @@ def resolve_execution(
     ``auction_close``, ``close`` and ``cheat_on_close`` all resolve to one
     ``cheat_on_close`` plan whose decision instant is ``close − n`` minutes
     (D-47); ``n`` is resolved and validated here so every caller reads one value.
-    30-minute strategies do not support ``cheat_on_close`` in v0.5.
+    30-minute strategies do not support ``cheat_on_close`` in v0.5; an explicit
+    lead outside the last-slot window (1..29) is reported first so the user sees
+    the range that the future design must satisfy.
     """
     variant = resolve_fill_variant(config, strategy_cls)
     if variant == "cheat_on_close":
         if _interval_of(config, strategy_cls) == "30m":
+            explicit = _explicit_lead_minutes(config, strategy_cls)
+            if explicit is not None:
+                _validate_30m_lead_minutes(explicit)
             raise ValueError(_UNSUPPORTED_30M_CHEAT_MESSAGE)
         lead = _validate_lead_minutes(resolve_lead_minutes(config, strategy_cls))
         return ExecutionPlan(
@@ -287,6 +331,144 @@ def resolve_execution_for_interval(
     if "bar_interval" not in values and "interval" not in values and interval:
         values["bar_interval"] = normalize_interval(interval)
     return resolve_execution(values, strategy_cls)
+
+
+def _is_builtin_30m_close_strategy(strategy_cls: type[Any] | None) -> bool:
+    """Return whether this is the built-in 30m strategy (never a subclass).
+
+    ``StrategyLoader`` may ``importlib.reload`` a module, which creates a new
+    class object with the same source location.  Compare that provenance instead
+    of object identity so a caller holding the pre-reload class still matches,
+    while a subclass (different qualname) and a same-named class defined
+    elsewhere (different defining file) are refused.  User config never
+    participates.
+    """
+    if strategy_cls is None or not isinstance(strategy_cls, type):
+        return False
+    from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
+
+    if strategy_cls is LightGBM30mStrategy:
+        return True
+    if (
+        strategy_cls.__name__ != LightGBM30mStrategy.__name__
+        or strategy_cls.__qualname__ != LightGBM30mStrategy.__qualname__
+        or strategy_cls.__module__ != LightGBM30mStrategy.__module__
+    ):
+        return False
+    candidate = strategy_cls.__dict__.get("__init__")
+    builtin = LightGBM30mStrategy.__dict__.get("__init__")
+    if not isinstance(candidate, FunctionType) or not isinstance(builtin, FunctionType):
+        return False
+    return (
+        candidate.__code__.co_filename == builtin.__code__.co_filename
+        and candidate.__code__.co_firstlineno == builtin.__code__.co_firstlineno
+    )
+
+
+def accepts_trusted_backtest_plan(strategy_cls: type[Any] | None) -> bool:
+    """Whether the trusted backtest entry may hand this class its resolved plan.
+
+    Only the built-in ``LightGBM30mStrategy`` definition accepts an injected
+    plan, so the runner never passes an ``execution=`` keyword to unrelated
+    classes.
+    """
+    return _is_builtin_30m_close_strategy(strategy_cls)
+
+
+def accepts_trusted_paper_plan(strategy_cls: type[Any] | None) -> bool:
+    """Whether the trusted paper entry may hand this class its resolved plan.
+
+    Same provenance rule as the backtest entry: only the built-in
+    ``LightGBM30mStrategy`` definition, never a subclass or a same-named class
+    from another source.
+    """
+    return _is_builtin_30m_close_strategy(strategy_cls)
+
+
+def _trusted_30m_close_plan(
+    values: Mapping[str, Any], strategy_cls: type[Any] | None
+) -> ExecutionPlan | None:
+    """Resolve the admitted 30m close plan, or ``None`` for every other case."""
+    if not _is_builtin_30m_close_strategy(strategy_cls):
+        return None
+    variant = resolve_fill_variant(values, strategy_cls)
+    if variant != "cheat_on_close" or _interval_of(values, strategy_cls) != "30m":
+        return None
+    explicit = _explicit_lead_minutes(values, strategy_cls)
+    if explicit is not None:
+        _validate_30m_lead_minutes(explicit)
+    lead = _validate_30m_lead_minutes(resolve_lead_minutes(values, strategy_cls))
+    return ExecutionPlan(
+        mode="cheat_on_close",
+        variant=variant,
+        queued=False,
+        decision_time=_decision_tuple(lead),
+        explicit=True,
+        lead_minutes=lead,
+    )
+
+
+def _values_with_interval(config: Mapping[str, Any] | None, interval: str) -> dict[str, Any]:
+    from quantide.core.intervals import normalize_interval
+
+    values = dict(config or {})
+    if "bar_interval" not in values and "interval" not in values and interval:
+        values["bar_interval"] = normalize_interval(interval)
+    return values
+
+
+def resolve_trusted_execution(
+    config: Mapping[str, Any] | None,
+    strategy_cls: type[Any] | None = None,
+    interval: str = "",
+) -> ExecutionPlan:
+    """Resolve the admitted plan shared by the trusted backtest and paper entries.
+
+    Consumers that must read the same contract as an admitted run (gate
+    fingerprints, market perturbation, persisted run metadata) use this instead
+    of the public guard.  It is still limited to the exact built-in class.
+    """
+    values = _values_with_interval(config, interval)
+    plan = _trusted_30m_close_plan(values, strategy_cls)
+    return plan if plan is not None else resolve_execution(values, strategy_cls)
+
+
+def resolve_backtest_execution(
+    config: Mapping[str, Any] | None,
+    strategy_cls: type[Any] | None = None,
+    interval: str = "",
+) -> ExecutionPlan:
+    """Resolve the one plan the trusted backtest entry passes to a run.
+
+    The shared :func:`resolve_execution` refuses 30m ``cheat_on_close`` for every
+    caller, including paper, live and shadow.  This entry may admit **only** the
+    built-in ``LightGBM30mStrategy`` definition: a subclass, a same-named class
+    from another source, a user config flag or a class attribute cannot
+    impersonate it.  The backtest runner then passes this same plan to strategy
+    construction and to the frame replay, so both ends read one validated
+    contract.
+    """
+    values = _values_with_interval(config, interval)
+    plan = _trusted_30m_close_plan(values, strategy_cls)
+    return plan if plan is not None else resolve_execution(values, strategy_cls)
+
+
+def resolve_paper_execution(
+    config: Mapping[str, Any] | None,
+    strategy_cls: type[Any] | None = None,
+    interval: str = "",
+) -> ExecutionPlan:
+    """Resolve the one plan the trusted paper entry passes to a session.
+
+    Paper deployment and restore share the same admission as the backtest entry:
+    only the built-in ``LightGBM30mStrategy`` definition may resolve a 30m
+    ``cheat_on_close`` plan, and its lead must be inside 1..29.  Every other
+    class, interval or execution variant still goes through the public
+    :func:`resolve_execution`, whose 30m close guard is unchanged.
+    """
+    values = _values_with_interval(config, interval)
+    plan = _trusted_30m_close_plan(values, strategy_cls)
+    return plan if plan is not None else resolve_execution(values, strategy_cls)
 
 
 def resolve_slippage(config: Mapping[str, Any] | None) -> float:

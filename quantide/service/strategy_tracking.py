@@ -95,6 +95,17 @@ CREATE TABLE IF NOT EXISTS strategy_next_open_intents (
     processed_at TEXT NOT NULL DEFAULT '',
     UNIQUE(runtime_id, intent_key)
 );
+CREATE TABLE IF NOT EXISTS strategy_close_window_claims (
+    runtime_id TEXT NOT NULL,
+    trade_day TEXT NOT NULL,
+    slot TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'claimed',
+    order_attempted INTEGER NOT NULL DEFAULT 0,
+    detail TEXT NOT NULL DEFAULT '',
+    claimed_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (runtime_id, trade_day)
+);
 """
 
 
@@ -836,6 +847,103 @@ class TrackingStore:
         result = dict(row)
         result["args"] = _load_json(result.get("args"), [])
         result["kwargs"] = _load_json(result.get("kwargs"), {})
+        return result
+
+    # ----------------------------------------------------- close-window claim
+    def claim_close_window(
+        self, runtime_id: str, trade_day: str, *, slot: str
+    ) -> dict[str, Any] | None:
+        """Atomically take the close-window claim for one runtime/day.
+
+        The claim is written *before* the strategy can submit, so a restart can
+        see that an attempt may have happened.  A row released as ``no_order``
+        (a clean return that never touched an order method) may be re-taken for
+        an in-window retry.  A row still ``claimed`` after a process restart is
+        deliberately not reclaimed: the previous process may already have
+        submitted, so the caller must reconcile instead of resubmitting.
+        """
+        stamp = datetime.datetime.now().isoformat(timespec="seconds")
+        with self._connect() as connection:
+            inserted = connection.execute(
+                "INSERT INTO strategy_close_window_claims "
+                "(runtime_id, trade_day, slot, status, order_attempted, detail, "
+                " claimed_at, updated_at) "
+                "VALUES (?, ?, ?, 'claimed', 0, '', ?, ?) "
+                "ON CONFLICT(runtime_id, trade_day) DO NOTHING",
+                (runtime_id, trade_day, slot, stamp, stamp),
+            ).rowcount
+            if not inserted:
+                taken = connection.execute(
+                    "UPDATE strategy_close_window_claims "
+                    "SET status='claimed', slot=?, detail='', claimed_at=?, updated_at=? "
+                    "WHERE runtime_id=? AND trade_day=? "
+                    "AND status='no_order' AND order_attempted=0",
+                    (slot, stamp, stamp, runtime_id, trade_day),
+                ).rowcount
+                if not taken:
+                    return None
+            row = connection.execute(
+                "SELECT * FROM strategy_close_window_claims WHERE runtime_id=? AND trade_day=?",
+                (runtime_id, trade_day),
+            ).fetchone()
+        return None if row is None else self._close_claim_row(row)
+
+    def get_close_window_claim(self, runtime_id: str, trade_day: str) -> dict[str, Any] | None:
+        """Read the durable close-window claim without claiming it."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM strategy_close_window_claims WHERE runtime_id=? AND trade_day=?",
+                (runtime_id, trade_day),
+            ).fetchone()
+        return None if row is None else self._close_claim_row(row)
+
+    def mark_close_window_order_attempt(self, runtime_id: str, trade_day: str) -> bool:
+        """Durably record that an order call is about to reach the broker.
+
+        The write happens *before* delegation.  If it cannot be committed the
+        caller must not submit: an unrecorded attempt could not be reconciled
+        after a crash.
+        """
+        stamp = datetime.datetime.now().isoformat(timespec="seconds")
+        with self._connect() as connection:
+            changed = connection.execute(
+                "UPDATE strategy_close_window_claims "
+                "SET order_attempted=1, updated_at=? "
+                "WHERE runtime_id=? AND trade_day=? AND status='claimed'",
+                (stamp, runtime_id, trade_day),
+            ).rowcount
+        return changed > 0
+
+    def finish_close_window(
+        self, runtime_id: str, trade_day: str, *, status: str, detail: str = ""
+    ) -> bool:
+        """Conclude a claimed close window (completed / no_order / reconcile).
+
+        ``no_order`` is the only release that can be re-claimed for an in-window
+        retry, so it is accepted *only* from a fresh ``claimed`` row: a
+        reconciled or attempted row must never be turned back into a retry.
+        """
+        if status not in {"completed", "no_order", "needs_reconciliation"}:
+            raise ValueError(f"unknown close-window status: {status}")
+        if status == "no_order":
+            condition = "status='claimed' AND order_attempted=0"
+        else:
+            condition = "status IN ('claimed', 'no_order', 'needs_reconciliation')"
+        stamp = datetime.datetime.now().isoformat(timespec="seconds")
+        with self._connect() as connection:
+            changed = connection.execute(
+                "UPDATE strategy_close_window_claims "
+                "SET status=?, detail=?, updated_at=? "
+                "WHERE runtime_id=? AND trade_day=? "
+                f"AND {condition}",
+                (status, detail, stamp, runtime_id, trade_day),
+            ).rowcount
+        return changed > 0
+
+    @staticmethod
+    def _close_claim_row(row: sqlite3.Row) -> dict[str, Any]:
+        result = dict(row)
+        result["order_attempted"] = bool(result.get("order_attempted"))
         return result
 
     @staticmethod

@@ -350,3 +350,41 @@ def test_same_closed_bar_tick_still_advances_next_open_queue(tmp_path):
     asyncio.run(session._minute_signal(slot + datetime.timedelta(minutes=1)))
 
     assert calls == ["2024-01-02T10:01:00"]
+
+
+def test_close_window_claim_is_atomic_and_never_reclaims_an_attempt(tmp_path):
+    store = TrackingStore(tmp_path / "track.db")
+    day = "2024-01-02"
+
+    first = store.claim_close_window("paper:p1", day, slot="s")
+    assert first is not None and first["status"] == "claimed"
+    assert store.claim_close_window("paper:p1", day, slot="s") is None
+
+    # Only a clean, never-attempted release can be re-taken for a retry.
+    assert store.finish_close_window("paper:p1", day, status="no_order") is True
+    retry = store.claim_close_window("paper:p1", day, slot="s")
+    assert retry is not None and retry["order_attempted"] is False
+
+    assert store.mark_close_window_order_attempt("paper:p1", day) is True
+    assert store.finish_close_window("paper:p1", day, status="no_order") is False
+    assert store.claim_close_window("paper:p1", day, slot="s") is None
+
+
+def test_close_window_claim_attempt_marker_requires_a_claim(tmp_path):
+    store = TrackingStore(tmp_path / "track.db")
+    assert store.mark_close_window_order_attempt("paper:p1", "2024-01-02") is False
+    assert store.get_close_window_claim("paper:p1", "2024-01-02") is None
+
+
+def test_close_window_reconciliation_survives_a_new_store_instance(tmp_path):
+    path = tmp_path / "track.db"
+    store = TrackingStore(path)
+    day = "2024-01-02"
+    store.claim_close_window("paper:p1", day, slot="s")
+    store.mark_close_window_order_attempt("paper:p1", day)
+    store.finish_close_window("paper:p1", day, status="needs_reconciliation", detail="unknown")
+
+    reopened = TrackingStore(path).get_close_window_claim("paper:p1", day)
+    assert reopened is not None
+    assert reopened["status"] == "needs_reconciliation"
+    assert reopened["order_attempted"] is True

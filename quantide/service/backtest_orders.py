@@ -25,7 +25,7 @@ from quantide.core.errors import (
 from quantide.core.ports.broker import ExecutionResult
 from quantide.data.models import Order, Position, Trade
 from quantide.data.sqlite import db
-from quantide.service.backtest_fill_prices import ensure_bar_tradable
+from quantide.service.backtest_fill_prices import ensure_bar_tradable, select_match_bars
 
 if TYPE_CHECKING:
     from quantide.service.bar_views import HistBarView
@@ -263,7 +263,7 @@ class BacktestOrders:
             return ExecutionResult.empty()
 
         # 2. 获取撮合所需的行情数据
-        bars = self._price_for_match(asset, order_time, str(kwargs.get("fill_timing", "")).lower())
+        bars = select_match_bars(self, asset, order_time, kwargs)
         order = _prepare_backtest_buy_order(self, bars, asset, order_time, kwargs, price, shares)
         assert bars is not None  # The preparation helper rejects missing bars.
         db.insert_order(order)
@@ -641,7 +641,7 @@ class BacktestOrders:
         self.set_clock(order_time)
 
         # 1. 获取撮合所需的行情数据
-        bars = self._price_for_match(asset, order_time, str(kwargs.get("fill_timing", "")).lower())
+        bars = select_match_bars(self, asset, order_time, kwargs)
         order = _prepare_backtest_sell_order(self, bars, asset, order_time, price, shares, kwargs)
         assert bars is not None  # The preparation helper rejects missing bars.
         db.insert_order(order)

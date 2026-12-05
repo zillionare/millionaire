@@ -212,11 +212,11 @@ def market_for(request: EngineRequest, scratch: Path) -> tuple[Any, Any, Path, P
     """Build one request's market frames and their calendar/stock files."""
     # R-10: the perturbation must know whether the cutoff day's daily bar is
     # visible, which depends on the execution mode (D-39).
-    from quantide.service.backtest_options import resolve_execution_for_interval
+    from quantide.service.backtest_options import resolve_trusted_execution
 
     strategy_cls = _resolve_strategy_class(request.strategy_class)
     cheat_on_close = (
-        resolve_execution_for_interval(request.config(), strategy_cls, request.interval).mode
+        resolve_trusted_execution(request.config(), strategy_cls, request.interval).mode
         == "cheat_on_close"
     )
     if request.market_source == "local":
