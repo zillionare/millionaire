@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import json
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -60,6 +61,9 @@ def _record_path() -> Path:
     return get_app_config_dir() / _RECORD_FILE
 
 
+_RECORD_LIST_FIELDS = ("check_items", "modes", "seeds", "cutoffs")
+
+
 def _load_records() -> dict[str, dict[str, Any]]:
     path = _record_path()
     if not path.is_file():
@@ -73,7 +77,16 @@ def _load_records() -> dict[str, dict[str, Any]]:
     records = payload.get("factors")
     if records is not None and not isinstance(records, dict):
         raise ValueError(f"因子风洞记录格式无效（factors 非对象）：{path}")
-    return records if isinstance(records, dict) else {}
+    if records is None:
+        return {}
+    for record in records.values():
+        if not isinstance(record, dict):
+            raise ValueError(f"因子风洞记录格式无效（条目非对象）：{path}")
+        for field_name in _RECORD_LIST_FIELDS:
+            value = record.get(field_name)
+            if value is not None and not isinstance(value, list):
+                raise ValueError(f"因子风洞记录格式无效（{field_name} 非数组）：{path}")
+    return records
 
 
 def _save_records(records: dict[str, dict[str, Any]]) -> None:
@@ -406,6 +419,29 @@ def factor_wind_tunnel_badge(
             record = _record_from_report(ReportStore().load(bound_run_id), factor_id)
         except (OSError, ValueError):
             record = None
+    return _badge_from_record(factor_id, record, bound_source_hash)
+
+
+def factor_wind_tunnel_badges(factor_ids: Iterable[str]) -> dict[str, WindTunnelBadgeView]:
+    """Resolve many unbound factor badges from a single record read.
+
+    Display paths render dozens of factors at once; reading the record file
+    once per factor multiplies I/O and can surface one failure partway through
+    a page.  Callers that must fail closed (the execution gate) keep using
+    :func:`factor_wind_tunnel_badge`, which raises on unreadable records.
+    """
+    records = _load_records()
+    return {
+        factor_id: _badge_from_record(factor_id, records.get(factor_id), None)
+        for factor_id in factor_ids
+    }
+
+
+def _badge_from_record(
+    factor_id: str,
+    record: dict[str, Any] | None,
+    bound_source_hash: str | None,
+) -> WindTunnelBadgeView:
     plugin = discover_factor_plugins().by_id(factor_id)
     current_source = bound_source_hash or factor_version(factor_id)
     if record is not None:
@@ -850,6 +886,7 @@ __all__ = [
     "backtest_factor_ids",
     "backtest_wind_tunnel_badge",
     "factor_wind_tunnel_badge",
+    "factor_wind_tunnel_badges",
     "feature_audit_binding",
     "record_backtest_audit_binding",
     "latest_report_payload",

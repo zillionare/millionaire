@@ -13,6 +13,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from fasthtml.common import Button, Div, Input, Label, P, Script, Span
+from loguru import logger
 
 from quantide.factors.registry import (
     EXTERNAL_GROUP,
@@ -20,7 +21,15 @@ from quantide.factors.registry import (
     feature_docs,
     feature_groups,
 )
-from quantide.service.factor_audit import factor_wind_tunnel_badge
+from quantide.service.factor_audit import (
+    WindTunnelBadgeView,
+    factor_wind_tunnel_badges,
+)
+
+# Display-path degradation covers record files that cannot be read or parsed.
+# The execution gate keeps calling ``factor_wind_tunnel_badge`` directly so an
+# unknown badge state is still a hard refusal there.
+_RECORD_READ_ERRORS = (OSError, ValueError, TypeError)
 
 PICKER_SCRIPT = """
 (function () {
@@ -127,10 +136,19 @@ PICKER_SCRIPT = """
 """
 
 
-def _factor_choice(name: str, doc: str, field: str, *, selected: bool = False) -> tuple[Any, bool]:
-    badge = factor_wind_tunnel_badge(name)
-    blocked = badge.badge_status == "FAIL"
+def _factor_choice(
+    name: str,
+    doc: str,
+    field: str,
+    *,
+    selected: bool = False,
+    badge: WindTunnelBadgeView | None = None,
+) -> tuple[Any, bool]:
+    blocked = badge is not None and badge.badge_status == "FAIL"
     is_checked = selected and not blocked
+    # ``badge is None`` means the record store could not be read: show the
+    # status as unknown instead of guessing, and never treat it as a pass.
+    status = badge.badge_status if badge is not None else "UNKNOWN"
     node = Label(
         Input(
             type="checkbox",
@@ -145,14 +163,41 @@ def _factor_choice(name: str, doc: str, field: str, *, selected: bool = False) -
         ),
         Span(name, cls="break-all"),
         Span("风洞未通过，已阻断", cls="text-red-700") if blocked else None,
+        Span("验证状态未知", cls="text-amber-700") if badge is None else None,
         title=doc,
-        data_wind_tunnel=badge.badge_status,
+        data_wind_tunnel=status,
         cls=(
             "flex items-center gap-2 py-0.5 text-xs "
             + ("cursor-not-allowed text-red-700" if blocked else "cursor-pointer")
         ),
     )
     return node, is_checked
+
+
+def _badge_views(names: Iterable[str]) -> dict[str, WindTunnelBadgeView] | None:
+    """Resolve every factor badge with one record read; ``None`` when unreadable.
+
+    Only expected read/parse failures degrade a display page.  The execution
+    gate (``resolve_feature_selection``) keeps raising on the same input.
+    """
+    try:
+        return factor_wind_tunnel_badges(names)
+    except _RECORD_READ_ERRORS as exc:
+        logger.warning(
+            "因子风洞记录读取失败，因子选择器降级为不显示验证状态（{}）",
+            type(exc).__name__,
+        )
+        return None
+
+
+def _corrupt_notice() -> Any:
+    """Inline banner shown when the record store could not be read."""
+    return P(
+        "因子风洞记录损坏，无法显示验证状态；修复记录前请勿依赖徽章判断。",
+        data_factor_corrupt="1",
+        role="status",
+        cls="mb-2 rounded border border-amber-300 bg-amber-50 px-2 py-1 text-xs text-amber-800",
+    )
 
 
 def _group_tab(group: str, index: int, count: int = 0) -> Any:
@@ -192,6 +237,7 @@ def _build_group_panels(
     groups: OrderedDict[str, list[str]],
     field: str,
     selected_set: set[str],
+    badges: dict[str, WindTunnelBadgeView] | None,
 ) -> tuple[list[Any], list[Any], int]:
     """Render tab buttons and grid panels for each factor group."""
     order = [EXTERNAL_GROUP, *(name for name in groups if name != EXTERNAL_GROUP)]
@@ -201,7 +247,13 @@ def _build_group_panels(
     total_selected = 0
     for i, group in enumerate(order):
         choices = [
-            _factor_choice(name, docs.get(name, ""), field, selected=name in selected_set)
+            _factor_choice(
+                name,
+                docs.get(name, ""),
+                field,
+                selected=name in selected_set,
+                badge=None if badges is None else badges.get(name),
+            )
             for name in groups.get(group, [])
         ]
         group_count = sum(1 for _, checked in choices if checked)
@@ -241,9 +293,10 @@ def factor_picker(
         A ``Div`` carrying the picker data attributes and its client script.
     """
     selected_set = {str(item) for item in (selected or ())}
-    tabs, panels, total_selected = _build_group_panels(
-        _picker_groups(interval), field, selected_set
-    )
+    groups = _picker_groups(interval)
+    names = [name for group_names in groups.values() for name in group_names]
+    badges = _badge_views(names)
+    tabs, panels, total_selected = _build_group_panels(groups, field, selected_set, badges)
     return Div(
         preset_select,
         Div(
@@ -257,6 +310,7 @@ def factor_picker(
             Span(" 个因子）", cls="text-xs text-gray-500"),
             cls="mb-2 flex items-center",
         ),
+        *([_corrupt_notice()] if badges is None else []),
         Div(
             *tabs,
             role="tablist",
