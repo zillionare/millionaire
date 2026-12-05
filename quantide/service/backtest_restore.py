@@ -41,7 +41,7 @@ def _restore_legacy_config(
     portfolio_info: str,
     loader: Any,
 ) -> tuple[dict[str, Any], bool, str, type[Strategy] | None, int]:
-    from quantide.service.backtest_options import resolve_execution
+    from quantide.service.backtest_options import resolve_trusted_execution
 
     strategy_cls = loader.load_from_cache().get(strategy_name)
     info_cfg = portfolio_info_config(portfolio_info)
@@ -50,7 +50,7 @@ def _restore_legacy_config(
         if info_cfg is not None
         else (dict(getattr(strategy_cls, "PARAMS", {})) if strategy_cls else {})
     )
-    plan = resolve_execution(config, strategy_cls)
+    plan = resolve_trusted_execution(config, strategy_cls)
     cheat = plan.mode == "cheat_on_close"
     cheat_tm = close_variant_time(plan) if cheat else ""
     return config, cheat, cheat_tm, strategy_cls, plan.lead_minutes if cheat else 0
@@ -70,7 +70,7 @@ def _restored_cheat_fields(
     config: dict[str, Any],
     strategy_cls: type[Strategy] | None,
 ) -> tuple[bool, str, int]:
-    from quantide.service.backtest_options import resolve_execution
+    from quantide.service.backtest_options import resolve_trusted_execution
 
     persisted_lead = spec.get("cheat_on_close_lead_minutes")
     exec_config = dict(config)
@@ -80,7 +80,7 @@ def _restored_cheat_fields(
         and int(persisted_lead) > 0
     ):
         exec_config["cheat_on_close_lead_minutes"] = int(persisted_lead)
-    plan = resolve_execution(exec_config, strategy_cls)
+    plan = resolve_trusted_execution(exec_config, strategy_cls)
     persisted_cheat = spec.get("cheat_on_close")
     if persisted_cheat is False:
         return False, "", 0
@@ -151,7 +151,7 @@ def backtest_execution(config: dict[str, Any], strategy_name: str) -> tuple[bool
     Returns ``(cheat, decision_time, lead_minutes)`` so the persisted record
     carries both ``n`` and the instant it resolved to.
     """
-    from quantide.service.backtest_options import resolve_execution
+    from quantide.service.backtest_options import resolve_trusted_execution
     from quantide.service.discovery import strategy_loader
 
     strategy_cls = None
@@ -159,7 +159,7 @@ def backtest_execution(config: dict[str, Any], strategy_name: str) -> tuple[bool
         strategy_cls = strategy_loader.load_from_cache().get(strategy_name)
     except Exception:
         strategy_cls = None
-    plan = resolve_execution(config, strategy_cls)
+    plan = resolve_trusted_execution(config, strategy_cls)
     if plan.mode != "cheat_on_close":
         return False, "", 0
     return True, f"{plan.decision_time[0]:02d}:{plan.decision_time[1]:02d}", plan.lead_minutes

@@ -27,8 +27,16 @@ from quantide.strategies.example.lightgbm_30m import (
     session_bars_since,
 )
 
-SLOTS = [dt.time(10, 0), dt.time(10, 30), dt.time(11, 0), dt.time(11, 30),
-         dt.time(13, 30), dt.time(14, 0), dt.time(14, 30), dt.time(15, 0)]
+SLOTS = [
+    dt.time(10, 0),
+    dt.time(10, 30),
+    dt.time(11, 0),
+    dt.time(11, 30),
+    dt.time(13, 30),
+    dt.time(14, 0),
+    dt.time(14, 30),
+    dt.time(15, 0),
+]
 
 
 class _Broker:
@@ -121,16 +129,23 @@ class _PoolStrategy(LightGBM30mStrategy):
         self._minutes = minutes
         self._daily = daily
 
-    def load_pool_bars(self, tm):
-        return self._minutes.filter(pl.col("date") <= tm.replace(tzinfo=None))
+    def load_pool_bars(self, tm, *, include_forming_bar=False, data_bar=None):
+        del include_forming_bar
+        cutoff = data_bar if data_bar is not None else tm
+        return self._minutes.filter(pl.col("date") <= cutoff.replace(tzinfo=None))
 
     def load_daily_bars(self, tm, *, include_forming_bar: bool = False):
         return self._daily
 
 
 def _strategy(minutes, daily, assets, **overrides):
-    config = {"pool": list(assets), "top_k": 2, "train_window_bars": 80,
-              "retrain_bars": 8, "min_history_bars": 8}
+    config = {
+        "pool": list(assets),
+        "top_k": 2,
+        "train_window_bars": 80,
+        "retrain_bars": 8,
+        "min_history_bars": 8,
+    }
     config.update(overrides)
     broker = _Broker()
     strategy = _PoolStrategy(broker, config, minutes, daily)
@@ -142,7 +157,12 @@ def test_contract_declares_30m_and_the_full_dataset_set():
     assert LightGBM30mStrategy.BAR_INTERVAL == "30m"
     assert LightGBM30mStrategy.STRATEGY_ID == "LightGBM30mStrategy"
     assert set(REQUIRED_DATASETS_30M) == {
-        "bars:1d", "bars:30m", "security_list", "st_status", "limit_price", "adj_factor",
+        "bars:1d",
+        "bars:30m",
+        "security_list",
+        "st_status",
+        "limit_price",
+        "adj_factor",
     }
 
 
@@ -253,7 +273,7 @@ def test_labels_come_from_the_t_plus_one_contract():
 def test_feature_columns_cover_minute_and_previous_day_daily_factors():
     columns = feature_columns()
     assert columns[: len(MINUTE_FACTOR_IDS)] == MINUTE_FACTOR_IDS
-    assert all(name.endswith("_d1") for name in columns[len(MINUTE_FACTOR_IDS):])
+    assert all(name.endswith("_d1") for name in columns[len(MINUTE_FACTOR_IDS) :])
     assert len(columns) == len(MINUTE_FACTOR_IDS) + len(DEFAULT_DAILY_FEATURES)
 
 

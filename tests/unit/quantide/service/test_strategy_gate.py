@@ -410,6 +410,79 @@ def test_execution_and_fee_changes_turn_a_local_pass_stale(market):
         assert verdict.paper_eligible is False
 
 
+def test_nfr6003_fill_identity_binds_mode_lead_and_cutoffs():
+    """NFR-6003: the persisted PASS identity binds the real execution declaration.
+
+    The signed scope carries ``execution_spec`` (``fill_mode``/``fill_variant``/
+    ``decision_lead_minutes``/``decision_time``) plus the cutoff list, so a PASS
+    recorded for one contract cannot be reused after the runtime switches to a
+    different ``fill_mode``, changes the close lead (n=3 -> n=1), or reuses a
+    multi-cutoff (n=3) verdict for a single-cutoff (n=1) check.  Same-semantic
+    reruns must be stable.  Uses the built-in 30m class because it is the only
+    one that can resolve a 30m ``cheat_on_close`` plan.
+    """
+    from types import SimpleNamespace
+
+    from quantide.service.strategy_gate import (
+        canonical_backtest_config,
+        declaration_for_config,
+        scope_for_local,
+    )
+    from quantide.service.strategy_wind_tunnel import scope_fingerprint
+    from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
+
+    frames = SimpleNamespace(
+        snapshot=SimpleNamespace(
+            window_start=dt.date(2024, 1, 2),
+            end=dt.date(2024, 1, 5),
+            digest="local-30m:nfr6003",
+        )
+    )
+    pool = ["000001.SZ", "600036.SH"]
+    single = (dt.datetime(2024, 1, 3, 14, 0),)
+    triple = (
+        dt.datetime(2024, 1, 3, 11, 0),
+        dt.datetime(2024, 1, 4, 11, 0),
+        dt.datetime(2024, 1, 5, 11, 0),
+    )
+    base = {"pool": pool, "fill_mode": "cheat_on_close", "cheat_on_close_lead_minutes": 3}
+
+    def signed(config: dict, cutoffs=single) -> tuple[str, dict]:
+        effective = canonical_backtest_config(LightGBM30mStrategy, config)
+        scope = scope_for_local(
+            LightGBM30mStrategy, effective, frames, preset_id=None, cutoffs=cutoffs
+        )
+        return (
+            scope_fingerprint(declaration_for_config(LightGBM30mStrategy, effective), scope),
+            scope.execution_spec,
+        )
+
+    fingerprint_n3, spec_n3 = signed(base)
+    # The declared contract is what the fingerprint actually signs.
+    assert spec_n3["fill_mode"] == "cheat_on_close"
+    assert spec_n3["decision_lead_minutes"] == 3
+    assert spec_n3["decision_time"] == "14:57"
+
+    # Same semantics rerun to the same identity (stable).
+    assert signed(base)[0] == fingerprint_n3
+
+    # Switching the close lead (n=3 -> n=1) changes the identity and the instant.
+    fingerprint_n1, spec_n1 = signed({**base, "cheat_on_close_lead_minutes": 1})
+    assert spec_n1["decision_lead_minutes"] == 1
+    assert spec_n1["decision_time"] == "14:59"
+    assert fingerprint_n1 != fingerprint_n3
+
+    # Switching next_open vs cheat_on_close changes the identity.
+    fingerprint_open, spec_open = signed({"pool": pool, "fill_mode": "next_open"})
+    assert spec_open["fill_mode"] == "next_open"
+    assert spec_open["decision_time"] == "09:30"
+    assert fingerprint_open != fingerprint_n3
+
+    # A multi-cutoff (n=3) verdict cannot be reused for a single-cutoff (n=1)
+    # identity even with identical execution semantics.
+    assert signed(base, triple)[0] != fingerprint_n3
+
+
 def test_unaligned_fill_modes_are_explicitly_rejected(market):
     from quantide.strategies.example.dual_ma import DualMAStrategy
 

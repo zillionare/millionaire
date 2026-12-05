@@ -27,7 +27,6 @@ from pathlib import Path
 from typing import Any
 
 from quantide.data.datasets.wind_tunnel import Status
-from quantide.service.backtest_options import resolve_execution
 from quantide.service.factor_presets import (
     FactorPreset,
     class_interval,
@@ -228,7 +227,9 @@ def execution_spec_for(
     from quantide.service.backtest_params import resolve_fee_config
 
     merged = canonical_backtest_config(strategy_cls, config, initial_cash=initial_cash)
-    plan = resolve_execution(merged, strategy_cls)
+    from quantide.service.backtest_options import resolve_trusted_execution
+
+    plan = resolve_trusted_execution(merged, strategy_cls)
     fees = resolve_fee_config(merged)
     raw_risks = merged.get(RISK_PROGRAMS_KEY) or []
     try:
@@ -259,46 +260,15 @@ def execution_spec_for(
 
 
 def paper_execution_gap(strategy_cls: Any, config: dict[str, Any] | None) -> str | None:
-    """Refuse when paper simulation cannot align with the backtest's execution timing."""
-    from quantide.web.pages.strategy_execution_keys import validate_execution_keys
+    """Refuse when paper simulation cannot align with the backtest's timing.
 
-    interval = class_interval(strategy_cls)
-    if not supports_local_replay(interval):
-        return LOCAL_REPLAY_GAP
-    if interval == "1M" and not _monthly_intent_strategy(strategy_cls):
-        return (
-            "1M 仿真仅对齐使用持久化月末意图、下月首个交易日 09:30 执行的"
-            " MonthlyMAStrategy/LightGBM1MStrategy；当前策略无可验证的月度执行适配。"
-        )
-    merged = canonical_config(strategy_cls, config)
-    try:
-        validate_execution_keys(merged, strategy_cls)
-    except ValueError as exc:
-        return str(exc)
-    plan = resolve_execution(merged, strategy_cls)
-    if plan.mode != "next_open":
-        return (
-            f"当前 {interval} 仿真仅支持下一根 bar 开盘成交（next_open）对齐；"
-            f"回测成交口径为 {plan.variant}，仿真端尚未对齐该模式，不能转入仿真。"
-        )
-    if not plan.explicit:
-        return (
-            "当前回测未显式声明 next_open 成交模式：回测按当 bar 即时成交，"
-            "而仿真实例按下一根 bar 开盘排队成交，二者未对齐；"
-            "请使用 fill_mode=next_open 重新回测。"
-        )
-    return None
+    The admission rules (including the trusted built-in 30m close plan) live in
+    :mod:`quantide.service.paper_admission` so this module stays within its size
+    budget.  The public 30m ``cheat_on_close`` guard itself is unchanged.
+    """
+    from quantide.service.paper_admission import paper_execution_gap as _gap
 
-
-def _monthly_intent_strategy(strategy_cls: Any) -> bool:
-    """Only admit 1M strategies whose paper and backtest paths share intents."""
-    from quantide.strategies.example.lightgbm_1m import LightGBM1MStrategy
-    from quantide.strategies.example.monthly_ma import MonthlyMAStrategy
-
-    try:
-        return issubclass(strategy_cls, (MonthlyMAStrategy, LightGBM1MStrategy))
-    except TypeError:
-        return False
+    return _gap(strategy_cls, config)
 
 
 def config_for_run(

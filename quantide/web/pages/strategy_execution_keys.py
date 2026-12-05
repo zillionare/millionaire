@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 _CLOSE_MODES = {"cheat_on_close", "auction_close", "auction", "close"}
 
 
 def validate_execution_keys(
-    config: Mapping[str, Any], strategy_cls: type[Any] | None = None
+    config: Mapping[str, Any],
+    strategy_cls: type[Any] | None = None,
+    *,
+    resolver: Callable[[Mapping[str, Any], type[Any] | None], Any] | None = None,
 ) -> None:
     """Reject conflicting legacy/modern execution keys before running.
 
@@ -17,6 +20,10 @@ def validate_execution_keys(
     configurations (or optimiser prefills) may still carry ``cheat_on_close`` /
     ``fill_timing``.  When both describe different execution moments we cannot
     silently pick one, because that would change the backtest the user asked for.
+
+    ``resolver`` lets an already-trusted entry validate the same conflict rules
+    against its own admission contract; the default remains the public
+    :func:`resolve_execution`.
     """
     from quantide.service.backtest_options import resolve_execution
 
@@ -41,7 +48,7 @@ def validate_execution_keys(
                 "成交模式参数冲突：cheat_on_close="
                 f"{bool(cheat)} 与 fill_mode={requested} 不一致。请只保留一个成交模式。"
             )
-    resolve_execution(config, strategy_cls)
+    (resolver or resolve_execution)(config, strategy_cls)
 
 
 __all__ = ["validate_execution_keys"]
