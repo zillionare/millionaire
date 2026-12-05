@@ -13,14 +13,11 @@ import pytest
 from starlette.testclient import TestClient
 
 from quantide.app_factory import _attach_runtime_to_app_states, create_app
-from quantide.config.dev_stubs import (
-    DEV_STUBS_ENV_VAR,
-    reset_dev_stub_runtime_for_tests,
-)
 from quantide.config.paths import clear_app_config_dir_override
 from quantide.core.runtime.modes import RuntimeBootstrap
 from quantide.service.strategy_runtime import strategy_runtime_manager
 from tests.e2e.support.auth_fixture import ensure_test_admin
+from tests.e2e.support.dev_doubles import running_dev_doubles
 from tests.e2e.support.system_settings_session import (
     _reset_broker_registry,
     _reset_global_state,
@@ -109,7 +106,6 @@ def clean_runtime_state() -> Iterator[None]:
     _clear_runtime_manager()
     _reset_global_state()
     clear_app_config_dir_override()
-    reset_dev_stub_runtime_for_tests()
 
 
 @pytest.fixture(autouse=True)
@@ -157,12 +153,11 @@ def anonymous_initialized_client() -> Iterator[TestClient]:
 
 
 @pytest.fixture
-def paper_session(monkeypatch) -> Iterator:
-    """Yield an authenticated dev-stub backed UI session."""
-    monkeypatch.setenv(DEV_STUBS_ENV_VAR, "1")
-    reset_dev_stub_runtime_for_tests()
-    with system_settings_e2e_session() as session:
-        yield session
+def paper_session() -> Iterator:
+    """Yield an authenticated UI session backed by explicit local doubles."""
+    with running_dev_doubles():
+        with system_settings_e2e_session() as session:
+            yield session
 
 
 @pytest.fixture
