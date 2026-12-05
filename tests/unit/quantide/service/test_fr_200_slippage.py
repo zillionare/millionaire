@@ -21,10 +21,8 @@ import datetime
 import pytest
 
 from quantide.core.domain import QuoteSnapshot
-from quantide.core.enums import OrderSide
 from quantide.data.sqlite import db
 from quantide.service.sim_broker import PaperBroker
-
 
 AC_TEST_DATE = datetime.datetime(2024, 6, 3, 9, 30, 0)
 AC_ASSET = "000001.SZ"
@@ -80,13 +78,19 @@ async def test_fr_200_default_slippage_zero(paper_broker):
 
 @pytest.mark.asyncio
 async def test_fr_200_buy_slippage_increases_price():
-    """AC-FR-200: 买入滑点 +0.001 (0.1%), match_price = 10.0 * 1.001 = 10.01."""
+    """AC-FR-200: 买入滑点 +0.001 (0.1%), match_price = 10.0 * 1.001 = 10.01.
+
+    A market order is used because a fixed limit at the quote (10.0) would now
+    correctly clamp the slipped price back to its own limit (AC-6013).  The
+    slippage rule itself is what this test pins, so it must not be masked by a
+    binding limit; the fixed-limit clamp is covered separately.
+    """
     db.init(":memory:")
     md = _DummyMarketData()
     broker = PaperBroker(
         portfolio_id="paper-fr200b", principal=1_000_000, market_data=md, slippage=0.001  # type: ignore[arg-type]
     )
-    buy_task = asyncio.create_task(broker.buy(AC_ASSET, 100, price=10.0, timeout=1.0))
+    buy_task = asyncio.create_task(broker.buy(AC_ASSET, 100, price=0, timeout=1.0))
     await asyncio.sleep(0)
     await _publish(broker, AC_ASSET, 10.0)
     buy_result = await buy_task
@@ -97,18 +101,23 @@ async def test_fr_200_buy_slippage_increases_price():
 
 @pytest.mark.asyncio
 async def test_fr_200_sell_slippage_decreases_price():
-    """AC-FR-200: 卖出滑点 +0.001 (0.1%), match_price = 10.0 * (1 - 0.001) = 9.99."""
+    """AC-FR-200: 卖出滑点 +0.001 (0.1%), match_price = 10.0 * (1 - 0.001) = 9.99.
+
+    Market orders on both legs, for the same reason as the buy case above: a
+    fixed sell limit at the quote would clamp the slipped price to its own
+    limit (AC-6013) and hide the slippage rule this test pins.
+    """
     db.init(":memory:")
     md = _DummyMarketData()
     broker = PaperBroker(
         portfolio_id="paper-fr200c", principal=1_000_000, market_data=md, slippage=0.001  # type: ignore[arg-type]
     )
-    buy_task = asyncio.create_task(broker.buy(AC_ASSET, 100, price=10.0, timeout=1.0))
+    buy_task = asyncio.create_task(broker.buy(AC_ASSET, 100, price=0, timeout=1.0))
     await asyncio.sleep(0)
     await _publish(broker, AC_ASSET, 10.0)
     await buy_task
     broker.settle_t1()
-    sell_task = asyncio.create_task(broker.sell(AC_ASSET, 100, price=10.0, timeout=1.0))
+    sell_task = asyncio.create_task(broker.sell(AC_ASSET, 100, price=0, timeout=1.0))
     await asyncio.sleep(0)
     await _publish(broker, AC_ASSET, 10.0)
     sell_result = await sell_task

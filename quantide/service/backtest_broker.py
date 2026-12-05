@@ -22,6 +22,7 @@ from quantide.service.backtest_orders import BacktestOrders
 from quantide.service.backtest_snapshots import BacktestSnapshots
 from quantide.service.bar_views import HistBarView
 from quantide.service.datafeed import BarsFeedImpl
+from quantide.service.fill_pricing import slipped_fill_price
 
 
 def _adjust_held_position_factors(
@@ -139,25 +140,27 @@ class BacktestBroker(BacktestSnapshots, BacktestOrders, AbstractBroker):
         return auction_start_time(calendar, day) <= tm.time() <= session_close_time(calendar, day)
 
     def _apply_slippage(self, price: float, side: OrderSide) -> float:
-        """Apply the configured proportional slippage to one matched price."""
-        if price <= 0 or self._slippage <= 0:
-            return price
-        direction = 1.0 if side == OrderSide.BUY else -1.0
-        return round(price * (1.0 + self._slippage * direction), 4)
+        """Apply the configured proportional slippage to one matched price.
+
+        Delegates to the shared tick rule so the backtest and paper matchers
+        cannot drift apart (AC-6013).
+        """
+        return slipped_fill_price(price, side, self._slippage)
 
     def _auction_bid_price(self, bars: pl.DataFrame, side: OrderSide) -> float:
         """集合竞价限价：竞价价（日线用收盘价近似）×(1±eps)。
 
-        The fill price is ``base × (1 ± slippage)``, so the protective limit must
-        never be tighter than the slippage the broker will actually apply.
+        The fill price is ``base × (1 ± slippage)`` and is rounded onto the price
+        tick, so the protective limit must use the same rule.  Otherwise a
+        tick-rounded buy fill can print above a 4-decimal limit and breach the
+        order's own bound (AC-6013).
         """
         row = bars.row(0, named=True)
         base = float(row.get("close", 0.0) or 0.0)
         if base <= 0:
             return 0.0
         buffer = max(float(self._auction_epsilon), float(self._slippage))
-        direction = 1.0 if side == OrderSide.BUY else -1.0
-        return round(base * (1.0 + buffer * direction), 4)
+        return slipped_fill_price(base, side, buffer)
 
     def _log(
         self,
@@ -311,41 +314,66 @@ class BacktestBroker(BacktestSnapshots, BacktestOrders, AbstractBroker):
             return None
         return cast(dict[str, Any] | None, frame.sort("date").row(0, named=True))
 
+    @staticmethod
+    def _select_match_row(
+        frame: pl.DataFrame, label: datetime.datetime, fill_timing: str
+    ) -> pl.DataFrame | None:
+        """Pick the row that prices this fill, or ``None`` when it is absent.
+
+        A next-open fill uses only the exact target bucket; a close fill uses the
+        latest bucket at or before ``label``.  Neither path may fall back to a
+        different bucket (or another period) for a next-open open price.
+        """
+        if fill_timing == "next_open":
+            selected = frame.filter(pl.col("date") == label)
+        else:
+            selected = frame.filter(pl.col("date") <= label).sort("date")
+        return None if selected.is_empty() else selected.tail(1)
+
     def _price_for_match(
         self,
         asset: str,
         tm: datetime.datetime,
         fill_timing: str = "",
+        *,
+        match_time: datetime.datetime | None = None,
+        trade_time: datetime.datetime | None = None,
     ) -> pl.DataFrame | None:
-        """Read the matching bar without falling back from 30m to daily data."""
-        if self._match_level != "minute":
-            return self._data_feed.get_price_for_match(asset, tm)
-        if self._minute_bars is None:
-            # Preserve the original minute-feed contract for callers that
-            # provide minute data through the broker data feed.  The explicit
+        """Read the matching bar without falling back from 30m to daily data.
+
+        ``tm`` is the instant the order becomes executable (the bucket open).
+        ``match_time`` is the closing label of the bucket whose ``open`` prices a
+        next-open fill; it defaults to ``tm``.  ``trade_time`` overrides the
+        timestamp recorded on the trade (the executable instant), so a queued
+        order is not booked at the bucket's closing label.
+        """
+        if self._match_level != "minute" or self._minute_bars is None:
+            # Preserve the original feed contract for callers that provide
+            # minute data through the broker data feed.  The explicit
             # ``minute_bars`` source is used by 30m runtimes, where silently
             # falling back to daily data would be incorrect.
-            return self._data_feed.get_price_for_match(asset, tm)
-        value = tm.replace(tzinfo=None) if tm.tzinfo is not None else tm
+            return self._data_feed.get_price_for_match(asset, match_time or tm)
+        label = match_time or tm
+        if label.tzinfo is not None:
+            label = label.replace(tzinfo=None)
         try:
             frame = self._minute_bars.get_bars_in_range(
-                value.date(), value.date(), assets=[asset], adjust=None, eager_mode=True
+                label.date(), label.date(), assets=[asset], adjust=None, eager_mode=True
             )
         except Exception:
             return None
         if frame is None or frame.is_empty():
             return None
-        frame = frame.filter(pl.col("date") <= value).sort("date")
-        if frame.is_empty():
+        row = self._select_match_row(frame, label, fill_timing)
+        if row is None:
             return None
-        row = frame.tail(1)
         fill_col = "open" if fill_timing == "next_open" else "close"
-        return cast(
-            pl.DataFrame,
-            row.with_columns(
-                pl.col(fill_col).alias("price"),
-                pl.col("date").alias("tm"),
-            ),
+        stamp = (
+            pl.lit(trade_time).alias("tm") if trade_time is not None else pl.col("date").alias("tm")
+        )
+        return row.with_columns(
+            pl.col(fill_col).alias("price"),
+            stamp,
         )
 
     async def run_risk_overlay(self, tm: datetime.datetime) -> None:
@@ -378,12 +406,25 @@ class BacktestBroker(BacktestSnapshots, BacktestOrders, AbstractBroker):
             return
         self._risk_overlay.sync_positions(self._positions, self.as_date(tm))
 
+    def _exchange_clock(self, dt: datetime.datetime) -> datetime.datetime:
+        """Attach the backtest's exchange timezone to a naive wall-clock instant.
+
+        Strategy decisions carry naive exchange-local times (for example the
+        15:00 final-close bucket), while the backtest window is tz-aware.  The
+        clock boundary is the single place that reconciles the two so callers
+        do not have to know the broker's timezone representation.
+        """
+        if dt.tzinfo is not None:
+            return dt
+        return dt.replace(tzinfo=self._bt_start.tzinfo)
+
     def set_clock(self, dt: datetime.datetime) -> None:
         """设置回测时钟。
 
         在设置回测时钟时，如果 dt 对应的日期与 self._clock 对应的日期不相同，则需要调用
         fill_history_gap 以填实跨越的日期 gap。
         """
+        dt = self._exchange_clock(dt)
         if dt < self._bt_start:
             raise ClockBeforeStart(dt, self._bt_start)
         if dt > self._bt_end:

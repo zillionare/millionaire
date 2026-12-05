@@ -122,13 +122,17 @@ def test_fr_450_notification_event_values_match_spec():
 @pytest.mark.e2e
 @pytest.mark.e2e_paper
 async def test_fr_200_slippage_buy_increases_price(paper_broker):
-    """AC-FR-200-01: slippage=0.001 (0.1%) 买入, 撮合价 = 10.0 * 1.001 = 10.01."""
+    """AC-FR-200-01: slippage=0.001 (0.1%) 买入, 撮合价 = 10.0 * 1.001 = 10.01.
+
+    Market order: a fixed limit at 10.0 would now correctly clamp the slipped
+    fill back to 10.0 (AC-6013), which would hide the slippage rule pinned here.
+    """
     slip_broker = PaperBroker(
         portfolio_id="e2e-fr200b", principal=1_000_000, market_data=None, slippage=0.001
     )
     slip_broker._clock = paper_broker._clock
     slip_broker._limits[TEST_ASSET] = {"up": TEST_UP_LIMIT, "down": TEST_DOWN_LIMIT}
-    buy_task = asyncio.create_task(slip_broker.buy(TEST_ASSET, 100, price=10.0, timeout=1.0))
+    buy_task = asyncio.create_task(slip_broker.buy(TEST_ASSET, 100, price=0, timeout=1.0))
     await asyncio.sleep(0)
     await _publish_quote(slip_broker, TEST_ASSET, 10.0)
     result = await buy_task
@@ -139,18 +143,23 @@ async def test_fr_200_slippage_buy_increases_price(paper_broker):
 @pytest.mark.e2e
 @pytest.mark.e2e_paper
 async def test_fr_200_slippage_sell_decreases_price(paper_broker):
-    """AC-FR-200-01: slippage=0.001 卖出, 撮合价 = 10.0 * (1 - 0.001) = 9.99."""
+    """AC-FR-200-01: slippage=0.001 卖出, 撮合价 = 10.0 * (1 - 0.001) = 9.99.
+
+    Market orders on both legs, for the same reason as the buy case: a fixed
+    limit at the quote would clamp the slipped fill (AC-6013) and hide the
+    slippage rule.
+    """
     slip_broker = PaperBroker(
         portfolio_id="e2e-fr200s", principal=1_000_000, market_data=None, slippage=0.001
     )
     slip_broker._clock = paper_broker._clock
     slip_broker._limits[TEST_ASSET] = {"up": TEST_UP_LIMIT, "down": TEST_DOWN_LIMIT}
-    buy_task = asyncio.create_task(slip_broker.buy(TEST_ASSET, 100, price=10.0, timeout=1.0))
+    buy_task = asyncio.create_task(slip_broker.buy(TEST_ASSET, 100, price=0, timeout=1.0))
     await asyncio.sleep(0)
     await _publish_quote(slip_broker, TEST_ASSET, 10.0)
     await buy_task
     slip_broker.settle_t1()
-    sell_task = asyncio.create_task(slip_broker.sell(TEST_ASSET, 100, price=10.0, timeout=1.0))
+    sell_task = asyncio.create_task(slip_broker.sell(TEST_ASSET, 100, price=0, timeout=1.0))
     await asyncio.sleep(0)
     await _publish_quote(slip_broker, TEST_ASSET, 10.0)
     sell_result = await sell_task
