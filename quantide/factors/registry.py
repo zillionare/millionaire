@@ -20,17 +20,24 @@ from quantide.factors.metadata import (
     FactorDefinition,
     TrackingDefaults,
 )
+from quantide.factors.minute_factors import (
+    MINUTE_FACTOR_GROUP,
+    MINUTE_FACTOR_IDS,
+    MINUTE_FACTOR_META,
+)
 from quantide.factors.plugins import (
     FactorPlugin,
     PluginDiscovery,
     SkippedFactorEntry,
     augment_panel_with_plugins,
     discover_factor_plugins,
+    external_plugins,
+    is_builtin_plugin,
 )
 
 EXTERNAL_GROUP = "自定义因子"
-#: Group name for the built-in 30m factors (D-40).
-MINUTE_GROUP = "30分钟内置"
+#: Group name for the built-in 30m factors (D-40); owned by the factor module.
+MINUTE_GROUP = MINUTE_FACTOR_GROUP
 
 #: Cross-interval factor availability (D-40 / FR-5310).  A strategy of interval
 #: ``I`` may use factors of ``J`` when ``J`` is listed; the daily factors align by
@@ -144,6 +151,9 @@ def all_factor_ids(interval: str | None = None) -> list[str]:
 
     Built-in 30m factors (D-40) appear only for ``30m`` so the unfiltered (daily)
     catalog is unchanged; a 30m preset resolves them via ``feature_groups``.
+    The five 30m factors are also exposed as :class:`FactorPlugin` instances for
+    the wind tunnel, but they remain built-ins here: they are listed once and
+    never as user plugins.
     """
     builtins = list(FEATURE_COLS) if interval in (None, "1d") else []
     minute = list(_minute_factor_ids()) if interval == "30m" else []
@@ -152,25 +162,14 @@ def all_factor_ids(interval: str | None = None) -> list[str]:
         *minute,
         *(
             plugin.factor_id
-            for plugin in discovery().plugins
+            for plugin in external_plugins(discovery())
             if interval is None or plugin.bar_interval == interval
         ),
     ]
 
 
 def _minute_factor_ids() -> tuple[str, ...]:
-    from quantide.factors.minute_factors import MINUTE_FACTOR_IDS
-
-    return tuple(MINUTE_FACTOR_IDS)
-
-
-_MINUTE_FACTOR_META: dict[str, tuple[str, str, str]] = {
-    "m30_open_return": ("30 分钟开盘收益", "close / 当日首根 open − 1", "当日已闭合 bar"),
-    "m30_vwap_dev": ("30 分钟 VWAP 偏离", "close / 当日累计 VWAP − 1", "当日已闭合 bar"),
-    "m30_volume_ratio": ("30 分钟量比", "本根 volume / 近 N 根均值", "近 N 根已闭合 bar"),
-    "m30_realized_vol": ("30 分钟已实现波动", "当日已闭合 bar 对数收益标准差", "当日已闭合 bar"),
-    "m30_limit_distance": ("30 分钟涨停距离", "(up_limit − close) / close", "up_limit"),
-}
+    return MINUTE_FACTOR_IDS
 
 
 def _minute_definitions() -> dict[str, FactorDefinition]:
@@ -188,7 +187,7 @@ def _minute_definitions() -> dict[str, FactorDefinition]:
             data_requirements=requirements,
             caveats="up_limit 缺失时为 null" if factor_id == "m30_limit_distance" else "",
         )
-        for factor_id, (display, formula, requirements) in _MINUTE_FACTOR_META.items()
+        for factor_id, (display, formula, requirements) in MINUTE_FACTOR_META.items()
     }
 
 
@@ -199,7 +198,7 @@ def feature_groups(interval: str | None = None) -> OrderedDict[str, list[str]]:
         groups.update((group, list(ids)) for group, ids in FEATURE_GROUPS.items())
     if interval == "30m":
         groups.setdefault(MINUTE_GROUP, []).extend(_minute_factor_ids())
-    for plugin in discovery().plugins:
+    for plugin in external_plugins(discovery()):
         if interval is not None and plugin.bar_interval != interval:
             continue
         groups.setdefault(plugin.group or EXTERNAL_GROUP, []).append(plugin.factor_id)
@@ -210,7 +209,7 @@ def feature_docs() -> dict[str, str]:
     from quantide.factors.alpha import FEATURE_DOCS
 
     docs = dict(FEATURE_DOCS)
-    for plugin in discovery().plugins:
+    for plugin in external_plugins(discovery()):
         docs[plugin.factor_id] = (
             f"计算：{plugin.formula or plugin.principle or '外部插件'}\n"
             f"含义：{plugin.principle or plugin.display_name}\n"
@@ -223,7 +222,7 @@ def factor_metadata(interval: str | None = None) -> dict[str, FactorDefinition]:
     metadata = _builtin_definitions() if interval in (None, "1d") else {}
     if interval == "30m":
         metadata.update(_minute_definitions())
-    for plugin in discovery().plugins:
+    for plugin in external_plugins(discovery()):
         if interval is None or plugin.bar_interval == interval:
             metadata[plugin.factor_id] = plugin_definition(plugin)
     return metadata
@@ -309,7 +308,9 @@ def _ordered_for_intervals(intervals: set[str]) -> list[str]:
 
 def factor_source_hash(factor_id: str) -> str:
     plugin = factor_plugin(factor_id)
-    return plugin.source_hash if plugin is not None else ""
+    if plugin is None or is_builtin_plugin(plugin):
+        return ""
+    return plugin.source_hash
 
 
 def factor_version(factor_id: str) -> str:
@@ -319,7 +320,7 @@ def factor_version(factor_id: str) -> str:
 
 def catalog_version() -> str:
     parts = [FACTOR_VERSION]
-    for plugin in discovery().plugins:
+    for plugin in external_plugins(discovery()):
         parts.append(f"{plugin.factor_id}:{plugin.source_hash}")
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
 
@@ -330,7 +331,7 @@ def external_feature_ids(
     selected = set(requested) if requested is not None else None
     return [
         plugin.factor_id
-        for plugin in discovery().plugins
+        for plugin in external_plugins(discovery())
         if (selected is None or plugin.factor_id in selected)
         and (interval is None or plugin.bar_interval == interval)
     ]

@@ -52,7 +52,7 @@ Poetry 用户也可以使用 `poetry install -E ml30m --with dev,doc,test,qualit
 .venv/bin/millionaire --open
 ```
 
-Web 服务启动选项接受 `--host`、`--port`、`--reload`、`--stub`、`--open` 和 `--no-browser`（另有 `service`、`control`、`simulated-counter`、`web-url`、`quote-provider`、`risk-extension`、`data`、`factor`、`preset`、`backtest`、`sample`、`provider`、`strategy` 等子命令，可通过 `--help` 查看）。源码树也可以直接运行：
+Web 服务启动选项接受 `--host`、`--port`、`--reload`、`--open` 和 `--no-browser`（另有 `service`、`control`、`simulated-counter`、`web-url`、`quote-provider`、`risk-extension`、`data`、`factor`、`preset`、`backtest`、`sample`、`provider`、`strategy` 等子命令，可通过 `--help` 查看）。源码树也可以直接运行：
 
 ```bash
 .venv/bin/python scripts/serve.py --open
@@ -60,13 +60,13 @@ Web 服务启动选项接受 `--host`、`--port`、`--reload`、`--stub`、`--op
 
 Windows 使用 `.venv\Scripts\millionaire.exe --open` 或 `.venv\Scripts\python.exe scripts\serve.py --open`。`--open` 在 Uvicorn 启动后打开本机地址；环境变量 `QUANTIDE_OPEN_BROWSER=1` 有同样效果，`--no-browser` 可覆盖它。
 
-源码 checkout 在没有真实行情或 gateway 时可以使用开发 stub（v0.5 保留 `--stub` 供源码调试，计划于 v0.6 移至独立开发启动脚本）；它依赖仓库测试 fixture，不随安装 wheel 提供：
+源码 checkout 在没有真实行情或 gateway 时，用独立的开发启动脚本（依赖仓库内 `tests/` fixture，不随安装 wheel 提供）：
 
 ```bash
-.venv/bin/python scripts/serve.py --stub --open
+.venv/bin/python scripts/dev_stub_server.py --port 8130 --no-browser
 ```
 
-已有的 Unix 辅助脚本也可用：
+它使用一次性临时 profile 与行情目录（退出即删），并拒绝写入任何已存在的非空目录。Unix 辅助脚本的 `--stub` 会转发到该脚本：
 
 ```bash
 ./start.sh --stub

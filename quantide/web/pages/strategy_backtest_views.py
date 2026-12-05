@@ -53,6 +53,7 @@ from quantide.web.pages.strategy_backtest_config import (
     _decode_backtest_prefill,
     _default_wizard_features,
     _split_backtest_params,
+    default_features_outside_catalog,
 )
 from quantide.web.pages.strategy_format import (
     _extract_params_from_info,
@@ -454,7 +455,9 @@ def _build_feature_selection_panel(
 
     顺序固定为「训练标签」→「因子组合」→「选择因子」；日线默认不选组合、
     不勾任何因子；含 ``DEFAULT_FEATURES`` 的策略预勾选其默认因子集。
+    默认因子不在因子目录中时（1M 月度特征），本步允许不勾选而沿用默认集。
     """
+    optional_default = default_features_outside_catalog(strategy_cls, interval)
     return Div(
         H4("因子与训练标签", cls="text-sm font-semibold text-gray-600 mb-2"),
         Div(
@@ -475,6 +478,14 @@ def _build_feature_selection_panel(
             "训练标签决定模型学习的目标；因子组合只提供因子清单。",
             cls="mb-3 text-xs text-gray-500",
         ),
+        P(
+            "不勾选因子或组合时，沿用策略默认特征："
+            + " / ".join(str(item) for item in getattr(strategy_cls, "DEFAULT_FEATURES", ()) or ())
+            + "。",
+            cls="mb-3 text-xs text-gray-500",
+        )
+        if optional_default
+        else None,
         factor_picker(
             interval,
             field="param_features",
@@ -482,6 +493,7 @@ def _build_feature_selection_panel(
             heading="选择因子",
             selected=_default_wizard_features(strategy_cls, prefill),
         ),
+        data_bt_features_optional="1" if optional_default else None,
     )
 
 

@@ -352,19 +352,20 @@ def feature_intervals(feature_ids: tuple[str, ...]) -> dict[str, str]:
 
 
 def feature_source_hashes(feature_ids: tuple[str, ...]) -> dict[str, str]:
-    """Map each *external* factor to its source hash (R-01/D-48).
+    """Map each *user-authored* factor plugin to its source hash (R-01/D-48).
 
     A strategy that uses a user-authored factor plugin must go ``STALE`` when
-    that plugin's body changes.  Built-in factors have no plugin, so they are
-    excluded: they are framework code and the fingerprint does not hash them.
+    that plugin's body changes.  Built-in factors (including the five 30m
+    factors exposed through the plugin contract) are framework code, so they are
+    excluded: the fingerprint does not hash them.
     """
-    from quantide.factors.plugins import discover_factor_plugins
+    from quantide.factors.plugins import discover_factor_plugins, is_builtin_plugin
 
     by_id = discover_factor_plugins().by_id
     hashes: dict[str, str] = {}
     for factor in feature_ids:
         plugin = by_id(factor)
-        if plugin is not None and plugin.source_hash:
+        if plugin is not None and not is_builtin_plugin(plugin) and plugin.source_hash:
             hashes[factor] = plugin.source_hash
     return hashes
 

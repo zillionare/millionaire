@@ -36,13 +36,13 @@ fi
 # 激活虚拟环境
 source "$VENV/bin/activate"
 
-# 设置 stub 环境变量
-if [ -n "$STUB_MODE" ]; then
-    export QUANTIDE_ENABLE_DEV_STUBS=1
-fi
-
 # 进入项目目录
 cd "$PROJECT_DIR"
+
+# 开发 stub 已从生产 CLI 移到独立启动脚本；--stub 转发到该脚本。
+if [ -n "$STUB_MODE" ]; then
+    exec python scripts/dev_stub_server.py --no-browser
+fi
 
 # 使用配置的日志目录；未配置时落到系统临时目录的项目子目录。
 LOG_FILE="$(python -c 'from quantide.config.output_paths import console_log_path; print(console_log_path())')"
@@ -52,9 +52,6 @@ mkdir -p "$(dirname "$LOG_FILE")"
 
 # 写入启动标记
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] 启动 Millionaire..." >> "$LOG_FILE"
-if [ -n "$STUB_MODE" ]; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] stub 模式已启用" >> "$LOG_FILE"
-fi
 if [ -n "$RELOAD_MODE" ]; then
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] 自动重载已启用 (uvicorn --reload)" >> "$LOG_FILE"
 fi

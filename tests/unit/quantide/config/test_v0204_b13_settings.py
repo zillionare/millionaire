@@ -21,7 +21,6 @@ import pytest
 
 import quantide.config.settings as settings_module
 from quantide.config.settings import (
-    DEV_STUB_TUSHARE_TOKEN,
     _as_date,
     _as_int,
     _build_gateway_base_url,
@@ -147,16 +146,6 @@ def test_build_gateway_base_url_when_server_already_has_scheme():
     assert settings_module._build_gateway_base_url(state) == "http://gw.example.com/qmt"
 
 
-# --- _apply_dev_stub_overrides ----------------------------------------------
-
-
-def test_apply_dev_stub_overrides_returns_settings_unchanged_when_runtime_none(monkeypatch):
-    """Line 154: ensure_dev_stubs_started returns None -> settings returned as-is."""
-    monkeypatch.setattr(settings_module, "ensure_dev_stubs_started", lambda: None)
-    sentinel = object()
-    assert settings_module._apply_dev_stub_overrides(sentinel) is sentinel
-
-
 # --- get_cheat_on_close_lead_minutes ----------------------------------------
 
 
@@ -170,10 +159,20 @@ def test_get_cheat_on_close_lead_minutes_falls_back_when_settings_value_invalid(
 # --- get_tushare_token ------------------------------------------------------
 
 
-def test_get_tushare_token_returns_dev_stub_token_when_enabled(monkeypatch):
-    """Line 311: dev_stubs_enabled() -> return DEV_STUB_TUSHARE_TOKEN."""
-    monkeypatch.setattr(settings_module, "dev_stubs_enabled", lambda: True)
-    assert get_tushare_token() == DEV_STUB_TUSHARE_TOKEN
+def test_get_tushare_token_ignores_retired_dev_stub_switch(monkeypatch):
+    """AC-6008: the retired switch no longer injects a stub token."""
+    monkeypatch.setenv("QUANTIDE_ENABLE_DEV_STUBS", "1")
+    monkeypatch.setattr(
+        settings_module,
+        "_load_app_state",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        settings_module,
+        "_state_or_default",
+        lambda: SimpleNamespace(tushare_token="real-token"),
+    )
+    assert get_tushare_token() == "real-token"
 
 
 # --- _normalize_receivers ---------------------------------------------------

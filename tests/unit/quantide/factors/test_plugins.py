@@ -55,8 +55,8 @@ def test_discovers_valid_plugin_and_source_hash(tmp_path: Path) -> None:
 
     result = plugins.discover_factor_plugins(tmp_path)
 
-    assert result.plugins[0].factor_id == "ai_close_open"
-    assert result.plugins[0].source_hash
+    assert result.external_plugins[0].factor_id == "ai_close_open"
+    assert result.external_plugins[0].source_hash
     assert result.skipped == ()
 
 
@@ -70,7 +70,10 @@ def test_bad_files_are_isolated_with_structured_reasons(tmp_path: Path) -> None:
 
     result = plugins.discover_factor_plugins(tmp_path)
 
-    assert sorted(plugin.factor_id for plugin in result.plugins) == ["ai_close_open", "ai_dupe"]
+    assert sorted(plugin.factor_id for plugin in result.external_plugins) == [
+        "ai_close_open",
+        "ai_dupe",
+    ]
     reasons = {Path(item.file_path).name: item.reason for item in result.skipped}
     assert reasons["syntax.py"] is plugins.SkippedFactorReason.SYNTAX_ERROR
     assert reasons["missing.py"] is plugins.SkippedFactorReason.MISSING_PLUGIN_DECLARATION
@@ -84,7 +87,7 @@ def test_discovery_isolates_system_exit(tmp_path: Path) -> None:
 
     result = plugins.discover_factor_plugins(tmp_path)
 
-    assert [plugin.factor_id for plugin in result.plugins] == ["ai_close_open"]
+    assert [plugin.factor_id for plugin in result.external_plugins] == ["ai_close_open"]
     skipped = {Path(item.file_path).name: item for item in result.skipped}
     assert skipped["exit.py"].reason is plugins.SkippedFactorReason.IMPORT_ERROR
     assert "SystemExit" in skipped["exit.py"].detail
@@ -96,14 +99,14 @@ def test_discovery_enforces_import_timeout(tmp_path: Path, monkeypatch) -> None:
 
     result = plugins.discover_factor_plugins(tmp_path)
 
-    assert result.plugins == ()
+    assert result.external_plugins == ()
     assert result.skipped[0].reason is plugins.SkippedFactorReason.IMPORT_TIMEOUT
 
 
 def test_source_checkout_directory_is_rejected() -> None:
     result = plugins.discover_factor_plugins(Path.cwd() / "quantide")
 
-    assert result.plugins == ()
+    assert result.external_plugins == ()
     assert result.skipped[0].reason is plugins.SkippedFactorReason.SOURCE_CHECKOUT_REJECTED
 
 
@@ -139,7 +142,7 @@ def test_interval_filtering_allows_coarse_to_fine_but_rejects_fine_to_coarse(
     # Fine -> coarse is still rejected: a 1d strategy may not use a 30m factor.
     with pytest.raises(ValueError, match="周期"):
         resolve_feature_selection(["ai_intraday"], "1d")
-    assert discovery.plugins[0].bar_interval == "30m"
+    assert discovery.external_plugins[0].bar_interval == "30m"
 
 
 class _IntradayStrategy:
@@ -172,7 +175,7 @@ def test_hfq_plugin_cannot_request_reserved_adjust_column(tmp_path: Path) -> Non
         )
         """,
     )
-    plugin = plugins.discover_factor_plugins(tmp_path).plugins[0]
+    plugin = plugins.discover_factor_plugins(tmp_path).external_plugins[0]
     panel = pl.DataFrame(
         {
             "date": [dt.date(2025, 1, 2)],
@@ -216,7 +219,7 @@ def test_compute_receives_adjusted_prices_without_adjust_column(tmp_path: Path) 
         }
     )
 
-    plugin = plugins.discover_factor_plugins(tmp_path).plugins[0]
+    plugin = plugins.discover_factor_plugins(tmp_path).external_plugins[0]
     computed = plugins.compute_plugin(panel, plugin)
 
     assert computed["ai_adjust_aware"][0] == pytest.approx(20.0)
@@ -252,7 +255,7 @@ def test_compute_rejects_partial_dataframe_keys(tmp_path: Path) -> None:
         }
     )
 
-    plugin = plugins.discover_factor_plugins(tmp_path).plugins[0]
+    plugin = plugins.discover_factor_plugins(tmp_path).external_plugins[0]
     with pytest.raises(plugins.PluginContractError, match="行数"):
         plugins.compute_plugin(panel, plugin)
 
@@ -294,7 +297,7 @@ def test_source_change_invalidates_cache_and_hash(tmp_path: Path) -> None:
     _write(tmp_path, "ai_close_open.py", _valid_plugin() + "\n# changed\n")
     second = plugins.discover_factor_plugins(tmp_path)
 
-    assert first.plugins[0].source_hash != second.plugins[0].source_hash
+    assert first.external_plugins[0].source_hash != second.external_plugins[0].source_hash
     assert path.exists()
 
 
@@ -627,7 +630,7 @@ def test_streamed_warm_matches_cold_and_applies_hfq_once(tmp_path: Path) -> None
         )
         """,
     )
-    plugin = plugins.discover_factor_plugins(tmp_path).plugins[0]
+    plugin = plugins.discover_factor_plugins(tmp_path).external_plugins[0]
     panel = pl.DataFrame(
         {
             "date": [dt.date(2025, 1, 2), dt.date(2025, 1, 3)],
@@ -708,7 +711,7 @@ def test_incompatible_plugin_api_version_is_quarantined(tmp_path: Path) -> None:
     result = plugins.discover_factor_plugins(tmp_path)
     after = {p.name: p.read_bytes() for p in sorted(tmp_path.glob("*.py"))}
 
-    assert {plugin.factor_id for plugin in result.plugins} == {"ai_good"}
+    assert {plugin.factor_id for plugin in result.external_plugins} == {"ai_good"}
     skipped = {Path(item.file_path).name: item for item in result.skipped}
     assert skipped["future.py"].reason is plugins.SkippedFactorReason.INCOMPATIBLE
     assert "999" in skipped["future.py"].detail
@@ -722,7 +725,7 @@ def test_plugin_api_version_type_is_strict(tmp_path: Path) -> None:
 
     result = plugins.discover_factor_plugins(tmp_path)
 
-    assert result.plugins == ()
+    assert result.external_plugins == ()
     reasons = {Path(item.file_path).name: item.reason for item in result.skipped}
     assert reasons["str.py"] is plugins.SkippedFactorReason.INVALID_METADATA
     assert reasons["bool.py"] is plugins.SkippedFactorReason.INVALID_METADATA
@@ -736,5 +739,5 @@ def test_bad_api_plugin_does_not_poison_builtins_or_neighbours(tmp_path: Path) -
 
     result = plugins.discover_factor_plugins(tmp_path)
 
-    assert {plugin.factor_id for plugin in result.plugins} == {"ai_good"}
+    assert {plugin.factor_id for plugin in result.external_plugins} == {"ai_good"}
     assert "ma20_slope" in resolve_feature_selection(["ma20_slope"], "1d")

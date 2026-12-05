@@ -418,6 +418,11 @@ def _ablation_form() -> Any:
             action="/strategy/presets/ablation/run",
             cls="mt-2",
         ),
+        P(
+            "严格源周期消融（AC-6004）需独立工作子进程，暂只支持 CLI："
+            "Web 常驻进程会替换全局行情/日历单例，当前入口不执行该模式。",
+            cls="mt-2 text-xs text-amber-700",
+        ),
         cls="rounded-xl border border-gray-100 bg-white p-4 shadow-sm",
     )
 
@@ -568,6 +573,20 @@ async def preset_ablation_run(req: Request) -> Any:
     start = dt.date.fromisoformat(str(form.get("start")))
     end = dt.date.fromisoformat(str(form.get("end")))
     principal = float(str(form.get("principal") or 1_000_000))
+    removed_interval = str(form.get("remove_source_interval") or "").strip()
+    if removed_interval:
+        # AC-6004: the strict contract swaps process-wide market/calendar/strategy
+        # singletons.  The web server is a long-lived shared process, so running it
+        # here would expose every other reader to the isolated market.  Until the
+        # strict entry runs in a real worker subprocess, refuse it at admission
+        # instead of mistaking an in-process lock for isolation.
+        return _redirect_error(
+            "Web 暂不执行严格源周期消融（AC-6004）：该模式会替换进程级行情/日历/策略缓存，"
+            "需先接入独立工作子进程。剩余接线：1) 通过 process_runner 以 spawn 子进程执行"
+            "run_strict_ablation；2) 子进程仅绑定调用方配置目录并重放签名快照，不写父进程单例；"
+            "3) 回传 JSON 报告并验证快照摘要。请使用 CLI："
+            "millionaire backtest run --ablation-vs <baseline> --remove-source-interval 1d。"
+        )
     spec = AblationStudySpec(
         baseline_preset_id=baseline,
         variant_preset_ids=variants[:5],
@@ -576,7 +595,10 @@ async def preset_ablation_run(req: Request) -> Any:
         principal=principal,
         strategy_id=load_preset(baseline).strategy_id,
     )
-    report = await asyncio.to_thread(run_ablation, spec)
+    try:
+        report = await asyncio.to_thread(run_ablation, spec)
+    except ValueError as exc:
+        return _redirect_error(str(exc))
     layout = _layout("消融对比")
     layout.set_main_block(
         lambda: Div(

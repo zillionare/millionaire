@@ -135,7 +135,6 @@ def test_create_app_returns_app_object(tmp_path, monkeypatch):
         "quantide.app_factory._startup_storage",
         lambda _profile=None: (tmp_path / "test.db", None),
     )
-    monkeypatch.setattr("quantide.app_factory.ensure_dev_stubs_started", lambda: None)
     monkeypatch.setattr("quantide.app_factory._check_single_instance", lambda: None)
     app = create_app(enforce_single_instance=False)
 

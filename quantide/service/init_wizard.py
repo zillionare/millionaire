@@ -13,7 +13,6 @@ from typing import Any
 
 from loguru import logger
 
-from quantide.config.dev_stubs import dev_stubs_enabled, ensure_dev_stubs_started
 from quantide.config.features import supports_live_trading
 from quantide.config.paths import get_app_config_dir, get_app_db_path, normalize_data_home
 from quantide.config.settings import (
@@ -205,8 +204,7 @@ class InitWizardService:
         """
         state = self.get_state()
         backtest_available = state.is_fully_initialized and (
-            dev_stubs_enabled()
-            or bool(str(state.tushare_token or "").strip())
+            bool(str(state.tushare_token or "").strip())
             or state.data_source in {"baostock", "baostock_daily"}
         )
         gateway_available = self._is_gateway_available(state)
@@ -226,8 +224,6 @@ class InitWizardService:
         """判断 gateway 是否处于可用状态。"""
         if not supports_live_trading():
             return False
-        if dev_stubs_enabled() and state.is_fully_initialized:
-            return ensure_dev_stubs_started() is not None
         if not state.can_use_live_trading():
             return False
         if not str(state.gateway_server or "").strip():

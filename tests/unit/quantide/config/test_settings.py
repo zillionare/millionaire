@@ -1,12 +1,10 @@
 import datetime
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from quantide.config.branding import DEFAULT_EDITION, get_branding
 from quantide.config.output_paths import temporary_runtime_dir
-import quantide.config.dev_stubs as dev_stubs_module
 import quantide.config.settings as settings_module
 from quantide.config.settings import (
     DEFAULT_TIMEZONE,
@@ -243,8 +241,9 @@ def test_app_state_can_project_to_settings(tmp_path: Path):
     assert settings.app_prefix == "/demo"
 
 
-def test_get_settings_applies_dev_stub_overrides(monkeypatch, tmp_path: Path):
-    monkeypatch.setenv(dev_stubs_module.DEV_STUBS_ENV_VAR, "1")
+def test_get_settings_ignores_legacy_dev_stub_switch(monkeypatch, tmp_path: Path):
+    """AC-6008: the retired QUANTIDE_ENABLE_DEV_STUBS switch no longer rewrites settings."""
+    monkeypatch.setenv("QUANTIDE_ENABLE_DEV_STUBS", "1")
     monkeypatch.setattr(
         settings_module,
         "_load_app_state",
@@ -261,30 +260,16 @@ def test_get_settings_applies_dev_stub_overrides(monkeypatch, tmp_path: Path):
             tushare_token="real-token",
         ),
     )
-    monkeypatch.setattr(
-        settings_module,
-        "ensure_dev_stubs_started",
-        lambda: SimpleNamespace(
-            gateway_base_url="http://127.0.0.1:19001/qmt",
-            gateway_api_key="stub-api-key",
-            gateway_username="stub-user",
-            gateway_password="stub-password",
-            gateway_scheme="http",
-            gateway_server="127.0.0.1",
-            gateway_port=19001,
-        ),
-    )
 
     settings = get_settings()
 
-    assert settings.gateway_enabled is True
-    assert settings.gateway_base_url == "http://127.0.0.1:19001/qmt"
-    assert settings.gateway_username == "stub-user"
-    assert settings.gateway_password == "stub-password"
-    assert settings.livequote_mode == "gateway"
-    assert settings.runtime_mode == "paper"
-    assert settings.runtime_broker_adapter == "gateway"
-    assert settings.data_source == "tushare"
+    # Effective settings come only from persisted AppState; no stub overlay.
+    assert settings.gateway_enabled is False
+    assert settings.gateway_server == "real-gateway"
+    assert settings.gateway_port == 9000
+    assert settings.runtime_mode == "backtest"
+    assert settings.data_source == "csv"
+    assert not hasattr(settings_module, "_apply_dev_stub_overrides")
 
 
 def test_cheat_on_close_lead_minutes_default_is_3(monkeypatch):

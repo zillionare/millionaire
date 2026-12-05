@@ -91,6 +91,11 @@ class FactorPlugin:
     source_path: str = ""
     source_hash: str = ""
     api_version: int = 1
+    #: ``True`` for a framework factor exposed through this contract (the five
+    #: built-in 30m factors).  Built-ins are never user-editable plugins: they
+    #: keep their catalog identity, are excluded from external factor lists and
+    #: from source-hash fingerprints (D-48), and cannot be shadowed by a file.
+    builtin: bool = False
 
 
 @dataclass(frozen=True)
@@ -105,7 +110,12 @@ class SkippedFactorEntry:
 
 @dataclass(frozen=True)
 class PluginDiscovery:
-    """Result of one tolerant directory scan."""
+    """Result of one tolerant directory scan.
+
+    ``plugins`` is ordered: the framework's built-in 30m factors first, then the
+    user plugins found in ``factor_dir`` (by file name).  ``builtin`` on each
+    entry tells the two apart.
+    """
 
     factor_dir: str
     plugins: tuple[FactorPlugin, ...]
@@ -114,6 +124,31 @@ class PluginDiscovery:
 
     def by_id(self, factor_id: str) -> FactorPlugin | None:
         return next((plugin for plugin in self.plugins if plugin.factor_id == factor_id), None)
+
+    @property
+    def builtin_plugins(self) -> tuple[FactorPlugin, ...]:
+        """Framework factors exposed through the plugin contract."""
+        return tuple(plugin for plugin in self.plugins if is_builtin_plugin(plugin))
+
+    @property
+    def external_plugins(self) -> tuple[FactorPlugin, ...]:
+        """User-authored plugins scanned from the factor directory."""
+        return tuple(plugin for plugin in self.plugins if not is_builtin_plugin(plugin))
+
+
+def is_builtin_plugin(plugin: object) -> bool:
+    """Whether one discovery entry is framework code rather than a user plugin.
+
+    Duck-typed discoveries (test stubs, older callers) carry no ``builtin``
+    flag, so their entries count as user plugins.
+    """
+    return bool(getattr(plugin, "builtin", False))
+
+
+def external_plugins(discovery: object) -> tuple[FactorPlugin, ...]:
+    """Return only user-authored plugins from any discovery-shaped object."""
+    found = getattr(discovery, "plugins", ())
+    return tuple(plugin for plugin in found if not is_builtin_plugin(plugin))
 
 
 class PluginContractError(ValueError):
@@ -338,6 +373,7 @@ def _plugin_from_payload(path: Path, source_hash: str, payload: dict[str, Any]) 
     data["golden_cases"] = _golden_cases(data.get("golden_cases"))
     data["source_path"] = str(path)
     data["source_hash"] = source_hash
+    data["builtin"] = False
     return FactorPlugin(
         compute=partial(
             _remote_compute,
@@ -514,6 +550,8 @@ def _load_plugin(path: Path) -> FactorPlugin:
         source_path=str(path),
         source_hash=source_hash,
         golden_cases=tuple(getattr(candidate, "golden_cases", ()) or ()),
+        # ``builtin`` is framework identity, not a user-declarable flag.
+        builtin=False,
     )
 
 
@@ -581,14 +619,31 @@ def _scan_directory(directory: Path) -> tuple[list[FactorPlugin], list[SkippedFa
     return plugins, skipped
 
 
+def _builtin_plugins() -> tuple[FactorPlugin, ...]:
+    """Return the framework's own 30m factors (D-43 / FR-6004).
+
+    Imported lazily: ``minute_factors`` imports ``FactorPlugin`` from this
+    module, so a module-level import would close the cycle.
+    """
+    from quantide.factors.minute_factors import MINUTE_FACTOR_PLUGINS
+
+    return MINUTE_FACTOR_PLUGINS
+
+
 def discover_factor_plugins(factor_dir: str | Path | None = None) -> PluginDiscovery:
-    """Scan one flat directory, returning valid plugins and skip diagnostics."""
+    """Scan one flat directory, returning valid plugins and skip diagnostics.
+
+    The result always starts with the built-in 30m factors in their declared
+    order, followed by user plugins discovered from ``factor_dir``.  A user file
+    that reuses a built-in ID is reported as ``BUILTIN_ID_CONFLICT`` so a
+    built-in factor can never be shadowed, and every ID appears at most once.
+    """
     try:
         directory = _resolve_factor_dir(factor_dir)
     except ValueError as exc:
         return PluginDiscovery(
             str(factor_dir or ""),
-            (),
+            _builtin_plugins(),
             (
                 SkippedFactorEntry(
                     str(factor_dir or ""),
@@ -604,7 +659,23 @@ def discover_factor_plugins(factor_dir: str | Path | None = None) -> PluginDisco
         if cached is not None and cached[0] == signature:
             return cached[1]
     plugins, skipped = _scan_directory(directory)
-    result = PluginDiscovery(str(directory), tuple(plugins), tuple(skipped), signature)
+    builtin = _builtin_plugins()
+    seen = {plugin.factor_id for plugin in builtin}
+    accepted: list[FactorPlugin] = []
+    for plugin in plugins:
+        if plugin.factor_id in seen:
+            skipped.append(
+                SkippedFactorEntry(
+                    plugin.source_path,
+                    SkippedFactorReason.BUILTIN_ID_CONFLICT,
+                    f"与内置因子重名: {plugin.factor_id}",
+                    plugin.factor_id,
+                )
+            )
+            continue
+        seen.add(plugin.factor_id)
+        accepted.append(plugin)
+    result = PluginDiscovery(str(directory), (*builtin, *accepted), tuple(skipped), signature)
     with _CACHE_LOCK:
         _CACHE[key] = (signature, result)
     return result
@@ -619,9 +690,14 @@ def clear_plugin_cache() -> None:
 
 
 def factor_source_hash(factor_id: str) -> str:
-    """Return the source hash for an external factor, or an empty string."""
+    """Return the source hash for a user-authored factor, or an empty string.
+
+    Built-in framework factors (D-48) are not part of a strategy fingerprint.
+    """
     plugin = discover_factor_plugins().by_id(factor_id)
-    return plugin.source_hash if plugin is not None else ""
+    if plugin is None or is_builtin_plugin(plugin):
+        return ""
+    return plugin.source_hash
 
 
 def load_factor_plugin(path: str | Path) -> FactorPlugin:
@@ -740,7 +816,7 @@ def augment_panel_with_plugins(
     discovery = discover_factor_plugins()
     requested = set(factor_ids) if factor_ids is not None else None
     result = panel
-    for plugin in discovery.plugins:
+    for plugin in external_plugins(discovery):
         if requested is not None and plugin.factor_id not in requested:
             continue
         if interval is not None and plugin.bar_interval != interval:
@@ -770,7 +846,9 @@ __all__ = [
     "clear_plugin_cache",
     "compute_plugin",
     "discover_factor_plugins",
+    "external_plugins",
     "factor_source_hash",
+    "is_builtin_plugin",
     "load_factor_plugin",
     "worker_input_frame",
 ]

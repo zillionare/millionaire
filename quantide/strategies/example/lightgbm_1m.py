@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import datetime
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import polars as pl
 
@@ -30,8 +30,11 @@ from quantide.service.monthly_intents import (
 )
 from quantide.strategies.example._ml_monthly import (
     DEFAULT_MONTH_WINDOW,
+    MONTHLY_FEATURE_IDS,
     REQUIRED_DATASETS_1M,
     MonthlyRankModel,
+    completed_month_ends,
+    month_end_factor_features,
     month_end_features,
     monthly_feature_panel,
     monthly_identity,
@@ -44,7 +47,6 @@ from quantide.strategies.example._ml_monthly import (
 class LightGBM1MStrategy(BaseStrategy):
     """月线机器学习选股：在已闭合月末排序标的池，下月首个交易日开盘调仓。"""
 
-    #: 1M preset factors deferred to v0.6 (pending maintainer confirmation).
     BAR_INTERVAL = "1M"
     STRATEGY_ID = "LightGBM1MStrategy"
     VERSION = "1.0.0"
@@ -52,6 +54,10 @@ class LightGBM1MStrategy(BaseStrategy):
     fill_timing = "next_open"
     REQUIRED_DATASETS: tuple[DatasetId, ...] = REQUIRED_DATASETS_1M
     HISTORY_TRADING_DAYS = 800
+    #: D-40/FR-6002: accept preset-selected 1d factors.
+    SUPPORTS_FEATURE_SELECTION = True
+    #: No preset keeps the hand-written monthly features unchanged.
+    DEFAULT_FEATURES: tuple[str, ...] = MONTHLY_FEATURE_IDS
     PARAMS: dict[str, Any] = {
         "pool": list(EXAMPLE_POOL_30M),
         "top_k": 3,
@@ -85,9 +91,11 @@ class LightGBM1MStrategy(BaseStrategy):
         self.retrain_months = max(1, int(config.get("retrain_months", 12)))
         self.invest_amount = float(config.get("invest_amount", 100_000))
         self.min_history_months = max(2, int(config.get("min_history_months", 13)))
+        self.feature_ids, self.feature_source = self._resolve_feature_plan(config)
+        self._daily_features = self.feature_source == "preset"
         self.lifecycle, self.account_id = monthly_identity(broker, config)
         self.strategy_id = f"{self.__class__.__module__}.{self.__class__.__name__}"
-        self.params = {
+        params = {
             "bar_interval": self.BAR_INTERVAL,
             "pool": list(self.pool),
             "top_k": self.top_k,
@@ -96,15 +104,37 @@ class LightGBM1MStrategy(BaseStrategy):
             "invest_amount": self.invest_amount,
             "min_history_months": self.min_history_months,
         }
+        if self._daily_features:
+            # A preset changes the model and the intents it produces, so it must
+            # change the durable namespace too.
+            params["features"] = list(self.feature_ids)
+        self.params = params
         self.namespace = intent_namespace(
             self.lifecycle, self.account_id, self.strategy_id, self.VERSION, self.params
         )
         self._store = store or monthly_intent_store
         self._history_loader = history_loader or self._daily_history
-        self._model = model or MonthlyRankModel()
+        self._model = model or MonthlyRankModel(feature_ids=self.feature_ids)
         self._last_retrain: datetime.date | None = None
         self._history_warned = False
         self._decision: dict[str, Any] | None = None
+        self._decision_features: dict[str, dict[str, float]] = {}
+        self._factor_panel: dict[datetime.date, dict[str, dict[str, float]]] = {}
+
+    @staticmethod
+    def _resolve_feature_plan(config: dict[str, Any]) -> tuple[tuple[str, ...], str]:
+        """Resolve the model features: preset 1d factors or the monthly defaults."""
+        requested = config.get("features")
+        if not requested or tuple(str(name) for name in requested) == MONTHLY_FEATURE_IDS:
+            return MONTHLY_FEATURE_IDS, "monthly_default"
+        from quantide.factors.registry import factor_intervals_map, resolve_feature_selection
+
+        selected = tuple(resolve_feature_selection(list(requested), "1M"))
+        intervals = factor_intervals_map(selected)
+        unsupported = [name for name in selected if intervals.get(name) != "1d"]
+        if unsupported:
+            raise ValueError(f"1M 预设当前仅支持 1d 因子: {', '.join(unsupported)}")
+        return selected, "preset"
 
     async def init(self) -> None:
         self.log(
@@ -115,6 +145,8 @@ class LightGBM1MStrategy(BaseStrategy):
     async def on_bar(self, tm: datetime.datetime) -> None:
         """Execute due intents, then decide once per closed month."""
         self._decision = None
+        self._decision_features = {}
+        self._factor_panel = {}
         day = tm.date() if isinstance(tm, datetime.datetime) else tm
         await self._execute_due(day)
         from quantide.service.execution_clock import session_close_time
@@ -132,10 +164,20 @@ class LightGBM1MStrategy(BaseStrategy):
                 self._history_warned = True
             self._publish(day, "awaiting_data", [])
             return
-        series = aggregate_monthly(daily, self._calendar_days(day), as_of=day)
-        labels = monthly_rank_labels(series, self._calendar_days(day))
+        calendar = self._calendar_days(day)
+        series = aggregate_monthly(daily, calendar, as_of=day)
+        labels = monthly_rank_labels(series, calendar)
+        if self._daily_features:
+            self._factor_panel = month_end_factor_features(
+                daily, calendar, self.feature_ids, as_of=day
+            )
         self._maybe_retrain(day, labels, series)
-        ranking = self._model.rank(month_end_features(series))
+        self._decision_features = (
+            self._factor_panel.get(datetime.date(day.year, day.month, 1), {})
+            if self._daily_features
+            else month_end_features(series)
+        )
+        ranking = self._model.rank(self._decision_features)
         self._publish(day, "ready" if ranking else "empty", ranking)
         if not ranking:
             return
@@ -153,13 +195,26 @@ class LightGBM1MStrategy(BaseStrategy):
             "data_cutoff": day.isoformat(),
             "engine": "LightGBM" if self._model.ready else "RankMean",
             "model_ref": "",
+            "feature_ids": list(self.feature_ids),
+            "feature_source": self.feature_source,
         }
 
     def _is_month_end(self, day: datetime.date) -> bool:
+        """Whether ``day`` is the closed month's last trading day.
+
+        The authoritative calendar decides the month end; the last session
+        visible up to ``day`` is never used as a substitute.  When the calendar
+        stops inside ``day``'s month, the month is not proven closed, so no new
+        month-end signal is produced.
+        """
         from quantide.data.models.calendar import calendar
 
-        days = calendar.get_trade_dates(calendar.day_shift(day, -5), day)
-        return bool(days) and days[-1] == day
+        if calendar.day_frames is None or not calendar.is_trade_day(day):
+            return False
+        month_start = datetime.date(day.year, day.month, 1)
+        raw_ends = calendar.month_frames.to_pylist() if calendar.month_frames is not None else []
+        ends = cast("list[datetime.date]", raw_ends)
+        return completed_month_ends(ends).get(month_start) == day
 
     def _calendar_days(self, day: datetime.date) -> tuple[datetime.date, ...]:
         from quantide.data.models.calendar import calendar
@@ -185,8 +240,16 @@ class LightGBM1MStrategy(BaseStrategy):
                 return
         if len(labels) < 2:
             return
-        features = monthly_feature_panel(series, list(labels))
-        self._model.fit(labels, window=self.train_months, features=features)
+        if self._daily_features:
+            features = {month: self._factor_panel.get(month, {}) for month in sorted(labels)}
+        else:
+            features = monthly_feature_panel(series, list(labels))
+        self._model.fit(
+            labels,
+            window=self.train_months,
+            features=features,
+            feature_ids=self.feature_ids,
+        )
         self._last_retrain = day
 
     async def _rebalance(self, day: datetime.date, targets: list[str]) -> None:

@@ -26,6 +26,13 @@ from quantide.factors.registry import (
     factor_version,
     resolve_feature_selection,
 )
+from quantide.service.factor_audit_records import (
+    _check_items,
+    _first_difference_summary,
+    _json_value,
+    load_records_from_path,
+    report_markdown,
+)
 
 BadgeStatus = Literal["PASS", "FAIL", "INCONCLUSIVE", "STALE", "UNVERIFIED"]
 
@@ -61,48 +68,12 @@ def _record_path() -> Path:
     return get_app_config_dir() / _RECORD_FILE
 
 
-_RECORD_LIST_FIELDS = ("check_items", "modes", "seeds", "cutoffs")
-
-
 def _load_records() -> dict[str, dict[str, Any]]:
-    path = _record_path()
-    if not path.is_file():
-        return {}
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"因子风洞记录损坏或无法读取：{path}（{exc}）") from exc
-    if not isinstance(payload, dict):
-        raise ValueError(f"因子风洞记录格式无效（非 JSON 对象）：{path}")
-    records = payload.get("factors")
-    if records is not None and not isinstance(records, dict):
-        raise ValueError(f"因子风洞记录格式无效（factors 非对象）：{path}")
-    if records is None:
-        return {}
-    for record in records.values():
-        if not isinstance(record, dict):
-            raise ValueError(f"因子风洞记录格式无效（条目非对象）：{path}")
-        for field_name in _RECORD_LIST_FIELDS:
-            value = record.get(field_name)
-            if value is not None and not isinstance(value, list):
-                raise ValueError(f"因子风洞记录格式无效（{field_name} 非数组）：{path}")
-    return records
+    return load_records_from_path(_record_path())
 
 
 def _save_records(records: dict[str, dict[str, Any]]) -> None:
     write_json(_record_path(), {"schema_version": "1.0", "factors": records})
-
-
-def _json_value(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {str(key): _json_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_value(item) for item in value]
-    if isinstance(value, (dt.date, dt.datetime)):
-        return value.isoformat()
-    if isinstance(value, float) and not (value == value and abs(value) != float("inf")):
-        return None
-    return value
 
 
 def _data_signature() -> str:
@@ -131,33 +102,6 @@ def _data_signature() -> str:
         return digest.hexdigest()
     except Exception:
         return "unknown"
-
-
-def _first_difference_summary(payload: dict[str, Any]) -> str | None:
-    difference = payload.get("first_difference")
-    if not isinstance(difference, dict):
-        return None
-    return (
-        f"{difference.get('time') or '—'} · {difference.get('asset') or '—'} · "
-        f"{difference.get('column') or '—'}：期望 {difference.get('expected')}，"
-        f"实际 {difference.get('actual')}"
-    )
-
-
-def _check_items(payload: dict[str, Any]) -> tuple[dict[str, object], ...]:
-    items = []
-    for check in payload.get("checks") or []:
-        if not isinstance(check, dict):
-            continue
-        items.append(
-            {
-                "id": str(check.get("check_id") or ""),
-                "required": bool(check.get("required", False)),
-                "status": str(check.get("status") or ""),
-                "message": str(check.get("message") or ""),
-            }
-        )
-    return tuple(items)
 
 
 def remember_factor_audit(
@@ -711,6 +655,118 @@ def bind_backtest_audit_records(portfolio_id: str) -> dict[str, Any] | None:
     return backtest_audit_binding(portfolio_id)
 
 
+#: Association key written only by the strict source-interval ablation runner.
+STRICT_ATTRIBUTION_KEY = "strict_attribution"
+
+
+def record_strict_attribution(
+    portfolio_id: str,
+    *,
+    experiment_id: str,
+    role: str,
+    attribution: dict[str, Any],
+    runs: dict[str, dict[str, Any]],
+) -> bool:
+    """Attach one completed strict report's verified attribution to a run.
+
+    This reuses the existing per-portfolio audit binding (the same immutable
+    record ``_freeze_experiment_binding`` already writes) instead of adding a
+    parallel store.  Only the strict runner calls it, after the report passed
+    its own contract validation, so a reader can trust the association without
+    re-running the ablation.  Returns ``False`` when the run has no binding, so
+    a caller cannot manufacture an association for an arbitrary portfolio.
+    """
+    binding = backtest_audit_binding(portfolio_id)
+    if not isinstance(binding, dict):
+        return False
+    association = {
+        "experiment_id": str(experiment_id or ""),
+        "role": str(role or ""),
+        "attribution": _json_value(attribution),
+        "runs": {
+            str(label): {
+                "portfolio_id": str((payload or {}).get("portfolio_id") or ""),
+                "preset_id": str((payload or {}).get("preset_id") or ""),
+                "model_ref": str((payload or {}).get("model_ref") or ""),
+            }
+            for label, payload in runs.items()
+        },
+    }
+    updated = {**binding, STRICT_ATTRIBUTION_KEY: association}
+    _persist_updated_binding(portfolio_id, updated)
+    return True
+
+
+def _owned_by_profile(portfolio_id: str, binding: dict[str, Any]) -> bool:
+    """Require the binding's frozen run id and a local record for this profile."""
+    if str(binding.get("run_id") or "") != portfolio_id:
+        return False
+    try:
+        from quantide.data.sqlite import db
+
+        return db.get_portfolio(portfolio_id) is not None
+    except Exception:
+        return False
+
+
+def _side_run_ids(runs: Any) -> dict[str, str] | None:
+    """Return both non-empty, distinct side run ids, or ``None``."""
+    if not isinstance(runs, dict):
+        return None
+    run_ids: dict[str, str] = {}
+    for label in ("baseline", "variant"):
+        run = runs.get(label)
+        if not isinstance(run, dict):
+            return None
+        run_id = str(run.get("portfolio_id") or "")
+        if not run_id:
+            return None
+        run_ids[label] = run_id
+    return None if run_ids["baseline"] == run_ids["variant"] else run_ids
+
+
+def _complete_association(association: Any, portfolio_id: str) -> bool:
+    """Accept only a structurally complete, role-consistent association.
+
+    The opened record must be the run its declared ``role`` points at, and the
+    two side run ids must be non-empty and distinct, so flipping ``role`` or
+    reusing one id for both sides cannot relabel a record.  Every nested value
+    the renderer will read (``sides.baseline``/``sides.variant``) must be a
+    mapping; a hand-edited scalar is rejected here instead of reaching the page.
+    """
+    if not isinstance(association, dict):
+        return False
+    role = str(association.get("role") or "")
+    if role not in {"baseline", "variant"}:
+        return False
+    attribution = association.get("attribution")
+    if not str(association.get("experiment_id") or "") or not isinstance(attribution, dict):
+        return False
+    sides = attribution.get("sides")
+    if not isinstance(sides, dict):
+        return False
+    if not all(isinstance(sides.get(label), dict) for label in ("baseline", "variant")):
+        return False
+    run_ids = _side_run_ids(association.get("runs"))
+    return run_ids is not None and run_ids[role] == portfolio_id
+
+
+def strict_attribution_binding(portfolio_id: str) -> dict[str, Any] | None:
+    """Return the trusted strict-ablation association for one backtest.
+
+    The reader only accepts a structurally complete association: an experiment
+    id, a role, a verified ``attribution`` block with per-side status, and the
+    two run portfolio ids the strict runner actually executed.  Anything else
+    (a legacy run, a wrong id, a hand-edited partial dict) reads as ``None`` so
+    the report route stays silent instead of showing unverified numbers.
+    """
+    binding = backtest_audit_binding(portfolio_id)
+    if not isinstance(binding, dict) or not _owned_by_profile(portfolio_id, binding):
+        return None
+    association = binding.get(STRICT_ATTRIBUTION_KEY)
+    return association if _complete_association(association, portfolio_id) else None
+
+
 def _backtest_features(portfolio_id: str) -> list[str] | None:
     _, config = _backtest_run_context(portfolio_id)
     features = config.get("features")
@@ -839,45 +895,6 @@ def latest_report_payload(
         return None
 
 
-def report_markdown(payload: dict[str, Any]) -> str:
-    """Render one audit report as a stable Markdown evidence artifact."""
-    lines = [
-        "# 风洞体检报告",
-        "",
-        f"- run_id: `{payload.get('run_id') or '—'}`",
-        f"- status: **{payload.get('status') or '—'}**",
-        f"- generated_at: {payload.get('generated_at') or '—'}",
-        f"- source_hash: `{payload.get('source_hash') or '—'}`",
-        f"- config_hash: `{payload.get('config_hash') or '—'}`",
-        f"- data_hash: `{payload.get('data_hash') or '—'}`",
-        "",
-        "## 检查项",
-        "",
-    ]
-    for check in payload.get("checks") or []:
-        if not isinstance(check, dict):
-            continue
-        lines.append(
-            f"- **{check.get('check_id')}**: {check.get('status')} "
-            f"{check.get('message') or ''}".rstrip()
-        )
-    difference = payload.get("first_difference")
-    if isinstance(difference, dict):
-        lines.extend(
-            [
-                "",
-                "## 首次差异",
-                "",
-                f"- 时间: {difference.get('time')}",
-                f"- 证券: {difference.get('asset')}",
-                f"- 字段: {difference.get('column')}",
-                f"- 期望: {difference.get('expected')}",
-                f"- 实际: {difference.get('actual')}",
-            ]
-        )
-    return "\n".join(lines) + "\n"
-
-
 __all__ = [
     "BadgeStatus",
     "WindTunnelBadgeView",
@@ -889,7 +906,9 @@ __all__ = [
     "factor_wind_tunnel_badges",
     "feature_audit_binding",
     "record_backtest_audit_binding",
+    "record_strict_attribution",
     "latest_report_payload",
     "remember_factor_audit",
     "report_markdown",
+    "strict_attribution_binding",
 ]

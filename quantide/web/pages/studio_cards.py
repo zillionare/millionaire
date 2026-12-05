@@ -172,6 +172,122 @@ def card_actions(item: dict[str, Any], session_id: str, factor_id: str) -> Any:
     )
 
 
+#: Top-level status wording for the verified slot-attribution block.  Partial
+#: and unavailable are shown as such and never rendered as a successful run.
+_ATTRIBUTION_STATUS = {
+    "available": "可用",
+    "partial": "部分覆盖",
+    "unavailable": "不可用",
+    "decision_slot_only": "仅逐决策槽位",
+    "unsupported_strategy": "策略未声明归因",
+}
+
+
+def _attribution_status(status: str, *, side: bool = False) -> str:
+    if side and status == "available":
+        # Per-side wording avoids the top-level "可用" when the run is partial.
+        return "已核对"
+    return _ATTRIBUTION_STATUS.get(status, status or "未知")
+
+
+def _feature_list(items: Any) -> str:
+    if not isinstance(items, (list, tuple)):
+        return "无"
+    names = [
+        str(item.get("feature") or "")
+        for item in items
+        if isinstance(item, dict) and item.get("feature")
+    ]
+    return "、".join(names) if names else "无"
+
+
+def _slot_list(decisions: Any) -> str:
+    if not isinstance(decisions, (list, tuple)):
+        return "无"
+    slots = [
+        str(item.get("slot") or "")
+        for item in decisions
+        if isinstance(item, dict) and item.get("slot")
+    ]
+    if not slots:
+        return "无"
+    if len(slots) == 1:
+        return slots[0]
+    return f"{slots[0]} ~ {slots[-1]}（{len(slots)} 槽）"
+
+
+def _coverage_line(coverage: Any) -> str:
+    data = coverage if isinstance(coverage, dict) else {}
+    parts: list[str] = []
+    if data.get("captured_slots") is not None:
+        parts.append(f"{data['captured_slots']} 槽")
+    if data.get("captured_records") is not None:
+        parts.append(f"{data['captured_records']} 条")
+    if data.get("truncated"):
+        parts.append("已截断")
+    if data.get("skipped_records"):
+        parts.append(f"超限省略 {data['skipped_records']}")
+    if data.get("failed_records"):
+        parts.append(f"失败 {data['failed_records']}")
+    return "覆盖：" + " · ".join(parts) if parts else ""
+
+
+def _attribution_side(label: str, side: str, attribution: dict[str, Any]) -> Any:
+    sides = attribution.get("sides")
+    side_block = sides.get(side) if isinstance(sides, dict) else None
+    status = str(side_block.get("status") or "") if isinstance(side_block, dict) else ""
+    children: list[Any] = [
+        P(f"{label}：{_attribution_status(status, side=True)}", cls="text-xs text-gray-700")
+    ]
+    if status != "unavailable":
+        features = attribution.get("features")
+        features = features if isinstance(features, dict) else {}
+        children.append(
+            P(
+                f"因子：{_feature_list(features.get(side))}",
+                cls="mt-1 text-xs text-gray-600",
+            )
+        )
+        coverage = attribution.get("coverage")
+        coverage = coverage if isinstance(coverage, dict) else {}
+        coverage_line = _coverage_line(coverage.get(side))
+        if coverage_line:
+            children.append(P(coverage_line, cls="mt-1 text-xs text-gray-600"))
+        decisions = attribution.get("decisions")
+        decisions = decisions if isinstance(decisions, dict) else {}
+        slots = _slot_list(decisions.get(side))
+        children.append(P(f"槽位：{slots}", cls="mt-1 text-xs text-gray-600"))
+    return Div(*children, id=f"attribution-{side}", cls="mt-2")
+
+
+def attribution_section(attribution: Any) -> Any:
+    """Read-only view of the strict report's verified slot attribution.
+
+    The renderer consumes the existing ``attribution`` data contract (status,
+    sides, features, coverage, decisions) that the strict CLI envelope already
+    produces.  It never recomputes, imports a report file, or turns a partial /
+    unavailable block into a success-looking result.
+    """
+    if not isinstance(attribution, dict) or not attribution.get("status"):
+        return None
+    # Only the slot contract (baseline/variant + sides + coverage) is rendered
+    # here; the legacy date-based attribution block keeps the old SHAP line.
+    if not isinstance(attribution.get("sides"), dict):
+        return None
+    status = str(attribution.get("status") or "")
+    reason = str(attribution.get("reason") or "").strip()
+    return Div(
+        P("槽位归因（实际运行模型）", cls="mt-3 text-xs font-medium text-gray-800"),
+        P(
+            f"状态：{_attribution_status(status)}" + (f" · {reason}" if reason else ""),
+            cls="mt-1 text-xs text-gray-600",
+        ),
+        _attribution_side("基线", "baseline", attribution),
+        _attribution_side("变体", "variant", attribution),
+        cls="mt-2 rounded-lg border border-gray-100 bg-white p-2",
+    )
+
+
 def ablation_result(item: dict[str, Any]) -> Any:
     ablation = item.get("ablation") or {}
     baseline = ablation.get("baseline") or {}
@@ -187,7 +303,8 @@ def ablation_result(item: dict[str, Any]) -> Any:
         for feature in variant.get("shap_top_features") or []
         if feature.get("feature") or feature.get("name")
     ]
-    return Div(
+    attribution = attribution_section(ablation.get("attribution"))
+    children = [
         P("消融回测结果", cls="mt-3 text-xs font-medium text-gray-800"),
         P(
             f"基准年化：{percent(baseline_metrics.get('annual_return'))} · "
@@ -206,12 +323,17 @@ def ablation_result(item: dict[str, Any]) -> Any:
             f"净值曲线：{len(equity)} 个交易日 · 期末净值：{number(final_equity, 2)}",
             cls="mt-1 text-xs text-gray-600",
         ),
-        P(
-            "SHAP：" + ("、".join(shap_names) if shap_names else "无可用归因"),
-            cls="mt-1 text-xs text-gray-600",
-        ),
-        cls="mt-2 rounded-lg bg-gray-50 p-3",
-    )
+    ]
+    if attribution is not None:
+        children.append(attribution)
+    else:
+        children.append(
+            P(
+                "SHAP：" + ("、".join(shap_names) if shap_names else "无可用归因"),
+                cls="mt-1 text-xs text-gray-600",
+            )
+        )
+    return Div(*children, cls="mt-2 rounded-lg bg-gray-50 p-3")
 
 
 def preset_section(item: dict[str, Any]) -> Div:

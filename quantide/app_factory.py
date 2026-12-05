@@ -23,7 +23,6 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse
 
 from quantide.config.branding import get_branding, get_runtime_edition
-from quantide.config.dev_stubs import ensure_dev_stubs_started
 from quantide.config.output_paths import external_runtime_path
 from quantide.config.paths import (
     get_app_config_dir,
@@ -524,7 +523,6 @@ def _create_app_impl(
     # signal read/write, outside matching and replay paths.
     _rebind_runtime_stores(db_path)
     recover_interrupted_tasks()
-    ensure_dev_stubs_started()
     from quantide.providers.risk_extensions import load_risk_extensions
 
     load_risk_extensions()

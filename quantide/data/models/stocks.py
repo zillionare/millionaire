@@ -7,7 +7,6 @@ import pandas as pd
 import polars as pl
 from loguru import logger
 
-from quantide.config.dev_stubs import dev_stubs_enabled
 from quantide.config.settings import get_timezone
 from quantide.core.atomic_files import atomic_path
 from quantide.core.singleton import singleton
@@ -48,14 +47,6 @@ class StockList:
     def load(self, path: str | Path, *, fetch_missing: bool = True) -> None:
         """加载证券列表；缺失时仅在 ``fetch_missing`` 为真时访问数据源。"""
         self._path = path
-
-        if dev_stubs_enabled():
-            logger.info("开发 stub 模式下强制刷新证券列表")
-            df = get_data_fetcher().fetch_stock_list()
-            if df is None or df.empty:
-                raise ValueError("未获取到股票列表数据")
-            self.save(df)
-            return
 
         try:
             self._data = pl.read_parquet(self._path)
