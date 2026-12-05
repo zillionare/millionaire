@@ -6,7 +6,6 @@ from collections.abc import Mapping
 
 from fasthtml.common import FT
 
-from quantide.config.dev_stubs import dev_stubs_enabled
 from quantide.config.features import supports_live_trading
 from quantide.config.realtime_source import (
     DAMAGED_CHOICE_MESSAGE,
@@ -36,7 +35,7 @@ def requested_realtime_choice(form: Mapping[str, object], *, ready: bool) -> str
 def configure_wizard_realtime(form: Mapping[str, object]) -> None:
     state = init_wizard.get_state(force_refresh=True)
     report = load_access_report(state) or {}
-    if not dev_stubs_enabled() and not supports_live_trading():
+    if not supports_live_trading():
         if not report.get("history_ready"):
             raise ValueError("请先完成数据源配置和历史数据权限检查。")
     ready = bool(report.get("realtime_ready"))

@@ -34,10 +34,20 @@ def require_live_trading() -> None:
         raise FeatureUnavailableError(LIVE_TRADING_UNAVAILABLE_MESSAGE)
 
 
+def is_live_mode(mode: object) -> bool:
+    """Return whether a runtime mode names live trading, ignoring case/whitespace.
+
+    Persisted specs and hand-edited state files are user-controlled text.  The
+    edition gate must not be bypassed by ``"Live"`` or ``"live "``.
+    """
+    return str(mode or "").strip().lower() == "live"
+
+
 __all__ = [
     "CE_EDITION",
     "FeatureUnavailableError",
     "LIVE_TRADING_UNAVAILABLE_MESSAGE",
+    "is_live_mode",
     "live_trading_unavailable_message",
     "require_live_trading",
     "supports_live_trading",

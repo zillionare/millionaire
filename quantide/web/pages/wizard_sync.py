@@ -2,7 +2,7 @@
 
 import asyncio
 import datetime
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from loguru import logger
 
@@ -79,6 +79,8 @@ def _minute30_progress(task: DataSyncTask | None) -> None:
     if task is None:
         return
     wizard_state._sync_status["minute30_progress"] = int(task.progress)
+    if task.message:
+        wizard_state._sync_status["minute30_message"] = task.message
     if task.error:
         wizard_state._sync_status["minute30_error"] = task.error
 
@@ -92,7 +94,35 @@ def _run_post_minute30_consistency() -> None:
         wizard_state._sync_status["consistency_report"] = report.as_dict()
 
 
-async def _run_minute30_sync(state: object, start: datetime.date, end: datetime.date) -> None:
+def _announce_minute30(request: object) -> None:
+    """Publish the optional job state *before* the core run reports completion.
+
+    Ordering matters: the SSE consumer may react to ``completed`` immediately,
+    so the 30-minute status must already say "running" or the browser could
+    close the stream and claim the optional download finished.
+    """
+    if not getattr(request, "downloads", False):
+        return
+    mode = str(getattr(request, "mode", "") or "none")
+    status = wizard_state._sync_status
+    status["minute30_mode"] = mode
+    status["minute30_running"] = True
+    status["minute30_done"] = False
+    status["minute30_progress"] = 0
+    status["minute30_error"] = None
+    status["minute30_message"] = (
+        "全部沪深标的 30 分钟线正在后台下载，可继续使用系统；北交所分钟线不在覆盖内"
+        if mode == "all_shsz"
+        else "示例标的 30 分钟线正在后台下载"
+    )
+
+
+async def _run_minute30_sync(
+    state: object,
+    start: datetime.date,
+    end: datetime.date,
+    request: "Minute30Request | None" = None,
+) -> None:
     """Download the optional 30-minute window *after* core initialization.
 
     30-minute data is an optional dataset: a failure here must not undo a
@@ -101,9 +131,11 @@ async def _run_minute30_sync(state: object, start: datetime.date, end: datetime.
     """
     from quantide.service.minute30_plan import minute30_request
 
-    request = _minute30_request(state)
+    request = request if request is not None else _minute30_request(state)
     if not request.downloads:
         return
+    status = wizard_state._sync_status
+    _announce_minute30(request)
     try:
         mode = getattr(request, "mode", None)
         scoped = (
@@ -126,18 +158,73 @@ async def _run_minute30_sync(state: object, start: datetime.date, end: datetime.
             wait_for_sync(task.task_id, _minute30_progress, data_sync_service),
             timeout=MINUTE30_SYNC_TIMEOUT_SECONDS,
         )
+        status["minute30_done"] = True
+        status["minute30_message"] = "30 分钟线后台下载已完成"
         _run_post_minute30_consistency()
     except asyncio.CancelledError:
+        status["minute30_error"] = "30 分钟线后台下载被中断，可在数据任务中重试"
         raise
     except Exception:
         # Optional dataset: log it and keep the completed core initialization.
         logger.exception("30 分钟线下载未完成；核心初始化不受影响")
-        wizard_state._sync_status["minute30_error"] = "30 分钟线未下载完成，可在数据任务中重试"
+        status["minute30_error"] = "30 分钟线未下载完成，可在数据任务中重试"
+    finally:
+        status["minute30_running"] = False
+
+
+def minute30_status_payload() -> dict[str, Any]:
+    """Describe the optional 30-minute background job for the visible UI.
+
+    ``done`` is only true once the background download actually finished; while
+    it still runs the payload says so explicitly, so a completed core
+    initialization is never reported as a completed minute download.
+    """
+    from quantide.service.baostock_usage import read_local_usage, usage_lines
+
+    status = wizard_state._sync_status
+    mode = str(status.get("minute30_mode") or "none")
+    running = bool(status.get("minute30_running"))
+    done = bool(status.get("minute30_done")) and not running
+    headline, detail = usage_lines(read_local_usage())
+    return {
+        "mode": mode,
+        "running": running,
+        "done": done,
+        "completed": done,
+        "progress": int(cast(int, status.get("minute30_progress") or 0)),
+        "message": str(status.get("minute30_message") or ""),
+        "error": status.get("minute30_error"),
+        "usage": f"{headline}；{detail}",
+    }
+
+
+def sync_should_finish() -> bool:
+    """Return whether the SSE stream may close.
+
+    A completed core download alone is not the end while the optional 30-minute
+    background job is still running: the browser must keep receiving its state.
+    """
+    status = wizard_state._sync_status
+    if status.get("error"):
+        return True
+    if not status.get("completed"):
+        return False
+    return not bool(status.get("minute30_running"))
 
 
 async def _run_data_sync(start_date: datetime.date | None = None) -> None:
     """Use the same stages, failures and checkpoints as daily maintenance."""
-    wizard_state._sync_status.update(is_running=True, completed=False, error=None)
+    wizard_state._sync_status.update(
+        is_running=True,
+        completed=False,
+        error=None,
+        minute30_mode="",
+        minute30_running=False,
+        minute30_done=False,
+        minute30_progress=0,
+        minute30_message="",
+        minute30_error=None,
+    )
     _set_download_error(None)
     try:
         from quantide.data import init_data
@@ -160,8 +247,12 @@ async def _run_data_sync(start_date: datetime.date | None = None) -> None:
         await _wait_for_pipeline(task.task_id)
         init_wizard.complete_initialization()
         _set_download_error(None)
+        # Publish the optional job as *running* before announcing completion, so
+        # an SSE consumer reacting to "completed" can never think it is done.
+        minute_request = _minute30_request(state)
+        _announce_minute30(minute_request)
         _update_sync_status(100, "初始化数据下载完成", "初始化数据下载完成", completed=True)
-        await _run_minute30_sync(state, start, end)
+        await _run_minute30_sync(state, start, end, minute_request)
     except asyncio.CancelledError:
         _show_failure("服务停止，初始化被中断；可从数据任务继续")
         raise

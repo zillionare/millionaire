@@ -27,6 +27,12 @@ _SYNC_STATUS_TEMPLATE = {
     "message": "",
     "completed": False,
     "error": None,
+    "minute30_mode": "",
+    "minute30_running": False,
+    "minute30_done": False,
+    "minute30_progress": 0,
+    "minute30_message": "",
+    "minute30_error": None,
 }
 
 

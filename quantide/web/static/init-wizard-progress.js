@@ -3,6 +3,9 @@
                 const stageText = document.getElementById('sync-stage');
                 const statusText = document.getElementById('sync-status');
                 const returnButton = document.getElementById('sync-return-button');
+                const enterButton = document.getElementById('sync-enter-button');
+                const minute30Text = document.getElementById('sync-minute30');
+                const usageText = document.getElementById('sync-usage');
 
                 function renderWizardError(message) {
                     const headerRegion = document.getElementById('wizard-header-region');
@@ -29,6 +32,28 @@
                     };
                 }
 
+                function showEnterButton() {
+                    if (!enterButton) {
+                        return;
+                    }
+                    enterButton.style.display = 'inline-flex';
+                    enterButton.onclick = function() {
+                        window.location.href = '/init-wizard/complete';
+                    };
+                }
+
+                function renderMinute30(payload) {
+                    if (!payload || !payload.mode || payload.mode === 'none') {
+                        return;
+                    }
+                    if (minute30Text) {
+                        minute30Text.textContent = payload.message || '30 分钟线状态未知';
+                    }
+                    if (usageText && payload.usage) {
+                        usageText.textContent = payload.usage;
+                    }
+                }
+
                 // 创建 EventSource 连接
                 const evtSource = new EventSource('/init-wizard/sync-progress');
 
@@ -40,14 +65,29 @@
                         progressBar.style.width = data.progress + '%';
                         statusText.textContent = data.message || '等待同步进度...';
                         stageText.textContent = data.stage || '正在同步数据...';
+                        renderMinute30(data.minute30);
 
-                        // 检查是否完成
+                        const backgroundRunning = Boolean(
+                            data.minute30 && data.minute30.running
+                        );
+
+                        // 主初始化完成；30 分钟线后台下载仍在进行时不谎报为已完成
                         if (data.completed) {
-                            evtSource.close();
-                            // 同步完成后自动跳转到完成页面
-                            setTimeout(function() {
-                                window.location.href = '/init-wizard/complete';
-                            }, 1000);
+                            if (backgroundRunning) {
+                                if (stageText) {
+                                    stageText.textContent = '主初始化完成，30 分钟线仍在后台下载';
+                                }
+                                if (minute30Text) {
+                                    minute30Text.textContent =
+                                        '主初始化完成不代表 30 分钟线后台下载已完成，可继续使用系统或稍后查看。';
+                                }
+                                showEnterButton();
+                            } else {
+                                evtSource.close();
+                                setTimeout(function() {
+                                    window.location.href = '/init-wizard/complete';
+                                }, 1000);
+                            }
                         }
 
                         // 检查是否有错误

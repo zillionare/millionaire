@@ -89,7 +89,8 @@ millionaire provider list --json
 | `provider init/check/register/enable/sync/list`、`sample install` | 已实现 |
 | 内置 Tushare（六项核心）与 BaoStock（沪深 `bars:30m` 与部分日线能力）映射 | 已实现，离线夹具验收 |
 | Web 数据源页 | 已实现：列表经隔离子进程发现；启用/替换与 CLI 共用 registry；损坏 `registry.json` 展示红色自救横幅；启用后展示 30m/日线一致性状态 |
-| 初始化向导 30 分钟线三档 | 已实现（`example_pool` 默认 / `all_shsz` 后台续传 / `none`，完成后自动执行 30m/日线一致性检查） |
+| 初始化向导 30 分钟线三档 | 已实现（`example_pool` 默认 / `all_shsz` 后台续传 / `none`，完成后自动执行 30m/日线一致性检查）；向导第 5 步、下载进度对话框、完成页与数据源页展示 BaoStock 本地用量观测（本机当日预留计数），并明确标注“BaoStock 未提供公开额度接口，远端剩余预算无法展示”，日预算上限只作为代码默认值说明而非本次生效上限；记录缺失、损坏或非普通文件时降级提示，不伪造精确剩余额度 |
+| 初始化向导数据源步骤 | 已实现：只读检查 `providers/registry.json`；结构损坏时展示 `provider_registry_corrupt` 红色提示与修复说明（不修改、清空或回显文件内容），健康/无该文件时不提示 |
 | 多 Provider 热切换 / 自动回退 | 不做（见路线图） |
 
 内置 Provider 的真实源证据在 `tests/live`（`live_data` 标记）单独记录，不作为离线门禁。
@@ -99,7 +100,7 @@ millionaire provider list --json
 Web 回测表单与 CLI `millionaire backtest run` 共用同一入口：先合并策略默认值、所选因子组合和显式参数，再用**生效后的**标的池、市场、起止日期和周期检查每个 `REQUIRED_DATASETS` 项。
 
 - 显式 `symbols`/`pool`/`custom_assets` 决定市场；`index_pit` 用已落地的指数成分快照；`market_cap_trim` 等全市场池用证券主数据（`data/stock_list.parquet`）的市场集合，不会因为本地只有 SH 日线就把“全市场”缩成 SH。
-- 来源检查按市场逐个进行：已启用的扩展 Provider 必须以当前指纹 `PASS` 且声明覆盖该数据集/市场/周期；未启用时回退到当前配置的内置源能力矩阵（Tushare 六项核心；BaoStock 覆盖 SH/SZ 的 `calendar`/`security_list`/`bars:1d`/`st_status`/`adj_factor` 及 `bars:30m`，不含 `limit_price` 与北交所），空/缺失 `registry.json` 不直接放行（损坏的 `registry.json` 直接报错）。
+- 来源检查按市场逐个进行：已启用的扩展 Provider 必须以当前指纹 `PASS` 且声明覆盖该数据集/市场/周期；未启用时回退到当前配置的内置源能力矩阵（Tushare 六项核心；BaoStock 覆盖 SH/SZ 的 `calendar`/`security_list`/`bars:1d`/`st_status`/`adj_factor` 及 `bars:30m`，不含 `limit_price` 与北交所），空/缺失 `registry.json` 不直接放行。结构损坏的 `registry.json` 在就绪预检中表现为 `provider_registry_corrupt` 缺口（附 `registry.json` 自救提示，CLI 退出码 `4`），不会抛未分类异常，也不会被自动清理或修复。
 - 本地覆盖必须落在请求区间和请求市场/标的：系统按**逐 `(market × trading_day)`** 校验交易日覆盖完整性（而非“目录非空或仅有单行即放行”），并对 `bars:1d`/`bars:30m`/`st_status`/`limit_price`/`adj_factor`/`security_history`/`calendar`/`security_list` 中的损坏或 schema 异常文件报告 `corrupt_partition` 缺口。ST/涨跌停/复权接受 `data/aux/*`、`data/limit_price`、`data/stock_status_pit.parquet`、`data/adj_factor.parquet` 及日线融合列（`is_st`、`up_limit`/`down_limit`、`adjust` 及对应状态列）。
 - 失败时不启动回测，返回逐数据集/市场的缺口和补齐入口（`provider enable`、`provider check/register`、`provider sync` 或初始化向导）。CLI 以 `INSUFFICIENT_DATA` 信封、退出码 `4` 返回；Web 在向导弹窗内显示同一诊断。
 - 30 分钟策略仍保留原有的“已收盘分钟线”整段覆盖检查；工坊/风洞的离线样本例外只作用于它们自己的隔离市场，不透传给常规 Web/CLI 请求。

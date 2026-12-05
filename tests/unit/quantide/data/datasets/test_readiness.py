@@ -820,3 +820,65 @@ def test_multi_market_requires_each_market_to_cover_window_and_tz_aware_minute_p
         }
     ).write_parquet(minute_dir / "part-0.parquet")
     assert local_coverage_gaps("bars:30m", markets=("SH",), start=START, end=END, home=tmp_path) == []
+
+
+def test_corrupt_registry_is_a_readiness_gap_not_an_unclassified_error(tmp_path):
+    """AC-6009/R-13: a structurally corrupt registry.json must become a gap.
+
+    Readiness already answers "not ready, here is the remedy".  A broken
+    ``registry.json`` used to escape as ``ProviderRegistryError`` that callers
+    had to classify; the report now carries the same self-rescue hint.
+    """
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.data.datasets.registry import registry_path
+
+    previous = set_app_config_dir_override(tmp_path / "cfg")
+    try:
+        registry_path().parent.mkdir(parents=True, exist_ok=True)
+        registry_path().write_text(
+            '{"providers": {"bad_st": {"capabilities": "not-an-array"}}}', encoding="utf-8"
+        )
+        before = registry_path().read_bytes()
+        report = check_readiness(
+            required=("bars:1d",),
+            markets=("SH",),
+            start=START,
+            end=END,
+            home=tmp_path / "market",
+            source="tushare",
+        )
+        assert registry_path().read_bytes() == before
+    finally:
+        set_app_config_dir_override(previous)
+
+    assert report.ready is False
+    assert [gap.code for gap in report.gaps] == ["provider_registry_corrupt"]
+    assert "registry.json" in report.gaps[0].message
+    assert "registry.json" in report.gaps[0].remedy
+
+
+def test_corrupt_registry_ready_gate_raises_the_classified_dataset_error(tmp_path):
+    """AC-6009: require_ready turns the same gap into DatasetNotReady (exit 4)."""
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.data.datasets.registry import registry_path
+
+    previous = set_app_config_dir_override(tmp_path / "cfg")
+    try:
+        registry_path().parent.mkdir(parents=True, exist_ok=True)
+        registry_path().write_text('{"enabled": []}', encoding="utf-8")
+        report = check_readiness(
+            required=("bars:1d",),
+            markets=("SH",),
+            start=START,
+            end=END,
+            home=tmp_path / "market",
+            source="tushare",
+        )
+    finally:
+        set_app_config_dir_override(previous)
+
+    with pytest.raises(DatasetNotReady) as excinfo:
+        require_ready(report)
+    assert excinfo.value.cli_diagnostic_code == "INSUFFICIENT_DATA"
+    assert "provider_registry_corrupt" in str(excinfo.value)
+    assert "registry.json" in str(excinfo.value)

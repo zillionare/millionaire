@@ -1204,3 +1204,33 @@ PROVIDER_PLUGIN = ProviderPlugin(
     assert payload["status"] != "OK"
     assert len(payload["data"].get("written_slices") or []) == 1
     assert len(payload["data"].get("failed_slices") or []) == 1
+
+
+def test_cli_sync_with_corrupt_registry_is_structured_and_leaves_the_file_intact(
+    sync_env, capsys
+):
+    """AC-6009/R-13: the sync entry point reports the corrupt registry, exit 2.
+
+    The child process must classify the load failure (INVALID_REQUEST) and the
+    parent must not clear or rewrite the broken file while reporting it.
+    """
+    from quantide.data.datasets.registry import registry_path
+
+    directory, _ = sync_env
+    _write(directory, "good_st", _GOOD)
+    payload = '{"providers": {"bad_st": {"capabilities": "not-an-array"}}}'
+    registry_path().write_text(payload, encoding="utf-8")
+
+    response, code = _run(
+        capsys,
+        ["provider", "sync", "good_st", "--start", "2024-01-02", "--end", "2024-01-31", "--json"],
+    )
+
+    assert code == 2
+    assert response["ok"] is False
+    assert response["status"] == "ERROR"
+    codes = [item.get("code") for item in response.get("diagnostics") or []]
+    assert codes == ["INVALID_REQUEST"]
+    message = response["diagnostics"][0]["message"]
+    assert "registry.json" in message
+    assert registry_path().read_text(encoding="utf-8") == payload

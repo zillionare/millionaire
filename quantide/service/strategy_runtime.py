@@ -6,7 +6,11 @@ from typing import TYPE_CHECKING, Any, cast
 
 from loguru import logger
 
-from quantide.config.features import require_live_trading
+from quantide.config.features import (
+    FeatureUnavailableError,
+    is_live_mode,
+    require_live_trading,
+)
 from quantide.config.paths import get_backtest_log_path
 from quantide.core.enums import BrokerKind, FrameType
 from quantide.core.intervals import normalize_interval
@@ -478,6 +482,11 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
                     runtime_id, status="blocked", block_scope="gate", block_reason=str(exc)
                 )
                 raise
+            except FeatureUnavailableError as exc:
+                self._mark_runtime_status(
+                    runtime_id, status="blocked", block_scope="edition", block_reason=str(exc)
+                )
+                raise
             self._mark_runtime_status(runtime_id, status="running")
             return runtime
 
@@ -680,8 +689,9 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         persist: bool = True,
         **gate_meta: Any,
     ) -> StrategyRuntime:
-        if mode == "live":
+        if is_live_mode(mode):
             require_live_trading()
+            mode = "live"
         return self._start_verified_runtime(
             mode=mode,
             strategy_name=strategy_name,

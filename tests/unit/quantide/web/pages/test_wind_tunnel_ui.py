@@ -28,9 +28,7 @@ def _view(
         recorded_data_hash="data",
         config_hash="config",
         recorded_config_hash="config",
-        check_items=(
-            {"id": "future", "required": True, "status": status, "message": message},
-        ),
+        check_items=({"id": "future", "required": True, "status": status, "message": message},),
         first_difference_summary="2025-01-01 · 000001.SZ：期望 1，实际 2",
         message=message,
     )
@@ -59,7 +57,9 @@ def test_backtest_without_external_factors_omits_audit_card(monkeypatch) -> None
     assert strategy_report_views._report_factor_evidence("dual-ma") is None
 
     monkeypatch.setattr(strategy_report_views, "backtest_factor_ids", lambda _: ["external"])
-    monkeypatch.setattr(strategy_report_views, "backtest_wind_tunnel_badge", lambda _: _view("PASS"))
+    monkeypatch.setattr(
+        strategy_report_views, "backtest_wind_tunnel_badge", lambda _: _view("PASS")
+    )
     text = str(Div(strategy_report_views._report_factor_evidence("with-factor")))
     assert "外部因子风洞证据" in text
     assert "通过" in text
@@ -84,9 +84,7 @@ def test_backtest_report_shows_the_strategy_gate_without_blocking(monkeypatch) -
         "get_backtest_run_or_resolve",
         lambda _pid: run,
     )
-    monkeypatch.setattr(
-        "quantide.service.factor_presets.resolve_strategy", lambda _name: object()
-    )
+    monkeypatch.setattr("quantide.service.factor_presets.resolve_strategy", lambda _name: object())
     monkeypatch.setattr(
         "quantide.service.strategy_gate.backtest_gate_badge",
         lambda *_a, **_k: SimpleNamespace(
@@ -250,9 +248,7 @@ def test_factor_overview_marks_failed_factor_as_risk_block() -> None:
 
     assert factors_overview.factor_wind_tunnel_badge is not None
     original = factors_overview.factor_wind_tunnel_badge
-    factors_overview.factor_wind_tunnel_badge = lambda factor_id: _view(
-        "FAIL", target_id=factor_id
-    )
+    factors_overview.factor_wind_tunnel_badge = lambda factor_id: _view("FAIL", target_id=factor_id)
     try:
         view = TrackingView(
             profile=default_profile("bias_5"),
@@ -272,14 +268,15 @@ def test_backtest_wizard_disables_failed_factor_checkbox() -> None:
     from quantide.web.components import factor_picker as picker_mod
     from quantide.web.pages import strategy_backtest_views
 
-    original = picker_mod.factor_wind_tunnel_badge
-    picker_mod.factor_wind_tunnel_badge = lambda factor_id: _view(
-        "FAIL" if factor_id == "bias_5" else "PASS", target_id=factor_id
-    )
+    original = picker_mod.factor_wind_tunnel_badges
+    picker_mod.factor_wind_tunnel_badges = lambda factor_ids: {
+        factor_id: _view("FAIL" if factor_id == "bias_5" else "PASS", target_id=factor_id)
+        for factor_id in factor_ids
+    }
     try:
         html = str(strategy_backtest_views._build_feature_selection_panel())
     finally:
-        picker_mod.factor_wind_tunnel_badge = original
+        picker_mod.factor_wind_tunnel_badges = original
 
     assert "风洞未通过，已阻断" in html
     assert "disabled" in html

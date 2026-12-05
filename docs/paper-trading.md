@@ -12,6 +12,16 @@
 
 转入时会保留回测策略配置与部署并发锁防护（防止双击重复启动双循环），并把当前 `gate_fingerprint` 与 `gate_snapshot` 写入运行规格；本金是新仿真账户的起点，不是把回测末期的持仓和收益复制为真实历史。CE 不提供“转实盘”；旧的实盘地址也不能启用真实交易。
 
+## CE 实盘部署边界（设计决定，非缺口）
+
+CE 的“不转实盘”是产品边界，不是尚未补齐的入口：Web、CLI 与 AI 工具三条部署路径都不会发起真实交易，也不会创建实盘运行时。
+
+- Web：`/deploy/live` 路由（含 `/modal`）先被 `FeatureCheckMiddleware` 以 503 拒绝并显示“CE edition 暂不支持实盘交易”；即使绕过中间件，`deploy_to_live()` 在解析回测前仍调用 `require_live_trading()`，运行时监控的启动/恢复路径（`start_strategy_runtime()`、`_start_from_spec()`、`_resolve_runtime_account()`、`_edition_prevents_restoration()`）同样 fail-closed，持久化规格里的实盘运行时会标记为 `blocked`（`block_scope="edition"`）而不是静默跳过。
+- CLI：`millionaire` 没有 `deploy`/`live` 子命令，因此不存在可绕过的命令行部署入口。
+- AI 工具：因子、策略与数据源工具白名单只包含写插件/跑风洞/回测等工具；请求 `deploy_to_live` 一类名称会得到 `unknown_tool` 结构化拒绝，不会下发部署。
+
+运行模式比较对大小写与首尾空白做规范化（`is_live_mode()`），手改 `strategy_runtimes.json` 里写成 `"Live"`/`"live "` 也不会让实盘运行时启动。等 `millionaire pro` 提供真实交易时，建议两版共用同一组入口门禁，只在版本判定处放行，避免出现“CE 拒绝、pro 放行”之外的分叉实现。
+
 ## Shadow-Run
 
 转入仿真后，框架默认建立双实例跟踪任务：仿真实例依据当前行情交易，回测影子实例按策略周期独立回放。日线策略在当天收盘、历史日线就绪后运行；30 分钟策略在 `10:00`、`10:30`、`11:00`、`11:30`、`13:30`、`14:00`、`14:30`、`15:00` 八个闭合槽位逐一运行。影子使用同一策略类和配置、历史数据以及回放时点有效的模型（若策略使用模型），在独立影子账户中重算，保存现金、持仓、成交及账户权益。仿真账户继续按实时行情运行。

@@ -19,11 +19,6 @@ from loguru import logger
 from monsterui.all import *
 from starlette.responses import JSONResponse, StreamingResponse
 
-from quantide.config.dev_stubs import (
-    DEV_STUB_TUSHARE_TOKEN,
-    dev_stubs_enabled,
-    ensure_dev_stubs_started,
-)
 from quantide.config.features import supports_live_trading
 from quantide.config.realtime_source import configure_realtime_source
 from quantide.config.tencent_trial import configure_trial
@@ -138,9 +133,6 @@ from quantide.web.pages.wizard_realtime import (
 from quantide.web.pages.wizard_runtime import (
     bootstrap_runtime_for_initialized_app as _bootstrap_runtime_for_initialized_app,
 )
-from quantide.web.pages.wizard_runtime import (
-    prepare_dev_stub_sample_data as _prepare_dev_stub_sample_data,
-)
 from quantide.web.pages.wizard_state import (
     ADMIN_FORM_FIELDS,
     DATA_INIT_FIELD_ALIASES,
@@ -224,7 +216,9 @@ from quantide.web.pages.wizard_step_views import (
     _normalize_data_source as _normalize_data_source,
 )
 from quantide.web.pages.wizard_sync import (
+    minute30_status_payload,
     start_wizard_sync,
+    sync_should_finish,
 )
 
 """应用程序初始化向导页面
@@ -414,8 +408,6 @@ async def _save_gateway_step(form_dict: Mapping[str, object], step: int) -> FT |
     if not supports_live_trading():
         _disable_ce_gateway()
         return None
-    if dev_stubs_enabled():
-        return _save_stub_gateway()
     return _save_custom_gateway(form_dict)
 
 
@@ -426,39 +418,6 @@ def _disable_ce_gateway() -> None:
     state.gateway_base_url = "/"
     state.gateway_api_key = ""
     init_wizard.save_state(state)
-
-
-def _save_stub_gateway() -> FT | None:
-    runtime = ensure_dev_stubs_started()
-    if runtime is None:
-        state = init_wizard.get_state(force_refresh=True)
-        state_dict = state.to_dict()
-        return _render_wizard_main_content(
-            6,
-            state_dict,
-            step_content=Step4_Gateway(state_dict),
-            current_step_value=6,
-            error_message="开发 Stub gateway 尚未就绪，请重新启动应用后再试。",
-        )
-    try:
-        init_wizard.save_gateway_config(
-            enabled=True,
-            server=runtime.gateway_server,
-            port=runtime.gateway_port,
-            prefix=runtime.gateway_prefix,
-            api_key=runtime.gateway_api_key,
-        )
-    except Exception as e:
-        state = init_wizard.get_state(force_refresh=True)
-        state_dict = state.to_dict()
-        return _render_wizard_main_content(
-            6,
-            state_dict,
-            step_content=Step4_Gateway(state_dict),
-            current_step_value=6,
-            error_message=str(e),
-        )
-    return None
 
 
 def _save_custom_gateway(form_dict: Mapping[str, object]) -> FT | None:
@@ -551,14 +510,10 @@ async def _save_history_step(form_dict: Mapping[str, object], step: int) -> FT |
     epoch_str = str(state_dict[DATA_INIT_FORM_FIELDS["epoch"]]).strip()
     try:
         epoch = _parse_epoch_input(epoch_str)
-        history_years = (
-            1
-            if dev_stubs_enabled()
-            else _parse_positive_int_input(
-                state_dict[DATA_INIT_FORM_FIELDS["history_years"]],
-                "首次下载时长",
-                1,
-            )
+        history_years = _parse_positive_int_input(
+            state_dict[DATA_INIT_FORM_FIELDS["history_years"]],
+            "首次下载时长",
+            1,
         )
     except ValueError as e:
         step_content = Step5_DataSetup(state_dict)
@@ -569,32 +524,6 @@ async def _save_history_step(form_dict: Mapping[str, object], step: int) -> FT |
             current_step_value=5,
             error_message=str(e),
         )
-    if dev_stubs_enabled():
-        try:
-            if not supports_live_trading():
-                _disable_ce_gateway()
-            init_wizard.save_data_init_config(
-                epoch=epoch,
-                data_source="tushare",
-                tushare_token=DEV_STUB_TUSHARE_TOKEN,
-                history_years=history_years,
-            )
-            state = init_wizard.get_state(force_refresh=True)
-            await asyncio.to_thread(_prepare_dev_stub_sample_data, state)
-        except Exception as e:
-            step_content = Step5_DataSetup(state_dict)
-            return _render_wizard_main_content(
-                5,
-                state_dict,
-                step_content=step_content,
-                current_step_value=5,
-                error_message=str(e),
-            )
-        init_wizard.update_step(7)
-        state = init_wizard.get_state(force_refresh=True)
-        state_dict = state.to_dict()
-        return _render_wizard_main_content(7, state_dict, current_step_value=7)
-
     data_source = str(state_dict[DATA_INIT_FORM_FIELDS["data_source"]]).strip().lower() or "tushare"
     token = str(state_dict[DATA_INIT_FORM_FIELDS["tushare_token"]]).strip()
     if data_source == "tushare" and not token:
@@ -745,14 +674,6 @@ async def list_wizard_ai_models(request: Request) -> Any:
 async def gateway_test(request: Request) -> Any:
     """网关连通性测试"""
     _set_reconfigure_mode(_request_in_force_mode(request))
-    if dev_stubs_enabled():
-        runtime = ensure_dev_stubs_started()
-        gateway_url = getattr(runtime, "gateway_base_url", "") if runtime is not None else ""
-        return Div(
-            Span("ℹ️", cls="mr-2"),
-            Span(f"开发 Stub 模式下已自动启用 gateway：{gateway_url or '未初始化'}。"),
-            cls="text-sm text-[#e41815] mt-2 flex items-center",
-        )
     form_data = await request.form()
     form_dict = dict(form_data)
     values = _merge_state(
@@ -838,32 +759,6 @@ async def handle_download(request: Request) -> Any:
     state_dict = _merge_state(
         state.to_dict(), _extract_form_updates(form_dict, DATA_INIT_FIELD_ALIASES)
     )
-    if dev_stubs_enabled():
-        epoch_str = str(state_dict[DATA_INIT_FORM_FIELDS["epoch"]]).strip()
-        try:
-            epoch = _parse_epoch_input(epoch_str) if epoch_str else state.epoch
-            history_years = 1
-            init_wizard.save_data_init_config(
-                epoch=epoch,
-                data_source="tushare",
-                tushare_token=DEV_STUB_TUSHARE_TOKEN,
-                history_years=history_years,
-            )
-            state = init_wizard.get_state(force_refresh=True)
-            await asyncio.to_thread(_prepare_dev_stub_sample_data, state)
-            init_wizard.update_step(7)
-            state = init_wizard.get_state(force_refresh=True)
-        except Exception as e:
-            step_content = Step5_DataSetup(state_dict)
-            return _render_wizard_main_content(
-                5,
-                state_dict,
-                step_content=step_content,
-                current_step_value=5,
-                error_message=f"导入开发 Stub 样本失败：{e}",
-            )
-        return _render_wizard_main_content(7, state.to_dict(), current_step_value=7)
-
     epoch_str = str(state_dict[DATA_INIT_FORM_FIELDS["epoch"]]).strip()
     data_source = (
         str(state_dict[DATA_INIT_FORM_FIELDS["data_source"]]).strip().lower() or state.data_source
@@ -925,7 +820,7 @@ async def handle_download(request: Request) -> Any:
 async def handle_complete(request: Request) -> Any:
     """完成初始化并跳转目标菜单"""
     try:
-        if not dev_stubs_enabled() and not init_wizard.get_state().init_completed:
+        if not init_wizard.get_state().init_completed:
             return _render_wizard_main_content(
                 7,
                 init_wizard.get_state().to_dict(),
@@ -960,11 +855,12 @@ async def sync_progress(request: Request) -> Any:
                 "message": wizard_state._sync_status["message"],
                 "completed": wizard_state._sync_status["completed"],
                 "error": wizard_state._sync_status["error"],
+                "minute30": minute30_status_payload(),
             }
             yield f"data: {json.dumps(data)}\n\n"
 
-            # 如果完成或出错，结束流
-            if wizard_state._sync_status["completed"] or wizard_state._sync_status["error"]:
+            # 完成或出错时结束流；但 30 分钟线后台下载仍在进行时继续推送其状态。
+            if sync_should_finish():
                 break
 
             # 等待一段时间后再次发送

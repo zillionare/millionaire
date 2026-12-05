@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from filelock import FileLock
+from loguru import logger
 
 from quantide.config.paths import ensure_app_config_dir
 from quantide.core.atomic_files import read_json_dict, write_json
@@ -92,60 +93,221 @@ def record_report(report: StrategyWindTunnelReport, *, path: Path | None = None)
         payload["reports"][key] = entry
         if report.fingerprint:
             payload["by_fingerprint"][report.fingerprint] = entry
-            protected = _protected_fingerprints(target)
-            payload["by_fingerprint"] = _trim_fingerprints(
-                payload["by_fingerprint"], protected=protected
-            )
+            protected, live_complete = _protected_fingerprints(target)
+            # When the live manager could not be read, the protected set is
+            # known to be incomplete.  Trimming then could delete a report that
+            # a running strategy still points at, so keep every fingerprint and
+            # let the next successful enumeration trim again.
+            if live_complete:
+                payload["by_fingerprint"] = _trim_fingerprints(
+                    payload["by_fingerprint"], protected=protected
+                )
         _quarantine_corrupt(target)
         write_json(target, payload)
     return entry
 
 
-def _spec_fingerprints(spec: Any, out: set[str]) -> None:
+_PROTECTION_FIELDS = ("strategy_runtimes", "runtime_specs", "backtest_history")
+_FINGERPRINT_KEYS = ("gate_fingerprint", "pass_fingerprint", "fingerprint")
+
+
+def _add_fingerprint(value: Any, out: set[str]) -> bool:
+    """Add one serialized fingerprint; ``False`` when its type is not a string."""
+    if value is None or value == "":
+        return True
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if text:
+        out.add(text)
+    return True
+
+
+def _spec_fingerprints(spec: Any, out: set[str]) -> bool:
+    """Collect one spec's fingerprints; ``False`` when its shape is unknown.
+
+    The serialized contract is a mapping whose fingerprint fields are strings
+    and whose ``gate_snapshot`` (when present) is a mapping with a string
+    ``fingerprint``.  Anything else is a structural error: coercing it with
+    ``str()`` would silently protect a value that is not the real fingerprint.
+    """
     if not isinstance(spec, dict):
-        return
-    for key in ("gate_fingerprint", "pass_fingerprint", "fingerprint"):
-        value = str(spec.get(key) or "").strip()
-        if value:
-            out.add(value)
+        return False
+    complete = True
+    for key in _FINGERPRINT_KEYS:
+        complete = _add_fingerprint(spec.get(key), out) and complete
     snapshot = spec.get("gate_snapshot")
-    if isinstance(snapshot, dict):
-        snap_fp = str(snapshot.get("fingerprint") or "").strip()
-        if snap_fp:
-            out.add(snap_fp)
+    if snapshot is None:
+        return complete
+    if not isinstance(snapshot, dict):
+        return False
+    return _add_fingerprint(snapshot.get("fingerprint"), out) and complete
 
 
-def _extract_protected(specs: Any, out: set[str]) -> None:
-    items = specs.values() if isinstance(specs, dict) else specs if isinstance(specs, list) else ()
+def _extract_protected(specs: Any, out: set[str]) -> bool:
+    """Collect fingerprints from a dict/list collection; ``False`` if untrusted.
+
+    ``None`` is the legitimately absent section.  A mapping or a list is the
+    documented shape; any other JSON value (string, number, bool) means the
+    persisted protection set cannot be trusted.  Element shapes are checked too
+    so a malformed entry is diagnosed instead of silently skipped.
+    """
+    if specs is None:
+        return True
+    if isinstance(specs, dict):
+        items = list(specs.values())
+    elif isinstance(specs, list):
+        items = list(specs)
+    else:
+        return False
+    complete = True
     for spec in items:
-        _spec_fingerprints(spec, out)
+        if not _spec_fingerprints(spec, out):
+            complete = False
+    return complete
 
 
-def _protected_fingerprints(target: Path) -> set[str]:
-    """Collect fingerprints still pinned by persisted or live runtime specs (N-4)."""
+def _read_state_payload(state_path: Path) -> tuple[dict[str, Any], bool]:
+    """Read one persisted runtime-state file, distinguishing empty from broken.
+
+    A missing file is a legitimate empty state.  A file that exists but cannot
+    be read or parsed is *not* the same as "nothing is deployed": the persisted
+    fingerprints are simply unknown, so the caller must not treat an empty
+    result as an empty protection set.  The raw content is never logged.
+    """
+    if not state_path.exists():
+        return {}, True
+    try:
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "运行时状态文件无法读取（{}: {}）：{}；本次保留全部已存指纹，跳过报告截断",
+            type(exc).__name__,
+            exc,
+            state_path.name,
+        )
+        return {}, False
+    if not isinstance(payload, dict):
+        logger.warning(
+            "运行时状态文件结构无效（顶层不是 JSON 对象）：{}；本次保留全部已存指纹，跳过报告截断",
+            state_path.name,
+        )
+        return {}, False
+    return payload, True
+
+
+def _extract_live_specs(manager: Any, out: set[str]) -> bool:
+    """Collect fingerprints from the live manager; ``False`` if its shape is off.
+
+    ``_runtime_specs`` is a mapping of serialized spec records.  ``_backtest_history``
+    holds live ``BacktestRun`` objects, which are not serialized records, so only
+    mapping entries there are fingerprint-bearing.
+    """
+    complete = True
+    runtime_specs = manager._runtime_specs
+    if not isinstance(runtime_specs, dict):
+        complete = False
+    else:
+        complete = _extract_protected(runtime_specs, out) and complete
+    history = manager._backtest_history
+    if not isinstance(history, dict):
+        complete = False
+    else:
+        for run in history.values():
+            if isinstance(run, dict):
+                complete = _spec_fingerprints(run, out) and complete
+    return complete
+
+
+def _live_protection() -> tuple[set[str], bool, Path | None]:
+    """Protection from the in-process runtime manager, plus its state file."""
+    try:
+        from quantide.service.strategy_runtime import strategy_runtime_manager
+    except ImportError:
+        # Optional component: no live manager exists, so nothing live is pinned.
+        return set(), True, None
+    except Exception as exc:
+        logger.warning(
+            "策略运行时模块加载失败（{}: {}）；本次保留全部已存指纹，跳过报告截断",
+            type(exc).__name__,
+            exc,
+        )
+        return set(), False, None
+    protected: set[str] = set()
+    try:
+        complete = _extract_live_specs(strategy_runtime_manager, protected)
+    except Exception as exc:
+        logger.warning(
+            "策略运行时指纹枚举失败（{}: {}）；本次保留全部已存指纹，跳过报告截断",
+            type(exc).__name__,
+            exc,
+        )
+        return protected, False, None
+    if not complete:
+        logger.warning("策略运行时规格结构无效；本次保留全部已存指纹，跳过报告截断")
+    state_path, path_ok = _live_state_path(strategy_runtime_manager)
+    return protected, complete and path_ok, state_path
+
+
+def _live_state_path(manager: Any) -> tuple[Path | None, bool]:
+    """Resolve the manager's persisted state file; ``False`` if it cannot be."""
+    try:
+        state_file = manager._state_file
+        if not callable(state_file):
+            return None, True
+        resolved = state_file()
+        return (Path(resolved) if resolved is not None else None), True
+    except Exception as exc:
+        logger.warning(
+            "策略运行时状态文件路径无法解析（{}: {}）；本次保留全部已存指纹，跳过报告截断",
+            type(exc).__name__,
+            exc,
+        )
+        return None, False
+
+
+def _state_protection(state_path: Path) -> tuple[set[str], bool]:
+    """Protection from one persisted state file; ``False`` when untrusted."""
+    payload, payload_ok = _read_state_payload(state_path)
+    protected: set[str] = set()
+    complete = payload_ok
+    for field in _PROTECTION_FIELDS:
+        if field not in payload:
+            continue
+        if not _extract_protected(payload[field], protected):
+            complete = False
+            logger.warning(
+                "运行时状态字段结构无效（{} 中的 {}）：本次保留全部已存指纹，跳过报告截断",
+                state_path.name,
+                field,
+            )
+    return protected, complete
+
+
+def _protected_fingerprints(target: Path) -> tuple[set[str], bool]:
+    """Collect fingerprints still pinned by persisted or live runtime specs (N-4).
+
+    The second value says whether *all* protection sources could be read.  A
+    missing optional component (``ImportError``) is a normal headless setup:
+    persisted specs are then the whole truth.  Any other failure is logged and
+    reported as incomplete, because an unread source may still pin a
+    fingerprint that this set does not name -- treating that as "nothing is
+    protected" would delete a report that is still in use.
+    """
     from quantide.config.paths import get_strategy_runtime_state_path
 
-    protected: set[str] = set()
+    protected, complete, live_state_path = _live_protection()
     state_paths = {
         get_strategy_runtime_state_path(),
         target.parent.parent / "strategy_runtimes.json",
     }
-    try:
-        from quantide.service.strategy_runtime import strategy_runtime_manager
-
-        _extract_protected(getattr(strategy_runtime_manager, "_runtime_specs", None), protected)
-        _extract_protected(getattr(strategy_runtime_manager, "_backtest_history", None), protected)
-        state_file = getattr(strategy_runtime_manager, "_state_file", None)
-        if callable(state_file):
-            state_paths.add(Path(state_file()))
-    except Exception:
-        pass
+    if live_state_path is not None:
+        state_paths.add(live_state_path)
     for state_path in state_paths:
-        payload = read_json_dict(state_path)
-        _extract_protected(payload.get("strategy_runtimes"), protected)
-        _extract_protected(payload.get("runtime_specs"), protected)
-        _extract_protected(payload.get("backtest_history"), protected)
-    return protected
+        state_protected, state_ok = _state_protection(state_path)
+        protected |= state_protected
+        complete = complete and state_ok
+    return protected, complete
 
 
 def _trim_fingerprints(

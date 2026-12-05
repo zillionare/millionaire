@@ -5,7 +5,6 @@ from typing import Any
 
 from fasthtml.common import *
 from fasthtml.common import (
-    H3,
     Div,
     Li,
     Ol,
@@ -22,10 +21,6 @@ from monsterui.all import (
     Input,
 )
 
-from quantide.config.dev_stubs import (
-    dev_stubs_enabled,
-    ensure_dev_stubs_started,
-)
 from quantide.config.features import supports_live_trading
 from quantide.config.paths import normalize_data_home, normalize_factor_dir, normalize_strategy_dir
 from quantide.web.pages.ai_config_views import ai_wizard_card
@@ -56,9 +51,6 @@ def Step1_Welcome() -> Any:
     gateway_text = "配置实时行情数据源，按需选择一次 30 天演示"
     data_text = "配置数据源并检查账号权限；确认全部配置后再开始下载。"
     ai_text = "配置 AI 助手的大模型提供商（可跳过）。"
-    if dev_stubs_enabled():
-        gateway_text = "确认开发 Stub 自动注入的交易/实时行情网关"
-        data_text = "导入开发 Stub 内置样本数据。"
     return Div(
         P("本向导将引导您完成以下工作：", style=FONT_STYLES["description"], cls="mb-4 mt-6"),
         Ol(
@@ -291,8 +283,6 @@ def Step4_Gateway(state: dict[str, Any] | None = None) -> Any:
         from quantide.web.pages.wizard_data_views import RealtimeSetup
 
         return RealtimeSetup()
-    if dev_stubs_enabled():
-        return _stub_gateway_step()
 
     values = _gateway_form_state(state)
     enabled = bool(values[GATEWAY_FORM_FIELDS["enabled"]])
@@ -440,8 +430,10 @@ _MINUTE30_OPTIONS = (
 
 def _minute30_form_row(values: dict[str, Any]) -> Any:
     """Render the three documented 30-minute download choices."""
+    from quantide.web.components.baostock_usage import baostock_usage_notice
+
     current = str(values.get(DATA_INIT_FORM_FIELDS["minute30_mode"]) or "example_pool")
-    return FormRow(
+    row = FormRow(
         "30 分钟线",
         PlainSelect(
             *(
@@ -458,52 +450,45 @@ def _minute30_form_row(values: dict[str, Any]) -> Any:
             "全部沪深标的在后台执行，不阻塞向导完成；暂不下载时 30 分钟策略页会显示补齐入口。"
         ),
     )
+    return Div(row, baostock_usage_notice(notice_id="baostock-usage-notice"), cls="w-full")
+
+
+def _provider_registry_notice() -> Any:
+    """Read-only diagnostic when ``providers/registry.json`` cannot be parsed.
+
+    The wizard never writes the registry, so a structurally corrupt file is
+    shown here with the same ``provider_registry_corrupt`` code and self-rescue
+    hint the readiness gate and data-source page use.  The file is neither
+    repaired nor echoed: only the structural reason and the field name are
+    shown -- never the raw JSON values or a filesystem path.  A missing file
+    (fresh install) is a normal empty registry, not an error.
+    """
+    from quantide.data.datasets.registry import ProviderRegistryError, load_registry
+
+    try:
+        load_registry()
+    except ProviderRegistryError:
+        return Div(
+            P(
+                "Provider 注册表无法读取（provider_registry_corrupt）："
+                "providers/registry.json 结构损坏，已启用的自定义数据源暂时无法确认。",
+                cls="font-semibold text-red-800",
+            ),
+            P(
+                "请检查、修复或重置注册表文件 registry.json（providers 配置）后重试；"
+                "本页只读取该文件，不会修改或清空它。",
+                cls="text-sm text-red-700 mt-1",
+            ),
+            cls="mb-4 rounded border border-red-200 bg-red-50 px-3 py-2",
+            role="alert",
+            data_provider_registry_error="provider_registry_corrupt",
+        )
+    return None
 
 
 def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
     """Configure and check the historical source, now displayed as step four."""
-    if dev_stubs_enabled():
-        state = state or {}
-        app_home = normalize_data_home(state.get(RUNTIME_FORM_FIELDS["home"]))
-        return Div(
-            Div(
-                P(
-                    (
-                        "当前进程已启用开发 Stub 模式。向导将直接导入内置样本数据到本地数"
-                        "据目录，不会访问真实 Tushare，也不需要填写 Tushare Token。"
-                    ),
-                    style=FONT_STYLES["description"],
-                    cls="mb-4",
-                ),
-                Div(
-                    Div(
-                        Span("数据目录", cls="font-medium text-gray-700 mr-2"),
-                        Span(app_home, cls="text-gray-900"),
-                        cls="mb-2",
-                    ),
-                    Div(
-                        Span("数据源", cls="font-medium text-gray-700 mr-2"),
-                        Span("fixture-backed Tushare stub", cls="text-gray-900"),
-                        cls="mb-2",
-                    ),
-                    Div(
-                        Span("导入内容", cls="font-medium text-gray-700 mr-2"),
-                        Span(
-                            "证券日历、全A证券列表、历史日线样本、复权因子、涨跌停价格、ST 数据",
-                            cls="text-gray-900",
-                        ),
-                    ),
-                    cls="rounded-lg border border-gray-200 bg-gray-50 px-4 py-4",
-                ),
-                P(
-                    "点击下一步后，系统会快速导入这组内置样本，并直接进入完成页，不再弹出首次下载对话框。",
-                    style=FONT_STYLES["description"],
-                    cls="mt-4",
-                ),
-            ),
-            cls="w-full",
-        )
-
+    notice = _provider_registry_notice()
     values = _data_init_form_state(state)
     epoch = values[DATA_INIT_FORM_FIELDS["epoch"]]
     data_source = _normalize_data_source(values[DATA_INIT_FORM_FIELDS["data_source"]])
@@ -514,6 +499,7 @@ def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
         years = 1
 
     children: list[Any] = [
+        *([notice] if notice is not None else []),
         FormRow(
             "当前数据源",
             PlainSelect(
@@ -623,10 +609,17 @@ def _consistency_wizard_notice() -> Any:
     )
 
 
+def _minute30_background_notice() -> Any:
+    """Show the optional 30-minute background job without overstating it."""
+    from quantide.web.components.baostock_usage import minute30_background_notice
+
+    return minute30_background_notice()
+
+
 def Step6_Complete(state: dict[str, Any] | None = None) -> Any:
     """步骤6：完成页面"""
     state = state or {}
-    if not state.get("init_completed") and not dev_stubs_enabled():
+    if not state.get("init_completed"):
         from quantide.web.pages.wizard_data_views import HistoryConfirmation
 
         return HistoryConfirmation(state)
@@ -645,6 +638,7 @@ def Step6_Complete(state: dict[str, Any] | None = None) -> Any:
             style=FONT_STYLES["description"],
         ),
         _consistency_wizard_notice(),
+        _minute30_background_notice(),
         P(
             "已经运行的服务更换实时源后，请通过服务控件重启服务，使新配置生效。",
             cls="text-sm text-gray-500 mt-2",
@@ -652,63 +646,6 @@ def Step6_Complete(state: dict[str, Any] | None = None) -> Any:
         if state.get("init_completed")
         else None,
         cls="w-full py-8",
-    )
-
-
-def _stub_gateway_step() -> Any:
-    """Render connection facts from the locally running demonstration gateway."""
-    runtime = ensure_dev_stubs_started()
-    gateway_url = getattr(runtime, "gateway_base_url", "") if runtime is not None else ""
-    gateway_server = getattr(runtime, "gateway_server", "") if runtime is not None else ""
-    gateway_port = getattr(runtime, "gateway_port", "") if runtime is not None else ""
-    gateway_prefix = getattr(runtime, "gateway_prefix", "/") if runtime is not None else "/"
-    return Div(
-        Div(
-            H3(
-                "开发 Stub 模式已自动配置交易网关",
-                cls="text-lg font-semibold text-gray-900 mb-3",
-            ),
-            P(
-                (
-                    "当前进程已自动启动并启用本地 gateway "
-                    "stub。初始化向导在该模式下不会要求你手动填写地址、端口或路径前缀"
-                    "。"
-                ),
-                style=FONT_STYLES["description"],
-                cls="mb-4",
-            ),
-            Div(
-                Div(
-                    Span("运行地址", cls="font-medium text-gray-700 mr-2"),
-                    Span(gateway_url or "未初始化", cls="text-gray-900"),
-                    cls="mb-2",
-                ),
-                Div(
-                    Span("服务器", cls="font-medium text-gray-700 mr-2"),
-                    Span(str(gateway_server or "未初始化"), cls="text-gray-900"),
-                    cls="mb-2",
-                ),
-                Div(
-                    Span("端口", cls="font-medium text-gray-700 mr-2"),
-                    Span(str(gateway_port or "未初始化"), cls="text-gray-900"),
-                    cls="mb-2",
-                ),
-                Div(
-                    Span("路径前缀", cls="font-medium text-gray-700 mr-2"),
-                    Span(str(gateway_prefix or "/"), cls="text-gray-900"),
-                ),
-                cls="rounded-lg border border-gray-200 bg-gray-50 px-4 py-4",
-            ),
-            P(
-                (
-                    "点击下一步后，向导会把这组 stub gateway "
-                    "配置写入初始化状态，用于当前开发态演示与验收。"
-                ),
-                style=FONT_STYLES["description"],
-                cls="mt-4",
-            ),
-        ),
-        cls="w-full",
     )
 
 

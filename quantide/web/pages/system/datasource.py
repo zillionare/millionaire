@@ -36,6 +36,10 @@ from quantide.data.models.app_state import AppState
 from quantide.data.sqlite import db
 from quantide.service.init_wizard import init_wizard
 from quantide.web.application import fast_app
+from quantide.web.components.baostock_usage import (
+    baostock_usage_notice,
+    minute30_background_notice,
+)
 from quantide.web.layouts.main import MainLayout
 from quantide.web.pages.provider_panel import enable_from_form, provider_listing, provider_panel
 from quantide.web.pages.system._flash import flash_banner, flash_banners
@@ -137,6 +141,8 @@ def _build_config_card(config: dict[str, Any]) -> Div:
                     "BaoStock 不提供市值字段；市值过滤会显式降级为近 20 日成交额均值截断。",
                     cls="mt-1 text-xs text-gray-500",
                 ),
+                baostock_usage_notice(notice_id="baostock-usage-notice"),
+                minute30_background_notice(notice_id="datasource-minute30-notice"),
                 cls="mb-3",
             ),
             Div(
