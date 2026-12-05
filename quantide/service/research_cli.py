@@ -18,6 +18,7 @@ from quantide.factors.plugins import (
     FactorPlugin,
     clear_plugin_cache,
     discover_factor_plugins,
+    external_plugins,
     load_factor_plugin,
 )
 from quantide.factors.registry import all_factor_ids, factor_metadata, factor_version
@@ -164,7 +165,7 @@ def list_factors() -> dict[str, Any]:
     """List built-in and external factors plus tolerant discovery diagnostics."""
     definitions = factor_metadata()
     discovery = discover_factor_plugins()
-    external_ids = {plugin.factor_id for plugin in discovery.plugins}
+    external_ids = {plugin.factor_id for plugin in external_plugins(discovery)}
     factors = []
     for factor_id in all_factor_ids():
         definition = definitions[factor_id]
@@ -495,13 +496,50 @@ def _require_effective_datasets(
 
     baseline, preset = presets
     strategy_class = resolve_strategy(strategy_id)
-    for selected in (baseline, preset) if baseline is not None else (preset,):
+    if baseline is not None and preset is None:
+        # Strict source-interval ablation derives the variant from the baseline
+        # in memory, so its effective scope is the baseline's; checking a
+        # ``None`` preset here would gate the run on the strategy's default
+        # universe instead of the selected one.
+        selected_presets: tuple[Any | None, ...] = (baseline,)
+    elif baseline is not None:
+        selected_presets = (baseline, preset)
+    else:
+        selected_presets = (preset,)
+    for selected in selected_presets:
         require_run_ready(
             strategy_class,
             config=backtest_config_for_class(strategy_id, strategy_class, selected, params),
             start=start,
             end=end,
         )
+
+
+def _ablation_spec(
+    strategy_id: str,
+    *,
+    start: dt.date,
+    end: dt.date,
+    preset_id: str | None,
+    params: dict[str, Any] | None,
+    ablation_vs: str | None,
+    remove_source_interval: str,
+    expected_snapshot: str,
+    initial_cash: float,
+) -> Any:
+    from quantide.service.research_backtest import AblationStudySpec
+
+    return AblationStudySpec(
+        baseline_preset_id=ablation_vs or "",
+        variant_preset_ids=(preset_id,) if preset_id else (),
+        start=start,
+        end=end,
+        principal=initial_cash,
+        strategy_id=strategy_id,
+        params=dict(params or {}),
+        removed_source_interval=remove_source_interval,
+        expected_snapshot=expected_snapshot,
+    )
 
 
 def backtest_run_payload(
@@ -512,6 +550,8 @@ def backtest_run_payload(
     preset_id: str | None = None,
     params: dict[str, Any] | None = None,
     ablation_vs: str | None = None,
+    remove_source_interval: str = "",
+    expected_snapshot: str = "",
     initial_cash: float = 1_000_000.0,
     benchmark: str | None = None,
     require_datasets: bool = True,
@@ -522,15 +562,19 @@ def backtest_run_payload(
     coverage fails the run with the per-market remedy instead of silently
     reading a partial market (``AC-5221``).  ``require_datasets=False`` is for
     callers that supply their own offline market (the workbench sample run).
+
+    ``remove_source_interval`` turns the comparison into the strict AC-6004
+    contract: the variant is the baseline with every factor of that source
+    interval removed, and both runs replay one signed market snapshot.  The
+    variant preset is optional in that mode because it is derived in memory.
     """
     from quantide.service.research_backtest import (
-        AblationStudySpec,
         run_ablation,
         run_single_backtest,
     )
 
-    if ablation_vs is not None and preset_id is None:
-        raise ValueError("--ablation-vs 需要同时提供 --preset 作为 Variant")
+    if ablation_vs is not None and preset_id is None and not remove_source_interval:
+        raise ValueError("--ablation-vs 需要同时提供 --preset 作为 Variant（严格源周期消融除外）")
     baseline, preset = _load_run_presets(preset_id, ablation_vs)
     if require_datasets:
         # Merge the preset and explicit params first: the readiness scope must
@@ -538,13 +582,16 @@ def backtest_run_payload(
         _require_effective_datasets(strategy_id, (baseline, preset), params, start=start, end=end)
     if baseline is not None:
         return run_ablation(
-            AblationStudySpec(
-                baseline_preset_id=ablation_vs or "",
-                variant_preset_ids=(preset_id or "",),
+            _ablation_spec(
+                strategy_id,
                 start=start,
                 end=end,
-                principal=initial_cash,
-                strategy_id=strategy_id,
+                preset_id=preset_id,
+                params=params,
+                ablation_vs=ablation_vs,
+                remove_source_interval=remove_source_interval,
+                expected_snapshot=expected_snapshot,
+                initial_cash=initial_cash,
             )
         )
     return run_single_backtest(

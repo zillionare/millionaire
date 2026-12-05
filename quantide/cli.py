@@ -112,6 +112,18 @@ def _add_backtest_parsers(commands: argparse._SubParsersAction[argparse.Argument
     backtest_run.add_argument("--start", required=True, metavar="YYYY-MM-DD")
     backtest_run.add_argument("--end", required=True, metavar="YYYY-MM-DD")
     backtest_run.add_argument("--ablation-vs", metavar="BASELINE_PRESET_ID")
+    backtest_run.add_argument(
+        "--remove-source-interval",
+        default="",
+        metavar="INTERVAL",
+        help="AC-6004: strict ablation removing every factor of this source interval",
+    )
+    backtest_run.add_argument(
+        "--expected-snapshot",
+        default="",
+        metavar="DIGEST",
+        help="require the signed market snapshot to equal this content digest",
+    )
     backtest_run.add_argument("--initial-cash", type=float, default=1_000_000.0)
     backtest_run.add_argument("--benchmark", default="", metavar="CODE")
     backtest_run.add_argument("--json", action="store_true")
@@ -375,6 +387,8 @@ def _backtest_run_command(args: argparse.Namespace) -> tuple[dict[str, Any], int
         preset_id=args.preset,
         params=_params_json(args.params),
         ablation_vs=args.ablation_vs,
+        remove_source_interval=args.remove_source_interval,
+        expected_snapshot=args.expected_snapshot,
         initial_cash=args.initial_cash,
         benchmark=args.benchmark,
     )

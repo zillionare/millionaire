@@ -36,6 +36,7 @@ from quantide.service.factor_audit import (
     bind_backtest_audit_records,
     latest_report_payload,
     report_markdown,
+    strict_attribution_binding,
 )
 from quantide.service.strategy_runtime import strategy_runtime_manager
 from quantide.web.layouts.main import MainLayout
@@ -122,6 +123,17 @@ def _trade_and_position_tables(
     return trade_table, positions_table
 
 
+def _report_overview_extras(portfolio_id: str) -> Any:
+    """Compose the overview-only evidence cards (strict attribution, gate, factors)."""
+    cards = [
+        _report_strict_attribution(portfolio_id),
+        _report_strategy_gate(portfolio_id),
+        _report_factor_evidence(portfolio_id),
+    ]
+    present = [card for card in cards if card is not None]
+    return Div(*present) if present else None
+
+
 def _render_backtest_report(
     query_params: Mapping[str, str],
     portfolio_id: str,
@@ -150,8 +162,7 @@ def _render_backtest_report(
             portfolio_id=portfolio_id, status=status, rows=_build_log_rows(portfolio_id, limit=200)
         ),
     }[active_tab]
-    gate = _report_strategy_gate(portfolio_id) if active_tab == "overview" else None
-    evidence = _report_factor_evidence(portfolio_id) if active_tab == "overview" else None
+    extras = _report_overview_extras(portfolio_id) if active_tab == "overview" else None
     back_link = _report_back_link(portfolio_id)
     layout.set_main_block(
         lambda: Div(
@@ -163,8 +174,7 @@ def _render_backtest_report(
                     _build_cheat_on_close_badge(portfolio_id),
                     _build_consistency_warning_badge(portfolio_id),
                     active_panel,
-                    gate,
-                    evidence,
+                    extras,
                     cls="max-w-6xl mx-auto py-8",
                 )
             ),
@@ -397,6 +407,41 @@ def _report_factor_evidence(portfolio_id: str) -> Any:
         run_url=f"/strategy/backtest/{portfolio_id}/audit/run",
         export_url=f"/strategy/backtest/{portfolio_id}/audit/export",
         title="外部因子风洞证据",
+    )
+
+
+def _report_strict_attribution(portfolio_id: str) -> Any:
+    """Read-only view of a completed strict CLI ablation's verified attribution.
+
+    The association is written only by ``run_strict_ablation`` onto the run's
+    existing audit binding and is keyed by the experiment id.  A run without a
+    trusted, structurally complete association renders nothing, so a missing,
+    wrong-id or cross-profile record can never surface numbers here.
+    """
+    from quantide.web.pages.studio_cards import attribution_section
+
+    association = strict_attribution_binding(portfolio_id)
+    if association is None:
+        return None
+    section = attribution_section(association.get("attribution"))
+    if section is None:
+        return None
+    runs = association.get("runs") or {}
+    role = "基线" if str(association.get("role") or "") == "baseline" else "变体"
+    peers = " · ".join(
+        f"{'基线' if label == 'baseline' else '变体'} "
+        f"{str((runs.get(label) or {}).get('portfolio_id') or '')}"
+        for label in ("baseline", "variant")
+    )
+    return Div(
+        H3("严格源周期消融归因", cls="text-sm font-semibold mb-2"),
+        P(
+            f"实验：{association.get('experiment_id')} · 本记录为{role} · {peers}",
+            cls="text-xs text-gray-600 mb-1",
+        ),
+        section,
+        cls="mt-4 rounded-lg border border-gray-200 bg-gray-50 p-3",
+        id="strict-attribution",
     )
 
 
