@@ -30,6 +30,7 @@ from quantide.data.datasets.coverage import (
     security_list_markets,
 )
 from quantide.data.datasets.registry import (
+    ProviderRegistryError,
     RegistryState,
     enable_key,
     load_registry,
@@ -458,8 +459,35 @@ def check_readiness(
     )
 
 
+def _registry_gap(request: _CheckRequest, exc: ProviderRegistryError) -> ReadinessReport:
+    """Report an unreadable registry as a gap instead of an unclassified error.
+
+    Readiness already has a "fail with a remedy" shape, so a corrupt
+    ``registry.json`` must not escape as a bare exception that a CLI command or
+    a page has to classify on its own.
+    """
+    dataset = request.required[0] if request.required else "security_list"
+    return ReadinessReport(
+        required=request.required,
+        gaps=(
+            _gap(
+                "provider_registry_corrupt",
+                dataset,
+                start=request.start,
+                end=request.end,
+                message=str(exc),
+                remedy="检查、修复或重置注册表文件 registry.json（providers 配置）后重试",
+            ),
+        ),
+    )
+
+
 def _evaluate(request: _CheckRequest) -> ReadinessReport:
     resolved_assets, resolved_markets = _resolve_scope(request.assets, request.markets)
+    try:
+        registry = request.state if request.state is not None else load_registry()
+    except ProviderRegistryError as exc:
+        return _registry_gap(request, exc)
     scope = _RunScope(
         required=request.required,
         assets=resolved_assets,
@@ -467,7 +495,7 @@ def _evaluate(request: _CheckRequest) -> ReadinessReport:
         start=request.start,
         end=request.end,
         home=request.home,
-        registry=request.state if request.state is not None else load_registry(),
+        registry=registry,
     )
     sample = sample_gate()
     sources: list[str] = []
