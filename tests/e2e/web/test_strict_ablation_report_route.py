@@ -62,11 +62,13 @@ START = "2024-05-06"
 END = "2024-05-10"
 
 
-def _pin_profile(config: Path, market: Path, logs: Path) -> None:
-    """Point this process at the isolated profile after any test import."""
-    os.environ["QUANTIDE_CONFIG_HOME"] = str(config)
-    os.environ["QUANTIDE_DATA_HOME"] = str(market)
-    os.environ["QUANTIDE_LOG_HOME"] = str(logs)
+def _pin_profile(
+    monkeypatch: pytest.MonkeyPatch, config: Path, market: Path, logs: Path
+) -> None:
+    """Point this process at the isolated profile using monkeypatch so teardown restores env."""
+    monkeypatch.setenv("QUANTIDE_CONFIG_HOME", str(config))
+    monkeypatch.setenv("QUANTIDE_DATA_HOME", str(market))
+    monkeypatch.setenv("QUANTIDE_LOG_HOME", str(logs))
 
 
 def _daily_frame(sessions: list[dt.date]) -> pl.DataFrame:
@@ -218,10 +220,7 @@ def test_real_strict_cli_report_is_readable_from_the_existing_route(
     logs = tmp_path / "logs"
     for path in (config, market, logs):
         path.mkdir()
-    _pin_profile(config, market, logs)
-    monkeypatch.setenv("QUANTIDE_CONFIG_HOME", str(config))
-    monkeypatch.setenv("QUANTIDE_DATA_HOME", str(market))
-    monkeypatch.setenv("QUANTIDE_LOG_HOME", str(logs))
+    _pin_profile(monkeypatch, config, market, logs)
 
     from quantide.migrations import initialize_v1_profile
 
@@ -340,9 +339,7 @@ def test_real_strict_cli_report_is_readable_from_the_existing_route(
     shutil.copy2(
         config / "backtest-audit-bindings.json", other_config / "backtest-audit-bindings.json"
     )
-    _pin_profile(other_config, other_market, logs)
-    monkeypatch.setenv("QUANTIDE_CONFIG_HOME", str(other_config))
-    monkeypatch.setenv("QUANTIDE_DATA_HOME", str(other_market))
+    _pin_profile(monkeypatch, other_config, other_market, logs)
     db.init(other_config / "quantide.db")
     _save_app_state(other_market)
     with open_system_settings_client(other_config) as client:
