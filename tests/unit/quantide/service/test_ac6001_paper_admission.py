@@ -146,8 +146,9 @@ class _MarketData:
 class _LimitDistanceModel:
     """Deterministic ranker: nearer to the daily limit is better."""
 
-    def __init__(self, feature_ids: tuple[str, ...] = ()) -> None:
+    def __init__(self, feature_ids: tuple[str, ...] = (), *, bindings: Any = None) -> None:
         self.feature_ids = feature_ids
+        self.bindings = bindings
 
     def fit(self, panel: pl.DataFrame, label_col: str = "label") -> _LimitDistanceModel:
         del panel, label_col
