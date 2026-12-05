@@ -90,12 +90,12 @@ class FactorPlugin:
     golden_cases: tuple[GoldenCase, ...] = ()
     source_path: str = ""
     source_hash: str = ""
-    api_version: int = 1
     #: ``True`` for a framework factor exposed through this contract (the five
     #: built-in 30m factors).  Built-ins are never user-editable plugins: they
     #: keep their catalog identity, are excluded from external factor lists and
     #: from source-hash fingerprints (D-48), and cannot be shadowed by a file.
     builtin: bool = False
+    api_version: int = 1
 
 
 @dataclass(frozen=True)

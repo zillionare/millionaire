@@ -150,6 +150,7 @@ def prepare_profile(app_config_dir: Path, data_home: Path, gateway: Any) -> None
     """Create or refresh an isolated profile that points at ``gateway``."""
     from quantide.config.paths import get_app_db_path, set_app_config_dir_override
     from quantide.data.sqlite import db
+    from quantide.migrations import initialize_v1_profile
 
     app_config_dir = Path(app_config_dir)
     data_home = Path(data_home)
@@ -158,7 +159,11 @@ def prepare_profile(app_config_dir: Path, data_home: Path, gateway: Any) -> None
     os.environ["QUANTIDE_DATA_HOME"] = str(data_home)
     set_app_config_dir_override(app_config_dir)
     app_config_dir.mkdir(parents=True, exist_ok=True)
-    db.init(get_app_db_path())
+    data_home.mkdir(parents=True, exist_ok=True)
+    db_path = get_app_db_path()
+    if not db_path.exists():
+        initialize_v1_profile(app_config_dir, data_home=data_home)
+    db.init(db_path)
     _seed_market(data_home)
     _seed_app_state(data_home, gateway)
     _disable_network_jobs()

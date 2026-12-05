@@ -71,7 +71,7 @@ _NEXT_STEP = {
         "本检查不会创建数据库或清单，也不会执行迁移。"
     ),
     StorageState.MIGRATION_REQUIRED: (
-        "数据库需要迁移。请先停止服务并运行 millionaire backup 生成候选包，"
+        "数据库需要迁移。请先停止服务并运行 millionaire backup --output PATH 生成候选包，"
         "再运行 millionaire migrate apply --backup-dir PATH。apply 会独立核验"
         "该包属于当前 profile、版本与业务状态，并持有停服/迁移锁后才写入；"
         "备份不合格或锁被占用时拒绝且不修改数据库。"
