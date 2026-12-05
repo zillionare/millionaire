@@ -74,27 +74,29 @@ uvicorn quantide.app:app --reload
 
 ### 开发态 Stub 启动
 
+源码 checkout 使用独立启动脚本（不再有 `--stub` 参数或 `QUANTIDE_ENABLE_DEV_STUBS` 开关）：
+
 ```bash
-QUANTIDE_ENABLE_DEV_STUBS=1 uvicorn quantide.app:app --reload
+.venv/bin/python scripts/dev_stub_server.py --port 8130 --no-browser
 ```
 
-或：
+或经由 Unix 辅助脚本转发：
 
 ```bash
 ./start.sh --stub
 ```
 
-启用 `QUANTIDE_ENABLE_DEV_STUBS=1` 后，当前进程会：
+该脚本会：
 
-1. 启动本地 gateway stub，并把 effective gateway 配置指向它。
+1. 启动本地 gateway stub，并把隔离 profile 的 gateway 配置指向它。
 2. 用 fixture-backed 数据替代默认 Tushare fetcher。
 3. 在已完成初始化的前提下，开放开发态的 simulation/paper 链路；CE 不开放 live 链路。
 
 注意：
 
-1. 这个开关只覆盖当前进程的 effective settings，不会改写数据库里持久化的 gateway 配置。
-2. 系统维护页的"连接测试通过"只能说明表单里的地址可连通，不等于当前 runtime 已经切换到那套配置。
-3. 如果你看到旧的 dev server 日志，不足以说明当前 stub 模式失败；应以本次实际启动命令对应的日志为准。
+1. 脚本使用一次性临时 profile 与行情目录，退出即删；显式目录只接受全新空目标，且不得位于源码 checkout 或用户符号链接之下。
+2. 它依赖仓库内 `tests/` fixture，只适用于源码 checkout，不是安装 wheel 的运行依赖。
+3. 系统维护页的"连接测试通过"只能说明表单里的地址可连通，不等于当前 runtime 已经切换到那套配置。
 
 ## 4. 提交前最小自动化验收
 
