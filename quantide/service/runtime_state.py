@@ -9,7 +9,11 @@ from _thread import RLock
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from quantide.config.features import require_live_trading, supports_live_trading
+from quantide.config.features import (
+    is_live_mode,
+    require_live_trading,
+    supports_live_trading,
+)
 from quantide.config.paths import get_strategy_runtime_state_path
 from quantide.core.atomic_files import write_json
 from quantide.core.enums import BrokerKind
@@ -25,7 +29,7 @@ def _resolve_runtime_account(
     self: RuntimeStatePersistence, spec: dict[str, Any]
 ) -> tuple[str, str, Any]:
     """Validate the edition and resolve the persisted runtime account."""
-    if str(spec.get("mode") or "").lower() == "live":
+    if is_live_mode(spec.get("mode")):
         require_live_trading()
     if self._registry is None:
         raise RuntimeError("registry 未初始化")
@@ -282,7 +286,7 @@ class RuntimeStatePersistence:
         self._record_risk_event(**event, blocked=True)
 
     def _edition_prevents_restoration(self, spec: dict[str, Any], runtime_id: str) -> bool:
-        if str(spec.get("mode") or "").lower() != "live" or supports_live_trading():
+        if not is_live_mode(spec.get("mode")) or supports_live_trading():
             return False
         reason = "CE edition 暂不支持实盘交易，未恢复该实盘运行时"
         self._refuse_restoration(
@@ -402,7 +406,7 @@ class RuntimeStatePersistence:
             )
 
     def _account_key(self, mode: str, portfolio_id: str) -> str:
-        return f"{mode}:{portfolio_id}"
+        return f"{'live' if is_live_mode(mode) else mode}:{portfolio_id}"
 
     def _account_key_for_runtime(self, runtime: StrategyRuntime) -> str:
         return self._account_key(runtime.mode, runtime.portfolio_id)
