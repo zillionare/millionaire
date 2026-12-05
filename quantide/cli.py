@@ -499,11 +499,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--reload", action="store_true")
     parser.add_argument(
-        "--stub",
-        action="store_true",
-        help="enable development stubs (requires a source checkout)",
-    )
-    parser.add_argument(
         "--open",
         dest="open_browser",
         action="store_true",
@@ -572,9 +567,6 @@ def main(argv: list[str] | None = None) -> int:
 
         uvicorn.run(create_counter_app(args.database), host="127.0.0.1", port=args.listen_port)
         return 0
-
-    if args.stub:
-        os.environ["QUANTIDE_ENABLE_DEV_STUBS"] = "1"
 
     return _run_web(args)
 

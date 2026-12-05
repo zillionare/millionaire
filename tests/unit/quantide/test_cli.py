@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 import quantide.cli as cli
 
 
@@ -21,12 +23,23 @@ def test_cli_starts_uvicorn_with_requested_bind(monkeypatch) -> None:
     }
 
 
-def test_cli_stub_mode_sets_environment(monkeypatch) -> None:
+def test_cli_no_longer_accepts_stub_flag(monkeypatch) -> None:
+    """AC-6008: the retired --stub flag is gone; use scripts/dev_stub_server.py."""
     monkeypatch.setattr(cli.uvicorn, "run", lambda *args, **kwargs: None)
-    cli.os.environ.pop("QUANTIDE_ENABLE_DEV_STUBS", None)
+    monkeypatch.delenv("QUANTIDE_ENABLE_DEV_STUBS", raising=False)
 
-    try:
-        assert cli.main(["--stub", "--no-browser"]) == 0
-        assert cli.os.environ["QUANTIDE_ENABLE_DEV_STUBS"] == "1"
-    finally:
-        cli.os.environ.pop("QUANTIDE_ENABLE_DEV_STUBS", None)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--stub", "--no-browser"])
+    assert excinfo.value.code == 2
+    assert "QUANTIDE_ENABLE_DEV_STUBS" not in cli.os.environ
+
+
+def test_cli_help_omits_stub_and_keeps_web_options(capsys) -> None:
+    """AC-6008: help lists the web flags but no --stub."""
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--help"])
+    assert excinfo.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--stub" not in help_text
+    for flag in ("--host", "--port", "--reload", "--open", "--no-browser"):
+        assert flag in help_text

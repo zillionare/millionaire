@@ -20,7 +20,6 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse
 
 from quantide.config.branding import get_branding, get_runtime_edition
-from quantide.config.dev_stubs import ensure_dev_stubs_started
 from quantide.config.paths import (
     get_app_config_dir,
     get_app_db_path,
@@ -277,7 +276,6 @@ def create_app(
     # config directory must read its own state before the first worker-thread
     # request, rather than inheriting the previous app's cached object.
     init_wizard.reset_state_cache()
-    ensure_dev_stubs_started()
     from quantide.providers.risk_extensions import load_risk_extensions
 
     load_risk_extensions()
