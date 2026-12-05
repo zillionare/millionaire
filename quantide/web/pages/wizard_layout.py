@@ -21,9 +21,6 @@ from monsterui.all import (
 )
 
 from quantide.config.branding import get_branding
-from quantide.config.dev_stubs import (
-    dev_stubs_enabled,
-)
 from quantide.core.init_wizard_steps import WIZARD_TOTAL_STEPS, build_wizard_steps
 from quantide.service.init_wizard import init_wizard
 from quantide.web.layouts.base import BaseLayout
@@ -180,7 +177,7 @@ def WizardButtons(
     """Keep configuration navigation separate from the explicit history download."""
     if current_step >= total_steps:
         state = init_wizard.get_state()
-        if not state.init_completed and not dev_stubs_enabled():
+        if not state.init_completed:
             return _download_buttons()
         return Div(
             _navigation_button("进入系统", "/init-wizard/complete", "next", True),
@@ -191,12 +188,10 @@ def WizardButtons(
         previous.append(
             _navigation_button("上一步", f"/init-wizard/step/{current_step - 1}", "prev")
         )
-    if next_label is None and current_step == 5 and not dev_stubs_enabled():
+    if next_label is None and current_step == 5:
         state = init_wizard.get_state()
         next_label = _data_source_next_label(getattr(state, "data_source", "tushare"))
-    label = next_label or (
-        "检测并继续" if current_step == 5 and not dev_stubs_enabled() else "下一步"
-    )
+    label = next_label or ("检测并继续" if current_step == 5 else "下一步")
     return Div(
         Div(*previous),
         _navigation_button(label, f"/init-wizard/step/{current_step + 1}", "next", True),
@@ -237,6 +232,9 @@ def InitWizardPage(step: int = 1, form_data: dict[str, Any] | None = None) -> FT
 
 def SyncProgressDialog() -> Any:
     """同步进度对话框"""
+    from quantide.service.baostock_usage import read_local_usage, usage_lines
+
+    headline, detail = usage_lines(read_local_usage())
     return Div(
         # 遮罩层
         Div(
@@ -268,6 +266,18 @@ def SyncProgressDialog() -> Any:
                     "正在连接数据源...",
                     id="sync-status",
                     cls="text-sm text-gray-500 mb-4",
+                ),
+                P("", id="sync-minute30", cls="text-sm text-sky-700 mb-2"),
+                P(f"{headline}；{detail}", id="sync-usage", cls="text-xs text-gray-500 mb-4"),
+                Button(
+                    "进入系统",
+                    type="button",
+                    id="sync-enter-button",
+                    cls="btn px-4 py-2 rounded-md font-medium text-sm",
+                    style=(
+                        "display: none; background: white; color: #374151; border: 1px "
+                        "solid #d1d5db;"
+                    ),
                 ),
                 Button(
                     "返回表单",

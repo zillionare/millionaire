@@ -7,7 +7,7 @@ from quantide.config.paths import normalize_data_home
 from quantide.core.init_wizard_steps import WIZARD_TOTAL_STEPS
 from quantide.data.models.app_state import AppState
 from quantide.web.pages import init_wizard as init_wizard_page
-from quantide.web.pages import wizard_layout, wizard_state, wizard_step_views, wizard_sync
+from quantide.web.pages import wizard_layout, wizard_state, wizard_sync
 
 
 @pytest.fixture(autouse=True)
@@ -23,9 +23,6 @@ def private_edition_wizard_cases(monkeypatch):
         init_wizard_page,
         "load_access_report",
         lambda state: {"history_ready": True, "realtime_ready": False},
-    )
-    monkeypatch.setattr(
-        wizard_step_views, "dev_stubs_enabled", lambda: init_wizard_page.dev_stubs_enabled()
     )
 
 
@@ -378,67 +375,6 @@ async def test_handle_step_gateway_config_uses_persisted_prefix_alias_when_omitt
 
 
 @pytest.mark.asyncio
-async def test_step4_gateway_shows_dev_stub_runtime_notice(monkeypatch):
-    monkeypatch.setattr(wizard_step_views, "dev_stubs_enabled", lambda: True)
-    monkeypatch.setattr(
-        wizard_step_views,
-        "ensure_dev_stubs_started",
-        lambda: SimpleNamespace(
-            gateway_base_url="http://127.0.0.1:19001/qmt",
-            gateway_server="127.0.0.1",
-            gateway_port=19001,
-            gateway_prefix="/qmt",
-        ),
-    )
-
-    html = str(init_wizard_page.Step4_Gateway({}))
-
-    assert "开发 Stub 模式已自动配置交易网关" in html
-    assert "不会要求你手动填写地址、端口或路径前缀" in html
-    assert "http://127.0.0.1:19001/qmt" in html
-    assert "/qmt" in html
-
-
-@pytest.mark.asyncio
-async def test_handle_step_gateway_config_uses_dev_stub_runtime_when_enabled(monkeypatch):
-    fake_wizard = FakeInitWizard()
-    monkeypatch.setattr(init_wizard_page, "init_wizard", fake_wizard)
-    monkeypatch.setattr(init_wizard_page, "dev_stubs_enabled", lambda: True)
-    monkeypatch.setattr(
-        init_wizard_page,
-        "ensure_dev_stubs_started",
-        lambda: SimpleNamespace(
-            gateway_server="127.0.0.1",
-            gateway_port=19001,
-            gateway_prefix="/qmt",
-            gateway_api_key="stub-api-key",
-        ),
-    )
-
-    await init_wizard_page.handle_step(
-        FakeRequest(
-            {
-                "_current_step": "6",
-                "nav": "next",
-            }
-        ),
-        7,
-    )
-
-    assert fake_wizard.gateway_test_calls == []
-    assert fake_wizard.gateway_calls == [
-        {
-            "enabled": True,
-            "server": "127.0.0.1",
-            "port": 19001,
-            "prefix": "/qmt",
-            "api_key": "stub-api-key",
-        }
-    ]
-    assert fake_wizard.updated_step == 7
-
-
-@pytest.mark.asyncio
 async def test_handle_step_gateway_config_requires_api_key_when_enabled(monkeypatch):
     fake_wizard = FakeInitWizard()
     monkeypatch.setattr(init_wizard_page, "init_wizard", fake_wizard)
@@ -519,103 +455,6 @@ async def test_handle_step_data_setup_requires_tushare_token(monkeypatch):
 
     assert "必须填写 Tushare Token" in html
     assert fake_wizard.updated_step is None
-
-
-@pytest.mark.asyncio
-async def test_step5_data_setup_shows_dev_stub_sample_import_notice(monkeypatch, tmp_path):
-    monkeypatch.setattr(wizard_step_views, "dev_stubs_enabled", lambda: True)
-
-    home = str(tmp_path / "dev-stub-home")
-    html = str(init_wizard_page.Step5_DataSetup({"app_home": home}))
-
-    assert "当前进程已启用开发 Stub 模式" in html
-    assert "不会访问真实 Tushare" in html
-    assert "Tushare 访问密钥" not in html
-    assert "首次下载时长" not in html
-    assert home in html
-
-
-def test_wizard_buttons_step_five_uses_direct_next_in_dev_stub(monkeypatch):
-    monkeypatch.setattr(wizard_layout, "dev_stubs_enabled", lambda: True)
-
-    html = str(init_wizard_page.WizardButtons(5))
-
-    assert "/init-wizard/step/6" in html
-    assert "/init-wizard/download" not in html
-
-
-@pytest.mark.asyncio
-async def test_handle_step_data_setup_uses_dev_stub_token_and_imports_samples(monkeypatch):
-    fake_wizard = FakeInitWizard()
-    fake_wizard.state.epoch = datetime.date(2024, 1, 1)
-    fake_wizard.state.history_years = 1
-    monkeypatch.setattr(init_wizard_page, "init_wizard", fake_wizard)
-    monkeypatch.setattr(init_wizard_page, "dev_stubs_enabled", lambda: True)
-
-    imported = []
-    monkeypatch.setattr(
-        init_wizard_page,
-        "_prepare_dev_stub_sample_data",
-        lambda state: imported.append(state.app_home),
-    )
-
-    response = await init_wizard_page.handle_step(
-        FakeRequest(
-            {
-                "_current_step": "5",
-                "nav": "next",
-            }
-        ),
-        6,
-    )
-
-    html = str(response)
-
-    assert fake_wizard.data_calls == [
-        {
-            "epoch": datetime.date(2024, 1, 1),
-            "data_source": "tushare",
-            "tushare_token": init_wizard_page.DEV_STUB_TUSHARE_TOKEN,
-            "minute30_mode": "example_pool",
-            "history_years": 1,
-        }
-    ]
-    assert imported == ["/existing/home"]
-    assert fake_wizard.updated_step == 7
-    assert "配置已保存，您可以立即进入系统开始使用。" in html
-
-
-@pytest.mark.asyncio
-async def test_handle_download_skips_progress_dialog_in_dev_stub(monkeypatch):
-    fake_wizard = FakeInitWizard()
-    fake_wizard.state.epoch = datetime.date(2024, 1, 1)
-    fake_wizard.state.history_years = 1
-    monkeypatch.setattr(init_wizard_page, "init_wizard", fake_wizard)
-    monkeypatch.setattr(init_wizard_page, "dev_stubs_enabled", lambda: True)
-
-    imported = []
-    monkeypatch.setattr(
-        init_wizard_page,
-        "_prepare_dev_stub_sample_data",
-        lambda state: imported.append(state.app_home),
-    )
-
-    response = await init_wizard_page.handle_download(FakeRequest({}))
-    html = str(response)
-
-    assert imported == ["/existing/home"]
-    assert fake_wizard.data_calls == [
-        {
-            "epoch": datetime.date(2024, 1, 1),
-            "data_source": "tushare",
-            "tushare_token": init_wizard_page.DEV_STUB_TUSHARE_TOKEN,
-            "minute30_mode": "example_pool",
-            "history_years": 1,
-        }
-    ]
-    assert fake_wizard.updated_step == 7
-    assert "sync-progress-bar" not in html
-    assert "/init-wizard/sync-progress" not in html
 
 
 @pytest.mark.asyncio
@@ -1032,7 +871,12 @@ def _access_report_fixture():
         "checks": [
             {"endpoint": "daily", "label": "历史日线", "status": "ok", "message": "样本通过"},
             {"endpoint": "rt_k", "label": "实时行情快照", "status": "denied", "message": "无权限"},
-            {"endpoint": "rt_min", "label": "实时分钟接口权限", "status": "ok", "message": "样本通过"},
+            {
+                "endpoint": "rt_min",
+                "label": "实时分钟接口权限",
+                "status": "ok",
+                "message": "样本通过",
+            },
         ],
     }
 
@@ -1069,9 +913,7 @@ def test_history_confirmation_omits_realtime_checks_when_tencent_is_selected(mon
         lambda _state: _access_report_fixture(),
     )
     html = str(
-        wizard_data_views.HistoryConfirmation(
-            {"data_source": "tushare", "epoch": "2024-01-01"}
-        )
+        wizard_data_views.HistoryConfirmation({"data_source": "tushare", "epoch": "2024-01-01"})
     )
 
     assert "实时行情快照" not in html

@@ -14,9 +14,6 @@ from monsterui.all import (
 )
 
 from quantide.config.branding import get_branding
-from quantide.config.dev_stubs import (
-    dev_stubs_enabled,
-)
 from quantide.config.features import supports_live_trading
 from quantide.web.pages.wizard_state import (
     FONT_STYLES,
@@ -165,27 +162,7 @@ def _wizard_step_meta() -> dict[int, dict[str, str]]:
 
 def _get_step_meta(step: int) -> dict[str, str]:
     step_meta = _wizard_step_meta()
-    meta = dict(step_meta.get(step, step_meta[1]))
-    if not dev_stubs_enabled():
-        return meta
-    if step == 6:
-        return {
-            "title": "开发 Stub 交易网关",
-            ("description"): (
-                "当前进程已自动启动并启用本地 gateway "
-                "stub，本步骤只展示运行时网关信息，不需要手工配置。"
-            ),
-        }
-    if step == 5:
-        return {
-            "title": "导入开发 Stub 样本数据",
-            ("description"): (
-                "当前进程会直接把内置样本数据导入本地数据目录，不访问真实 "
-                "Tushare，也不会触发首次下载对话框。将准备以下数据：证券日历、全A证券列表"
-                "、历史日线样本（含复权因子与涨跌停价格）、ST 数据。"
-            ),
-        }
-    return meta
+    return dict(step_meta.get(step, step_meta[1]))
 
 
 def StepIndicator(current_step: int, steps: list[dict[str, Any]]) -> Any:

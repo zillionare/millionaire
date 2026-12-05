@@ -1,10 +1,9 @@
 """B09-init-wizard-round2: Targeted coverage for ``quantide/web/pages/init_wizard.py``.
 
 Covers missing branches:
-- ``gateway_test`` route: dev_stubs path / disabled / port error / connect ok / connect fail
+- ``gateway_test`` route: disabled / port error / connect ok / connect fail
 - ``_on_fetch_progress`` callback: error / msg-only / completed branches
 - ``sync_progress`` route: completed stream / error stream
-- ``_prepare_dev_stub_sample_data``: epoch > sync_end branch
 - ``_bootstrap_runtime_for_initialized_app``: existing-runtime early return / bootstrap path
 - ``_set_download_error`` / ``_get_download_error`` / ``_set_reconfigure_mode`` / ``_request_in_force_mode`` helpers
 - ``_with_force_query``
@@ -31,7 +30,6 @@ from quantide.web.pages.init_wizard import (
     _format_date_zh,
     _get_download_error,
     _parse_epoch_input,
-    _prepare_dev_stub_sample_data,
     _request_in_force_mode,
     _set_download_error,
     _set_reconfigure_mode,
@@ -196,33 +194,8 @@ def test_parse_epoch_input_raises_for_invalid_format():
 
 
 @pytest.mark.asyncio
-async def test_gateway_test_dev_stubs_mode_returns_dev_stub_message(monkeypatch):
-    """[AC-NFR1101-01] Dev stubs mode returns an informational message."""
-    monkeypatch.setattr(iw, "dev_stubs_enabled", lambda: True)
-    fake_runtime = MagicMock()
-    fake_runtime.gateway_base_url = "http://stub"
-    monkeypatch.setattr(iw, "ensure_dev_stubs_started", lambda: fake_runtime)
-    req = _make_request()
-    out = await gateway_test(req)
-    rendered = iw.to_xml(out) if not isinstance(out, str) else out
-    assert "开发 Stub" in rendered
-
-
-@pytest.mark.asyncio
-async def test_gateway_test_dev_stubs_returns_empty_url_when_runtime_none(monkeypatch):
-    """[AC-NFR1101-01] When dev stubs runtime is None, gateway_url falls back to '未初始化'."""
-    monkeypatch.setattr(iw, "dev_stubs_enabled", lambda: True)
-    monkeypatch.setattr(iw, "ensure_dev_stubs_started", lambda: None)
-    req = _make_request()
-    out = await gateway_test(req)
-    rendered = iw.to_xml(out) if not isinstance(out, str) else out
-    assert "未初始化" in rendered
-
-
-@pytest.mark.asyncio
 async def test_gateway_test_disabled_returns_disabled_message(monkeypatch):
     """[AC-NFR1101-01] Disabled gateway (enabled checkbox absent) returns '未启用 gateway' message."""
-    monkeypatch.setattr(iw, "dev_stubs_enabled", lambda: False)
     # 'enabled' field absent from form -> disabled branch.
     req = _make_request(form_data={"other_field": "x"})
     out = await gateway_test(req)
@@ -233,7 +206,6 @@ async def test_gateway_test_disabled_returns_disabled_message(monkeypatch):
 @pytest.mark.asyncio
 async def test_gateway_test_invalid_port_returns_error_message(monkeypatch):
     """[AC-NFR1101-01] Invalid port returns the ValueError message."""
-    monkeypatch.setattr(iw, "dev_stubs_enabled", lambda: False)
     form_data = {iw.GATEWAY_FORM_FIELDS["enabled"]: "on", iw.GATEWAY_FORM_FIELDS["port"]: "abc"}
     req = _make_request(form_data=form_data)
     out = await gateway_test(req)
@@ -244,7 +216,6 @@ async def test_gateway_test_invalid_port_returns_error_message(monkeypatch):
 @pytest.mark.asyncio
 async def test_gateway_test_connect_ok_returns_success_message(monkeypatch):
     """[AC-NFR1101-01] Successful connection test returns the success message."""
-    monkeypatch.setattr(iw, "dev_stubs_enabled", lambda: False)
     monkeypatch.setattr(iw.init_wizard, "test_gateway_connection", lambda **kw: (True, "ok"))
     form_data = {
         iw.GATEWAY_FORM_FIELDS["enabled"]: "on",
@@ -262,7 +233,6 @@ async def test_gateway_test_connect_ok_returns_success_message(monkeypatch):
 @pytest.mark.asyncio
 async def test_gateway_test_connect_fail_returns_error_message(monkeypatch):
     """[AC-NFR1101-01] Failed connection test returns the error message."""
-    monkeypatch.setattr(iw, "dev_stubs_enabled", lambda: False)
     monkeypatch.setattr(iw.init_wizard, "test_gateway_connection", lambda **kw: (False, "no route"))
     form_data = {
         iw.GATEWAY_FORM_FIELDS["enabled"]: "on",
@@ -325,38 +295,6 @@ async def test_sync_progress_returns_streaming_response_when_error():
     req = _make_request()
     resp = await sync_progress(req)
     assert isinstance(resp, StreamingResponse)
-
-
-# ---------------------------------------------------------------------------
-# _prepare_dev_stub_sample_data
-# ---------------------------------------------------------------------------
-
-
-def test_prepare_dev_stub_sample_data_clamps_epoch_when_after_sync_end(monkeypatch, tmp_path):
-    """[AC-NFR1101-01] When epoch > sync_end, sync_start is clamped to sync_end."""
-    fake_state = MagicMock()
-    fake_state.app_home = str(tmp_path / "market")
-    fake_state.epoch = dt.date(2030, 1, 1)  # after sync_end
-
-    # init_data is imported inside the function; patch it on its module.
-    import quantide.data as data_mod
-    from quantide.web.pages import wizard_runtime
-
-    monkeypatch.setattr(data_mod, "init_data", MagicMock())
-    monkeypatch.setattr(wizard_runtime.calendar, "update", MagicMock())
-    monkeypatch.setattr(wizard_runtime.calendar, "last_trade_date", lambda: dt.date(2024, 6, 17))
-    monkeypatch.setattr(wizard_runtime.stock_list, "update", MagicMock())
-    captured = {}
-
-    def _fake_fetch(start, end):
-        captured["start"] = start
-        captured["end"] = end
-
-    monkeypatch.setattr(wizard_runtime.daily_bars, "fetch_with_daily_progress", _fake_fetch)
-    _prepare_dev_stub_sample_data(fake_state)
-    data_mod.init_data.assert_called_once_with(fake_state.app_home, init_db=True)
-    # sync_start clamped to sync_end (2024-06-17).
-    assert captured["start"] == dt.date(2024, 6, 17)
 
 
 # ---------------------------------------------------------------------------
