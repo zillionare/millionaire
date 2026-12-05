@@ -23,6 +23,30 @@ from quantide.config.settings import (
 from quantide.data.models.app_state import AppState
 
 
+@pytest.fixture(autouse=True)
+def _restore_persisted_app_state():
+    """Keep this module's ``app_state`` writes out of later tests."""
+    from quantide.data.sqlite import db
+
+    previous = None
+    if db._initialized:
+        try:
+            previous = db["app_state"].get(1)
+        except Exception:
+            previous = None
+    try:
+        yield
+    finally:
+        if db._initialized:
+            if previous is None:
+                try:
+                    db["app_state"].delete(1)
+                except Exception:
+                    pass
+            else:
+                db["app_state"].upsert(dict(previous), pk="id")
+
+
 class FailingTable:
     def get(self, _pk):
         raise RuntimeError("table missing")

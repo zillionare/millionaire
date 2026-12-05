@@ -393,9 +393,8 @@ def test_symlinked_leaf_skill_file_is_refused_on_install(tmp_path, agent_home, m
     assert sentinel.read_bytes() == _old_skill("0.1.0")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="FIFO is a POSIX-only special file")
 def test_non_regular_leaf_skill_file_is_never_opened(tmp_path, agent_home, monkeypatch):
-    if os.name == "nt":
-        pytest.skip("FIFO is a POSIX-only special file")
     root = agent_home / ".claude" / "skills"
     config_home = tmp_path / "config-home"
     _profile(config_home, tmp_path / "data-home", monkeypatch)

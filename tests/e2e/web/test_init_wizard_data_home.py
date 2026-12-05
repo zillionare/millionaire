@@ -8,20 +8,19 @@ import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pytest
 from starlette.testclient import TestClient
 
 from quantide.app_factory import create_app
-from quantide.config.dev_stubs import (
-    DEV_STUBS_ENV_VAR,
-    reset_dev_stub_runtime_for_tests,
-)
 from quantide.data.sqlite import db
 from quantide.migrations import CONFIG_MANIFEST_NAME, DATA_MANIFEST_NAME
 from quantide.service.init_wizard import init_wizard
 from quantide.web.auth.manager import AuthManager
 from quantide.web.pages import init_wizard as init_wizard_page
+from tests.e2e.support.initialization_sources import complete_initialization_sources
+from tests.init_access_support import AccessClient
 
 COLD_START_WORKER = (
     Path(__file__).resolve().parents[1] / "support" / "cold_start_worker.py"
@@ -49,11 +48,16 @@ def _reset_process_state() -> None:
 
 @pytest.mark.e2e
 @pytest.mark.release_gate
-def test_first_save_external_home_pairs_and_cold_starts(monkeypatch):
-    monkeypatch.setenv(DEV_STUBS_ENV_VAR, "1")
-    reset_dev_stub_runtime_for_tests()
+def test_first_save_external_home_pairs_and_cold_starts():
     try:
-        with TemporaryDirectory() as tmpdir:
+        with (
+            TemporaryDirectory() as tmpdir,
+            complete_initialization_sources(),
+            patch(
+                "quantide.service.data_source_access.create_probe_client",
+                side_effect=lambda token: AccessClient(),
+            ),
+        ):
             tmp_path = Path(tmpdir)
             config_home = tmp_path / "config-home"
             data_home = tmp_path / "external-market"
@@ -108,7 +112,7 @@ def test_first_save_external_home_pairs_and_cold_starts(monkeypatch):
                 assert data_manifest.stat().st_ino == before_stat.st_ino
                 assert data_manifest.stat().st_mtime_ns == before_stat.st_mtime_ns
 
-                # Finish the real wizard through the dev-stub path.
+                # Finish the real wizard through the explicit initialization source fixture.
                 assert _next_step(
                     client,
                     4,
@@ -117,7 +121,25 @@ def test_first_save_external_home_pairs_and_cold_starts(monkeypatch):
                     admin_password_confirm="StrongPass!123",
                 ).status_code == 200
                 assert _next_step(client, 5, 4).status_code == 200
-                assert _next_step(client, 6, 5, epoch="2024-01-01").status_code == 200
+                assert _next_step(
+                    client,
+                    6,
+                    5,
+                    epoch="2024-01-01",
+                    data_source="tushare",
+                    tushare_token="ts-token",
+                    history_years="3",
+                ).status_code == 200
+                assert _next_step(client, 7, 6).status_code == 200
+                download = client.post("/init-wizard/download")
+                assert "sync-progress-bar" in download.text
+                progress_text = client.get("/init-wizard/sync-progress").text
+                progress_lines = [
+                    line for line in progress_text.splitlines() if line.startswith("data: ")
+                ]
+                assert progress_lines, progress_text
+                progress = json.loads(progress_lines[-1][6:])
+                assert progress["completed"] and progress["error"] is None, progress
                 complete = client.post("/init-wizard/complete")
                 assert "window.location.href = '/'" in complete.text
 
@@ -136,7 +158,6 @@ def test_first_save_external_home_pairs_and_cold_starts(monkeypatch):
                 "QUANTIDE_LOG_HOME": str(tmp_path / "logs"),
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
-            env.pop(DEV_STUBS_ENV_VAR, None)
             completed = subprocess.run(
                 [
                     sys.executable,
@@ -165,7 +186,6 @@ def test_first_save_external_home_pairs_and_cold_starts(monkeypatch):
             assert not (config_home / "data").exists()
     finally:
         _reset_process_state()
-        reset_dev_stub_runtime_for_tests()
 
 
 @pytest.mark.e2e

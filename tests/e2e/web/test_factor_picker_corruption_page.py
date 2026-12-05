@@ -30,9 +30,9 @@ import uvicorn
 from quantide.app_factory import create_app
 from quantide.data.models.app_state import AppState
 from quantide.service.init_wizard import init_wizard
-from tests.e2e.support.auth_fixture import ensure_test_admin
 
 app = create_app(app_config_dir=sys.argv[1], enforce_single_instance=False)
+from tests.e2e.support.auth_fixture import ensure_test_admin
 ensure_test_admin()
 init_wizard.save_state(
     AppState(
@@ -92,9 +92,13 @@ def _wait_for_health(base: str, process: subprocess.Popen) -> None:
 @pytest.mark.timeout(240)
 def test_corrupt_records_degrade_the_real_picker_page_and_gate(tmp_path: Path) -> None:
     """A real out-of-checkout profile, a real server process and a real gate run."""
+    from quantide.migrations import initialize_v1_profile
+
     config_home = tmp_path / "config-home"
     config_home.mkdir(parents=True, exist_ok=True)
     market_home = tmp_path / "market-data"
+    market_home.mkdir(parents=True, exist_ok=True)
+    initialize_v1_profile(config_home, data_home=market_home)
     records = config_home / "wind-tunnel-records.json"
     records.write_text(BROKEN_RECORDS, encoding="utf-8")
     before = records.read_bytes()

@@ -297,9 +297,15 @@ def test_provider_registry_corruption_is_reported_by_a_real_server_process(tmp_p
     same wizard routes over TCP against ``{"enabled": []}`` written before boot,
     so the diagnostic cannot come from a patched loader.
     """
+    from quantide.migrations import initialize_v1_profile
+
     config_home = tmp_path / "config-home"
+    market_home = tmp_path / "market-data"
+    config_home.mkdir(parents=True, exist_ok=True)
+    market_home.mkdir(parents=True, exist_ok=True)
+    initialize_v1_profile(config_home, data_home=market_home)
     registry = config_home / "providers" / "registry.json"
-    registry.parent.mkdir(parents=True)
+    registry.parent.mkdir(parents=True, exist_ok=True)
     raw = '{"enabled": []}'
     registry.write_text(raw, encoding="utf-8")
     before = registry.read_bytes()
@@ -309,7 +315,7 @@ def test_provider_registry_corruption_is_reported_by_a_real_server_process(tmp_p
     env = {
         **os.environ,
         "QUANTIDE_CONFIG_HOME": str(config_home),
-        "QUANTIDE_DATA_HOME": str(tmp_path / "market-data"),
+        "QUANTIDE_DATA_HOME": str(market_home),
         "QUANTIDE_LOG_HOME": str(tmp_path / "logs"),
         "PYTHONPATH": str(REPO_ROOT),
         "PYTHONDONTWRITEBYTECODE": "1",
