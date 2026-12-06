@@ -2,23 +2,23 @@
 
 from __future__ import annotations
 
-import datetime
 import json
 
 import pytest
 
+from quantide.core.market_time import market_now
 from tests.e2e.support.init_wizard_session import init_wizard_e2e_session
 from tests.e2e.support.system_settings_session import system_settings_e2e_session
 
 pytestmark = [pytest.mark.e2e]
 
 REMOTE_NOTE = "BaoStock 未提供公开额度接口"
-TODAY = datetime.date.today().isoformat()
 
 
 def _seed_budget(app_config_dir, used: int):
     path = app_config_dir / "baostock-budget.json"
-    path.write_text(json.dumps({"day": TODAY, "used": used}), encoding="utf-8")
+    today = market_now().date().isoformat()
+    path.write_text(json.dumps({"day": today, "used": used}), encoding="utf-8")
     return path
 
 

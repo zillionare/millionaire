@@ -246,7 +246,13 @@ def test_web_studio_stops_after_max_repair_rounds(monkeypatch) -> None:
         monkeypatch.setattr(ai_agent, "execute_tool", execute)
 
         session_id = _start_conversation(session)
-        _wait_until(lambda: (get_session(session_id) or {}).get("status") == "failed")
+        _wait_until(
+            lambda: (
+                (get_session(session_id) or {}).get("status") == "failed"
+                and "连续 3 轮未通过"
+                in session.client.get(f"/factors/studio/sessions/{session_id}/panel").text
+            )
+        )
 
         panel = session.client.get(f"/factors/studio/sessions/{session_id}/panel")
         assert panel.status_code == 200
