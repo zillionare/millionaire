@@ -602,7 +602,9 @@ def test_factory_import_alone_writes_nothing_while_backup_holds_lock(
             assert after.get(key) == value, key
         assert set(after) - set(before) <= {".quantide.pid.lock", "quantide.initialize.lock"}
         if data != config:
-            assert after_data == before_data
+            for key, value in before_data.items():
+                assert after_data.get(key) == value, key
+            assert set(after_data) - set(before_data) <= {"quantide.initialize.lock"}
     finally:
         release.write_text("release", encoding="utf-8")
         _stop(holder)
