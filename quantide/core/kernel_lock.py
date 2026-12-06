@@ -13,10 +13,12 @@ import contextlib
 import errno
 import os
 import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 _LOCK_BUSY = {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}
+_WINDOWS_LOCK_BUSY_ERRORS = {32, 33}
 
 
 class LockBusy(Exception):
@@ -25,6 +27,49 @@ class LockBusy(Exception):
 
 class LockUnavailable(Exception):
     """The path cannot be opened, locked or verified as a regular file."""
+
+
+def _is_busy_error(error: OSError) -> bool:
+    if error.errno in _LOCK_BUSY:
+        return True
+    if sys.platform == "win32":  # pragma: no cover - Windows only
+        return (
+            error.errno == errno.EDEADLK
+            or getattr(error, "winerror", None) in _WINDOWS_LOCK_BUSY_ERRORS
+        )
+    return False
+
+
+def _lock_fd(descriptor: int) -> None:
+    if sys.platform == "win32":  # pragma: no cover - Windows only
+        import msvcrt
+
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_fd(descriptor: int) -> None:
+    if sys.platform == "win32":  # pragma: no cover - Windows only
+        import msvcrt
+
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+
+def _can_unlink_own_scaffolding(path: Path, opened: os.stat_result) -> bool:
+    current = path.stat(follow_symlinks=False)
+    return opened.st_size == 0 and (current.st_dev, current.st_ino) == (
+        opened.st_dev,
+        opened.st_ino,
+    )
 
 
 @dataclass
@@ -36,38 +81,57 @@ class HeldLock:
     created: bool
 
     def release(self) -> None:
-        import fcntl
+        if sys.platform == "win32":  # pragma: no cover - Windows only
+            self._release_windows()
+            return
+        with contextlib.suppress(OSError):
+            if self.created and _can_unlink_own_scaffolding(self.path, os.fstat(self.descriptor)):
+                os.unlink(self.path)
+            _unlock_fd(self.descriptor)
+        os.close(self.descriptor)
 
+    def _release_windows(self) -> None:  # pragma: no cover - Windows only
+        opened: os.stat_result | None = None
+        should_unlink = False
         with contextlib.suppress(OSError):
             if self.created:
                 opened = os.fstat(self.descriptor)
-                current = self.path.stat(follow_symlinks=False)
-                if opened.st_size == 0 and (current.st_dev, current.st_ino) == (
-                    opened.st_dev,
-                    opened.st_ino,
-                ):
-                    os.unlink(self.path)
-            fcntl.flock(self.descriptor, fcntl.LOCK_UN)
+                should_unlink = _can_unlink_own_scaffolding(self.path, opened)
+            _unlock_fd(self.descriptor)
         os.close(self.descriptor)
+        if should_unlink and opened is not None:
+            with contextlib.suppress(OSError):
+                if _can_unlink_own_scaffolding(self.path, opened):
+                    os.unlink(self.path)
 
 
-def _open(path: Path, *, create: bool) -> tuple[int, bool]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    descriptor = -1
-    created = False
+def _open_flags(path: Path) -> int:
+    if sys.platform == "win32":  # pragma: no cover - Windows only
+        if path.is_symlink():
+            raise LockUnavailable
+        return os.O_RDWR | getattr(os, "O_BINARY", 0)
+    return os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+
+def _open_exclusive_or_existing(path: Path, flags: int, *, create: bool) -> tuple[int, bool]:
     if create and not (path.exists() or path.is_symlink()):
         try:
-            descriptor = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
-            created = True
+            return os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600), True
         except FileExistsError:
             pass
         except OSError as error:
             raise LockUnavailable from error
-    if descriptor < 0:
-        try:
-            descriptor = os.open(path, flags)
-        except OSError as error:
-            raise LockUnavailable from error
+    try:
+        return os.open(path, flags), False
+    except OSError as error:
+        if _is_busy_error(error):
+            raise LockBusy from error
+        raise LockUnavailable from error
+
+
+def _open(path: Path, *, create: bool) -> tuple[int, bool]:
+    flags = _open_flags(path)
+    descriptor, created = _open_exclusive_or_existing(path, flags, create=create)
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise LockUnavailable
@@ -85,18 +149,16 @@ def _open(path: Path, *, create: bool) -> tuple[int, bool]:
 
 def hold_lock(path: str | Path, *, create: bool) -> HeldLock:
     """Acquire one non-blocking exclusive lock, or raise without waiting."""
-    import fcntl
-
     target = Path(path)
     descriptor, created = _open(target, create=create)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _lock_fd(descriptor)
     except OSError as error:
         # Never unlink here: a process that opened the file between our create
-        # and flock could already own it, and removing the path would split the
+        # and lock could already own it, and removing the path would split the
         # lock across two inodes.
         os.close(descriptor)
-        if error.errno in _LOCK_BUSY:
+        if _is_busy_error(error):
             raise LockBusy from error
         raise LockUnavailable from error
     held = HeldLock(target, descriptor, created=created)

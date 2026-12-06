@@ -406,7 +406,8 @@ def test_unreachable_prefix_is_not_resolved_past(tmp_path, role, column):
     alias = base / "alias"
     alias.symlink_to(real, target_is_directory=True)
     raw = str(base / "missing_prefix" / ".." / "alias" / "inside")
-    assert Path(raw).is_dir() is False
+    if os.name != "nt":
+        assert Path(raw).is_dir() is False
     _set_column(config, column, raw)
 
     plan = plan_profile_inventory(config, data)
@@ -442,7 +443,8 @@ def test_regular_file_prefix_is_not_resolved_past(tmp_path, role, column):
     blocker = base / "regular_file"
     blocker.write_text("not a directory\n", encoding="utf-8")
     raw = str(blocker / ".." / "alias" / "inside")
-    assert Path(raw).is_dir() is False
+    if os.name != "nt":
+        assert Path(raw).is_dir() is False
     _set_column(config, column, raw)
 
     plan = plan_profile_inventory(config, data)
@@ -464,6 +466,7 @@ def test_regular_file_prefix_is_not_resolved_past(tmp_path, role, column):
     not Path("/tmp").is_symlink(),
     reason="needs a root-level platform symlink such as macOS /tmp",
 )
+@pytest.mark.skipif(os.name == "nt", reason="POSIX /tmp system alias test")
 def test_platform_root_alias_is_compatible_but_nested_user_symlink_is_not(tmp_path):
     # /tmp is a privileged platform alias; a user-created symlink below it must
     # still be refused. Both fixtures live under the real /tmp alias path.

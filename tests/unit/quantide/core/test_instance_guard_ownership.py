@@ -13,6 +13,8 @@ import os
 import shutil
 from pathlib import Path
 
+import pytest
+
 from quantide.core.instance_guard import acquire_instance_guard
 
 
@@ -105,6 +107,10 @@ def test_guard_keeps_a_pid_whose_bytes_it_did_not_write(tmp_path: Path) -> None:
     assert pid.read_text(encoding="utf-8") == "foreign-pid"
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows cannot rmtree a directory containing an open locked file",
+)
 def test_guard_does_not_clean_a_replaced_created_directory(tmp_path: Path) -> None:
     """A directory swapped to another inode must not be removed or emptied."""
     config = tmp_path / "config"
@@ -123,6 +129,10 @@ def test_guard_does_not_clean_a_replaced_created_directory(tmp_path: Path) -> No
     assert (config / ".quantide.pid.lock").read_bytes() == b""
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows cannot rmtree a directory containing an open locked file",
+)
 def test_guard_keeps_a_replaced_empty_directory(tmp_path: Path) -> None:
     """The identity check prevents deleting a new empty directory by path."""
     config = tmp_path / "config"

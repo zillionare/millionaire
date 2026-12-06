@@ -17,8 +17,6 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from filelock import FileLock, Timeout
-
 from quantide.core.atomic_files import atomic_path
 from quantide.core.kernel_lock import HeldLock, LockBusy, LockUnavailable, hold_lock
 
@@ -39,7 +37,7 @@ class InstanceGuard:
 
     pid_path: Path
     lock_path: Path
-    lock: HeldLock | FileLock
+    lock: HeldLock
     created_parent: bool
     parent_identity: tuple[int, int] | None = None
     released: bool = False
@@ -113,24 +111,14 @@ def _busy(product_name: str) -> RuntimeError:
     return RuntimeError(f"{product_name} 已经在运行，请先停止已有服务。")
 
 
-def _acquire_platform_lock(lock_path: Path, product_name: str) -> HeldLock | FileLock:
-    """Take the one non-blocking lock primitive for this platform."""
-    if os.name != "nt":
-        try:
-            return hold_lock(lock_path, create=True)
-        except LockBusy as error:
-            raise _busy(product_name) from error
-        except LockUnavailable as error:
-            raise RuntimeError("无法获取实例锁，拒绝启动") from error
-    # pragma: no cover - Windows only
-    file_lock = FileLock(str(lock_path), timeout=0)
+def _acquire_platform_lock(lock_path: Path, product_name: str) -> HeldLock:
+    """Take the one non-blocking kernel lock primitive for this platform."""
     try:
-        file_lock.acquire()
-    except Timeout as error:
+        return hold_lock(lock_path, create=True)
+    except LockBusy as error:
         raise _busy(product_name) from error
-    except OSError as error:
+    except LockUnavailable as error:
         raise RuntimeError("无法获取实例锁，拒绝启动") from error
-    return file_lock
 
 
 def _reused_guard(target: Path, *, publish_pid: bool) -> InstanceGuard | None:

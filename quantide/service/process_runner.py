@@ -320,7 +320,7 @@ def _read_bounded_regular_file(path: str, limit: int, label: str = "worker resul
         raise ResultNotReadable(f"{label} is not a regular file")
     if lst.st_size > limit:
         raise ResultTooLarge(f"{label} is {lst.st_size} bytes (limit {limit})")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(path, flags)
     try:
         with os.fdopen(fd, "rb") as handle:

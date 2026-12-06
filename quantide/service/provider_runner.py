@@ -50,12 +50,12 @@ if TYPE_CHECKING:
 
 DEFAULT_TIMEOUT_SECONDS = 60.0
 SMALL_INPUT_TIMEOUT_SECONDS = 5.0
-DISCOVERY_TIMEOUT_SECONDS = 15.0
+DISCOVERY_TIMEOUT_SECONDS = 30.0
 SYNC_TIMEOUT_SECONDS = 150.0
 DEFAULT_MEMORY_BYTES = 512 * 1024 * 1024
 #: The comparison child only reads local samples and the produced frames.
-COMPARISON_TIMEOUT_SECONDS = 15.0
-COMPARISON_MEMORY_BYTES = 256 * 1024 * 1024
+COMPARISON_TIMEOUT_SECONDS = 60.0
+COMPARISON_MEMORY_BYTES = 512 * 1024 * 1024
 #: Total bytes of produced data the compare child will accept across all shards.
 MAX_TOTAL_OUTPUT_BYTES = 64 * 1024 * 1024
 #: Total rows the compare child will accept across all shards.

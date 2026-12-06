@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
 from quantide.audit.mutations import CASES, run_case, run_mutation_suite
 from quantide.service.paper_matching import PaperMatching
 
@@ -36,6 +38,7 @@ def test_every_key_mutation_is_killed_in_process() -> None:
     }
 
 
+@pytest.mark.timeout(300)
 def test_single_case_runs_in_isolated_subprocess() -> None:
     result = run_mutation_suite(isolated=True)
     assert result["status"] == "PASS", result

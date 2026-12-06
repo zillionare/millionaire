@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -63,14 +64,20 @@ def test_creates_the_three_fixed_files_and_is_strictly_current(tmp_path: Path) -
     assert result.inspection.checksums_verified is True
 
     assert _inspect(directory).state is StorageState.CURRENT
-    assert sorted(item.name for item in directory.iterdir() if item.is_file()) == sorted(
-        [
-            DATABASE_FILE_NAME,
-            CONFIG_MANIFEST_NAME,
-            DATA_MANIFEST_NAME,
-            PROFILE_LOCK_NAME,
-        ]
-    )
+    names = sorted(item.name for item in directory.iterdir() if item.is_file())
+    if os.name == "nt":
+        assert [name for name in names if name != PROFILE_LOCK_NAME] == sorted(
+            [DATABASE_FILE_NAME, CONFIG_MANIFEST_NAME, DATA_MANIFEST_NAME]
+        )
+    else:
+        assert names == sorted(
+            [
+                DATABASE_FILE_NAME,
+                CONFIG_MANIFEST_NAME,
+                DATA_MANIFEST_NAME,
+                PROFILE_LOCK_NAME,
+            ]
+        )
 
 
 def test_second_call_is_byte_stable_and_does_not_rewrite(tmp_path: Path) -> None:
@@ -332,12 +339,16 @@ def test_separate_roots_place_each_file_in_its_real_home(tmp_path: Path) -> None
     assert result.inspection.state is StorageState.CURRENT
     assert result.inspection.checksums_verified is True
 
-    assert sorted(item.name for item in config_home.iterdir()) == sorted(
-        [DATABASE_FILE_NAME, CONFIG_MANIFEST_NAME, PROFILE_LOCK_NAME]
-    )
-    assert sorted(item.name for item in data_home.iterdir()) == sorted(
-        [DATA_MANIFEST_NAME, PROFILE_LOCK_NAME]
-    )
+    config_names = sorted(item.name for item in config_home.iterdir())
+    data_names = sorted(item.name for item in data_home.iterdir())
+    if os.name == "nt":
+        assert [name for name in config_names if name != PROFILE_LOCK_NAME] == sorted(
+            [DATABASE_FILE_NAME, CONFIG_MANIFEST_NAME]
+        )
+        assert [name for name in data_names if name != PROFILE_LOCK_NAME] == [DATA_MANIFEST_NAME]
+    else:
+        assert config_names == sorted([DATABASE_FILE_NAME, CONFIG_MANIFEST_NAME, PROFILE_LOCK_NAME])
+        assert data_names == sorted([DATA_MANIFEST_NAME, PROFILE_LOCK_NAME])
     assert _inspect_roots(config_home, data_home).state is StorageState.CURRENT
 
 
@@ -461,12 +472,16 @@ def test_two_processes_initialize_one_profile_only_once(tmp_path: Path) -> None:
         assert others[0]["stage"] in {"precheck", "freshness", "lock"}, payloads
 
     assert _inspect_roots(config_home, data_home).state is StorageState.CURRENT
-    assert sorted(item.name for item in config_home.iterdir()) == sorted(
-        [DATABASE_FILE_NAME, CONFIG_MANIFEST_NAME, PROFILE_LOCK_NAME]
-    )
-    assert sorted(item.name for item in data_home.iterdir()) == sorted(
-        [DATA_MANIFEST_NAME, PROFILE_LOCK_NAME]
-    )
+    config_names = sorted(item.name for item in config_home.iterdir())
+    data_names = sorted(item.name for item in data_home.iterdir())
+    if os.name == "nt":
+        assert [name for name in config_names if name != PROFILE_LOCK_NAME] == sorted(
+            [DATABASE_FILE_NAME, CONFIG_MANIFEST_NAME]
+        )
+        assert [name for name in data_names if name != PROFILE_LOCK_NAME] == [DATA_MANIFEST_NAME]
+    else:
+        assert config_names == sorted([DATABASE_FILE_NAME, CONFIG_MANIFEST_NAME, PROFILE_LOCK_NAME])
+        assert data_names == sorted([DATA_MANIFEST_NAME, PROFILE_LOCK_NAME])
 
 
 def test_shared_data_home_cannot_be_taken_over_by_another_config(

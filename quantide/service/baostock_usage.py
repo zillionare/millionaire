@@ -48,7 +48,10 @@ def budget_path() -> Path:
 
 def _read_text(path: Path) -> str:
     """Read at most ``_MAX_BYTES`` from a regular file; raise OSError otherwise."""
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    descriptor = os.open(
+        path,
+        os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0),
+    )
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_BYTES:

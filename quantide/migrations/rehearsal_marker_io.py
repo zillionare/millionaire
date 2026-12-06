@@ -75,11 +75,9 @@ def atomic_write(
     directory = path.parent
     suffix = f"{token[:12]}-{secrets.token_hex(4)}"
     temp = directory / f".{path.name}.{suffix}.tmp"
-    descriptor = os.open(
-        temp,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
+    temp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    temp_flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    descriptor = os.open(temp, temp_flags, 0o600)
     identity = os.fstat(descriptor)
     created = (identity.st_dev, identity.st_ino)
     try:
@@ -151,9 +149,12 @@ def read_regular_file(path: Path, *, max_bytes: int) -> tuple[bytes, tuple[int, 
     ``O_NONBLOCK``; the descriptor is ``fstat``-ed before any read so a FIFO or
     device cannot block the caller.
     """
+    if path.is_symlink():
+        return None
     flags = os.O_RDONLY
     flags |= getattr(os, "O_NOFOLLOW", 0)
     flags |= getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_BINARY", 0)
     try:
         descriptor = os.open(path, flags)
     except OSError:
@@ -182,6 +183,8 @@ def write_all(descriptor: int, data: bytes) -> None:
 
 
 def fsync_directory(directory: Path) -> None:
+    if os.name == "nt":
+        return
     descriptor = os.open(directory, os.O_RDONLY)
     try:
         os.fsync(descriptor)

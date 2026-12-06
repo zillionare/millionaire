@@ -523,8 +523,11 @@ def test_midway_foreign_replacement_is_preserved(tmp_path, monkeypatch):
 
     def swap_then_fail(*_args, **_kwargs):
         database = sandbox / "config" / "quantide.db"
-        os.unlink(database)
-        database.write_bytes(foreign)
+        # Create a sibling first so Linux filesystems cannot recycle the exact
+        # same inode when replacing ``database``.
+        replacement = sandbox / "config" / ".foreign-replacement.tmp"
+        replacement.write_bytes(foreign)
+        os.replace(replacement, database)
         raise RestoreDrillError("UNKNOWN", "injected", stage="content")
 
     monkeypatch.setattr(restore_drill, "_copy_user_files", swap_then_fail)

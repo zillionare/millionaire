@@ -330,7 +330,7 @@ def _hash_snapshot(path: Path) -> tuple[int, str]:
 
 def _fsync(path: Path) -> None:
     try:
-        with path.open("rb") as handle:
+        with path.open("r+b") as handle:
             os.fsync(handle.fileno())
     except OSError:
         raise SnapshotError(

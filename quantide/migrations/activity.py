@@ -44,6 +44,8 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -121,17 +123,49 @@ def _probe_flock(path: Path) -> bool | None:
         os.close(descriptor)
 
 
+def _probe_windows_lock(path: Path) -> bool | None:  # pragma: no cover - Windows only
+    """Non-destructive byte-0 lock probe using msvcrt.locking (no O_CREAT/O_TRUNC)."""
+    if sys.platform != "win32":
+        return None
+    import msvcrt
+
+    busy_errors = {32, 33}
+    try:
+        descriptor = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+    except OSError as error:
+        if error.errno in _LOCK_BUSY or getattr(error, "winerror", None) in busy_errors:
+            return True
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        try:
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        except OSError as error:
+            if (
+                error.errno in _LOCK_BUSY
+                or error.errno == errno.EDEADLK
+                or getattr(error, "winerror", None) in busy_errors
+            ):
+                return True
+            return None
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        return False
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+
+
 def probe_lock(path: Path) -> bool | None:
     """Read-only probe of one existing lock file.
 
     Returns ``False`` when the path does not exist (nothing holds it), ``True``
     when another process holds the kernel lock, and ``None`` when the path
     exists but cannot be safely classified. Never creates, truncates, rewrites
-    or unlinks the file: on POSIX it opens read-only and uses ``flock``.
-
-    On Windows this slice has no primitive that both probes without writing and
-    preserves a foreign lock file, so an existing path is ``None`` and every
-    caller must fail closed instead of guessing.
+    or unlinks the file.
     """
     try:
         if not path.exists() and not path.is_symlink():
@@ -140,8 +174,8 @@ def probe_lock(path: Path) -> bool | None:
             return None
     except OSError:
         return None
-    if os.name == "nt":  # pragma: no cover - Windows only
-        return None
+    if sys.platform == "win32":  # pragma: no cover - Windows only
+        return _probe_windows_lock(path)
     return _probe_flock(path)
 
 
@@ -158,11 +192,6 @@ def _lock_targets(config_home: Path, data_home: Path) -> tuple[tuple[str, Path],
 
 def inspect_profile_activity(config_home: str | Path, data_home: str | Path) -> ProfileActivity:
     """Classify whether the profile is stopped, without creating anything."""
-    if os.name == "nt":  # pragma: no cover - Windows only
-        return ProfileActivity(
-            ActivityState.UNKNOWN,
-            "当前平台无法只读证明 profile 已停止，拒绝创建备份",
-        )
     config = Path(config_home)
     data = Path(data_home)
     held: list[str] = []

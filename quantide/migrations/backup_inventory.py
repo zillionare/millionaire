@@ -820,13 +820,23 @@ def _component_reason(path: Path, is_final: bool) -> str | None:
         return REASON_UNREACHABLE_PREFIX
     except (OSError, ValueError):
         return REASON_UNSAFE
-    if stat.S_ISLNK(mode) and (is_final or not _is_system_alias(path)):
-        return REASON_SYMLINK
+    if stat.S_ISLNK(mode):
+        return None if (not is_final and _is_system_alias(path)) else REASON_SYMLINK
+    if not is_final and not stat.S_ISDIR(mode):
+        return REASON_UNREACHABLE_PREFIX
     return None
 
 
 def _is_system_alias(path: Path) -> bool:
     return os.name != "nt" and str(path) in _SYSTEM_ALIAS_ROOTS
+
+
+_HASH_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_BINARY", 0)
+)
 
 
 def _hash_regular_file(path: Path) -> tuple[int, str, int, int, int] | None:
@@ -835,9 +845,8 @@ def _hash_regular_file(path: Path) -> tuple[int, str, int, int, int] | None:
     Returns ``(size, sha256, device, inode, mtime_ns)`` taken from the open
     descriptor, so callers can bind later work to the exact file they read.
     """
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        descriptor = os.open(path, flags)
+        descriptor = os.open(path, _HASH_OPEN_FLAGS)
     except (OSError, ValueError):
         return None
     try:

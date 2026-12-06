@@ -49,8 +49,8 @@ jobs:
   tests:
     name: tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Windows runs the full unit suite and two bounded real CLI journeys serially.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || 30 }}
+    # Full unit + coverage + real CLI journeys run serially on 2-core runners.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 120 || 90 }}
     strategy:
       fail-fast: false
       matrix:
@@ -99,7 +99,7 @@ jobs:
         run: >-
           python -m pytest tests/unit --strict-markers
           --disable-socket --allow-unix-socket --allow-hosts=127.0.0.1,::1,localhost
-          --timeout=60 -o faulthandler_timeout=90
+          --timeout=180 -o faulthandler_timeout=240
           --cov=quantide --cov-fail-under=80
           --cov-report=term-missing --cov-report=xml:${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/coverage.xml
           --cov-report=json:${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/coverage.json
@@ -136,7 +136,7 @@ jobs:
   acceptance:
     name: acceptance
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

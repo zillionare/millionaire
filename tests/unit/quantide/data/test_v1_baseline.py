@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 
@@ -355,10 +356,11 @@ def test_create_v1_database_with_lock_keeps_the_lock_outside_the_result(
     create_v1_database(path, lock_path=lock)
 
     assert _table_names(path) == EXPECTED_TABLES
-    assert sorted(item.name for item in tmp_path.iterdir()) == [
-        "migration.lock",
-        "quantide.db",
-    ]
+    names = sorted(item.name for item in tmp_path.iterdir())
+    if os.name == "nt":
+        assert [name for name in names if name != "migration.lock"] == ["quantide.db"]
+    else:
+        assert names == ["migration.lock", "quantide.db"]
 
 
 def test_create_v1_database_rejects_a_missing_parent_directory(

@@ -858,9 +858,8 @@ def _require_restored_files(
 def _matches(path: Path, declared: BundleFile, created: _Created) -> bool:
     """Hash through a no-follow descriptor bound to this run's recorded inode."""
     expected = created.file_identity(path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        descriptor = os.open(path, flags)
+        descriptor = os.open(path, _SOURCE_FLAGS)
     except (OSError, ValueError):
         return False
     try:
