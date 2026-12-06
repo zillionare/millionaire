@@ -437,9 +437,8 @@ class _InventoryBuilder:
         raw = self.persisted.get(field, "")
         if not raw:
             return _Workspace(role, local, external, default, None, None, WORKSPACE_IMPLICIT)
-        try:
-            candidate = Path(raw).expanduser()
-        except (RuntimeError, ValueError, OSError):
+        candidate = _expand_user_path(raw)
+        if candidate is None:
             return _Workspace(role, local, external, default, None, REASON_UNSAFE)
         if "\x00" in raw or not candidate.is_absolute():
             reason = REASON_UNSAFE if "\x00" in raw else REASON_RELATIVE
@@ -777,6 +776,18 @@ def _entry_kind(path: Path) -> tuple[str, os.stat_result | None]:
     if stat.S_ISREG(info.st_mode):
         return _REGULAR, info
     return _OTHER, info
+
+
+def _expand_user_path(raw: str) -> Path | None:
+    """Expand ``~`` safely, rejecting unresolvable ``~account`` prefixes on Windows."""
+    try:
+        if os.name == "nt" and raw.startswith("~") and len(raw) > 1 and raw[1] not in ("/", "\\"):
+            home_token = raw.split("/", 1)[0].split("\\", 1)[0]
+            if not Path(home_token).expanduser().exists():
+                return None
+        return Path(raw).expanduser()
+    except (RuntimeError, ValueError, OSError):
+        return None
 
 
 def _unsafe_ancestor(candidate: Path) -> str | None:

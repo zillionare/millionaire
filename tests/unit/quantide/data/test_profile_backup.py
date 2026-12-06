@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import stat
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -42,7 +43,7 @@ def _profile(tmp_path: Path) -> tuple[Path, Path]:
     config.mkdir()
     data.mkdir()
     initialize_v1_profile(config, data_home=data, app_version="0.6.0")
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute("INSERT INTO app_state (id, runtime_mode) VALUES (1, 'paper')")
         connection.execute(
             "INSERT INTO orders (portfolio_id, asset, side, shares, qtoid) VALUES (?, ?, ?, ?, ?)",
@@ -107,9 +108,11 @@ def test_successful_backup_is_read_only_verifiable_and_source_is_unchanged(tmp_p
     for relative in PROFILE_BACKUP_FILES:
         assert (root / relative).is_file()
 
-    with sqlite3.connect(
-        f"{(root / DATABASE_RELATIVE_PATH).as_uri()}?mode=ro&immutable=1",
-        uri=True,
+    with closing(
+        sqlite3.connect(
+            f"{(root / DATABASE_RELATIVE_PATH).as_uri()}?mode=ro&immutable=1",
+            uri=True,
+        )
     ) as connection:
         assert connection.execute(
             "SELECT portfolio_id, asset, side, shares, qtoid FROM orders"

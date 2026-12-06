@@ -34,6 +34,7 @@ def _run(script: str, env_extra: dict[str, str], timeout: float = 120) -> dict:
     env = {k: v for k, v in os.environ.items() if not k.startswith("QUANTIDE_")}
     env.update(env_extra)
     env["PYTHONPATH"] = str(REPO)
+    env["PYTHONUTF8"] = "1"
     result = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
@@ -41,6 +42,8 @@ def _run(script: str, env_extra: dict[str, str], timeout: float = 120) -> dict:
         env=env,
         timeout=timeout,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if result.returncode != 0:
         raise AssertionError(

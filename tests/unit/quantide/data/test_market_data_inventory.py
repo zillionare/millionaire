@@ -14,6 +14,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -56,7 +57,7 @@ def _profile(tmp_path: Path) -> tuple[Path, Path]:
     config.mkdir()
     data.mkdir()
     initialize_v1_profile(config, data_home=data, app_version="0.6.0")
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute("INSERT INTO app_state (id, runtime_mode) VALUES (1, 'paper')")
     return config, data
 
@@ -343,7 +344,7 @@ def test_market_store_overlapping_a_profile_asset_is_unresolved(tmp_path):
     config, data = _profile(tmp_path)
     daily = data / "data" / "bars" / "daily"
     _write(daily / "000001.parquet", "bars")
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute("UPDATE app_state SET factor_dir = ? WHERE id = 1", (str(daily),))
 
     plan = plan_profile_inventory(config, data, include_data=True)

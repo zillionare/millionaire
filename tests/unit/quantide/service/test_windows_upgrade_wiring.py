@@ -227,6 +227,10 @@ def _candidate_runtime(tmp_path: Path) -> Path:
     return path
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Fake python.exe wrappers use POSIX #!/bin/sh scripts",
+)
 def test_old_runtime_sees_current_but_candidate_sees_pending(tmp_path: Path) -> None:
     """The ambiguity the review found: same frozen DB, different verdicts."""
     profile = _profile(tmp_path)
@@ -250,6 +254,10 @@ def test_prepare_refuses_without_a_provable_candidate(tmp_path: Path) -> None:
     assert caught.value.code == "CANDIDATE_UNPROVEN"
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Fake python.exe wrappers use POSIX #!/bin/sh scripts",
+)
 def test_prepare_resolves_profile_from_winsw_xml(tmp_path: Path, monkeypatch) -> None:
     base = tmp_path / "Millionaire"
     monkeypatch.setenv("MILLIONAIRE_SERVICE_HOME", str(base))
@@ -262,6 +270,10 @@ def test_prepare_resolves_profile_from_winsw_xml(tmp_path: Path, monkeypatch) ->
     assert decision.allowed is True and decision.verdict == "current"
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Fake python.exe wrappers use POSIX #!/bin/sh scripts",
+)
 def test_prepare_refuses_ambiguous_winsw_job(tmp_path: Path, monkeypatch) -> None:
     base = tmp_path / "Millionaire"
     monkeypatch.setenv("MILLIONAIRE_SERVICE_HOME", str(base))
@@ -388,6 +400,10 @@ def test_health_failure_is_reported() -> None:
 # --- real CLI subprocess --------------------------------------------------
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Fake python.exe wrappers use POSIX #!/bin/sh scripts",
+)
 def test_helper_cli_prepare_with_candidate(tmp_path: Path) -> None:
     profile = _profile(tmp_path)
     env = {
@@ -417,6 +433,10 @@ def test_helper_cli_prepare_with_candidate(tmp_path: Path) -> None:
     assert payload["ok"] is True and payload["verdict"] == "current"
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Fake python.exe wrappers use POSIX #!/bin/sh scripts",
+)
 def test_helper_cli_prepare_refuses_candidate_pending(tmp_path: Path) -> None:
     profile = _profile(tmp_path)
     env = {

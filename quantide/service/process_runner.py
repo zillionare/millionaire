@@ -15,7 +15,8 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from multiprocessing.process import BaseProcess
 from typing import Any
@@ -587,3 +588,20 @@ def run_isolated(
         _terminate(process, owned_group_hint)
         _close_windows_job(job)
         shutil.rmtree(work_dir, ignore_errors=True)
+
+
+@contextmanager
+def isolated_cwd(prefix: str = "quantide-provider-cwd-") -> Iterator[str]:
+    """Run inside a fresh scratch directory and restore cwd before cleanup.
+
+    Windows refuses to remove a directory while it is still the process's
+    current working directory (``WinError 32``), so the previous directory must
+    be restored before ``TemporaryDirectory`` exits.
+    """
+    previous = os.getcwd()
+    with tempfile.TemporaryDirectory(prefix=prefix) as scratch:
+        os.chdir(scratch)
+        try:
+            yield scratch
+        finally:
+            os.chdir(previous)

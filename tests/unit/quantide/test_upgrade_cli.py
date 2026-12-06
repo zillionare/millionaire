@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -175,7 +176,7 @@ def test_legacy_unversioned_database_is_refused(tmp_path):
     config_home = tmp_path / "legacy"
     config_home.mkdir()
     database = config_home / DATABASE_FILE_NAME
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("CREATE TABLE old_orders (id INTEGER PRIMARY KEY)")
     before = _snapshot(config_home)
 
@@ -192,7 +193,7 @@ def test_legacy_unversioned_database_is_refused(tmp_path):
 def test_newer_database_is_refused_without_modification(profile):
     config_home, _data_home = profile
     database = config_home / DATABASE_FILE_NAME
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute(
             "INSERT INTO schema_migrations "
             "(version, name, checksum, applied_at, app_version) "
@@ -212,7 +213,7 @@ def test_newer_database_is_refused_without_modification(profile):
 def test_checksum_mismatch_is_refused(profile):
     config_home, _data_home = profile
     database = config_home / DATABASE_FILE_NAME
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute(
             "UPDATE schema_migrations SET checksum = ?",
             ("sha256:" + "0" * 64,),
@@ -287,15 +288,26 @@ def test_partial_profile_is_unknown_not_current(profile):
 
 
 def test_held_profile_lock_is_reported_without_touching_the_lock(profile):
+    import os
+
     from filelock import FileLock
+
+    from quantide.core.kernel_lock import hold_lock
 
     config_home, data_home = profile
     lock_path = config_home / "quantide.initialize.lock"
     lock_path.write_bytes(b"existing-lock-bytes")
     before = _snapshot(config_home) | _snapshot(data_home)
 
-    with FileLock(str(lock_path), timeout=0):
-        payload, exit_code = doctor_payload(config_home=config_home)
+    if os.name == "nt":
+        held = hold_lock(lock_path, create=False)
+        try:
+            payload, exit_code = doctor_payload(config_home=config_home)
+        finally:
+            held.release()
+    else:
+        with FileLock(str(lock_path), timeout=0):
+            payload, exit_code = doctor_payload(config_home=config_home)
 
     assert exit_code == 5
     assert payload["status"] == StorageState.LOCKED.value
@@ -463,7 +475,7 @@ def test_migrate_apply_refuses_damaged_states_without_writing(tmp_path):
     config_home = tmp_path / "legacy"
     config_home.mkdir()
     database = config_home / DATABASE_FILE_NAME
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("CREATE TABLE old_orders (id INTEGER PRIMARY KEY)")
     before = _snapshot(config_home)
 
@@ -481,7 +493,7 @@ def test_migrate_apply_refuses_damaged_states_without_writing(tmp_path):
 def test_migrate_apply_refuses_a_newer_database(profile):
     config_home, data_home = profile
     database = config_home / DATABASE_FILE_NAME
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute(
             "INSERT INTO schema_migrations "
             "(version, name, checksum, applied_at, app_version) "
@@ -503,7 +515,7 @@ def test_migrate_apply_refuses_a_newer_database(profile):
 def test_migrate_apply_refuses_a_checksum_mismatch(profile):
     config_home, data_home = profile
     database = config_home / DATABASE_FILE_NAME
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("UPDATE schema_migrations SET checksum = ?", ("sha256:" + "0" * 64,))
     before = _snapshot(config_home) | _snapshot(data_home)
 
@@ -517,17 +529,30 @@ def test_migrate_apply_refuses_a_checksum_mismatch(profile):
 
 
 def test_migrate_apply_reports_a_held_lock_without_touching_it(profile):
+    import os
+
     from filelock import FileLock
+
+    from quantide.core.kernel_lock import hold_lock
 
     config_home, data_home = profile
     lock_path = config_home / "quantide.initialize.lock"
     lock_path.write_bytes(b"existing-lock-bytes")
     before = _snapshot(config_home) | _snapshot(data_home)
 
-    with FileLock(str(lock_path), timeout=0):
-        payload, exit_code = migrate_apply_payload(
-            config_home=config_home, backup_dir=str(config_home.parent / "backup")
-        )
+    if os.name == "nt":
+        held = hold_lock(lock_path, create=False)
+        try:
+            payload, exit_code = migrate_apply_payload(
+                config_home=config_home, backup_dir=str(config_home.parent / "backup")
+            )
+        finally:
+            held.release()
+    else:
+        with FileLock(str(lock_path), timeout=0):
+            payload, exit_code = migrate_apply_payload(
+                config_home=config_home, backup_dir=str(config_home.parent / "backup")
+            )
 
     assert exit_code == 5
     assert payload["status"] == StorageState.LOCKED.value

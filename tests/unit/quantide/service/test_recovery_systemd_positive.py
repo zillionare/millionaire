@@ -9,6 +9,7 @@ default production layout unchanged. No real service manager is invoked.
 
 from __future__ import annotations
 
+import os
 import shlex
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,6 +18,8 @@ from unittest.mock import patch
 import pytest
 
 from quantide.service import host_service
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="systemd unit tests require POSIX paths")
 
 
 def _capture(tmp_path: Path):

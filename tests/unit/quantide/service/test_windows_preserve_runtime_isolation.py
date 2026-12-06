@@ -17,11 +17,17 @@ Every system-service call is a stand-in; no real install, service or registry.
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.skipif(
+    os.name == "nt",
+    reason="Fake python.exe wrappers in these unit tests use POSIX #!/bin/sh scripts",
+)
 
 from quantide.migrations import PRODUCTION_REGISTRY, Migration, compute_checksum
 from quantide.service import windows_migration, windows_preserve

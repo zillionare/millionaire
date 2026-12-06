@@ -24,6 +24,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -36,6 +37,7 @@ def _env(config: Path, data: Path) -> dict[str, str]:
     env["QUANTIDE_CONFIG_HOME"] = str(config)
     env["QUANTIDE_DATA_HOME"] = str(data)
     env["PYTHONPATH"] = str(REPO)
+    env["PYTHONUTF8"] = "1"
     return env
 
 
@@ -48,6 +50,8 @@ def _run_cli(
         cwd=str(cwd),
         env=_env(config, data),
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=180,
     )
 
@@ -78,7 +82,7 @@ def _initialize(config: Path, data: Path, *, config_home_is_ready: bool = True) 
 
 
 def _seed_orders(config: Path) -> None:
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute("INSERT INTO app_state (id, runtime_mode) VALUES (1, 'paper')")
         connection.execute(
             "INSERT INTO orders (portfolio_id, asset, side, shares, qtoid) "
@@ -140,7 +144,10 @@ def test_real_backup_output_saves_sqlite_config_and_orders_without_secrets(
     assert not any("market-snapshots" in name or "cache.bin" in name for name in files)
 
     # Orders and app state survive in the snapshot byte-for-byte as rows.
-    with sqlite3.connect(target / "profile_core" / "config" / "quantide.db") as connection:
+    with (
+        closing(sqlite3.connect(target / "profile_core" / "config" / "quantide.db")) as connection,
+        connection,
+    ):
         orders = connection.execute(
             "SELECT portfolio_id, asset, side, shares, qtoid FROM orders"
         ).fetchall()

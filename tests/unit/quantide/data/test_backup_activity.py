@@ -35,7 +35,15 @@ def _snapshot(directory: Path) -> dict[str, tuple[int | str, str]]:
         if item.is_symlink():
             snapshot[key] = ("link", str(item.readlink()))
         elif item.is_file():
-            snapshot[key] = (item.stat().st_size, hashlib.sha256(item.read_bytes()).hexdigest())
+            info = item.stat()
+            try:
+                digest = hashlib.sha256(item.read_bytes()).hexdigest()
+            except PermissionError:
+                if os.name != "nt":
+                    raise
+                snapshot[key] = ("locked", f"{info.st_size}:{info.st_mtime_ns}")
+            else:
+                snapshot[key] = (info.st_size, digest)
         else:
             snapshot[key] = ("dir", "")
     return snapshot
@@ -208,11 +216,11 @@ def test_exclusive_hold_refuses_a_held_instance_lock_without_writing(
         with pytest.raises(ProfileActivityError) as caught:
             with exclusive_profile(config, data):
                 pytest.fail("must not enter")
+        assert _snapshot(tmp_path) == before
     finally:
         lock.release()
 
     assert caught.value.state is StorageState.LOCKED
-    assert _snapshot(tmp_path) == before
 
 
 def test_exclusive_hold_refuses_a_held_init_lock_without_writing(tmp_path: Path) -> None:
@@ -223,11 +231,11 @@ def test_exclusive_hold_refuses_a_held_init_lock_without_writing(tmp_path: Path)
         with pytest.raises(ProfileActivityError) as caught:
             with exclusive_profile(config, data):
                 pytest.fail("must not enter")
+        assert _snapshot(tmp_path) == before
     finally:
         lock.release()
 
     assert caught.value.state is StorageState.LOCKED
-    assert _snapshot(tmp_path) == before
 
 
 def test_exclusive_hold_refuses_an_unverifiable_lock_path(tmp_path: Path) -> None:
@@ -273,6 +281,7 @@ def test_exclusive_hold_creates_only_the_instance_scaffold_not_a_migration_lock(
     assert _snapshot(tmp_path) == before
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot unlink an open locked file")
 def test_exclusive_hold_never_removes_a_replacement_instance_lock(
     tmp_path: Path,
 ) -> None:

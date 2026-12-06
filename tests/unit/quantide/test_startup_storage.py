@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -48,7 +49,13 @@ def _snapshot(*roots: Path) -> dict[str, bytes]:
         for item in sorted(root.rglob("*")):
             relative = f"{root.name}/{item.relative_to(root)}"
             if item.is_file():
-                state[relative] = item.read_bytes()
+                try:
+                    state[relative] = item.read_bytes()
+                except PermissionError:
+                    if os.name != "nt":
+                        raise
+                    info = item.stat()
+                    state[relative] = f"<locked:{info.st_size}:{info.st_mtime_ns}>".encode()
             else:
                 state[relative] = b"<dir>"
     return state
@@ -77,14 +84,10 @@ def test_valid_profile_boots_without_legacy_schema_ddl(
         calls.append("called")
         raise AssertionError("_init_tables must not run for an existing v1 profile")
 
-    monkeypatch.setattr(
-        sqlite_module.SQLiteDB, "_init_tables", forbidden_init_tables
-    )
+    monkeypatch.setattr(sqlite_module.SQLiteDB, "_init_tables", forbidden_init_tables)
 
     try:
-        app = create_app(
-            app_config_dir=config_home, enforce_single_instance=False
-        )
+        app = create_app(app_config_dir=config_home, enforce_single_instance=False)
     finally:
         _close_db()
 
@@ -214,9 +217,7 @@ def test_provably_empty_config_home_keeps_the_fresh_entry(
     config_home = tmp_path / "config-home"
 
     try:
-        app = create_app(
-            app_config_dir=config_home, enforce_single_instance=False
-        )
+        app = create_app(app_config_dir=config_home, enforce_single_instance=False)
     finally:
         _close_db()
 
@@ -284,17 +285,13 @@ def test_persisted_app_state_locates_separated_data_home(
     monkeypatch.delenv("QUANTIDE_DATA_HOME", raising=False)
     connection = sqlite3.connect(config_home / DATABASE_FILE_NAME)
     try:
-        connection.execute(
-            "INSERT INTO app_state (id, app_home) VALUES (1, ?)", (str(data_home),)
-        )
+        connection.execute("INSERT INTO app_state (id, app_home) VALUES (1, ?)", (str(data_home),))
         connection.commit()
     finally:
         connection.close()
 
     try:
-        app = create_app(
-            app_config_dir=config_home, enforce_single_instance=False
-        )
+        app = create_app(app_config_dir=config_home, enforce_single_instance=False)
     finally:
         _close_db()
 
@@ -325,8 +322,7 @@ def _mark_initialized(config_home: Path, data_home: Path) -> None:
     connection = sqlite3.connect(config_home / DATABASE_FILE_NAME)
     try:
         connection.execute(
-            "INSERT INTO app_state (id, init_completed, init_step, app_home) "
-            "VALUES (1, 1, ?, ?)",
+            "INSERT INTO app_state (id, init_completed, init_step, app_home) VALUES (1, 1, ?, ?)",
             (WIZARD_FINAL_STEP, str(data_home)),
         )
         connection.commit()
@@ -337,9 +333,7 @@ def _mark_initialized(config_home: Path, data_home: Path) -> None:
 def _app_state_home(config_home: Path) -> str | None:
     connection = sqlite3.connect(config_home / DATABASE_FILE_NAME)
     try:
-        row = connection.execute(
-            "SELECT app_home FROM app_state WHERE id = 1"
-        ).fetchone()
+        row = connection.execute("SELECT app_home FROM app_state WHERE id = 1").fetchone()
     finally:
         connection.close()
     return None if row is None else str(row[0] or "")
@@ -391,9 +385,7 @@ def test_initialized_business_uses_verified_saved_data_home(
     )
 
     try:
-        app = create_app(
-            app_config_dir=config_home, enforce_single_instance=False
-        )
+        app = create_app(app_config_dir=config_home, enforce_single_instance=False)
     finally:
         _close_db()
 
@@ -443,9 +435,7 @@ def test_initialized_same_directory_profile_boots_on_verified_home(
     )
 
     try:
-        app = create_app(
-            app_config_dir=config_home, enforce_single_instance=False
-        )
+        app = create_app(app_config_dir=config_home, enforce_single_instance=False)
     finally:
         _close_db()
 
@@ -527,9 +517,7 @@ def test_incomplete_initialization_enters_wizard_without_binding_data_home(
     )
 
     try:
-        app = create_app(
-            app_config_dir=config_home, enforce_single_instance=False
-        )
+        app = create_app(app_config_dir=config_home, enforce_single_instance=False)
     finally:
         _close_db()
 
@@ -547,9 +535,7 @@ def test_persisted_app_state_takes_priority_over_environment(
     other_config, other_data = _profile(tmp_path / "other")
     connection = sqlite3.connect(config_home / DATABASE_FILE_NAME)
     try:
-        connection.execute(
-            "INSERT INTO app_state (id, app_home) VALUES (1, ?)", (str(other_data),)
-        )
+        connection.execute("INSERT INTO app_state (id, app_home) VALUES (1, ?)", (str(other_data),))
         connection.commit()
     finally:
         connection.close()
@@ -686,9 +672,7 @@ def test_preopened_valid_profile_is_reused_after_live_validation(
     monkeypatch.setenv("QUANTIDE_DATA_HOME", str(data_home))
     db.open_existing(config_home / DATABASE_FILE_NAME)
     try:
-        app = create_app(
-            app_config_dir=config_home, enforce_single_instance=False
-        )
+        app = create_app(app_config_dir=config_home, enforce_single_instance=False)
     finally:
         _close_db()
 

@@ -10,8 +10,10 @@ eligibility is re-derived from bytes, not from a version, path or flag.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -63,15 +65,23 @@ def _registry(verify=_verify_v2, apply=_apply_v2):
 
 
 def _snapshot(root: Path) -> dict[str, bytes]:
-    return {
-        item.relative_to(root).as_posix(): item.read_bytes()
-        for item in sorted(root.rglob("*"))
-        if item.is_file()
-    }
+    snapshot: dict[str, bytes] = {}
+    for item in sorted(root.rglob("*")):
+        if not item.is_file():
+            continue
+        key = item.relative_to(root).as_posix()
+        try:
+            snapshot[key] = item.read_bytes()
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            info = item.stat()
+            snapshot[key] = f"<locked:{info.st_size}:{info.st_mtime_ns}>".encode()
+    return snapshot
 
 
 def _ledger(path: Path) -> list[tuple[object, ...]]:
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         return connection.execute(
             "SELECT id, label, quantity, unit_price_cents, status, status_code "
             "FROM review_ledger ORDER BY id"
@@ -79,12 +89,12 @@ def _ledger(path: Path) -> list[tuple[object, ...]]:
 
 
 def _user_version(path: Path) -> int:
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         return connection.execute("PRAGMA user_version").fetchone()[0]
 
 
 def _history(path: Path) -> list[tuple[int, str]]:
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         return connection.execute(
             "SELECT version, name FROM schema_migrations ORDER BY version"
         ).fetchall()
@@ -181,7 +191,7 @@ def test_backup_from_stale_business_state_is_refused(tmp_path: Path) -> None:
     _bundle(profile, bundle)
     # A business change after the backup means the bundle no longer matches the
     # current pre-migration state, even though the profile and schema do.
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute(
             "INSERT INTO orders (portfolio_id, asset, side, shares, qtoid) "
             "VALUES ('review-acct', '000002.SZ', 1, 10.0, 'late')"
@@ -243,10 +253,10 @@ def test_held_migration_lock_is_refused(tmp_path: Path) -> None:
                 backup_dir=bundle,
                 registry=_registry(),
             )
+        assert _snapshot(profile) == before
 
     assert caught.value.code == "LOCKED"
     assert caught.value.exit_code == 5
-    assert _snapshot(profile) == before
     assert _user_version(database) == 1
 
 
@@ -256,7 +266,7 @@ def test_verify_failure_rolls_back_and_keeps_v1(tmp_path: Path) -> None:
     bundle = tmp_path / "bundle"
     _bundle(profile, bundle)
     oracle = json.loads((FIXTURE / "expected.json").read_text(encoding="utf-8"))
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         before_rows = connection.execute(
             "SELECT id, display_name, quantity, unit_price_cents, status "
             "FROM review_ledger ORDER BY id"
@@ -279,7 +289,7 @@ def test_verify_failure_rolls_back_and_keeps_v1(tmp_path: Path) -> None:
     assert caught.value.exit_code == 5
     assert _user_version(database) == 1
     assert _history(database) == [(1, "v1_baseline")]
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(review_ledger)")}
         after_rows = connection.execute(
             "SELECT id, display_name, quantity, unit_price_cents, status "
@@ -350,7 +360,7 @@ def test_cli_eligible_backup_reports_migrated(tmp_path, monkeypatch) -> None:
     assert data["lock_acquired"] is True
     assert _user_version(profile / "quantide.db") == 2
     # The applied history keeps the real v1 checksum and appends v2.
-    with sqlite3.connect(profile / "quantide.db") as connection:
+    with closing(sqlite3.connect(profile / "quantide.db")) as connection, connection:
         rows = connection.execute(
             "SELECT version, checksum FROM schema_migrations ORDER BY version"
         ).fetchall()
@@ -398,7 +408,7 @@ def test_source_change_between_checks_aborts_before_any_write(tmp_path: Path, mo
         if calls["n"] == 1:
             # A business write lands after the first check but before the
             # migration lock is taken; the pre-write re-check must catch it.
-            with sqlite3.connect(database) as connection:
+            with closing(sqlite3.connect(database)) as connection, connection:
                 connection.execute(
                     "INSERT INTO orders (portfolio_id, asset, side, shares, qtoid) "
                     "VALUES ('review-acct', '000002.SZ', 1, 10.0, 'race')"
@@ -574,7 +584,7 @@ def test_source_index_added_after_backup_is_refused_before_any_write(tmp_path):
     _bundle(profile, bundle)
     # A source-only index means the backup no longer equals the current logical
     # schema, so the write must be refused before the first transaction.
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("CREATE INDEX review_recent_orders ON orders(tm DESC)")
     before = _snapshot(profile)
 
@@ -610,7 +620,7 @@ def test_source_schema_addition_is_refused(tmp_path, ddl):
     database = profile / "quantide.db"
     bundle = tmp_path / "bundle"
     _bundle(profile, bundle)
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute(ddl)
     before = _snapshot(profile)
 
@@ -633,7 +643,7 @@ def test_source_schema_removal_is_refused(tmp_path):
     database = profile / "quantide.db"
     bundle = tmp_path / "bundle"
     _bundle(profile, bundle)
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("DROP INDEX idx_trades_qtoid")
     before = _snapshot(profile)
 
@@ -656,7 +666,7 @@ def test_source_schema_modification_is_refused(tmp_path):
     database = profile / "quantide.db"
     bundle = tmp_path / "bundle"
     _bundle(profile, bundle)
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("DROP INDEX idx_trades_qtoid")
         connection.execute("CREATE INDEX idx_trades_qtoid ON trades(qtoid, tm)")
     before = _snapshot(profile)
@@ -687,7 +697,7 @@ def test_history_metadata_change_is_refused(tmp_path, column, value):
     database = profile / "quantide.db"
     bundle = tmp_path / "bundle"
     _bundle(profile, bundle)
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute(f"UPDATE schema_migrations SET {column} = {value} WHERE version = 1")
     before = _snapshot(profile)
 

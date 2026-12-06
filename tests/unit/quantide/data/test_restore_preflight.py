@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -56,15 +57,13 @@ def _separate_profile(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     for directory in (config, data, factors, strategies):
         directory.mkdir(mode=0o700, parents=True)
     initialize_v1_profile(config, data_home=data, app_version="0.6.0")
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(
-            "INSERT INTO app_state (id,app_home,factor_dir,strategy_dir) "
-            "VALUES (1,?,?,?)",
+            "INSERT INTO app_state (id,app_home,factor_dir,strategy_dir) VALUES (1,?,?,?)",
             (str(data), str(factors), str(strategies)),
         )
         connection.execute(
-            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) VALUES (?,?,?,?,?)",
             ORDER,
         )
     _write_facts(config)
@@ -90,13 +89,10 @@ def _same_directory_profile(tmp_path: Path) -> Path:
     profile = (tmp_path / "source" / "profile").resolve()
     profile.mkdir(mode=0o700, parents=True)
     initialize_v1_profile(profile, app_version="0.6.0")
-    with sqlite3.connect(profile / "quantide.db") as connection:
+    with closing(sqlite3.connect(profile / "quantide.db")) as connection, connection:
+        connection.execute("INSERT INTO app_state (id,factor_dir,strategy_dir) VALUES (1,'','')")
         connection.execute(
-            "INSERT INTO app_state (id,factor_dir,strategy_dir) VALUES (1,'','')"
-        )
-        connection.execute(
-            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) VALUES (?,?,?,?,?)",
             ORDER,
         )
     (profile / "factors").mkdir()
@@ -122,7 +118,7 @@ def _shared_bundle(tmp_path: Path) -> Path:
     (config / "factors" / "local.py").write_bytes(b"FACTOR_LOCAL\n")
     (config / "strategies").mkdir()
     (config / "strategies" / "local.py").write_bytes(b"STRATEGY_LOCAL\n")
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(
             "UPDATE app_state SET factor_dir=?, strategy_dir=? WHERE id=1",
             (str(shared), str(shared)),
@@ -233,10 +229,8 @@ def test_same_directory_external_workspace_needs_a_disjoint_root(tmp_path):
     external = (tmp_path / "external").resolve()
     external.mkdir()
     (external / "factor.py").write_bytes(FACTOR)
-    with sqlite3.connect(profile / "quantide.db") as connection:
-        connection.execute(
-            "UPDATE app_state SET factor_dir=? WHERE id=1", (str(external),)
-        )
+    with closing(sqlite3.connect(profile / "quantide.db")) as connection, connection:
+        connection.execute("UPDATE app_state SET factor_dir=? WHERE id=1", (str(external),))
     bundle = (tmp_path / "bundle").resolve()
     create_profile_bundle(profile, profile, bundle)
     _move_away((profile, external))
@@ -302,9 +296,7 @@ def test_incompatible_bundle_version_is_refused(tmp_path, field):
             encoding="utf-8",
         )
     else:
-        manifest.write_text(
-            payload.replace('"db_schema": 1', '"db_schema": 2'), encoding="utf-8"
-        )
+        manifest.write_text(payload.replace('"db_schema": 1', '"db_schema": 2'), encoding="utf-8")
     target = (tmp_path / "target").resolve()
 
     error = _error(plan_restore, bundle, config_home=target)
@@ -494,9 +486,7 @@ def test_running_target_is_refused_before_any_write(tmp_path):
     data.mkdir()
     initialize_v1_profile(config, data_home=data, app_version="0.6.0")
     before = (_tree(config), _tree(data))
-    guard = acquire_instance_guard(
-        config / ".quantide.pid", "Millionaire", publish_pid=False
-    )
+    guard = acquire_instance_guard(config / ".quantide.pid", "Millionaire", publish_pid=False)
     try:
         error = _error(
             plan_restore,
@@ -682,9 +672,7 @@ def test_plan_does_not_trust_a_tampered_caller_copy(tmp_path):
     original = manifest.read_text(encoding="utf-8")
     digest = hashlib.sha256(b"tampered").hexdigest()
     manifest.write_text(
-        original.replace(
-            hashlib.sha256(MODEL).hexdigest(), digest
-        ),
+        original.replace(hashlib.sha256(MODEL).hexdigest(), digest),
         encoding="utf-8",
     )
 
@@ -811,15 +799,13 @@ def test_same_directory_plan_relocates_a_non_empty_app_home_to_the_profile(tmp_p
     profile = (tmp_path / "source" / "profile").resolve()
     profile.mkdir(mode=0o700, parents=True)
     initialize_v1_profile(profile, app_version="0.6.0")
-    with sqlite3.connect(profile / "quantide.db") as connection:
+    with closing(sqlite3.connect(profile / "quantide.db")) as connection, connection:
         connection.execute(
-            "INSERT INTO app_state (id,app_home,factor_dir,strategy_dir) "
-            "VALUES (1,?, '', '')",
+            "INSERT INTO app_state (id,app_home,factor_dir,strategy_dir) VALUES (1,?, '', '')",
             (str(profile),),
         )
         connection.execute(
-            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) VALUES (?,?,?,?,?)",
             ORDER,
         )
     bundle = (tmp_path / "bundle").resolve()
@@ -927,10 +913,8 @@ def test_same_directory_rehearsal_relocates_external_workspaces_like_the_drill(t
     external = (tmp_path / "external").resolve()
     external.mkdir()
     (external / "factor.py").write_bytes(FACTOR)
-    with sqlite3.connect(profile / "quantide.db") as connection:
-        connection.execute(
-            "UPDATE app_state SET factor_dir=? WHERE id=1", (str(external),)
-        )
+    with closing(sqlite3.connect(profile / "quantide.db")) as connection, connection:
+        connection.execute("UPDATE app_state SET factor_dir=? WHERE id=1", (str(external),))
     bundle = (tmp_path / "bundle").resolve()
     create_profile_bundle(profile, profile, bundle)
     _move_away((profile, external))
@@ -959,9 +943,7 @@ def test_same_directory_explicit_data_root_must_pass_literal_checks(tmp_path):
     ancestor = (tmp_path / "ancestor").resolve()
     ancestor.symlink_to(base, target_is_directory=True)
 
-    terminal = _error(
-        plan_restore, bundle, config_home=config, data_home=terminal_link
-    )
+    terminal = _error(plan_restore, bundle, config_home=config, data_home=terminal_link)
     through_ancestor = _error(
         plan_restore,
         bundle,

@@ -37,7 +37,7 @@ def _bundle(root: Path) -> Path:
 
 
 def _orders(database: Path) -> list[tuple]:
-    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as connection:
+    with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as connection:
         return connection.execute(
             "SELECT qtoid, asset, side, shares, tm, price FROM orders ORDER BY qtoid"
         ).fetchall()
@@ -49,7 +49,7 @@ def test_recover_profile_rebuilds_matching_v1_data(tmp_path: Path) -> None:
 
     assert recovered.db_schema == 1
     database = recovered.config_home / "quantide.db"
-    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as connection:
+    with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as connection:
         assert connection.execute("pragma user_version").fetchone()[0] == 1
     assert recovered.orders
     assert _orders(database) == list(recovered.orders)

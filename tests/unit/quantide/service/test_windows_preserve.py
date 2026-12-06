@@ -16,12 +16,18 @@ No real install/service/registry; only temporary prefixes and fake executables.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 import pytest
 
 from quantide.service import windows_preserve
+
+pytestmark = pytest.mark.skipif(
+    os.name == "nt",
+    reason="Fake python.exe wrappers in these unit tests use POSIX #!/bin/sh scripts",
+)
 
 _PROBE_WRAPPER = """#!/bin/sh
 case "$1" in

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,7 @@ def _profile(tmp_path: Path) -> tuple[Path, Path]:
     config.mkdir(parents=True)
     data.mkdir()
     initialize_v1_profile(config, data_home=data, app_version="0.6.0")
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute("INSERT INTO app_state (id, runtime_mode) VALUES (1, 'paper')")
         connection.execute(
             "INSERT INTO orders (portfolio_id, asset, side, shares, qtoid) VALUES (?, ?, ?, ?, ?)",
@@ -45,7 +46,7 @@ def _profile(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def _set_directories(config: Path, factor: str, strategy: str) -> None:
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(
             "UPDATE app_state SET factor_dir = ?, strategy_dir = ? WHERE id = 1",
             (factor, strategy),

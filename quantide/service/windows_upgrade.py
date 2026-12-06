@@ -166,6 +166,7 @@ def _candidate_resolution(python: Path, config_home: Path, data_home: Path) -> d
         timeout=120,
         env={
             **__import__("os").environ,
+            "PYTHONUTF8": "1",
             "QUANTIDE_CONFIG_HOME": str(config_home),
             "QUANTIDE_DATA_HOME": str(data_home),
         },
@@ -202,6 +203,7 @@ def _candidate_check(
         timeout=120,
         env={
             **__import__("os").environ,
+            "PYTHONUTF8": "1",
             "QUANTIDE_CONFIG_HOME": str(config_home),
             "QUANTIDE_DATA_HOME": str(data_home),
         },

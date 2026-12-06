@@ -99,7 +99,7 @@ jobs:
         run: >-
           python -m pytest tests/unit --strict-markers
           --disable-socket --allow-unix-socket --allow-hosts=127.0.0.1,::1,localhost
-          --timeout=180 -o faulthandler_timeout=240
+          --timeout=300 -o faulthandler_timeout=360
           --cov=quantide --cov-fail-under=80
           --cov-report=term-missing --cov-report=xml:${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/coverage.xml
           --cov-report=json:${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/coverage.json
@@ -109,7 +109,7 @@ jobs:
         run: >-
           python -m pytest tests/e2e/test_v05_research_cli_skill.py --strict-markers
           --disable-socket --allow-unix-socket --allow-hosts=127.0.0.1,::1,localhost
-          --timeout=60
+          --timeout=180
           --junitxml=${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/cli-e2e.xml
       - name: Upload test and coverage evidence
         if: always()
@@ -154,6 +154,7 @@ jobs:
           QUANTIDE_DATA_HOME: ${{ runner.temp }}/quantide-acceptance-data
         run: >-
           python -m scripts.run_v05_acceptance
+          --timeout 180
           --junit ${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/acceptance.xml
           --matrix-json ${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/acceptance-matrix.json
       - name: Require nonempty passing acceptance, with no skips

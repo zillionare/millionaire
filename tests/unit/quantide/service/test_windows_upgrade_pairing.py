@@ -25,6 +25,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -142,7 +143,7 @@ def test_stale_saved_app_home_is_refused(tmp_path: Path, monkeypatch) -> None:
     data.mkdir()
     stale.mkdir()
     initialize_v1_profile(config, data_home=data)
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(
             "INSERT OR REPLACE INTO app_state (id, app_home) VALUES (1, ?)", (str(stale),)
         )
@@ -232,9 +233,11 @@ def test_real_cli_refuses_cross_profile_pair(tmp_path: Path, monkeypatch) -> Non
             "--candidate-python",
             sys.executable,
         ],
-        env=env,
+        env={**env, "PYTHONUTF8": "1"},
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
         check=False,
     )

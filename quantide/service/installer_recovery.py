@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -54,7 +55,7 @@ class RecoveredProfile:
 
 
 def _orders(database: Path) -> tuple[tuple[object, ...], ...]:
-    with sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True) as connection:
+    with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as connection:
         return tuple(
             connection.execute(
                 "SELECT qtoid, asset, side, shares, tm, price FROM orders ORDER BY qtoid"
@@ -63,7 +64,7 @@ def _orders(database: Path) -> tuple[tuple[object, ...], ...]:
 
 
 def _user_version(database: Path) -> int:
-    with sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True) as connection:
+    with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as connection:
         return int(connection.execute("pragma user_version").fetchone()[0])
 
 

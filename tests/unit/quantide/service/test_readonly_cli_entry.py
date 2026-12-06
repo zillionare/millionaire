@@ -33,6 +33,7 @@ def _run_cli(args: list[str], config_home: Path, data_home: Path) -> tuple[int, 
     env["QUANTIDE_CONFIG_HOME"] = str(config_home)
     env["QUANTIDE_DATA_HOME"] = str(data_home)
     env["PYTHONPATH"] = str(REPO)
+    env["PYTHONUTF8"] = "1"
     result = subprocess.run(
         [sys.executable, "-m", "quantide.cli", *args],
         capture_output=True,
@@ -40,6 +41,8 @@ def _run_cli(args: list[str], config_home: Path, data_home: Path) -> tuple[int, 
         env=env,
         timeout=120,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     payload = json.loads(result.stdout) if result.stdout.strip() else {}
     return result.returncode, payload, result.stderr
@@ -59,12 +62,15 @@ def test_doctor_and_migrate_check_are_registered() -> None:
     """Both read-only commands appear in the parser help."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("QUANTIDE_")}
     env["PYTHONPATH"] = str(REPO)
+    env["PYTHONUTF8"] = "1"
     result = subprocess.run(
         [sys.executable, "-m", "quantide.cli", "--help"],
         capture_output=True,
         cwd=str(REPO),
         env=env,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=60,
     )
     assert result.returncode == 0

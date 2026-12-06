@@ -39,6 +39,7 @@ from quantide.service.process_runner import (
     MEMORY,
     SUCCEEDED,
     TIMEOUT,
+    isolated_cwd,
     run_isolated,
 )
 
@@ -302,8 +303,7 @@ def _produce_child(payload: dict[str, Any]) -> dict[str, Any]:
     records the module set after it returns.
     """
     _prepare_child(payload)
-    with tempfile.TemporaryDirectory(prefix="quantide-provider-cwd-") as scratch:
-        os.chdir(scratch)
+    with isolated_cwd():
         result = _produce_inside(payload)
     _write_boundary_record(payload)
     return result
@@ -922,8 +922,7 @@ def _discovery_child(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
     _prepare_child(payload)
-    with tempfile.TemporaryDirectory(prefix="quantide-provider-cwd-") as scratch:
-        os.chdir(scratch)
+    with isolated_cwd():
         discovery = discover_providers(payload["directory"])
         return ProviderMetadataDiscovery.from_discovery(discovery).as_dict()
 
@@ -949,8 +948,7 @@ def _sync_child(payload: dict[str, Any]) -> dict[str, Any]:
 
     _prepare_child(payload)
     data_home = _bind_data_home(payload.get("data_home"))
-    with tempfile.TemporaryDirectory(prefix="quantide-provider-cwd-") as scratch:
-        os.chdir(scratch)
+    with isolated_cwd():
         try:
             plan = sync_provider(
                 payload["provider"],

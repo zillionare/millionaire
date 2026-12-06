@@ -206,6 +206,9 @@ def test_invalid_utf8_bytes_are_unreadable_not_fatal(tmp_path: Path) -> None:
 def test_non_regular_file_is_unreadable_without_blocking(tmp_path: Path) -> None:
     import os
 
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFO requires POSIX")
+
     from quantide.service.baostock_usage import read_local_usage
 
     fifo = tmp_path / "baostock-budget.json"

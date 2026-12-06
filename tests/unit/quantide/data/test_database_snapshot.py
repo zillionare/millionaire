@@ -11,6 +11,7 @@ import hashlib
 import os
 import sqlite3
 import stat
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -32,10 +33,8 @@ def _source(tmp_path: Path) -> Path:
     directory.mkdir()
     database = directory / "quantide.db"
     create_v1_database(database, app_version="0.6.0")
-    with sqlite3.connect(database) as connection:
-        connection.execute(
-            "INSERT INTO app_state (id, runtime_mode) VALUES (1, 'paper')"
-        )
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("INSERT INTO app_state (id, runtime_mode) VALUES (1, 'paper')")
         connection.execute(
             "INSERT INTO orders (portfolio_id, asset, side, shares, qtoid) "
             "VALUES ('p1', 'AAPL', 1, 10, 'order-1')"
@@ -89,7 +88,10 @@ def test_snapshot_is_readable_and_leaves_the_source_untouched(tmp_path):
         "trades",
     )
 
-    with sqlite3.connect(f"{target.as_uri()}?mode=ro&immutable=1", uri=True) as connection:
+    with (
+        closing(sqlite3.connect(f"{target.as_uri()}?mode=ro&immutable=1", uri=True)) as connection,
+        connection,
+    ):
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
         assert connection.execute(
             "SELECT version, name, checksum FROM schema_migrations"
@@ -100,9 +102,9 @@ def test_snapshot_is_readable_and_leaves_the_source_untouched(tmp_path):
                 "sha256:21bf0ceb97f6b30490e96e3052440c6e88a692adf7b08bdf27819b7795185bca",
             )
         ]
-        assert connection.execute(
-            "SELECT runtime_mode FROM app_state WHERE id = 1"
-        ).fetchone() == ("paper",)
+        assert connection.execute("SELECT runtime_mode FROM app_state WHERE id = 1").fetchone() == (
+            "paper",
+        )
         assert connection.execute(
             "SELECT portfolio_id, asset, side, shares, qtoid FROM orders"
         ).fetchall() == [("p1", "AAPL", 1, 10.0, "order-1")]
@@ -225,7 +227,7 @@ def test_symlinked_source_alias_is_refused(tmp_path):
 
 def test_unversioned_source_is_refused(tmp_path):
     database = tmp_path / "legacy.db"
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("CREATE TABLE old_orders (id INTEGER PRIMARY KEY)")
     target = _target(tmp_path)
 
@@ -253,9 +255,7 @@ def test_empty_or_missing_source_is_refused(tmp_path):
     assert caught.value.state is StorageState.MISSING
 
 
-def test_injected_snapshot_failure_leaves_no_target_or_foreign_files(
-    tmp_path, monkeypatch
-):
+def test_injected_snapshot_failure_leaves_no_target_or_foreign_files(tmp_path, monkeypatch):
     database = _source(tmp_path)
     target = _target(tmp_path)
     foreign = target.parent / "someone-else.txt"
@@ -276,9 +276,7 @@ def test_injected_snapshot_failure_leaves_no_target_or_foreign_files(
     assert str(tmp_path) not in str(caught.value)
     assert not target.exists()
     assert foreign.read_text(encoding="utf-8") == "keep"
-    assert sorted(entry.name for entry in target.parent.iterdir()) == [
-        "someone-else.txt"
-    ]
+    assert sorted(entry.name for entry in target.parent.iterdir()) == ["someone-else.txt"]
 
 
 def test_injected_publish_failure_leaves_no_target_or_staging(tmp_path, monkeypatch):
@@ -288,9 +286,7 @@ def test_injected_publish_failure_leaves_no_target_or_staging(tmp_path, monkeypa
 
     def fail(staging, destination):
         del staging, destination
-        raise SnapshotError(
-            StorageState.UNKNOWN, "injected publish failure", stage="publish"
-        )
+        raise SnapshotError(StorageState.UNKNOWN, "injected publish failure", stage="publish")
 
     monkeypatch.setattr(backup_module, "_publish", fail)
 
@@ -307,11 +303,9 @@ def test_user_tables_excludes_sqlite_internal_names_but_keeps_sqlite_prefixed_us
 ):
     database = _source(tmp_path)
     target = _target(tmp_path)
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("CREATE TABLE sqliteX (id INTEGER PRIMARY KEY)")
-        connection.execute(
-            "CREATE TABLE counter (id INTEGER PRIMARY KEY AUTOINCREMENT)"
-        )
+        connection.execute("CREATE TABLE counter (id INTEGER PRIMARY KEY AUTOINCREMENT)")
 
     snapshot = snapshot_stopped_database(database, target)
 

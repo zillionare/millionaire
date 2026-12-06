@@ -14,6 +14,7 @@ is a stand-in that records calls -- nothing is installed, started or touched.
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -22,6 +23,11 @@ import pytest
 
 from quantide.service import windows_upgrade
 from quantide.service.windows_preserve import PreservedRuntime, preserve_runtime
+
+pytestmark = pytest.mark.skipif(
+    os.name == "nt",
+    reason="Fake python.exe wrappers in these unit tests use POSIX #!/bin/sh scripts",
+)
 
 FIXTURE = Path(__file__).resolve().parents[4] / "tests" / "assets" / "upgrade" / "v06_v1_baseline"
 

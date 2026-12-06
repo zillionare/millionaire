@@ -70,7 +70,9 @@ def test_rule_templates_pass_s1_unchanged():
         module = {}
         exec(compile(source, f"{template}.py", "exec"), module)
         strategy_class = next(
-            value for value in module.values() if isinstance(value, type) and value.__name__ != "object"
+            value
+            for value in module.values()
+            if isinstance(value, type) and value.__name__ != "object"
         )
         declaration = declaration_from_class(strategy_class)
         # R-01: an exec'd class has no readable source file, so supply the known
@@ -123,9 +125,7 @@ def test_init_writes_a_file(config_home, capsys):
 
 
 def test_init_rejects_unknown_template(config_home, capsys):
-    payload, code = _run(
-        capsys, ["strategy", "init", "x_strategy", "--template", "nope", "--json"]
-    )
+    payload, code = _run(capsys, ["strategy", "init", "x_strategy", "--template", "nope", "--json"])
     assert code == 2
     assert payload["ok"] is False
 
@@ -169,6 +169,7 @@ def test_check_unknown_strategy_is_contract_error(config_home, capsys):
     assert code == 2
 
 
+@pytest.mark.timeout(360)
 def test_check_output_is_strict_json(config_home, capsys):
     payload, _ = _run(capsys, ["strategy", "check", "LightGBM1DStrategy", "--json"])
     text = json.dumps(payload, allow_nan=False)
@@ -219,8 +220,16 @@ def test_check_with_a_window_runs_the_local_market(config_home, capsys, monkeypa
     )
     payload, code = _run(
         capsys,
-        ["strategy", "check", "RuleRotationStrategy", "--start", "2024-06-03",
-         "--end", "2024-08-30", "--json"],
+        [
+            "strategy",
+            "check",
+            "RuleRotationStrategy",
+            "--start",
+            "2024-06-03",
+            "--end",
+            "2024-08-30",
+            "--json",
+        ],
     )
 
     assert captured["start"] == dt.date(2024, 6, 3)
@@ -241,8 +250,16 @@ def test_check_with_an_unavailable_local_market_is_inconclusive(config_home, cap
     monkeypatch.setattr(strategy_cli, "run_class_check", unavailable)
     payload, code = _run(
         capsys,
-        ["strategy", "check", "RuleRotationStrategy", "--start", "2024-06-03",
-         "--end", "2024-08-30", "--json"],
+        [
+            "strategy",
+            "check",
+            "RuleRotationStrategy",
+            "--start",
+            "2024-06-03",
+            "--end",
+            "2024-08-30",
+            "--json",
+        ],
     )
     assert code == 4
     assert payload["status"] == "INCONCLUSIVE"

@@ -77,8 +77,7 @@ def _profile_with_port(root: Path, port: int) -> Path:
     connection = sqlite3.connect(config / "quantide.db")
     try:
         connection.execute(
-            "INSERT OR REPLACE INTO app_state (id, app_host, app_port) "
-            "VALUES (1, ?, ?)",
+            "INSERT OR REPLACE INTO app_state (id, app_host, app_port) VALUES (1, ?, ?)",
             ("127.0.0.1", port),
         )
         connection.commit()
@@ -98,9 +97,11 @@ def _run_wait_script(config: Path, *arguments: str) -> subprocess.CompletedProce
     return subprocess.run(
         [sys.executable, str(WAIT_SCRIPT), *arguments],
         cwd=ROOT,
-        env=env,
+        env={**env, "PYTHONUTF8": "1"},
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
         check=False,
     )
@@ -162,9 +163,7 @@ def test_installer_expectation_probes_the_installed_runtime_path(monkeypatch):
         captured["command"] = command
         return json.dumps(asdict(target))
 
-    monkeypatch.setattr(
-        "scripts.verify_installer.subprocess.check_output", fake_check_output
-    )
+    monkeypatch.setattr("scripts.verify_installer.subprocess.check_output", fake_check_output)
     assert installation.expected_health() == target
     assert captured["command"][0] == str(Path(sys.executable))
 
@@ -230,9 +229,7 @@ def test_wait_script_rejects_missing_fields_wrong_versions_and_bad_states(tmp_pa
         port = server.server_address[1]
         config = _profile_with_port(tmp_path / f"case-{index}", port)
         try:
-            result = _run_wait_script(
-                config, "--strict", "--timeout", "0.3", "--interval", "0.02"
-            )
+            result = _run_wait_script(config, "--strict", "--timeout", "0.3", "--interval", "0.02")
         finally:
             server.shutdown()
             server.server_close()

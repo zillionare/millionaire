@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -76,14 +77,20 @@ def _profile(tmp_path: Path) -> Path:
 
 
 def _orders(database: Path) -> list[tuple]:
-    with sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True) as connection:
+    with (
+        closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as connection,
+        connection,
+    ):
         return connection.execute(
             "SELECT qtoid, asset, side, shares, tm, price FROM orders ORDER BY qtoid"
         ).fetchall()
 
 
 def _user_version(database: Path) -> int:
-    with sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True) as connection:
+    with (
+        closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as connection,
+        connection,
+    ):
         return int(connection.execute("pragma user_version").fetchone()[0])
 
 
@@ -871,9 +878,11 @@ def test_migrate_cli_current_profile_is_a_noop(tmp_path: Path) -> None:
             "--recovery-root",
             str(tmp_path / "recovery"),
         ],
-        env=env,
+        env={**env, "PYTHONUTF8": "1"},
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
         check=False,
     )

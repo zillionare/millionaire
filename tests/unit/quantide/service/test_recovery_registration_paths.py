@@ -17,6 +17,7 @@ substring containment. Only fake OS runners and temporary prefixes are used.
 
 from __future__ import annotations
 
+import os
 import shlex
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
@@ -58,6 +59,7 @@ def _systemd_install(monkeypatch, tmp_path, *, base: Path, config: Path, data: P
     return rendered.read_text(), manager
 
 
+@pytest.mark.skipif(os.name == "nt", reason="systemd unit tests require POSIX paths")
 @pytest.mark.parametrize("split", [False, True], ids=["same-root", "split-roots"])
 def test_systemd_readwrite_paths_parse_to_controlled_entries(
     tmp_path: Path, monkeypatch, split: bool

@@ -46,7 +46,15 @@ def _tree(root: Path) -> dict[str, tuple[str, str]]:
         if item.is_symlink():
             snapshot[key] = ("link", str(item.readlink()))
         elif item.is_file():
-            snapshot[key] = ("file", hashlib.sha256(item.read_bytes()).hexdigest())
+            try:
+                digest = hashlib.sha256(item.read_bytes()).hexdigest()
+            except PermissionError:
+                if os.name != "nt":
+                    raise
+                info = item.stat()
+                snapshot[key] = ("locked", f"{info.st_size}:{info.st_mtime_ns}")
+            else:
+                snapshot[key] = ("file", digest)
         else:
             snapshot[key] = ("dir", "")
     return snapshot
@@ -298,12 +306,12 @@ def test_active_service_lock_is_refused_without_writing(profile: Path, tmp_path:
     before = _tree(profile)
     try:
         payload, exit_code = backup_cli.backup_create(_args(tmp_path / "out"))
+        assert _tree(profile) == before
     finally:
         lock.release()
 
     assert exit_code == 5
     assert payload["status"] == "LOCKED"
-    assert _tree(profile) == before
     assert not (tmp_path / "out").exists()
 
 
@@ -315,12 +323,12 @@ def test_active_initialization_lock_is_refused_without_writing(
     before = _tree(profile)
     try:
         payload, exit_code = backup_cli.backup_create(_args(tmp_path / "out"))
+        assert _tree(profile) == before
     finally:
         lock.release()
 
     assert exit_code == 5
     assert payload["status"] == "LOCKED"
-    assert _tree(profile) == before
     assert not (tmp_path / "out").exists()
 
 

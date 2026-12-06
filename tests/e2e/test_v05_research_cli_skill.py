@@ -98,8 +98,10 @@ def _run(env: dict[str, str], *args: str) -> tuple[int, dict[str, object]]:
         [sys.executable, env["CLI_RUNNER"], *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
-        env=env,
+        env={**env, "PYTHONUTF8": "1"},
         check=False,
     )
     stdout = completed.stdout.strip()

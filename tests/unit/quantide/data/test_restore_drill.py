@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -48,14 +49,13 @@ def _profile(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
     for directory in (config, data, factors, strategies):
         directory.mkdir(mode=0o700, parents=True)
     initialize_v1_profile(config, data_home=data, app_version="0.6.0")
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(
             "INSERT INTO app_state (id,factor_dir,strategy_dir) VALUES (1,?,?)",
             (str(factors), str(strategies)),
         )
         connection.execute(
-            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) VALUES (?,?,?,?,?)",
             ORDER,
         )
     (config / "models").mkdir()
@@ -99,7 +99,7 @@ def test_restore_rehearsal_rebuilds_facts_and_passes_strict_inspector(tmp_path):
         "limitations": [],
         "profile_id": restored.profile_id,
     }
-    with sqlite3.connect(restored.config_home / "quantide.db") as connection:
+    with closing(sqlite3.connect(restored.config_home / "quantide.db")) as connection, connection:
         assert connection.execute(
             "SELECT portfolio_id,asset,side,shares,qtoid FROM orders"
         ).fetchall() == [ORDER]
@@ -123,12 +123,10 @@ def test_restore_rehearsal_rebuilds_facts_and_passes_strict_inspector(tmp_path):
         data_home=restored.data_home,
     )
     assert inspection.state is StorageState.CURRENT
-    config_id = json.loads(
-        (restored.config_home / "config_manifest.json").read_bytes()
-    )["profile_id"]
-    data_id = json.loads(
-        (restored.data_home / "data_manifest.json").read_bytes()
-    )["profile_id"]
+    config_id = json.loads((restored.config_home / "config_manifest.json").read_bytes())[
+        "profile_id"
+    ]
+    data_id = json.loads((restored.data_home / "data_manifest.json").read_bytes())["profile_id"]
     assert config_id == data_id == restored.profile_id
 
     # The original candidate bundle is byte-stable.
@@ -143,16 +141,14 @@ def test_same_bundle_restores_to_two_independent_sandboxes(tmp_path):
 
     assert first.profile_id == second.profile_id
     assert first.factor_dir != second.factor_dir
-    with sqlite3.connect(second.config_home / "quantide.db") as connection:
+    with closing(sqlite3.connect(second.config_home / "quantide.db")) as connection, connection:
         assert connection.execute("SELECT qtoid FROM orders").fetchone() == ("ord-89",)
 
 
 def test_app_home_is_relocated_into_the_sandbox(tmp_path):
     config, data, factors, strategies, _root = _profile(tmp_path)
-    with sqlite3.connect(config / "quantide.db") as connection:
-        connection.execute(
-            "UPDATE app_state SET app_home=? WHERE id=1", (str(data),)
-        )
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
+        connection.execute("UPDATE app_state SET app_home=? WHERE id=1", (str(data),))
     bundle = (tmp_path / "bundle").resolve()
     create_profile_bundle(config, data, bundle)
     for directory in (config, data, factors, strategies):
@@ -162,20 +158,18 @@ def test_app_home_is_relocated_into_the_sandbox(tmp_path):
     restored = restore_candidate_bundle(bundle, sandbox)
 
     assert restored.app_home == str(sandbox / "data")
-    with sqlite3.connect(restored.config_home / "quantide.db") as connection:
-        assert connection.execute(
-            "SELECT app_home FROM app_state WHERE id=1"
-        ).fetchone() == (str(sandbox / "data"),)
+    with closing(sqlite3.connect(restored.config_home / "quantide.db")) as connection, connection:
+        assert connection.execute("SELECT app_home FROM app_state WHERE id=1").fetchone() == (
+            str(sandbox / "data"),
+        )
 
 
 def test_empty_workspace_settings_stay_empty_and_default_files_restore(tmp_path):
     config, data, _factors, _strategies, _root = _profile(tmp_path)
-    with sqlite3.connect(config / "quantide.db") as connection:
-        connection.execute(
-            "UPDATE app_state SET factor_dir='', strategy_dir='' WHERE id=1"
-        )
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
+        connection.execute("UPDATE app_state SET factor_dir='', strategy_dir='' WHERE id=1")
     (config / "factors").mkdir()
-    (config / "factors" / "local.py").write_bytes(B"VALUE = 2\n")
+    (config / "factors" / "local.py").write_bytes(b"VALUE = 2\n")
     bundle = (tmp_path / "bundle").resolve()
     create_profile_bundle(config, data, bundle)
     for directory in (config, data):
@@ -262,7 +256,7 @@ def _shared_bundle(tmp_path: Path, *, populated: bool = True):
     (config / "factors" / "local.py").write_bytes(b"FACTOR_LOCAL\n")
     (config / "strategies").mkdir()
     (config / "strategies" / "local.py").write_bytes(b"STRATEGY_LOCAL\n")
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(
             "UPDATE app_state SET factor_dir=?, strategy_dir=? WHERE id=1",
             (str(shared), str(shared)),
@@ -275,7 +269,7 @@ def _shared_bundle(tmp_path: Path, *, populated: bool = True):
 
 
 def _shared_settings(result):
-    with sqlite3.connect(result.config_home / "quantide.db") as connection:
+    with closing(sqlite3.connect(result.config_home / "quantide.db")) as connection, connection:
         return connection.execute(
             "SELECT factor_dir,strategy_dir FROM app_state WHERE id=1"
         ).fetchone()
@@ -292,15 +286,9 @@ def test_shared_populated_workspace_restores_one_active_root_and_copies(tmp_path
     assert factor == strategy == shared_root
     assert (Path(factor) / "code.py").read_bytes() == b"VALUE = 3\n"
     assert (result.config_home / "factors" / "local.py").read_bytes() == b"FACTOR_LOCAL\n"
-    assert (
-        result.config_home / "strategies" / "local.py"
-    ).read_bytes() == b"STRATEGY_LOCAL\n"
+    assert (result.config_home / "strategies" / "local.py").read_bytes() == b"STRATEGY_LOCAL\n"
     # Only one active copy of the shared file exists in the sandbox.
-    copies = [
-        path
-        for path in sandbox.rglob("code.py")
-        if path.is_file()
-    ]
+    copies = [path for path in sandbox.rglob("code.py") if path.is_file()]
     assert copies == [Path(factor) / "code.py"]
 
 
@@ -315,9 +303,7 @@ def test_shared_empty_workspace_recreates_one_empty_active_root(tmp_path):
     assert Path(factor).is_dir()
     assert not any(Path(factor).iterdir())
     assert (result.config_home / "factors" / "local.py").read_bytes() == b"FACTOR_LOCAL\n"
-    assert (
-        result.config_home / "strategies" / "local.py"
-    ).read_bytes() == b"STRATEGY_LOCAL\n"
+    assert (result.config_home / "strategies" / "local.py").read_bytes() == b"STRATEGY_LOCAL\n"
 
 
 def test_shared_workspace_restores_to_two_independent_sandboxes(tmp_path):
@@ -338,7 +324,7 @@ def test_shared_workspace_with_mismatched_settings_is_refused(tmp_path):
     alias = str(shared).replace("/private/var/", "/var/", 1)
     if alias == str(shared):
         pytest.skip("no /var platform alias on this host")
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(
             "UPDATE app_state SET factor_dir=?, strategy_dir=? WHERE id=1",
             (str(shared), alias),
@@ -358,9 +344,7 @@ def test_shared_workspace_without_duplicate_evidence_is_refused(tmp_path):
     bundle, _shared = _shared_bundle(tmp_path, populated=True)
     manifest_path = bundle / "bundle_manifest.json"
     payload = json.loads(manifest_path.read_bytes())
-    payload["excluded"] = [
-        item for item in payload["excluded"] if item["category"] != "duplicate"
-    ]
+    payload["excluded"] = [item for item in payload["excluded"] if item["category"] != "duplicate"]
     manifest_path.write_bytes(json.dumps(payload).encode())
     sandbox = (tmp_path / "sandbox-no-dup").resolve()
 
@@ -418,13 +402,9 @@ def test_shared_sqlite_without_shared_manifest_is_refused(tmp_path):
     }
     manifest_path = bundle / "bundle_manifest.json"
     payload = json.loads(manifest_path.read_bytes())
-    payload["excluded"] = [
-        item for item in payload["excluded"] if item["category"] != "duplicate"
-    ]
+    payload["excluded"] = [item for item in payload["excluded"] if item["category"] != "duplicate"]
     payload["limitations"] = [
-        item
-        for item in payload["limitations"]
-        if item != "shared_workspace_duplicate_roles"
+        item for item in payload["limitations"] if item != "shared_workspace_duplicate_roles"
     ]
     for item in payload["workspaces"]:
         if item["name"] == "strategies":
@@ -446,19 +426,18 @@ def test_shared_sqlite_without_shared_manifest_is_refused(tmp_path):
         if path.is_file()
     }
     # Everything except the deliberately edited manifest is byte-stable.
-    assert after["user_files/config/strategies/local.py"] == before[
-        "user_files/config/strategies/local.py"
-    ]
-    assert after["user_files/config/factors/local.py"] == before[
-        "user_files/config/factors/local.py"
-    ]
+    assert (
+        after["user_files/config/strategies/local.py"]
+        == before["user_files/config/strategies/local.py"]
+    )
+    assert (
+        after["user_files/config/factors/local.py"] == before["user_files/config/factors/local.py"]
+    )
 
 
 def test_both_empty_settings_remain_two_implicit_defaults(tmp_path):
     """Two empty settings must not be mistaken for the shared-equal case."""
-    bundle = _layout_bundle(
-        tmp_path, {"mode": "implicit"}, {"mode": "implicit"}
-    )
+    bundle = _layout_bundle(tmp_path, {"mode": "implicit"}, {"mode": "implicit"})
     result = restore_candidate_bundle(bundle, (tmp_path / "sandbox").resolve())
 
     assert _restored_settings(result)[1:] == ("", "")
@@ -495,9 +474,7 @@ def test_parent_symlink_alias_is_refused_with_zero_writes(tmp_path):
     assert list(real.iterdir()) == []
 
 
-def test_first_write_enospc_is_controlled_and_cleans_owned_artifacts(
-    tmp_path, monkeypatch
-):
+def test_first_write_enospc_is_controlled_and_cleans_owned_artifacts(tmp_path, monkeypatch):
     bundle, _tree_before = _make_bundle(tmp_path)
     sandbox = (tmp_path / "sandbox-enospc").resolve()
     calls = {"count": 0}
@@ -538,9 +515,7 @@ def test_midway_foreign_replacement_is_preserved(tmp_path, monkeypatch):
     assert (sandbox / "config" / "quantide.db").read_bytes() == foreign
 
 
-def test_missing_database_is_refused_without_creating_an_empty_sqlite(
-    tmp_path, monkeypatch
-):
+def test_missing_database_is_refused_without_creating_an_empty_sqlite(tmp_path, monkeypatch):
     bundle, _tree_before = _make_bundle(tmp_path)
     sandbox = (tmp_path / "sandbox-nodb").resolve()
     original = restore_drill._copy_core
@@ -555,7 +530,6 @@ def test_missing_database_is_refused_without_creating_an_empty_sqlite(
         restore_candidate_bundle(bundle, sandbox)
 
     assert not sandbox.exists()
-
 
 
 def _layout_bundle(tmp_path: Path, factor: dict, strategy: dict):
@@ -593,14 +567,13 @@ def _layout_bundle(tmp_path: Path, factor: dict, strategy: dict):
             stored[name] = str(local)
         else:  # pragma: no cover - guard against typos in tests
             raise AssertionError(spec["mode"])
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(
             "INSERT INTO app_state (id,factor_dir,strategy_dir) VALUES (1,?,?)",
             (stored["factors"], stored["strategies"]),
         )
         connection.execute(
-            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) VALUES (?,?,?,?,?)",
             ORDER,
         )
     bundle = (tmp_path / "bundle").resolve()
@@ -611,7 +584,7 @@ def _layout_bundle(tmp_path: Path, factor: dict, strategy: dict):
 
 
 def _restored_settings(result) -> tuple[str, str, str]:
-    with sqlite3.connect(result.config_home / "quantide.db") as connection:
+    with closing(sqlite3.connect(result.config_home / "quantide.db")) as connection, connection:
         return connection.execute(
             "SELECT app_home,factor_dir,strategy_dir FROM app_state WHERE id=1"
         ).fetchone()
@@ -635,9 +608,7 @@ def _assert_workspace(result, name, mode, expected_bytes, retained=False):
 
 
 def test_both_implicit_defaults_stay_empty(tmp_path):
-    bundle = _layout_bundle(
-        tmp_path, {"mode": "implicit"}, {"mode": "implicit"}
-    )
+    bundle = _layout_bundle(tmp_path, {"mode": "implicit"}, {"mode": "implicit"})
     result = restore_candidate_bundle(bundle, (tmp_path / "sandbox").resolve())
 
     _assert_workspace(result, "factors", "implicit", b"implicit\n")
@@ -654,18 +625,12 @@ def test_both_external_with_retained_local_copies(tmp_path):
     )
     result = restore_candidate_bundle(bundle, (tmp_path / "sandbox").resolve())
 
-    _assert_workspace(
-        result, "factors", "external", b"external\n", retained=True
-    )
-    _assert_workspace(
-        result, "strategies", "external", b"external\n", retained=True
-    )
+    _assert_workspace(result, "factors", "external", b"external\n", retained=True)
+    _assert_workspace(result, "strategies", "external", b"external\n", retained=True)
 
 
 def test_both_explicit_default_roots(tmp_path):
-    bundle = _layout_bundle(
-        tmp_path, {"mode": "local"}, {"mode": "local"}
-    )
+    bundle = _layout_bundle(tmp_path, {"mode": "local"}, {"mode": "local"})
     result = restore_candidate_bundle(bundle, (tmp_path / "sandbox").resolve())
 
     _assert_workspace(result, "factors", "local", b"local\n")
@@ -697,9 +662,7 @@ def test_mixed_local_factor_and_external_strategy(tmp_path):
     result = restore_candidate_bundle(bundle, (tmp_path / "sandbox").resolve())
 
     _assert_workspace(result, "factors", "local", b"local\n")
-    _assert_workspace(
-        result, "strategies", "external", b"external\n", retained=True
-    )
+    _assert_workspace(result, "strategies", "external", b"external\n", retained=True)
 
 
 def test_empty_explicit_local_default_restores_to_config_dir(tmp_path):
@@ -712,14 +675,13 @@ def test_empty_explicit_local_default_restores_to_config_dir(tmp_path):
     (config / "factors").mkdir()
     (config / "strategies").mkdir()
     (config / "strategies" / "kept.py").write_bytes(b"kept\n")
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(
             "INSERT INTO app_state (id,factor_dir,strategy_dir) VALUES (1,?,?)",
             (str((config / "factors").resolve()), str((config / "strategies").resolve())),
         )
         connection.execute(
-            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) VALUES (?,?,?,?,?)",
             ORDER,
         )
     bundle = (tmp_path / "bundle").resolve()
@@ -755,14 +717,13 @@ def test_empty_external_with_populated_local_other_side(tmp_path):
     empty_external.mkdir()
     (config / "strategies").mkdir()
     (config / "strategies" / "entry.py").write_bytes(b"local\n")
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(
             "INSERT INTO app_state (id,factor_dir,strategy_dir) VALUES (1,?,?)",
             (str(empty_external), str((config / "strategies").resolve())),
         )
         connection.execute(
-            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) VALUES (?,?,?,?,?)",
             ORDER,
         )
     bundle = (tmp_path / "bundle").resolve()
@@ -796,14 +757,13 @@ def test_empty_external_root_restores_to_existing_sandbox_dir(tmp_path):
     initialize_v1_profile(config, data_home=data, app_version="0.6.0")
     empty_external = (tmp_path / "ext-empty").resolve()
     empty_external.mkdir()
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(
             "INSERT INTO app_state (id,factor_dir,strategy_dir) VALUES (1,?,?)",
             (str(empty_external), ""),
         )
         connection.execute(
-            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) VALUES (?,?,?,?,?)",
             ORDER,
         )
     bundle = (tmp_path / "bundle").resolve()
@@ -829,9 +789,7 @@ def test_empty_external_root_restores_to_existing_sandbox_dir(tmp_path):
 
 def test_missing_workspace_layout_facts_are_refused(tmp_path):
     """A bundle without the controlled layout facts is refused, not guessed."""
-    bundle = _layout_bundle(
-        tmp_path, {"mode": "external"}, {"mode": "local"}
-    )
+    bundle = _layout_bundle(tmp_path, {"mode": "external"}, {"mode": "local"})
     manifest_path = bundle / "bundle_manifest.json"
     payload = json.loads(manifest_path.read_bytes())
     del payload["workspaces"]
@@ -846,9 +804,7 @@ def test_missing_workspace_layout_facts_are_refused(tmp_path):
 
 def test_contradictory_workspace_layout_fact_is_refused(tmp_path):
     """Declared kind contradicting the stored value and roles is refused."""
-    bundle = _layout_bundle(
-        tmp_path, {"mode": "external"}, {"mode": "local"}
-    )
+    bundle = _layout_bundle(tmp_path, {"mode": "external"}, {"mode": "local"})
     manifest_path = bundle / "bundle_manifest.json"
     payload = json.loads(manifest_path.read_bytes())
     for item in payload["workspaces"]:
@@ -866,9 +822,7 @@ def test_contradictory_workspace_layout_fact_is_refused(tmp_path):
 
 def test_implicit_fact_with_non_empty_setting_is_refused(tmp_path):
     """A declared implicit kind cannot override a non-empty SQLite setting."""
-    bundle = _layout_bundle(
-        tmp_path, {"mode": "external"}, {"mode": "local"}
-    )
+    bundle = _layout_bundle(tmp_path, {"mode": "external"}, {"mode": "local"})
     manifest_path = bundle / "bundle_manifest.json"
     payload = json.loads(manifest_path.read_bytes())
     for item in payload["workspaces"]:
@@ -895,14 +849,13 @@ def test_empty_external_with_retained_local_copy_keeps_both(tmp_path):
     empty_external.mkdir()
     (config / "factors").mkdir()
     (config / "factors" / "retained.py").write_bytes(b"retained\n")
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(
             "INSERT INTO app_state (id,factor_dir,strategy_dir) VALUES (1,?,?)",
             (str(empty_external), ""),
         )
         connection.execute(
-            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) VALUES (?,?,?,?,?)",
             ORDER,
         )
     bundle = (tmp_path / "bundle").resolve()
@@ -921,17 +874,13 @@ def test_empty_external_with_retained_local_copy_keeps_both(tmp_path):
     result = restore_candidate_bundle(bundle, sandbox)
 
     assert (sandbox / "factors").is_dir() and not any((sandbox / "factors").iterdir())
-    assert (
-        sandbox / "config" / "factors" / "retained.py"
-    ).read_bytes() == b"retained\n"
+    assert (sandbox / "config" / "factors" / "retained.py").read_bytes() == b"retained\n"
     assert _restored_settings(result)[1] == str(sandbox / "factors")
 
 
 def test_old_bundle_without_layout_evidence_is_refused(tmp_path):
     """A pre-layout bundle version is refused instead of guessed."""
-    bundle = _layout_bundle(
-        tmp_path, {"mode": "implicit"}, {"mode": "implicit"}
-    )
+    bundle = _layout_bundle(tmp_path, {"mode": "implicit"}, {"mode": "implicit"})
     manifest_path = bundle / "bundle_manifest.json"
     payload = json.loads(manifest_path.read_bytes())
     payload["bundle_version"] = 2
@@ -950,13 +899,10 @@ def _same_directory_profile(tmp_path: Path) -> Path:
     root = (tmp_path / "same-profile").resolve()
     root.mkdir(mode=0o700)
     initialize_v1_profile(root, data_home=root, app_version="0.6.0")
-    with sqlite3.connect(root / "quantide.db") as connection:
+    with closing(sqlite3.connect(root / "quantide.db")) as connection, connection:
+        connection.execute("INSERT INTO app_state (id, runtime_mode) VALUES (1, 'paper')")
         connection.execute(
-            "INSERT INTO app_state (id, runtime_mode) VALUES (1, 'paper')"
-        )
-        connection.execute(
-            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) VALUES (?,?,?,?,?)",
             ORDER,
         )
         connection.execute(
@@ -970,9 +916,7 @@ def _same_directory_profile(tmp_path: Path) -> Path:
     (root / "models").mkdir()
     (root / "models" / "ref.bin").write_bytes(MODEL)
     (root / "audit-reports").mkdir()
-    (root / "audit-reports" / "report.json").write_text(
-        '{"kind":"restore"}', encoding="utf-8"
-    )
+    (root / "audit-reports" / "report.json").write_text('{"kind":"restore"}', encoding="utf-8")
     # Default-excluded market data marker; it must never be copied.
     (root / "data").mkdir()
     (root / "data" / "market-marker.bin").write_bytes(b"MARKET-DATA")
@@ -993,22 +937,20 @@ def test_same_directory_profile_restores_config_equals_data(tmp_path):
     assert result.config_home == result.data_home == sandbox / "profile"
     assert result.app_home == ""
     assert (result.config_home / "models" / "ref.bin").read_bytes() == MODEL
-    assert (
-        result.config_home / "audit-reports" / "report.json"
-    ).read_text(encoding="utf-8") == '{"kind":"restore"}'
+    assert (result.config_home / "audit-reports" / "report.json").read_text(
+        encoding="utf-8"
+    ) == '{"kind":"restore"}'
     # Market data is default-excluded and never recreated in the sandbox.
     assert not (sandbox / "data").exists()
     assert not any(sandbox.rglob("market-marker.bin"))
-    with sqlite3.connect(result.config_home / "quantide.db") as connection:
-        assert connection.execute(
-            "SELECT qtoid FROM orders"
-        ).fetchall() == [("ord-89",)]
-        assert connection.execute(
-            "SELECT tid,asset,amount FROM trades"
-        ).fetchall() == [("trade-1", "STOCK-7", 125.0)]
-        assert connection.execute(
-            "SELECT asset,shares FROM positions"
-        ).fetchall() == [("STOCK-7", 1.0)]
+    with closing(sqlite3.connect(result.config_home / "quantide.db")) as connection, connection:
+        assert connection.execute("SELECT qtoid FROM orders").fetchall() == [("ord-89",)]
+        assert connection.execute("SELECT tid,asset,amount FROM trades").fetchall() == [
+            ("trade-1", "STOCK-7", 125.0)
+        ]
+        assert connection.execute("SELECT asset,shares FROM positions").fetchall() == [
+            ("STOCK-7", 1.0)
+        ]
     inspection = require_current_profile(
         result.config_home / "quantide.db",
         config_manifest_path=result.config_home / "config_manifest.json",
@@ -1090,7 +1032,7 @@ def test_same_directory_with_external_workspace_and_app_home(tmp_path):
     (external / "strategy.py").write_bytes(STRATEGY)
     (root / "factors").mkdir()
     (root / "factors" / "local.py").write_bytes(FACTOR)
-    with sqlite3.connect(root / "quantide.db") as connection:
+    with closing(sqlite3.connect(root / "quantide.db")) as connection, connection:
         connection.execute(
             "UPDATE app_state SET app_home=?, factor_dir=?, strategy_dir=? WHERE id=1",
             (str(root), str((root / "factors").resolve()), str(external)),

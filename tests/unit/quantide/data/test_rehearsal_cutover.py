@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -45,14 +46,12 @@ def _same_directory_bundle(tmp_path: Path, name: str, order: tuple) -> Path:
     profile = (tmp_path / f"source-{name}" / "profile").resolve()
     profile.mkdir(mode=0o700, parents=True)
     initialize_v1_profile(profile, app_version="0.6.0")
-    with sqlite3.connect(profile / "quantide.db") as connection:
+    with closing(sqlite3.connect(profile / "quantide.db")) as connection, connection:
         connection.execute(
-            "INSERT INTO app_state (id,app_home,factor_dir,strategy_dir) "
-            "VALUES (1,'', '', '')"
+            "INSERT INTO app_state (id,app_home,factor_dir,strategy_dir) VALUES (1,'', '', '')"
         )
         connection.execute(
-            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) VALUES (?,?,?,?,?)",
             order,
         )
     (profile / "models").mkdir()
@@ -200,11 +199,10 @@ def test_marker_cannot_be_repointed_at_an_unknown_or_escaping_slot(tmp_path):
 
 
 def _orders(profile: Path) -> tuple[tuple, ...]:
-    with sqlite3.connect(profile / "quantide.db") as connection:
+    with closing(sqlite3.connect(profile / "quantide.db")) as connection, connection:
         return tuple(
             connection.execute(
-                "SELECT portfolio_id, asset, side, shares, qtoid "
-                "FROM orders ORDER BY qtoid"
+                "SELECT portfolio_id, asset, side, shares, qtoid FROM orders ORDER BY qtoid"
             ).fetchall()
         )
 
@@ -355,6 +353,8 @@ def test_lock_held_by_another_process_is_refused_then_reacquired_after_kill(tmp_
         cwd=str(Path(__file__).resolve().parents[4]),
         stdout=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     try:
         assert child.stdout is not None
@@ -397,15 +397,13 @@ def test_corrupt_candidate_is_refused_before_slot_or_marker_write(tmp_path):
 def _profile_with_order(profile: Path, order: tuple, *, app_home: str = "") -> None:
     profile.mkdir(mode=0o700, parents=True)
     initialize_v1_profile(profile, app_version="0.6.0")
-    with sqlite3.connect(profile / "quantide.db") as connection:
+    with closing(sqlite3.connect(profile / "quantide.db")) as connection, connection:
         connection.execute(
-            "INSERT INTO app_state (id,app_home,factor_dir,strategy_dir) "
-            "VALUES (1,?,'','')",
+            "INSERT INTO app_state (id,app_home,factor_dir,strategy_dir) VALUES (1,?,'','')",
             (app_home,),
         )
         connection.execute(
-            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) VALUES (?,?,?,?,?)",
             order,
         )
 
@@ -429,7 +427,7 @@ def _same_directory_external_bundle(
     (root / other).mkdir()
     (root / other / "local.py").write_bytes(b"VALUE = 2\n")
     stored = {workspace: str(external), other: str(root / other)}
-    with sqlite3.connect(root / "quantide.db") as connection:
+    with closing(sqlite3.connect(root / "quantide.db")) as connection, connection:
         connection.execute(
             "UPDATE app_state SET factor_dir=?, strategy_dir=? WHERE id=1",
             (stored["factors"], stored["strategies"]),
@@ -447,7 +445,7 @@ def _same_directory_local_bundle(tmp_path: Path, name: str, order: tuple) -> Pat
     for workspace in ("factors", "strategies"):
         (root / workspace).mkdir()
         (root / workspace / "entry.py").write_bytes(workspace.encode())
-    with sqlite3.connect(root / "quantide.db") as connection:
+    with closing(sqlite3.connect(root / "quantide.db")) as connection, connection:
         connection.execute(
             "UPDATE app_state SET factor_dir=?, strategy_dir=? WHERE id=1",
             (str(root / "factors"), str(root / "strategies")),
@@ -467,7 +465,7 @@ def _same_directory_shared_bundle(tmp_path: Path, name: str, order: tuple) -> Pa
     for workspace in ("factors", "strategies"):
         (root / workspace).mkdir()
         (root / workspace / "local.py").write_bytes(b"LOCAL\n")
-    with sqlite3.connect(root / "quantide.db") as connection:
+    with closing(sqlite3.connect(root / "quantide.db")) as connection, connection:
         connection.execute(
             "UPDATE app_state SET factor_dir=?, strategy_dir=? WHERE id=1",
             (str(shared), str(shared)),
@@ -485,15 +483,13 @@ def _separate_bundle(tmp_path: Path, name: str, order: tuple) -> Path:
     config.mkdir(parents=True, mode=0o700)
     data.mkdir(mode=0o700)
     initialize_v1_profile(config, data_home=data, app_version="0.6.0")
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(
-            "INSERT INTO app_state (id,app_home,factor_dir,strategy_dir) "
-            "VALUES (1,?,'','')",
+            "INSERT INTO app_state (id,app_home,factor_dir,strategy_dir) VALUES (1,?,'','')",
             (str(data),),
         )
         connection.execute(
-            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) VALUES (?,?,?,?,?)",
             order,
         )
     (config / "models").mkdir()
@@ -518,15 +514,13 @@ def _shared_bundle(tmp_path: Path, name: str, order: tuple) -> Path:
     (config / "factors" / "local.py").write_bytes(b"FACTOR_LOCAL\n")
     (config / "strategies").mkdir()
     (config / "strategies" / "local.py").write_bytes(b"STRATEGY_LOCAL\n")
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(
-            "INSERT INTO app_state (id,app_home,factor_dir,strategy_dir) "
-            "VALUES (1,?,?,?)",
+            "INSERT INTO app_state (id,app_home,factor_dir,strategy_dir) VALUES (1,?,?,?)",
             (str(data), str(shared), str(shared)),
         )
         connection.execute(
-            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO orders (portfolio_id,asset,side,shares,qtoid) VALUES (?,?,?,?,?)",
             order,
         )
     bundle = (tmp_path / f"bundle-shared-{name}").resolve()
@@ -536,9 +530,7 @@ def _shared_bundle(tmp_path: Path, name: str, order: tuple) -> Path:
     return bundle
 
 
-def test_post_replace_fsync_failure_rolls_back_but_durability_unconfirmed(
-    tmp_path, monkeypatch
-):
+def test_post_replace_fsync_failure_rolls_back_but_durability_unconfirmed(tmp_path, monkeypatch):
     rehearsal, _alpha, _beta, alpha_slot, beta_slot = _rehearsal(tmp_path)
     select_rehearsal_slot(rehearsal, "alpha")
     marker = rehearsal.root / "selection.json"
@@ -734,9 +726,7 @@ def test_rollback_refuses_foreign_marker_and_preserves_it(tmp_path, monkeypatch)
             "switch_verify_failed", "injected post-switch verification failure", stage="verify"
         )
 
-    monkeypatch.setattr(
-        rehearsal_cutover, "_require_written_selection", replace_marker_then_fail
-    )
+    monkeypatch.setattr(rehearsal_cutover, "_require_written_selection", replace_marker_then_fail)
     error = _error(select_rehearsal_slot, rehearsal, "beta")
     monkeypatch.undo()
 
@@ -763,9 +753,7 @@ def test_marker_replaced_with_identical_bytes_is_refused(tmp_path, monkeypatch):
             "switch_verify_failed", "injected post-switch verification failure", stage="verify"
         )
 
-    monkeypatch.setattr(
-        rehearsal_cutover, "_require_written_selection", swap_marker_then_fail
-    )
+    monkeypatch.setattr(rehearsal_cutover, "_require_written_selection", swap_marker_then_fail)
     error = _error(select_rehearsal_slot, rehearsal, "beta")
     monkeypatch.undo()
 
@@ -814,9 +802,7 @@ def test_marker_replaced_before_verification_read_is_refused(tmp_path, monkeypat
     assert _orders(alpha_slot.config_home) == alpha_orders
 
 
-def test_fsync_unconfirmed_does_not_claim_ownership_of_a_swapped_marker(
-    tmp_path, monkeypatch
-):
+def test_fsync_unconfirmed_does_not_claim_ownership_of_a_swapped_marker(tmp_path, monkeypatch):
     rehearsal, _alpha, _beta, alpha_slot, _beta_slot = _rehearsal(tmp_path)
     select_rehearsal_slot(rehearsal, "alpha")
     marker = rehearsal.root / "selection.json"
@@ -922,11 +908,12 @@ def test_diagnostic_read_never_follows_links_or_special_files(tmp_path):
         assert rehearsal_cutover._observed_slot_name(rehearsal, receipt) == "unknown"
     finally:
         marker.unlink()
-    os.mkfifo(marker)
-    try:
-        assert rehearsal_cutover._observed_slot_name(rehearsal, receipt) == "unknown"
-    finally:
-        marker.unlink()
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(marker)
+        try:
+            assert rehearsal_cutover._observed_slot_name(rehearsal, receipt) == "unknown"
+        finally:
+            marker.unlink()
     marker.write_bytes(b"x" * 9000)
     assert rehearsal_cutover._observed_slot_name(rehearsal, receipt) == "unknown"
     marker.unlink()
@@ -948,9 +935,7 @@ def test_rollback_refuses_replaced_old_slot(tmp_path, monkeypatch):
             "switch_verify_failed", "injected post-switch verification failure", stage="verify"
         )
 
-    monkeypatch.setattr(
-        rehearsal_cutover, "_require_written_selection", replace_old_then_fail
-    )
+    monkeypatch.setattr(rehearsal_cutover, "_require_written_selection", replace_old_then_fail)
     error = _error(select_rehearsal_slot, rehearsal, "beta")
     monkeypatch.undo()
 
@@ -968,15 +953,16 @@ def test_rollback_refuses_old_target_whose_rows_changed(tmp_path, monkeypatch):
     marker = rehearsal.root / "selection.json"
 
     def change_old_rows_then_fail(*_args, **_kwargs):
-        with sqlite3.connect(alpha_slot.config_home / "quantide.db") as connection:
+        with (
+            closing(sqlite3.connect(alpha_slot.config_home / "quantide.db")) as connection,
+            connection,
+        ):
             connection.execute("UPDATE orders SET qtoid = 'changed' WHERE qtoid = 'ord-alpha'")
         raise rehearsal_cutover._error(
             "switch_verify_failed", "injected post-switch verification failure", stage="verify"
         )
 
-    monkeypatch.setattr(
-        rehearsal_cutover, "_require_written_selection", change_old_rows_then_fail
-    )
+    monkeypatch.setattr(rehearsal_cutover, "_require_written_selection", change_old_rows_then_fail)
     error = _error(select_rehearsal_slot, rehearsal, "beta")
     monkeypatch.undo()
 
@@ -986,9 +972,7 @@ def test_rollback_refuses_old_target_whose_rows_changed(tmp_path, monkeypatch):
     assert error.recovery == "refused"
     assert error.actual_slot == "beta"
     assert json.loads(marker.read_text(encoding="utf-8"))["slot"] == "beta"
-    assert _orders(alpha_slot.config_home) == (
-        ("p-alpha", "AAA", "buy", 1, "changed"),
-    )
+    assert _orders(alpha_slot.config_home) == (("p-alpha", "AAA", "buy", 1, "changed"),)
     assert _orders(beta_slot.config_home) == (ORDERS["beta"],)
 
 
@@ -1024,9 +1008,7 @@ def test_rollback_refuses_replaced_root_and_preserves_both(tmp_path, monkeypatch
             "switch_verify_failed", "injected post-switch verification failure", stage="verify"
         )
 
-    monkeypatch.setattr(
-        rehearsal_cutover, "_require_written_selection", replace_root_then_fail
-    )
+    monkeypatch.setattr(rehearsal_cutover, "_require_written_selection", replace_root_then_fail)
     error = _error(select_rehearsal_slot, rehearsal, "beta")
     monkeypatch.undo()
 
@@ -1275,7 +1257,9 @@ def test_legal_same_directory_local_workspaces_still_restore(tmp_path):
     selected = select_rehearsal_slot(rehearsal, "local")
     assert selected.previous is None
     assert selected.slot.orders == (ORDERS["alpha"],)
-    assert (rehearsal.root / "local" / "profile" / "factors" / "entry.py").read_bytes() == b"factors"
+    assert (
+        rehearsal.root / "local" / "profile" / "factors" / "entry.py"
+    ).read_bytes() == b"factors"
     assert (
         rehearsal.root / "local" / "profile" / "strategies" / "entry.py"
     ).read_bytes() == b"strategies"
@@ -1302,9 +1286,7 @@ def test_failed_root_creation_never_deletes_by_name(tmp_path, monkeypatch):
     assert (created[0] / ".cutover-owner.json").read_bytes() == b"foreign-owner"
 
 
-def test_failed_root_creation_removes_only_the_empty_owned_directory(
-    tmp_path, monkeypatch
-):
+def test_failed_root_creation_removes_only_the_empty_owned_directory(tmp_path, monkeypatch):
     parent = (tmp_path / "parent").resolve()
     parent.mkdir()
 
@@ -1345,12 +1327,12 @@ def test_copied_slot_under_another_name_is_refused(tmp_path):
 
 
 def test_copied_slot_under_the_same_name_is_refused(tmp_path):
-    import shutil
-
     rehearsal, *_rest = _rehearsal(tmp_path)
     select_rehearsal_slot(rehearsal, "alpha")
     marker_before = (rehearsal.root / "selection.json").read_bytes()
-    shutil.rmtree(rehearsal.root / "beta")
+    # Keep the original slot alive outside rehearsal.root so ext4/APFS cannot
+    # immediately recycle its directory and marker inodes into the copy.
+    os.rename(rehearsal.root / "beta", tmp_path / "beta-moved")
     _copy_slot(rehearsal.root / "alpha", rehearsal.root / "beta")
 
     error = _error(select_rehearsal_slot, rehearsal, "beta")

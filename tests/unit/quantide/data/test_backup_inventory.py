@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -63,7 +64,7 @@ def _profile(tmp_path: Path) -> tuple[Path, Path]:
     config.mkdir()
     data.mkdir()
     initialize_v1_profile(config, data_home=data, app_version="0.6.0")
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute("INSERT INTO app_state (id, runtime_mode) VALUES (1, 'paper')")
         connection.execute(
             "INSERT INTO orders (portfolio_id, asset, side, shares, qtoid) VALUES (?, ?, ?, ?, ?)",
@@ -73,7 +74,7 @@ def _profile(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def _set_directories(config: Path, factor: str, strategy: str) -> None:
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(
             "UPDATE app_state SET factor_dir = ?, strategy_dir = ? WHERE id = 1",
             (factor, strategy),
@@ -82,7 +83,7 @@ def _set_directories(config: Path, factor: str, strategy: str) -> None:
 
 def _set_column(config: Path, column: str, value: str) -> None:
     assert column in {"factor_dir", "strategy_dir"}
-    with sqlite3.connect(config / "quantide.db") as connection:
+    with closing(sqlite3.connect(config / "quantide.db")) as connection, connection:
         connection.execute(f"UPDATE app_state SET {column} = ? WHERE id = 1", (value,))
 
 
