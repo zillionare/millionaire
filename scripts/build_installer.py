@@ -16,7 +16,7 @@ import zipfile
 from pathlib import Path
 
 from scripts.artifact_paths import artifact_root, external_path
-from scripts.build_macos_controller import build_menu_app
+from scripts.build_macos_controller import build_menu_app, build_service_app
 from scripts.build_windows_controller import build_tray_app
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,7 +32,12 @@ def run(*command, **kwargs):
 def verify_wheel_source(wheel):
     """Refuse stale same-version wheels before spending time building a native installer."""
     paths = [*sorted((ROOT / "quantide").rglob("*.py"))]
-    for directory in ("quantide/web/static", "quantide/web/templates"):
+    for directory in (
+        "quantide/web/static",
+        "quantide/web/templates",
+        "quantide/assets",
+        "quantide/skills",
+    ):
         paths.extend(path for path in (ROOT / directory).rglob("*") if path.is_file())
     with zipfile.ZipFile(wheel) as archive:
         for path in paths:
@@ -110,6 +115,18 @@ def windows_wrapper(payload):
         raise ValueError("WinSW checksum mismatch")
 
 
+def stage_skills(payload):
+    """Copy the official Agent skill into the payload as a read-only resource."""
+    source = ROOT / "skills" / "millionaire-factor-mining" / "SKILL.md"
+    if not source.is_file():
+        raise ValueError("Missing official Agent skill source")
+    destination = payload / "skills" / "millionaire-factor-mining" / "SKILL.md"
+    destination.parent.mkdir(parents=True)
+    shutil.copy2(source, destination)
+    destination.chmod(0o444)
+    destination.parent.chmod(0o755)
+
+
 def build_deb(payload, version, output):
     """Produce a systemd package; persistent data is outside /opt."""
     root = payload.parent / "deb"
@@ -182,9 +199,11 @@ def build_installer(wheel, work, output):
     payload = work.resolve() / "payload"
     payload.mkdir(parents=True)
     python = stage_runtime(payload, wheel.resolve())
+    stage_skills(payload)
     if sys.platform == "darwin":
         bundle_openmp(payload)
         build_menu_app(payload)
+        build_service_app(payload)
     run(
         python,
         "-c",

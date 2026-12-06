@@ -102,7 +102,9 @@ async def test_strategy_loop_starts_and_stops_without_lifecycle_type_error(
 
         @staticmethod
         def default_config() -> dict:
-            return {"use_broker_barriers": True}
+            # Close mode runs on_bar on every tick; next-open waits for the
+            # post-close decision window and would never fire in this loop test.
+            return {"use_broker_barriers": True, "cheat_on_close": True}
 
         def __init__(self, broker, config):
             self.broker = broker
@@ -142,7 +144,7 @@ async def test_strategy_loop_starts_and_stops_without_lifecycle_type_error(
         portfolio_id="host",
         account_kind="paper",
         status="running",
-        config={"use_broker_barriers": True},
+        config={"use_broker_barriers": True, "cheat_on_close": True},
         broker=_FakeBroker(stop_event),
         stop_event=stop_event,
     )

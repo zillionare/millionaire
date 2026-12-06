@@ -36,7 +36,19 @@ def saved_address(config_dir: str | Path | None = None) -> tuple[str, int]:
     if not database.is_file():
         return DEFAULT_HOST, DEFAULT_PORT
     try:
-        with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=2) as conn:
+        # A plain read-only open of an idle WAL-mode database can create
+        # ``-wal``/``-shm`` sidecars, and the startup guard refuses any profile
+        # with unmerged WAL files. Read immutably while the profile is idle;
+        # when a live service already has sidecars, a read-only open reads its
+        # current WAL without creating new files. The strict startup guard
+        # still verifies the full profile afterwards.
+        sidecars = [
+            database.with_name(database.name + suffix) for suffix in ("-wal", "-shm", "-journal")
+        ]
+        immutable = not any(path.exists() for path in sidecars)
+        suffix = "?mode=ro&immutable=1" if immutable else "?mode=ro"
+        uri = database.resolve().as_uri() + suffix
+        with sqlite3.connect(uri, uri=True, timeout=2) as conn:
             row = conn.execute("SELECT app_host, app_port FROM app_state WHERE id=1").fetchone()
         if row:
             return validate_address(row[0], row[1])

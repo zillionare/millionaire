@@ -48,27 +48,22 @@ def test_ensure_db_raises_when_db_not_initialized(monkeypatch):
 # --- _is_gateway_available --------------------------------------------------
 
 
-def test_is_gateway_available_dev_stubs_returns_stub_status(db, monkeypatch, private_edition_feature_override):
-    """Line 210: dev_stubs enabled + fully initialized -> ensure_dev_stubs_started()."""
-    monkeypatch.setattr(init_wizard_module, "dev_stubs_enabled", lambda: True)
-    monkeypatch.setattr(
-        init_wizard_module, "ensure_dev_stubs_started", lambda: SimpleNamespace()
-    )
+def test_is_gateway_available_ignores_retired_dev_stub_switch(db, monkeypatch):
+    """AC-6008: the retired switch no longer short-circuits gateway availability."""
+    monkeypatch.setenv("QUANTIDE_ENABLE_DEV_STUBS", "1")
     service = InitWizardService()
     state = AppState(
         init_completed=True,
         init_step=WIZARD_FINAL_STEP,
         app_home="/tmp/x",
+        gateway_enabled=False,
     )
-    assert service._is_gateway_available(state) is True
-
-    monkeypatch.setattr(init_wizard_module, "ensure_dev_stubs_started", lambda: None)
+    # Without a live-capable edition/gateway, the old switch must not grant access.
     assert service._is_gateway_available(state) is False
 
 
 def test_is_gateway_available_false_when_cannot_use_live_trading(db, monkeypatch):
     """Line 214: can_use_live_trading False -> return False."""
-    monkeypatch.setattr(init_wizard_module, "dev_stubs_enabled", lambda: False)
     service = InitWizardService()
     # gateway_enabled=False -> can_use_live_trading() False
     state = AppState(
@@ -82,7 +77,6 @@ def test_is_gateway_available_false_when_cannot_use_live_trading(db, monkeypatch
 
 def test_is_gateway_available_false_when_no_server(db, monkeypatch, private_edition_feature_override):
     """Line 216: gateway_server empty -> return False."""
-    monkeypatch.setattr(init_wizard_module, "dev_stubs_enabled", lambda: False)
     service = InitWizardService()
     state = AppState(
         init_completed=True,

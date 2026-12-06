@@ -1,10 +1,14 @@
 """Strategy backtest config."""
 
+import ast
 import base64
+import datetime
 import json
+import re
 from collections.abc import Mapping
 from typing import Any, cast
 
+import arrow
 from fasthtml.common import *
 from monsterui.all import *
 from starlette.requests import Request
@@ -24,8 +28,10 @@ from quantide.web.pages.strategy_format import (
     _coerce_form_value,
     _coerce_parameter_text,
 )
+from quantide.web.pages.strategy_param_meta import MULTI_VALUE_PARAMS
 from quantide.web.pages.strategy_routes import (
     BROKER_FEE_PARAM_DEFAULTS,
+    LEGACY_TRADE_KEYS,
     TRADE_PARAM_KEYS,
 )
 
@@ -52,10 +58,24 @@ def _append_selected_risk_programs(
         selected.append({"id": program_id, "params": params, "priority": priority})
 
 
+def _parse_param_value(param_name: str, values: list[Any]) -> Any:
+    """Turn one submitted parameter's raw values into its final value."""
+    if param_name in {"symbol", "symbols"}:
+        return _parse_symbols(values, single=param_name == "symbol")
+    if param_name in MULTI_VALUE_PARAMS:
+        return list(dict.fromkeys(values))
+    if len(values) > 1:
+        values = list(dict.fromkeys(values))
+        if len(values) > 1:
+            return values
+    return _coerce_parameter_text(values[0])
+
+
 def _parse_params(form: Mapping[str, Any], prefix: str = "param_") -> dict[str, Any]:
     """解析回测表单参数。
 
-    同名多值字段（例如因子勾选）会解析成列表。
+    同名多值字段（例如因子勾选）会解析成列表；多选字段即使全部取消，
+    也会提交一个空标记，从而保留“显式为空”的语义。
     """
     config: dict[str, Any] = {}
     getlist = getattr(form, "getlist", None)
@@ -63,31 +83,69 @@ def _parse_params(form: Mapping[str, Any], prefix: str = "param_") -> dict[str, 
         if not k.startswith(prefix):
             continue
         param_name = k[len(prefix) :]
-        values = list(getlist(k)) if callable(getlist) else [form[k]]
-        values = [v for v in values if not (isinstance(v, str) and not v.strip())]
+        raw = list(getlist(k)) if callable(getlist) else [form[k]]
+        values = [v for v in raw if not (isinstance(v, str) and not v.strip())]
         if not values:
+            if param_name in MULTI_VALUE_PARAMS and raw:
+                config[param_name] = []
             continue
-        if len(values) > 1:
-            config[param_name] = values
-            continue
-        v = values[0]
-        # Try to infer type
-        v = _coerce_parameter_text(v)
-        config[param_name] = v
-    return config
+        config[param_name] = _parse_param_value(param_name, values)
+    from quantide.service.backtest_params import normalize_fee_keys
+
+    return normalize_fee_keys(config)
 
 
-def _split_backtest_params(default_params: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def _parse_symbols(values: list[Any], *, single: bool) -> str | list[str]:
+    codes = list(dict.fromkeys(code for value in values for code in _symbol_tokens(value)))
+    if not codes or any(not re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", code) for code in codes):
+        raise ValueError("请输入合法证券代码，例如 000001.SZ；多个代码用英文逗号或分号分隔。")
+    if single and len(codes) != 1:
+        raise ValueError("此策略只接受一个证券代码。")
+    return codes[0] if single else codes
+
+
+def _symbol_tokens(value: Any) -> list[str]:
+    text = str(value).strip()
+    # Older parameter editors serialize lists with str(list), not JSON.
+    if text.startswith("["):
+        try:
+            decoded = ast.literal_eval(text)
+        except (ValueError, SyntaxError):
+            decoded = None
+        if isinstance(decoded, list) and all(isinstance(code, str) for code in decoded):
+            return [code.strip().upper() for code in decoded]
+    return [code.strip().upper() for code in re.split(r"[,;]", text) if code.strip()]
+
+
+def _split_backtest_params(
+    default_params: dict[str, Any], strategy_cls: type[Any] | None = None
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """拆分策略参数与交易参数。
+
+    ``fill_mode``/``slippage`` are derived from the strategy's declared contract,
+    not from a fixed wizard default: a legacy strategy that only declares
+    ``cheat_on_close``, ``fill_timing`` or ``slippage_pct`` (on the class or in
+    ``default_config()``) must render the mode it will actually run with, and the
+    legacy keys are removed from the editable parameter area.
 
     Args:
         default_params: 策略默认参数。
+        strategy_cls: 策略类，用于解析类属性上声明的成交口径。
 
     Returns:
         tuple: (策略参数, 交易参数)。
     """
-    strategy_params = {k: v for k, v in default_params.items() if k not in TRADE_PARAM_KEYS}
-    trade_params = {k: v for k, v in default_params.items() if k in TRADE_PARAM_KEYS}
+    from quantide.service.backtest_options import resolve_execution, resolve_slippage
+
+    legacy_keys = set(LEGACY_TRADE_KEYS)
+    strategy_params = {
+        key: value
+        for key, value in default_params.items()
+        if key not in TRADE_PARAM_KEYS and key not in legacy_keys
+    }
+    trade_params = {key: value for key, value in default_params.items() if key in TRADE_PARAM_KEYS}
+    trade_params["fill_mode"] = resolve_execution(default_params, strategy_cls).mode
+    trade_params["slippage"] = resolve_slippage(default_params)
     for key, value in BROKER_FEE_PARAM_DEFAULTS.items():
         trade_params.setdefault(key, value)
     return strategy_params, trade_params
@@ -112,6 +170,22 @@ def _decode_backtest_prefill(req: Request | None) -> dict[str, Any]:
     except Exception:
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _backtest_form_values(
+    form: Mapping[str, object],
+) -> tuple[datetime.date, datetime.date, float]:
+    """Parse and validate the date and cash fields of a backtest run request."""
+    start_value = form.get("start_date")
+    end_value = form.get("end_date")
+    cash_value = form.get("initial_cash", "1000000")
+    if (
+        not isinstance(start_value, str)
+        or not isinstance(end_value, str)
+        or not isinstance(cash_value, str)
+    ):
+        raise ValueError("Invalid backtest form values")
+    return arrow.get(start_value).date(), arrow.get(end_value).date(), float(cash_value)
 
 
 def _parse_risk_program_selection(
@@ -148,10 +222,13 @@ def _parse_risk_program_selection(
     return normalized, allow_same_bar
 
 
+_EDITABLE_DEPLOY_KEYS = ("commission", "stamp_duty", "transfer_fee", "min_commission")
+
+
 def _form_to_config(
     form: Mapping[str, Any],
     base_config: dict[str, Any],
-    editable_keys: tuple[str, ...] = tuple(BROKER_FEE_PARAM_DEFAULTS),
+    editable_keys: tuple[str, ...] = _EDITABLE_DEPLOY_KEYS,
 ) -> dict[str, Any]:
     """把 form 中允许覆盖的字段合并到 base_config。
 
@@ -165,7 +242,70 @@ def _form_to_config(
             out[key] = _coerce_form_value(form[form_key])
         elif key not in out:
             out[key] = BROKER_FEE_PARAM_DEFAULTS.get(key)
-    return out
+    from quantide.service.backtest_params import normalize_fee_keys
+
+    return normalize_fee_keys(out)
+
+
+def _default_wizard_features(
+    strategy_cls: Any,
+    prefill: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Return initial checked factor IDs for the backtest wizard."""
+    prefill_params = (prefill or {}).get("params")
+    if isinstance(prefill_params, Mapping) and prefill_params.get("features"):
+        return tuple(str(item) for item in prefill_params["features"])
+    defaults = getattr(strategy_cls, "DEFAULT_FEATURES", None) if strategy_cls else None
+    return tuple(str(item) for item in defaults) if defaults else ()
+
+
+def default_features_outside_catalog(strategy_cls: Any, interval: str) -> bool:
+    """Whether a strategy's default model features are not pickable factors.
+
+    ``LightGBM1MStrategy`` derives its defaults from monthly bars
+    (``momentum``/``volatility``/``last_return``); the factor picker only lists
+    catalog factors, so an empty picker selection means "keep the documented
+    default" rather than "no factors chosen".  A strategy without declared
+    defaults, or whose defaults are all pickable, still requires a selection.
+    """
+    defaults = tuple(str(item) for item in getattr(strategy_cls, "DEFAULT_FEATURES", ()) or ())
+    if not defaults:
+        return False
+    from quantide.factors.registry import allowed_factor_intervals, feature_groups
+
+    catalog = {
+        name
+        for current in allowed_factor_intervals(interval)
+        for names in feature_groups(current).values()
+        for name in names
+    }
+    return any(name not in catalog for name in defaults)
+
+
+def apply_backtest_features(
+    config: dict[str, Any],
+    form: Mapping[str, Any],
+    strategy_cls: Any,
+    interval: str,
+) -> None:
+    """Resolve a submitted preset/manual feature set, or keep a declared default.
+
+    Every feature-selecting strategy must submit a combination or check at least
+    one factor, except when its ``DEFAULT_FEATURES`` are not catalog factors
+    (the 1M monthly features): then an empty selection keeps that default.
+    """
+    import importlib
+
+    presets = importlib.import_module("quantide.service.factor_presets")
+    presets.apply_backtest_combination(
+        config, form.get("preset_id"), interval, supports_features=True
+    )
+    if config.get("features"):
+        return
+    if default_features_outside_catalog(strategy_cls, interval):
+        config.pop("features", None)
+        return
+    raise ValueError("请选择一个因子组合，或至少勾选一个因子。")
 
 
 def _deployment_risk_config(

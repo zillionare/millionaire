@@ -1,0 +1,359 @@
+"""The workbench kernel is shared: profiles pick tools, templates and policies.
+
+These tests exercise the session kernel itself — kind selection, the repair cap,
+cancellation, evidence cards and the "no shell, no token" contract — with the
+tool executors replaced, so they do not pay the subprocess cost of the real
+wind tunnels (which ``test_ai_provider_tools``/``test_ai_strategy_tools`` cover).
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import httpx
+import pytest
+
+from quantide.service import ai_agent
+from quantide.service.ai_agent import register_transport, run_agent_round
+from quantide.service.ai_assistant import AIAssistantConfig
+from quantide.service.ai_studio_store import (
+    create_session,
+    ensure_ai_studio_tables,
+    get_session,
+    latest_assistant_cards,
+    list_messages,
+)
+from quantide.service.ai_workbench import PROFILES, profile_for
+
+
+def _tool_response(calls: list[tuple[str, dict[str, Any]]]) -> httpx.Response:
+    tool_calls = [
+        {
+            "id": f"call_{index}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }
+        for index, (name, arguments) in enumerate(calls, 1)
+    ]
+    return httpx.Response(
+        200, json={"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": tool_calls}}]}
+    )
+
+
+def _text_response(text: str) -> httpx.Response:
+    return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": text}}]})
+
+
+def _config(**overrides: Any) -> AIAssistantConfig:
+    payload = {
+        "provider_preset": "custom",
+        "base_url": "http://127.0.0.1:9/v1",
+        "model": "mock-model",
+        "api_key": "sk-workbench-secret-4321",
+        "max_repair_rounds": 3,
+        "max_tool_steps": 12,
+    }
+    payload.update(overrides)
+    return AIAssistantConfig(**payload)
+
+
+def _session(kind: str) -> str:
+    ensure_ai_studio_tables()
+    return str(create_session("工坊会话", artifact_kind=kind)["session_id"])
+
+
+class _Scripted:
+    """A scripted tool executor recording every call for the assertions."""
+
+    def __init__(self, script: list[dict[str, Any]]) -> None:
+        self.script = script
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def __call__(self, name: str, arguments: dict[str, Any], cancel=None, **_kwargs) -> dict[str, Any]:
+        self.calls.append((name, arguments))
+        return self.script[min(len(self.calls) - 1, len(self.script) - 1)]
+
+
+@pytest.fixture
+def studio_db(tmp_path, monkeypatch):
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.data.sqlite import db
+
+    previous = set_app_config_dir_override(tmp_path)
+    db._initialized = False
+    db.init(tmp_path / "app.db")
+    ensure_ai_studio_tables()
+    yield tmp_path
+    set_app_config_dir_override(previous)
+
+
+def test_every_profile_exposes_only_its_own_tool_set():
+    names = {
+        kind: {item["function"]["name"] for item in profile.schemas}
+        for kind, profile in PROFILES.items()
+    }
+    assert names["factor"] == {
+        "inspect_market_schema",
+        "search_registered_factors",
+        "write_factor_plugin",
+        "run_factor_wind_tunnel",
+        "run_factor_ic_study",
+        "save_preset_and_run_ablation",
+    }
+    assert names["data_provider"] == {
+        "write_provider_plugin",
+        "run_provider_wind_tunnel",
+        "register_provider",
+        "enable_provider",
+        "sync_provider_sample",
+    }
+    assert names["strategy"] == {
+        "write_strategy_plugin",
+        "run_strategy_wind_tunnel",
+        "run_strategy_backtest",
+    }
+
+
+def test_no_profile_offers_a_shell_or_arbitrary_url_tool():
+    for profile in PROFILES.values():
+        for item in profile.schemas:
+            name = item["function"]["name"]
+            assert "shell" not in name and "url" not in name and "command" not in name
+            properties = item["function"]["parameters"].get("properties", {})
+            assert "url" not in properties and "path" not in properties
+
+
+def test_profile_for_unknown_kind_is_refused():
+    from quantide.service.ai_tool_support import AIToolError
+
+    with pytest.raises(AIToolError):
+        profile_for("portfolio")
+
+
+def test_provider_prompt_only_names_variables_never_values(studio_db, monkeypatch):
+    session_id = _session("data_provider")
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return _text_response("完成。")
+
+    register_transport(session_id, httpx.MockTransport(handler))
+    try:
+        run_agent_round(session_id, "接入一个只提供 st_status 的数据源", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+    system = seen["body"]["messages"][0]["content"]
+    assert "数据源接入助手" in system
+    assert "env_requirements" in system
+    assert "sk-workbench-secret-4321" not in json.dumps(seen["body"])
+    tool_names = {item["function"]["name"] for item in seen["body"]["tools"]}
+    assert tool_names == set(PROFILES["data_provider"].handlers)
+
+
+def test_strategy_session_uses_the_strategy_tool_set(studio_db, monkeypatch):
+    session_id = _session("strategy")
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return _text_response("完成。")
+
+    register_transport(session_id, httpx.MockTransport(handler))
+    try:
+        run_agent_round(session_id, "写一个 30 分钟动量策略", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+    system = seen["body"]["messages"][0]["content"]
+    assert "策略编写助手" in system
+    assert "include_forming_bar=False" in system
+    tool_names = {item["function"]["name"] for item in seen["body"]["tools"]}
+    assert tool_names == set(PROFILES["strategy"].handlers)
+
+
+def test_provider_repairs_at_most_three_rounds_then_stops(studio_db, monkeypatch):
+    """The three-round cap is shared with the factor studio, not re-implemented."""
+    session_id = _session("data_provider")
+    executor = _Scripted(
+        [
+            {
+                "ok": True,
+                "provider_id": "ai_st",
+                "source_hash": "hash1",
+                "smoke_check": {"passed": True},
+            },
+            {"ok": False, "status": "FAIL", "provider_id": "ai_st", "first_difference": {"field": "volume"}},
+        ]
+    )
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    responses = [
+        _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "X"})]),
+        *[
+            _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})])
+            for _ in range(6)
+        ],
+        _text_response("should not be reached"),
+    ]
+    transport = httpx.MockTransport(lambda request: responses.pop(0))
+    register_transport(session_id, transport)
+    try:
+        result = run_agent_round(session_id, "接入数据源", _config(max_repair_rounds=3))
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+    assert result["status"] == "failed"
+    wind_calls = [name for name, _ in executor.calls if name == "run_provider_wind_tunnel"]
+    assert len(wind_calls) == 3
+    assert "3 轮" in result["content"]
+    cards = latest_assistant_cards(session_id)
+    repair_cards = [card for card in cards if card.get("stage") == "repair"]
+    assert len(repair_cards) == 3
+
+
+def test_provider_session_records_evidence_cards_with_the_fingerprint(studio_db, monkeypatch):
+    session_id = _session("data_provider")
+    executor = _Scripted(
+        [
+            {
+                "ok": True,
+                "provider_id": "ai_st",
+                "source_hash": "hash1",
+                "smoke_check": {"passed": True},
+            },
+            {
+                "ok": True,
+                "status": "PASS",
+                "provider_id": "ai_st",
+                "fingerprint": "fp-abc",
+                "coverage": {"rows_compared": 120},
+                "diagnostics": [],
+            },
+            {"ok": True, "registered": True, "provider_id": "ai_st", "status": "PASS"},
+            {"ok": True, "provider_id": "ai_st", "rows_written": 42, "allowed": ["st_status|SH"]},
+        ]
+    )
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    responses = [
+        _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "X"})]),
+        _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _tool_response([("register_provider", {"provider_id": "ai_st"})]),
+        _tool_response([("sync_provider_sample", {"provider_id": "ai_st"})]),
+        _text_response("数据源已接入并通过风洞。"),
+    ]
+    transport = httpx.MockTransport(lambda request: responses.pop(0))
+    register_transport(session_id, transport)
+    try:
+        result = run_agent_round(session_id, "接入数据源", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+    assert result["status"] == "completed"
+    stages = [card["stage"] for card in result["cards"]]
+    assert stages == ["understand", "generate", "wind_tunnel", "register", "sync"]
+    wind = next(card for card in result["cards"] if card["stage"] == "wind_tunnel")
+    assert wind["fingerprint"] == "fp-abc"
+    assert wind["status_text"] == "PASS"
+    sync = next(card for card in result["cards"] if card["stage"] == "sync")
+    assert sync["rows_written"] == 42
+
+
+def test_failed_smoke_check_blocks_the_provider_followup_tools(studio_db, monkeypatch):
+    session_id = _session("data_provider")
+    executor = _Scripted(
+        [
+            {
+                "ok": True,
+                "provider_id": "ai_st",
+                "source_hash": "hash1",
+                "smoke_check": {"passed": False, "message": "provider_id 不一致"},
+            },
+            {"ok": True, "status": "PASS", "provider_id": "ai_st"},
+        ]
+    )
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    responses = [
+        _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "X"})]),
+        _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _text_response("已停止。"),
+    ]
+    transport = httpx.MockTransport(lambda request: responses.pop(0))
+    register_transport(session_id, transport)
+    try:
+        run_agent_round(session_id, "接入数据源", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+    # The gated wind tunnel was refused before it ever reached the executor.
+    assert [name for name, _ in executor.calls] == ["write_provider_plugin"]
+    tool_messages = [row for row in list_messages(session_id) if row.get("role") == "tool"]
+    assert any("smoke_check_failed" in str(row.get("content") or "") for row in tool_messages)
+
+
+def test_strategy_session_does_not_run_a_factor_followup(studio_db, monkeypatch):
+    """A strategy PASS must not trigger the factor-only IC study."""
+    session_id = _session("strategy")
+    executor = _Scripted(
+        [
+            {
+                "ok": True,
+                "strategy_id": "ai_breakout",
+                "source_hash": "hash1",
+                "smoke_check": {"passed": True},
+            },
+            {
+                "ok": True,
+                "status": "PASS",
+                "strategy_id": "AiBreakoutStrategy",
+                "badge": "通过",
+                "fingerprint": "fp-s",
+                "paper_eligible": True,
+                "checks": [],
+            },
+        ]
+    )
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    responses = [
+        _tool_response([("write_strategy_plugin", {"strategy_id": "ai_breakout", "code": "X"})]),
+        _tool_response([("run_strategy_wind_tunnel", {"strategy_id": "ai_breakout"})]),
+        _text_response("策略已通过风洞。"),
+    ]
+    transport = httpx.MockTransport(lambda request: responses.pop(0))
+    register_transport(session_id, transport)
+    try:
+        result = run_agent_round(session_id, "写策略", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+    assert result["status"] == "completed"
+    assert [name for name, _ in executor.calls] == [
+        "write_strategy_plugin",
+        "run_strategy_wind_tunnel",
+    ]
+
+
+def test_cancel_stops_a_provider_round_before_the_next_tool(studio_db, monkeypatch):
+    import threading
+
+    session_id = _session("data_provider")
+    cancel = threading.Event()
+
+    def executor(name: str, arguments: dict[str, Any], cancel=None, **_kwargs) -> dict[str, Any]:
+        return {"ok": True, "status": "FAIL", "provider_id": "ai_st", "first_difference": {}}
+
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cancel.set()
+        return _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})])
+
+    register_transport(session_id, httpx.MockTransport(handler))
+    try:
+        result = run_agent_round(session_id, "跑风洞", _config(), cancel=cancel)
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+    assert result["status"] == "cancelled"
+    assert get_session(session_id)["status"] == "cancelled"

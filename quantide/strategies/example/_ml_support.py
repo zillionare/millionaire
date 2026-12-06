@@ -1,13 +1,13 @@
 """A股动量与趋势反转机器学习选股策略 (LightGBM 截面排序).
 
-Universe selection:
-- ``market_cap_trim`` (default): drop the largest and smallest 5% by
-  point-in-time ``total_mv``, then drop suspended/ST stocks.  All remaining
-  stocks are eligible. Market cap comes from the configured data home's daily_basic store.
-- ``liquidity``: legacy top-N by 20-day mean amount.
-- In backtest, the universe is re-selected every ``universe_rebalance_days``
-  (default 20) trading days; this bounds the cost of refetching the feature
-  panel while avoiding a fixed full-period universe.
+Universe selection (all applied to the point-in-time cross-section):
+- ``market_cap_trim`` (default): drop the largest and smallest share by
+  point-in-time ``total_mv``, then cap to ``universe_size``.
+- ``index_pit``: the full union of the selected indices' visible historical
+  constituents, intersected with the tradable PIT cross-section.  No random
+  seed and no ``universe_size`` truncation apply.
+- ``random_sample``: seed-stable blake2b ordering (never Python ``hash()``),
+  capped to ``universe_size``.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -23,17 +24,78 @@ import polars as pl
 
 if TYPE_CHECKING:
     from quantide.strategies.example._ml_explanation import MLExplanation
-    from quantide.strategies.example.ml_momentum_reversal import MLMomentumReversalStrategy
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
 from quantide.config.settings import get_data_home
 from quantide.data.models.calendar import calendar
 from quantide.data.models.daily_bars import daily_bars
 from quantide.data.models.daily_basic import daily_basic
 from quantide.data.models.stocks import stock_list
-from quantide.factors.alpha import (
-    FEATURE_COLS,
-    _zscore_1d,
+from quantide.factors.alpha import _zscore_1d
+from quantide.factors.registry import all_factor_ids, catalog_version, factor_version
+from quantide.factors.universe import (
+    UniverseFilterConfig,
+    attach_status_contract,
+    filter_universe_for_date,
+    load_st_status_frame,
 )
+from quantide.strategies.example._ml_labels import (
+    LABEL_KINDS as LABEL_KINDS,
+)
+from quantide.strategies.example._ml_labels import (
+    _cross_section_label,
+    compute_future_close_return_labels,
+)
+from quantide.strategies.example._ml_listing import _apply_listing_eligibility
+from quantide.strategies.example._ml_signals import (
+    describe_kline_pattern as _describe_kline_pattern,
+)
+from quantide.strategies.example._ml_universe import (
+    _INDEX_POOL_CACHE as _INDEX_POOL_CACHE,
+)
+from quantide.strategies.example._ml_universe import (
+    IndexPitUnavailableError as IndexPitUnavailableError,
+)
+from quantide.strategies.example._ml_universe import (
+    _index_pit_universe as _index_pit_universe,
+)
+from quantide.strategies.example._ml_universe import (
+    _require_index_pit_universe as _require_index_pit_universe,
+)
+
+
+class InsufficientTrainingDataError(RuntimeError):
+    """Raised when a training frame has no realized forward-return labels."""
+
+
+#: Universe modes accepted by the ML example, all applied to the PIT cross-section.
+UNIVERSE_MODES = frozenset({"index_pit", "random_sample", "market_cap_trim"})
+
+#: These modes promise the whole market/index union before their own sampling or
+#: intersection step, so a legacy ``max_universe_size`` cap must not pre-truncate
+#: them by market cap or traded amount.
+UNCAPPED_UNIVERSE_MODES = frozenset({"index_pit", "random_sample"})
+
+
+def universe_filter_for_mode(
+    universe_filter: UniverseFilterConfig | None, mode: str
+) -> UniverseFilterConfig:
+    """Return the filter with the size cap removed for uncapped modes."""
+    if universe_filter is None:
+        return UniverseFilterConfig(max_universe_size=None, min_listing_days=0)
+    uncapped = str(mode).strip() in UNCAPPED_UNIVERSE_MODES
+    if uncapped and universe_filter.max_universe_size is not None:
+        return replace(universe_filter, max_universe_size=None)
+    return universe_filter
+
+
+def _label_content_digest(hist_df: pl.DataFrame) -> str:
+    columns = ["date", "asset", "close"]
+    if "_eligible" in hist_df.columns:
+        columns.append("_eligible")
+    return hashlib.sha256(
+        hist_df.select(columns).hash_rows(seed=0).to_numpy().tobytes()
+    ).hexdigest()
 
 
 def _training_feature_panel(
@@ -42,9 +104,10 @@ def _training_feature_panel(
     hist_df: pl.DataFrame,
     horizon: int,
     train_window: int,
+    label_kind: str = "raw_return",
 ) -> tuple[list[str], pl.DataFrame]:
     """Training feature panel."""
-    selected_features = tuple(feature_cols or FEATURE_COLS)
+    selected_features = tuple(feature_cols or all_factor_ids("1d"))
     z_cols = [f"{c}_z" for c in selected_features]
 
     # A cache key is optional because callers without a stable panel identity
@@ -63,11 +126,14 @@ def _training_feature_panel(
         label_key = (
             tuple(label_cache_key),
             history_key,
+            _label_content_digest(hist_df),
+            (id(calendar), getattr(calendar, "day_frames", None) is None),
             int(horizon),
+            str(label_kind),
         )
 
     labels = _LABEL_CACHE.get(label_key) if label_key is not None else None
-    labels = _training_return_labels(hist_df, horizon, label_key, labels)
+    labels = _training_return_labels(hist_df, horizon, label_key, labels, label_kind)
 
     # Labels may be reused across feature subsets, but the normalized inputs
     # must always come from the caller's historical frame.  This keeps feature
@@ -75,32 +141,84 @@ def _training_feature_panel(
     labeled = hist_df.select(["date", "asset", *z_cols]).join(
         labels, on=["date", "asset"], how="inner"
     )
+    eligible = pl.lit(True)
+    if "_eligible" in labeled.columns:
+        eligible = pl.col("_eligible").fill_null(False)
     valid_train = labeled.filter(
-        pl.col("future_n_trading_day_close_return").is_not_null()
+        eligible
+        & pl.col("future_n_trading_day_close_return").is_not_null()
         & pl.col("future_n_trading_day_close_return").is_finite()
     )
     if valid_train.is_empty():
-        raise RuntimeError("训练样本不足：没有可用的未来收盘收益标签")
+        raise InsufficientTrainingDataError("训练样本不足：没有可用的未来收盘收益标签")
 
     train_dates = valid_train["date"].unique().sort().tail(max(5, train_window))
     valid_train = valid_train.filter(pl.col("date").is_in(train_dates.to_list()))
     if valid_train.is_empty():
-        raise RuntimeError("训练样本不足：训练窗口内没有可用的标签")
+        raise InsufficientTrainingDataError("训练样本不足：训练窗口内没有可用的标签")
 
-    n_assets = valid_train["asset"].n_unique()
-    if n_assets > 1:
-        valid_train = valid_train.with_columns(
-            (
-                pl.col("future_n_trading_day_close_return").rank().over("date")
-                / pl.len().over("date").clip(lower_bound=1)
-                - 0.5
-            ).alias("label_y")
-        )
-    else:
-        valid_train = valid_train.with_columns(
-            (pl.col("future_n_trading_day_close_return").clip(-0.2, 0.2) * 2.5).alias("label_y")
-        )
+    valid_train = valid_train.with_columns(
+        pl.col("future_n_trading_day_close_return").alias("label_y")
+    )
     return z_cols, valid_train
+
+
+def _attach_historical_eligibility(strategy: Any, frame: pl.DataFrame) -> pl.DataFrame:
+    """Attach signal-date PIT eligibility without removing exit-price rows."""
+    if frame.is_empty() or "date" not in frame.columns or "asset" not in frame.columns:
+        return frame
+    date_cols = [
+        column
+        for column in ("date", "asset", "is_st", "volume", "close", "high", "low", "up_limit")
+        if column in frame.columns
+    ]
+    qualify = frame.select(date_cols).unique(["date", "asset"]).sort(["date", "asset"])
+    counts: dict[str, int] = {}
+    warnings: list[str] = []
+    qualify = attach_status_contract(qualify, load_st_status_frame(), warnings, counts)
+    diagnostics = getattr(strategy, "_universe_diagnostics", None)
+    if isinstance(diagnostics, dict) and (warnings or counts):
+        diagnostics["historical_eligibility"] = {
+            "warnings": sorted(set(warnings)),
+            "exclusion_counts": dict(counts),
+            "start": str(qualify["date"].min()) if not qualify.is_empty() else None,
+            "end": str(qualify["date"].max()) if not qualify.is_empty() else None,
+        }
+    if strategy.universe_filter.exclude_st:
+        qualify = qualify.filter(~pl.col("is_st"))
+    if strategy.universe_filter.exclude_suspended and "volume" in qualify.columns:
+        qualify = qualify.filter(pl.col("volume").fill_null(0) > 0)
+    if (
+        strategy.universe_filter.exclude_limit_locked_on_close
+        and str(strategy.fill_timing).lower() in {"auction_close", "auction", "close"}
+        and {"close", "high", "low", "up_limit"}.issubset(qualify.columns)
+    ):
+        tolerance = pl.col("up_limit") * 0.001
+        qualify = qualify.filter(
+            ~(
+                (pl.col("up_limit") > 0)
+                & ((pl.col("high") - pl.col("low")).abs() <= 1e-12)
+                & (pl.col("close") >= pl.col("up_limit") - tolerance)
+            )
+        )
+    qualify = _apply_listing_eligibility(
+        qualify, strategy.universe_filter.min_listing_days, diagnostics
+    )
+    eligible = qualify.select(["date", "asset"]).with_columns(pl.lit(True).alias("_eligible"))
+    return frame.join(eligible, on=["date", "asset"], how="left").with_columns(
+        pl.col("_eligible").fill_null(False)
+    )
+
+
+def _pit_fingerprint() -> tuple[object, ...]:
+    """Lightweight revision fingerprint for PIT universe inputs.
+
+    Only file stats are read here; the fingerprint is part of panel/explanation
+    cache identity and must not walk market-scale Parquet contents per trade.
+    """
+    from quantide.data.source_identity import pit_input_signature
+
+    return pit_input_signature(get_data_home())
 
 
 def _append_ranked_candidates(
@@ -178,12 +296,26 @@ except ImportError:  # pragma: no cover
 def _pipeline_version(source_file: str | Path | None = None) -> str:
     """Invalidate model artifacts when any implementation component changes."""
     digest = hashlib.sha256()
-    source = (
-        Path(source_file) if source_file else Path(__file__).with_name("ml_momentum_reversal.py")
-    )
+    source = Path(source_file) if source_file else Path(__file__).with_name("lightgbm_1d.py")
     digest.update(source.read_bytes())
-    for name in ("_ml_support.py", "_ml_explanation.py"):
-        digest.update(Path(__file__).with_name(name).read_bytes())
+    root = Path(__file__).resolve().parents[2]
+    for path in (
+        *(
+            Path(__file__).with_name(name)
+            for name in (
+                "_ml_support.py",
+                "_ml_explanation.py",
+                "_ml_selection.py",
+                "_ml_rebalance.py",
+                "_ml_labels.py",
+                "_ml_listing.py",
+                "_ml_universe.py",
+            )
+        ),
+        root / "factors/universe.py",
+        root / "data/source_identity.py",
+    ):
+        digest.update(path.read_bytes())
     return digest.hexdigest()[:12]
 
 
@@ -222,12 +354,39 @@ def _training_return_labels(
     horizon: int,
     label_key: tuple[Any, ...] | None,
     labels: pl.DataFrame | None,
+    label_kind: str = "raw_return",
 ) -> pl.DataFrame:
-    """Training return labels."""
+    """Training return labels computed on eligible signal-date cross-sections."""
     if labels is None:
-        labels = compute_future_close_return_labels(
-            hist_df.select(["date", "asset", "close"]), horizon=horizon
+        raw = compute_future_close_return_labels(
+            hist_df.select(["date", "asset", "close"]),
+            horizon=horizon,
+            label_kind="raw_return",
         ).select(["date", "asset", "future_n_trading_day_close_return"])
+        if "_eligible" in hist_df.columns:
+            eligible = hist_df.select(["date", "asset", "_eligible"])
+            raw = raw.join(eligible, on=["date", "asset"], how="left").with_columns(
+                pl.col("_eligible").fill_null(False)
+            )
+            if label_kind != "raw_return":
+                ranked = _cross_section_label(raw.filter(pl.col("_eligible")), label_kind).select(
+                    ["date", "asset", "future_n_trading_day_close_return"]
+                )
+                raw = raw.select(["date", "asset"]).join(ranked, on=["date", "asset"], how="left")
+            else:
+                raw = raw.with_columns(
+                    pl.when(pl.col("_eligible"))
+                    .then(pl.col("future_n_trading_day_close_return"))
+                    .otherwise(pl.lit(None, dtype=pl.Float64))
+                    .alias("future_n_trading_day_close_return")
+                )
+            if "_eligible" in raw.columns:
+                raw = raw.drop("_eligible")
+        elif label_kind != "raw_return":
+            raw = _cross_section_label(raw, label_kind).select(
+                ["date", "asset", "future_n_trading_day_close_return"]
+            )
+        labels = raw
         if label_key is not None:
             if len(_LABEL_CACHE) >= _LABEL_CACHE_MAX:
                 _LABEL_CACHE.pop(next(iter(_LABEL_CACHE)))
@@ -276,36 +435,82 @@ def _resolve_explanation_training_windows(
 def _retrain_replay_model(
     hist_slice: pl.DataFrame,
     is_live: bool,
-    self: MLMomentumReversalStrategy,
+    self: LightGBM1DStrategy,
     signal_date: datetime.date,
 ) -> None:
-    """Retrain replay model."""
-    if not is_live and self._should_retrain(signal_date):
-        training_df = self._training_slice(hist_slice, signal_date)
-        self._model, self._model_engine = _fit_ml_model(
+    """Retrain replay model, deferring warm-up until labels are realized."""
+    if is_live or not self._should_retrain(signal_date):
+        return
+    training_df = self._training_slice(hist_slice, signal_date)
+    training_days = training_df["date"].n_unique() if not training_df.is_empty() else 0
+    minimum_days = self.future_return_horizon + 1
+    if training_days < minimum_days:
+        self._model_pending = self._model is None
+        self.log(
+            f"训练样本不足：训练历史仅 {training_days} 个交易日，"
+            f"至少需要 {minimum_days} 个；跳过 {signal_date} 调仓并等待行情积累",
+            level="WARNING",
+        )
+        return
+    try:
+        model, engine = _fit_ml_model(
             training_df,
             train_window=self.train_window,
             horizon=self.future_return_horizon,
             use_lightgbm=self.use_lightgbm,
-            feature_cols=self.selected_features or FEATURE_COLS,
+            feature_cols=self.selected_features
+            or all_factor_ids(getattr(self, "bar_interval", "1d")),
             label_cache_key=self._panel_cache_key(signal_date),
+            label_kind=getattr(self, "label_kind", "raw_return"),
+            seed=getattr(self, "seed", 42),
         )
-        self._save_model_artifact(
-            self._model,
-            self._model_engine,
-            training_df,
-            effective_from=signal_date,
-        )
-        self._mark_retrained()
+    except InsufficientTrainingDataError as exc:
+        self._model_pending = self._model is None
+        self.log(f"训练样本不足：{exc}；跳过 {signal_date} 调仓", level="WARNING")
+        return
+    if model is None:
+        self._model_pending = self._model is None
+        self.log(f"训练样本不足：模型未就绪；跳过 {signal_date} 调仓", level="WARNING")
+        return
+    self._model = model
+    self._model_engine = engine
+    self._model_pending = False
+    self._save_model_artifact(
+        self._model,
+        self._model_engine,
+        training_df,
+        effective_from=signal_date,
+    )
+    self._mark_retrained()
+
+
+def _panel_identity(strategy: Any) -> tuple[Any, ...]:
+    """Identify the catalog and exact factor versions used to build a panel."""
+    features = strategy.selected_features or all_factor_ids(strategy.bar_interval)
+    return (
+        catalog_version(),
+        strategy.bar_interval,
+        tuple((name, factor_version(name)) for name in features),
+        _bars_fingerprint(),
+        _pit_fingerprint(),
+    )
 
 
 def _bars_fingerprint() -> tuple[object, ...]:
-    """行情数据的轻量指纹（数据更新后使面板缓存失效）。"""
+    """行情数据的轻量指纹（数据层切换或数据更新后使面板缓存失效）。
+
+    面板缓存键依赖这个指纹。数据层未连接时 ``end`` 为 ``None``、``total_dates``
+    为 0，指纹会退化成常量；此时把存储自身的标识也带上，避免一个进程里先后
+    连接的两个行情库共用同一条缓存（风洞、回放与测试都可能在同进程切换数据）。
+    """
     try:
+        if not getattr(daily_bars, "_initialized", False):
+            return ("disconnected", id(daily_bars))
         return (
             daily_bars.end,
             daily_bars.total_dates,
             daily_bars.last_update_time,
+            getattr(daily_bars, "store_name", ""),
         )
     except Exception:  # pragma: no cover - 数据层未就绪
         return ()
@@ -316,7 +521,7 @@ def _bars_fingerprint() -> tuple[object, ...]:
 #: 上限 2 份把常驻内存压在 ~110MB。命中场景：同一进程内重复回测、
 #: 以及归因回放反复请求同一面板。
 _PANEL_CACHE: dict[tuple[Any, ...], pl.DataFrame] = {}
-_PANEL_CACHE_MAX = 2
+_PANEL_CACHE_MAX = 4
 
 #: 未来收盘收益标签缓存（键：面板键 + 训练历史范围 + 标签前瞻期）。
 #: 缓存 date、asset 和收益标签三列，训练特征从当前面板拼回。
@@ -332,17 +537,11 @@ _EXPLAIN_CROSS_SECTION_CACHE: dict[tuple[Any, ...], pl.DataFrame] = {}
 
 
 def _parse_custom_assets(config: dict[str, Any]) -> list[str] | None:
-    """Extract custom asset list from strategy config if specified."""
-    raw = config.get("symbols") or config.get("universe") or config.get("symbol")
-    if raw is None:
-        return None
-    if isinstance(raw, str):
-        items = [s.strip() for s in raw.split(",") if s.strip()]
-        return items or None
-    if isinstance(raw, (list, tuple, set)):
-        items = [str(s).strip() for s in raw if str(s).strip()]
-        return items or None
-    return None
+    """Extract custom assets through the shared strategy/config parser."""
+    from quantide.service.shadow_support import config_symbols
+
+    items = config_symbols(config, include_universe=True)
+    return items or None
 
 
 def _coerce_date(
@@ -406,31 +605,26 @@ def _resolve_stock_name(asset: str) -> str:
     return asset
 
 
-def compute_future_close_return_labels(df: pl.DataFrame, horizon: int = 3) -> pl.DataFrame:
-    """Attach a supervised future close-return target to a daily-bar panel.
-
-    ``horizon`` counts rows within each asset's sorted daily-bar history, so it
-    represents trading days rather than calendar days.  The target is used only
-    when fitting the model; it is never consulted by the daily exit policy.
-    Rows without a complete forward window remain null.  Callers must pass a
-    history frame cut off at the signal date when training, which leaves the
-    signal-day target null and prevents lookahead at decision time.
-    """
-    horizon = max(1, int(horizon))
-    if df.is_empty():
-        return df.with_columns(
-            pl.lit(None, dtype=pl.Float64).alias("future_n_trading_day_close_return")
-        )
-
-    ordered = df.sort(["asset", "date"])
-    close = pl.col("close").cast(pl.Float64)
-    future_close = close.shift(-horizon).over("asset")
-    return ordered.with_columns(
-        pl.when(future_close.is_not_null() & (close != 0.0))
-        .then(future_close / close - 1.0)
-        .otherwise(pl.lit(None, dtype=pl.Float64))
-        .alias("future_n_trading_day_close_return")
+def _fit_lightgbm(x_train: np.ndarray, y_train: np.ndarray, *, seed: int = 42) -> object:
+    min_child = max(5, min(20, len(x_train) // 10))
+    model = lgb.LGBMRegressor(
+        n_estimators=50,
+        max_depth=4,
+        num_leaves=15,
+        learning_rate=0.05,
+        min_child_samples=min_child,
+        subsample_for_bin=5000,
+        random_state=int(seed),
+        verbosity=-1,
+        n_jobs=1,
     )
+    model.fit(x_train, y_train)
+    return model
+
+
+def _fit_ridge(x_train: np.ndarray, y_train: np.ndarray) -> np.ndarray:
+    reg = 10.0 * np.eye(x_train.shape[1], dtype=np.float64)
+    return np.linalg.solve(x_train.T @ x_train + reg, x_train.T @ y_train)
 
 
 def _fit_ml_model(
@@ -440,6 +634,8 @@ def _fit_ml_model(
     use_lightgbm: bool = True,
     feature_cols: list[str] | None = None,
     label_cache_key: tuple[Any, ...] | None = None,
+    label_kind: str = "raw_return",
+    seed: int = 42,
 ) -> tuple[object | None, str]:
     """Train the ranking model strictly on leak-free historical samples.
 
@@ -454,39 +650,22 @@ def _fit_ml_model(
         use_lightgbm: True 用 LightGBM，False 用岭回归。
         feature_cols: 参与训练的因子；为空表示全部因子。
         label_cache_key: 稳定的面板内容键；相同训练历史的标签可跨训练复用。
+        seed: 模型训练与重放使用的共享随机种子。
 
     Returns:
         tuple: (模型, 引擎名)。
     """
     z_cols, valid_train = _training_feature_panel(
-        feature_cols, label_cache_key, hist_df, horizon, train_window
+        feature_cols, label_cache_key, hist_df, horizon, train_window, label_kind
     )
 
     x_train = valid_train.select(z_cols).fill_null(0.0).fill_nan(0.0).to_numpy().astype(np.float64)
     y_train = valid_train["label_y"].fill_null(0.0).fill_nan(0.0).to_numpy().astype(np.float64)
 
     if use_lightgbm and _HAS_LIGHTGBM and len(x_train) >= 30:
-        min_child = max(5, min(20, len(x_train) // 10))
-        model = lgb.LGBMRegressor(
-            n_estimators=50,
-            max_depth=4,
-            num_leaves=15,
-            learning_rate=0.05,
-            min_child_samples=min_child,
-            subsample_for_bin=5000,
-            random_state=42,
-            verbosity=-1,
-            n_jobs=1,
-        )
-        model.fit(x_train, y_train)
-        return model, "LightGBM"
-
+        return _fit_lightgbm(x_train, y_train, seed=seed), "LightGBM"
     if len(x_train) >= 8:
-        n_feat = x_train.shape[1]
-        reg = 10.0 * np.eye(n_feat, dtype=np.float64)
-        ridge_w = np.linalg.solve(x_train.T @ x_train + reg, x_train.T @ y_train)
-        return ridge_w, "Prior-Ridge"
-
+        return _fit_ridge(x_train, y_train), "Prior-Ridge"
     return None, "Prior-Ridge"
 
 
@@ -497,7 +676,7 @@ def _score_cross_section(
     feature_cols: Sequence[str] | None = None,
 ) -> np.ndarray:
     """预测目标日截面的模型得分（截面 z-score，不含任何手工先验）。"""
-    cols = feature_cols or FEATURE_COLS
+    cols = feature_cols or all_factor_ids("1d")
     if pred_df.is_empty():
         return np.array([], dtype=np.float64)
 
@@ -517,42 +696,6 @@ def _score_cross_section(
         return _zscore_1d(ridge_pred) if len(x_pred) > 1 else ridge_pred
 
     raise RuntimeError(f"未知的模型引擎: {model_engine}")
-
-
-def _signal_value(row: Mapping[str, Any], key: str, default: float = 0.0) -> float:
-    return float(row.get(key) or default)
-
-
-def _reversal_pattern(row: Mapping[str, Any]) -> str | None:
-    if _signal_value(row, "low_open_bull") > 0.0004 or (
-        _signal_value(row, "overnight_gap") < -0.004 and _signal_value(row, "intraday_ret") > 0.012
-    ):
-        return "低开阳线弱转强"
-    if _signal_value(row, "ma20_support_bounce") > 0.5:
-        return "均线回踩支撑"
-    if _signal_value(row, "lower_shadow") >= 0.42 and _signal_value(row, "intraday_ret") >= -0.005:
-        return "长下影探底"
-    return None
-
-
-def _trend_pattern(row: Mapping[str, Any]) -> str | None:
-    if _signal_value(row, "ret_1d") >= 0.035 and _signal_value(row, "vol_ratio_5_20", 1.0) >= 1.15:
-        return "放量突破动量"
-    if (
-        _signal_value(row, "intraday_vs_overnight_5d") > 0.025
-        and _signal_value(row, "clv_money_flow") > 0.15
-    ):
-        return "日内主力推升"
-    if _signal_value(row, "rev_5d_shrink_vol") > 0.015 and _signal_value(row, "intraday_ret") > 0:
-        return "缩量回调企稳"
-    if _signal_value(row, "ma_alignment") >= 0.66 and _signal_value(row, "ma20_slope") > 0:
-        return "多头趋势稳健"
-    return None
-
-
-def _describe_kline_pattern(row: dict[str, Any]) -> str:
-    """Describe reversal signals first, then momentum and trend signals."""
-    return _reversal_pattern(row) or _trend_pattern(row) or "量价共振向上"
 
 
 def _describe_signal_reason(row: dict[str, Any]) -> str:
@@ -581,12 +724,14 @@ def _format_candidate_rows(
     eligibility = pl.lit(True)
     if "volume" in scored_df.columns:
         eligibility = eligibility & (pl.col("volume").fill_null(0) > 0)
-    if "is_st" in scored_df.columns:
-        eligibility = eligibility & ~pl.col("is_st").fill_null(False)
     if "up_limit" in scored_df.columns:
         eligibility = eligibility & ~(
             (pl.col("up_limit") > 0) & (pl.col("close") >= pl.col("up_limit") * 0.999)
         )
+    if "_eligible" in scored_df.columns:
+        eligibility = eligibility & pl.col("_eligible").fill_null(False)
+    elif "is_st" in scored_df.columns:
+        eligibility = eligibility & ~pl.col("is_st").fill_null(False)
     tradable = scored_df.filter(eligibility)
 
     ranked = tradable.sort(["ml_score", "asset"], descending=[True, False]).head(limit)
@@ -597,53 +742,14 @@ def _format_candidate_rows(
     return results
 
 
-def _stable_universe_rank(asset: str, mode: str) -> str:
-    """返回资产的稳定随机序（与调仓日无关，仅依赖代码与模式）。
+def _stable_universe_rank(asset: str, mode: str, seed: int = 42) -> str:
+    """返回资产的稳定随机序（跨进程、跨回测/仿真/实盘一致）。
 
-    Args:
-        asset: 证券代码。
-        mode: 选池模式。
-
-    Returns:
-        str: 十六进制哈希串，可直接用于排序。
+    随机抽样只依赖 ``universe_seed`` 与证券代码，不使用 Python ``hash()``，
+    因此不会随进程或调仓日变化。
     """
-    digest = hashlib.blake2b(f"{mode}:{asset}".encode(), digest_size=8).hexdigest()
-    return digest
-
-
-_INDEX_POOL_CACHE: dict[tuple[tuple[str, ...], datetime.date], set[str]] = {}
-
-
-def _index_pit_universe(
-    target_date: datetime.date,
-    codes: list[str] | None,
-) -> set[str]:
-    """读取指数成分 PIT 快照（按代码+日期缓存）。"""
-    codes = [str(c).strip() for c in (codes or []) if str(c).strip()]
-    if not codes:
-        codes = ["000300.SH", "000905.SH", "000852.SH"]
-    key = (tuple(codes), target_date)
-    cached = _INDEX_POOL_CACHE.get(key)
-    if cached is not None:
-        return cached
-    pool: set[str] = set()
-    try:
-        from quantide.data import get_index_weight_store
-
-        store = get_index_weight_store()
-        for code in codes:
-            try:
-                frame = store.constituents(code, target_date, include_weight=False)
-            except Exception:
-                continue
-            if frame is not None and not frame.is_empty() and "con_code" in frame.columns:
-                pool.update(frame["con_code"].to_list())
-    except Exception:
-        pool = set()
-    if len(_INDEX_POOL_CACHE) >= 256:
-        _INDEX_POOL_CACHE.clear()
-    _INDEX_POOL_CACHE[key] = pool
-    return pool
+    key = f"{int(seed)}:{asset}" if mode == "random_sample" else f"{mode}:{asset}"
+    return hashlib.blake2b(key.encode(), digest_size=8).hexdigest()
 
 
 def _cap_universe(
@@ -651,6 +757,7 @@ def _cap_universe(
     universe_size: int,
     holdings: list[str] | None,
     mode: str,
+    seed: int = 42,
 ) -> list[str]:
     """按稳定哈希把可选池精确裁剪到 universe_size（持仓优先保留）。"""
     assets = sorted(cap["asset"].unique().to_list())
@@ -658,11 +765,86 @@ def _cap_universe(
         held = [a for a in (holdings or []) if a in set(assets)]
         ranked = sorted(
             [a for a in assets if a not in set(held)],
-            key=lambda asset: _stable_universe_rank(asset, mode),
+            key=lambda asset: _stable_universe_rank(asset, mode, seed),
         )
         picked = held + ranked[: max(0, universe_size - len(held))]
         cap = cap.filter(pl.col("asset").is_in(picked))
     return sorted(cap["asset"].unique().to_list())
+
+
+def _pit_on_date(
+    bars_df: pl.DataFrame,
+    target_date: datetime.date,
+    universe_filter: UniverseFilterConfig | None,
+    fill_timing: str,
+) -> tuple[pl.DataFrame, Any]:
+    on_date = bars_df.filter(pl.col("date") <= target_date)
+    if on_date.filter(pl.col("date") == target_date).is_empty():
+        return on_date.head(0), None
+    pit = filter_universe_for_date(
+        on_date,
+        target_date,
+        universe_filter or UniverseFilterConfig(max_universe_size=None, min_listing_days=0),
+        fill_timing=fill_timing,
+        status_frame=load_st_status_frame(),
+        stock_meta=stock_list.data if stock_list.size > 0 else None,
+    )
+    current = on_date.filter(pl.col("date") == target_date)
+    return (
+        current.filter(pl.col("asset").is_in(pit.assets)) if pit.assets else current.head(0),
+        pit,
+    )
+
+
+@dataclass(frozen=True)
+class _PitRequest:
+    """One point-in-time universe request, bundled to keep the selector small."""
+
+    target_date: datetime.date
+    universe_size: int
+    mode: str
+    trim_pct: float
+    holdings: list[str] | None
+    index_codes: list[str] | None
+    exclude_st: bool
+    seed: int
+    diagnostics: dict[str, Any] | None
+
+
+def _select_from_pit(
+    bars_df: pl.DataFrame,
+    on_date: pl.DataFrame,
+    raw_on_date: pl.DataFrame,
+    request: _PitRequest,
+) -> list[str]:
+    """Apply one universe mode to the already PIT-filtered cross-section."""
+    mode, size = request.mode, request.universe_size
+    holdings, seed, exclude_st = request.holdings, request.seed, request.exclude_st
+    if mode == "index_pit":
+        # The full union of the selected indices is the requested pool: neither a
+        # random seed nor ``universe_size`` truncation applies. A missing snapshot
+        # raises ``IndexPitUnavailableError`` instead of degrading to another pool.
+        pool = _require_index_pit_universe(
+            request.target_date, request.index_codes, request.diagnostics
+        )
+        cap = _eligible_universe(
+            on_date.filter(pl.col("asset").is_in(sorted(pool))), False, exclude_st=exclude_st
+        )
+        return sorted(cap["asset"].unique().to_list())
+    if mode == "random_sample":
+        eligible = _eligible_universe(on_date, True, exclude_st=exclude_st)
+        if eligible.is_empty():
+            return []
+        return _cap_universe(eligible, size, holdings, mode, seed)
+    if mode == "market_cap_trim" and "total_mv" in on_date.columns:
+        trimmed = _trim_market_cap(raw_on_date, request.trim_pct, exclude_st=exclude_st)
+        if trimmed is not None:
+            trimmed = trimmed.filter(pl.col("asset").is_in(on_date["asset"].to_list()))
+            return _cap_universe(trimmed, size, holdings, mode, seed)
+    eligible = _eligible_universe(on_date, True, exclude_st=exclude_st)
+    if eligible.is_empty():
+        return []
+    return _liquidity_universe(bars_df, eligible, size)
 
 
 def _filter_universe(
@@ -673,25 +855,35 @@ def _filter_universe(
     trim_pct: float = 0.05,
     holdings: list[str] | None = None,
     index_codes: list[str] | None = None,
+    universe_filter: UniverseFilterConfig | None = None,
+    fill_timing: str = "auction_close",
+    diagnostics: dict[str, Any] | None = None,
+    seed: int = 42,
 ) -> list[str]:
     """Select a tradable point-in-time pool, retaining eligible held securities."""
-    on_date = bars_df.filter(pl.col("date") == target_date)
+    universe_filter = universe_filter_for_mode(universe_filter, mode)
+    raw_on_date = bars_df.filter(pl.col("date") == target_date)
+    on_date, pit = _pit_on_date(bars_df, target_date, universe_filter, fill_timing)
+    if diagnostics is not None and pit is not None:
+        diagnostics[target_date.isoformat()] = pit.as_dict()
     if on_date.is_empty():
+        # An empty cross-section must not mask a missing index snapshot: the
+        # configured pool is still invalid, and the caller must see that failure.
+        if mode == "index_pit":
+            _require_index_pit_universe(target_date, index_codes, diagnostics)
         return []
-    if mode == "index_pit":
-        pool = _index_pit_universe(target_date, index_codes)
-        if pool:
-            cap = _eligible_universe(on_date.filter(pl.col("asset").is_in(pool)), False)
-            return _cap_universe(cap, universe_size, holdings, mode)
-        mode = "market_cap_trim"
-    if mode == "market_cap_trim" and "total_mv" in on_date.columns:
-        trimmed_cap = _trim_market_cap(on_date, trim_pct)
-        if trimmed_cap is not None:
-            return _cap_universe(trimmed_cap, universe_size, holdings, mode)
-    eligible = _eligible_universe(on_date, True)
-    if eligible.is_empty():
-        return []
-    return _liquidity_universe(bars_df, eligible, universe_size)
+    request = _PitRequest(
+        target_date=target_date,
+        universe_size=universe_size,
+        mode=mode,
+        trim_pct=trim_pct,
+        holdings=holdings,
+        index_codes=index_codes,
+        exclude_st=universe_filter.exclude_st if universe_filter is not None else True,
+        seed=seed,
+        diagnostics=diagnostics,
+    )
+    return _select_from_pit(bars_df, on_date, raw_on_date, request)
 
 
 def _filter_liquid_universe(
@@ -743,17 +935,21 @@ def _liquidity_universe(
     return top_liquid["asset"].to_list()
 
 
-def _eligible_universe(frame: pl.DataFrame, require_close: bool) -> pl.DataFrame:
-    """Exclude suspended and ST securities after a pool's size filter."""
+def _eligible_universe(
+    frame: pl.DataFrame, require_close: bool, *, exclude_st: bool = True
+) -> pl.DataFrame:
+    """Exclude suspended securities and ST names only when the contract says so."""
     condition = pl.col("volume") > 0
     if require_close:
         condition = condition & (pl.col("close") > 0)
-    if "is_st" in frame.columns:
+    if exclude_st and "is_st" in frame.columns:
         condition = condition & ~pl.col("is_st").fill_null(False)
-    return _drop_st_names(frame.filter(condition))
+    return frame.filter(condition)
 
 
-def _trim_market_cap(on_date: pl.DataFrame, trim_pct: float) -> pl.DataFrame | None:
+def _trim_market_cap(
+    on_date: pl.DataFrame, trim_pct: float, *, exclude_st: bool = True
+) -> pl.DataFrame | None:
     """Trim an exact number from both cap tails before tradability filtering."""
     cap = on_date.filter(
         (pl.col("close") > 0) & pl.col("total_mv").is_not_null() & (pl.col("total_mv") > 0)
@@ -764,4 +960,4 @@ def _trim_market_cap(on_date: pl.DataFrame, trim_pct: float) -> pl.DataFrame | N
     n_trim = int(cap.height * trim_pct)
     if n_trim > 0:
         cap = cap.slice(n_trim, max(0, cap.height - 2 * n_trim))
-    return _eligible_universe(cap, False)
+    return _eligible_universe(cap, False, exclude_st=exclude_st)

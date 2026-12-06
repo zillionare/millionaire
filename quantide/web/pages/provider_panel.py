@@ -1,0 +1,224 @@
+"""Data-source provider panel: per-key enablement and live verdict badges.
+
+The panel is a thin view over ``provider_service.list_providers_isolated``;
+enable and replace call the same service function the CLI uses, so both write
+one registry. It never renders a token and never offers source editing.
+"""
+
+from __future__ import annotations
+
+from typing import Any, cast
+
+from fasthtml.common import H3, Div, P, Span, Table, Tbody, Td, Th, Thead, Tr
+
+from quantide.data.datasets.schema import CORE_DATASETS, OPTIONAL_DATASETS, DatasetId
+
+_STATUS_TONES = {
+    "PASS": "bg-emerald-50 text-emerald-700 border-emerald-200",
+    "FAIL": "bg-red-50 text-red-700 border-red-200",
+    "INCONCLUSIVE": "bg-amber-50 text-amber-700 border-amber-200",
+    "STALE": "bg-slate-100 text-slate-700 border-slate-300",
+    "UNVERIFIED": "bg-gray-50 text-gray-500 border-gray-200",
+}
+_STATUS_LABELS = {
+    "PASS": "通过",
+    "FAIL": "未通过",
+    "INCONCLUSIVE": "证据不足",
+    "STALE": "已过期",
+    "UNVERIFIED": "未检验",
+}
+
+#: Core datasets first, then the optional ones, in contract order.
+DATASET_ORDER: tuple[str, ...] = (*CORE_DATASETS, *OPTIONAL_DATASETS)
+
+
+def status_badge(status: str) -> Any:
+    """Render one five-state verdict badge with a stable test id."""
+    tone = _STATUS_TONES.get(status, _STATUS_TONES["UNVERIFIED"])
+    label = _STATUS_LABELS.get(status, _STATUS_LABELS["UNVERIFIED"])
+    return Span(
+        label,
+        cls=f"inline-flex items-center rounded-full border px-2 py-0.5 text-xs {tone}",
+        data_provider_status=status,
+    )
+
+
+def _status_cell(provider: dict[str, Any]) -> Any:
+    """Badge plus the reason a stored verdict is no longer current."""
+    badge = status_badge(provider["status"])
+    reason = provider.get("stale_reason")
+    if not reason:
+        return Td(badge, cls="px-3 py-2")
+    return Td(
+        Div(
+            badge,
+            P(reason, cls="mt-1 text-xs text-slate-500", data_provider_stale_reason="1"),
+        ),
+        cls="px-3 py-2",
+    )
+
+
+def _capability_rows(
+    provider: dict[str, Any], capability: dict[str, Any], enabled: dict[str, str]
+) -> list[Any]:
+    dataset = capability["dataset"]
+    interval = capability.get("interval") or "-"
+    rows: list[Any] = []
+    for market in capability.get("markets") or []:
+        key = f"{dataset}|{market}|{interval}"
+        owner = enabled.get(key)
+        is_owner = owner == provider["provider_id"]
+        rows.append(
+            Tr(
+                Td(dataset, cls="px-3 py-2 text-sm"),
+                Td(market, cls="px-3 py-2 text-sm"),
+                Td(interval, cls="px-3 py-2 text-sm"),
+                Td(provider["provider_id"], cls="px-3 py-2 text-sm"),
+                _status_cell(provider),
+                Td(
+                    "已启用" if is_owner else (owner or "—"),
+                    cls="px-3 py-2 text-sm text-gray-600",
+                ),
+            )
+        )
+    return rows
+
+
+def _rows(listing: dict[str, Any]) -> list[Any]:
+    enabled = listing.get("enabled") or {}
+    rows: list[Any] = []
+    for provider in listing.get("providers") or []:
+        for capability in provider.get("capabilities") or []:
+            rows.extend(_capability_rows(provider, capability, enabled))
+    return rows
+
+
+def provider_panel(listing: dict[str, Any]) -> Any:
+    """Render the provider table plus skipped-file and registry diagnostics."""
+    error = str(listing.get("error") or "").strip()
+    if error:
+        guidance = (
+            error
+            if "registry.json" in error
+            else f"{error}（请检查、修复或重置 registry.json 注册表文件后刷新页面）"
+        )
+        return Div(
+            H3("数据集 Provider", cls="text-lg font-semibold text-gray-900 mb-3"),
+            Div(
+                P("数据源注册表加载失败，已停止渲染可用列表：", cls="font-semibold text-red-800"),
+                P(guidance, cls="text-sm text-red-700 mt-1"),
+                cls="p-4 rounded border border-red-200 bg-red-50",
+                role="alert",
+                data_provider_error="1",
+            ),
+            cls="p-6 bg-white rounded-lg shadow",
+            data_provider_panel="1",
+        )
+    rows = _rows(listing)
+    skipped = listing.get("skipped") or []
+    body = (
+        Table(
+            Thead(
+                Tr(
+                    *[
+                        Th(label, cls="px-3 py-2 text-left text-xs text-gray-500")
+                        for label in ("数据集", "市场", "周期", "Provider", "风洞", "启用")
+                    ]
+                )
+            ),
+            Tbody(*rows),
+            cls="min-w-full divide-y divide-gray-200",
+        )
+        if rows
+        else P(
+            "尚未发现 Provider。运行 millionaire provider init 生成模板，"
+            "通过 provider check 后即可在此启用。",
+            cls="text-sm text-gray-500",
+            data_provider_empty="1",
+        )
+    )
+    diagnostics = (
+        Div(
+            *[
+                P(
+                    f"{item['path']}：{item['reason']} {item.get('detail', '')}".strip(),
+                    cls="text-xs text-amber-700",
+                )
+                for item in skipped
+            ],
+            cls="mt-3",
+            data_provider_skipped=str(len(skipped)),
+        )
+        if skipped
+        else Span("")
+    )
+    return Div(
+        H3("数据集 Provider", cls="text-lg font-semibold text-gray-900 mb-3"),
+        P(
+            "每个（数据集, 市场, 周期）同时只启用一个 Provider；"
+            "只有当前风洞通过（PASS）的 Provider 可启用。",
+            cls="text-sm text-gray-500 mb-3",
+        ),
+        _consistency_banner(),
+        Div(body, cls="overflow-x-auto"),
+        diagnostics,
+        cls="p-6 bg-white rounded-lg shadow",
+        data_provider_panel="1",
+    )
+
+
+def _consistency_banner() -> Any:
+    """Render the persisted D-42 30m-vs-1d consistency banner (non-blocking)."""
+    from quantide.data.datasets.consistency import load_consistency_report
+
+    report = load_consistency_report()
+    if not report:
+        return Span("")
+    status = str(report.get("status") or "OK")
+    summary = str(report.get("rule_summary") or "")
+    tone = (
+        "mb-3 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
+        if status == "WARN"
+        else "mb-3 rounded border border-emerald-200 bg-emerald-50 px-3 py-2 "
+        "text-xs text-emerald-700"
+    )
+    return Div(
+        f"30m/日线一致性 [{status}]：{summary}",
+        cls=tone,
+        data_consistency_report=status,
+    )
+
+
+def provider_listing() -> dict[str, Any]:
+    """Fetch the live listing for the page; tolerant of a broken provider file.
+
+    Discovery runs in a controlled child process, so the long-lived web process
+    never imports user provider modules and a hanging provider cannot block the
+    settings page.
+    """
+    from quantide.service.provider_service import list_providers_isolated
+
+    try:
+        return list_providers_isolated()
+    except Exception as exc:  # discovery must never break the settings page
+        return {"providers": [], "skipped": [], "enabled": {}, "error": str(exc)}
+
+
+def enable_from_form(provider_id: str, dataset: str, market: str, interval: str | None) -> str:
+    """Enable through the shared service; returns a human-readable outcome."""
+    from quantide.service.provider_service import enable_with_consistency
+
+    try:
+        key, consistency = enable_with_consistency(
+            provider_id,
+            dataset=cast(DatasetId, dataset),
+            market=market,
+            interval=interval,
+        )
+    except Exception as exc:
+        return f"启用失败：{exc}"
+    if consistency is not None:
+        status = str(consistency.get("status") or "OK")
+        summary = str(consistency.get("rule_summary") or "")
+        return f"已启用 {key} → {provider_id}（30m/日线一致性 {status}：{summary}）"
+    return f"已启用 {key} → {provider_id}"

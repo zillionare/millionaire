@@ -198,12 +198,12 @@ def test_save_runtime_config_with_invalid_data_source(db, monkeypatch):
         pass  # may raise validation; we don't assert success
 
 
-def test_save_runtime_config_invalidates_state_change(db):
+def test_save_runtime_config_invalidates_state_change(db, tmp_path):
     """save_runtime_config updates _state and persists via save_state."""
     service = InitWizardService()
     service.save_state(AppState(id=1, init_step=0))
     service.save_runtime_config(
-        home="~/data-test",
+        home=str(tmp_path / "data-test"),
         host="0.0.0.0",
         port=8130,
         prefix="/quantide",
@@ -213,11 +213,11 @@ def test_save_runtime_config_invalidates_state_change(db):
     assert state.app_prefix == "/quantide"
 
 
-def test_save_runtime_config_with_no_prefix_defaults_to_slash(db):
+def test_save_runtime_config_with_no_prefix_defaults_to_slash(db, tmp_path):
     service = InitWizardService()
     service.save_state(AppState(id=1, init_step=0))
     service.save_runtime_config(
-        home="~/data-test",
+        home=str(tmp_path / "data-test"),
         host="0.0.0.0",
         port=8130,
         prefix="",

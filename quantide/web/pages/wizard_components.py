@@ -14,9 +14,6 @@ from monsterui.all import (
 )
 
 from quantide.config.branding import get_branding
-from quantide.config.dev_stubs import (
-    dev_stubs_enabled,
-)
 from quantide.config.features import supports_live_trading
 from quantide.web.pages.wizard_state import (
     FONT_STYLES,
@@ -90,7 +87,7 @@ def FormRow(
     return Div(
         Div(
             *label_children,
-            cls="flex items-center gap-1",
+            cls="wizard-form-label flex items-center gap-1",
             style="min-width: 100px; flex-shrink: 0;",
         ),
         Div(input_component, cls="flex-1"),
@@ -139,16 +136,24 @@ def _wizard_step_meta() -> dict[int, dict[str, str]]:
             ),
         },
         4: {
-            "title": "配置数据源",
-            "description": "填写数据源与历史范围，下一步先检查所需接口权限，不会开始下载历史数据。",
-        },
-        5: {
-            "title": "配置实时行情数据源",
+            "title": "配置 AI 助手",
             "description": (
-                "用于仿真与实盘交易的实时行情，需要提供最新价格、当日涨跌停及复权所需数据。"
+                "使用 AI 助手可以帮你写因子，从而拓展出自己的策略。"
+                "要使用 AI 助手，您需要配置大模型提供商。"
             ),
         },
+        5: {
+            "title": "配置数据源",
+            "description": "选择历史数据源并配置所需范围：Tushare 或 BaoStock。",
+        },
         6: {
+            "title": "配置实时行情数据源",
+            "description": (
+                "用于仿真与实盘交易的实时行情（至少每分钟刷新），"
+                "需要提供最新价格、当日涨跌停及复权所需数据。"
+            ),
+        },
+        7: {
             "title": "数据准备与完成",
             "description": "确认配置后显式开始历史数据下载；完成后进入系统。",
         },
@@ -157,27 +162,7 @@ def _wizard_step_meta() -> dict[int, dict[str, str]]:
 
 def _get_step_meta(step: int) -> dict[str, str]:
     step_meta = _wizard_step_meta()
-    meta = dict(step_meta.get(step, step_meta[1]))
-    if not dev_stubs_enabled():
-        return meta
-    if step == 5:
-        return {
-            "title": "开发 Stub 交易网关",
-            ("description"): (
-                "当前进程已自动启动并启用本地 gateway "
-                "stub，本步骤只展示运行时网关信息，不需要手工配置。"
-            ),
-        }
-    if step == 4:
-        return {
-            "title": "导入开发 Stub 样本数据",
-            ("description"): (
-                "当前进程会直接把内置样本数据导入本地数据目录，不访问真实 "
-                "Tushare，也不会触发首次下载对话框。将准备以下数据：证券日历、全A证券列表"
-                "、历史日线样本（含复权因子与涨跌停价格）、ST 数据。"
-            ),
-        }
-    return meta
+    return dict(step_meta.get(step, step_meta[1]))
 
 
 def StepIndicator(current_step: int, steps: list[dict[str, Any]]) -> Any:

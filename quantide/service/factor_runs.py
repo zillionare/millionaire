@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 from loguru import logger
 
 from quantide.core.market_time import market_now
@@ -129,8 +129,26 @@ class FactorRunStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
-    def _fence(self) -> FileLock:
-        return FileLock(str(self.path) + ".fence.lock", timeout=30)
+    @contextmanager
+    def _fence(self, stop: threading.Event | None = None) -> Iterator[bool]:
+        if stop is None:
+            with FileLock(str(self.path) + ".fence.lock", timeout=30):
+                yield True
+            return
+        lock = FileLock(str(self.path) + ".fence.lock", timeout=0.2)
+        while not stop.is_set():
+            try:
+                lock.acquire()
+                break
+            except Timeout:
+                continue
+        else:
+            yield False
+            return
+        try:
+            yield not stop.is_set()
+        finally:
+            lock.release()
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(str(self.path), timeout=30)
@@ -393,8 +411,11 @@ class FactorRunStore:
         budget: RunBudget,
         scopes: tuple[str, ...] | None = None,
         now: datetime.datetime | None = None,
+        stop: threading.Event | None = None,
     ) -> FactorRun | None:
-        with self._fence():
+        with self._fence(stop) as acquired:
+            if not acquired:
+                return None
             stamp = (now or market_now()).isoformat()
             now_seconds = time.time()
             with self._connection() as connection:
@@ -597,14 +618,22 @@ def _heartbeat_loop(
     lease_interval = max(interval, budget.lease_seconds / 3)
     touched = time.monotonic()
     while not stop.wait(interval):
-        if store.cancelled(run_id):
-            cancel.set()
-            return
-        if time.monotonic() - touched < lease_interval:
+        try:
+            if store.cancelled(run_id):
+                cancel.set()
+                return
+            if time.monotonic() - touched < lease_interval:
+                continue
+            if not store.touch(run_id, owner, budget.lease_seconds):
+                cancel.set()
+                return
+        except (OSError, sqlite3.Error) as exc:
+            if not store.path.parent.exists():
+                # The app root is gone (owner exited): retrying cannot help.
+                cancel.set()
+                return
+            logger.warning("因子运行心跳失败: {}", exc)
             continue
-        if not store.touch(run_id, owner, budget.lease_seconds):
-            cancel.set()
-            return
         touched = time.monotonic()
 
 
@@ -683,12 +712,27 @@ class FactorRunWorker:
             for thread in self._threads:
                 if thread.is_alive():
                     thread.join(timeout=min(0.05, remaining))
-        self.store.release_owner(self.owner)
-        self.store.recover()
+        try:
+            self.store.release_owner(self.owner)
+            self.store.recover()
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("因子运行队列停止清理失败: {}", exc)
 
     def _loop(self) -> None:
         while not self._stop.is_set():
-            run = self.store.claim(self.owner, budget=self.budget, scopes=self.scopes)
+            try:
+                run = self.store.claim(
+                    self.owner,
+                    budget=self.budget,
+                    scopes=self.scopes,
+                    stop=self._stop,
+                )
+            except (OSError, sqlite3.Error) as exc:
+                if self._stop.is_set() or not self.store.path.parent.exists():
+                    break
+                logger.warning("因子运行队列暂时不可用: {}", exc)
+                self._stop.wait(max(self.poll_seconds, 0.5))
+                continue
             if run is None:
                 self._stop.wait(self.poll_seconds)
                 continue
@@ -699,6 +743,15 @@ class FactorRunWorker:
 
     def _execute(self, run: FactorRun) -> None:
         cancel = threading.Event()
+        # Register before any setup: a claim is already RUNNING in the store, so
+        # ``stop()`` must be able to cancel it even during timer/heartbeat setup.
+        with self._lock:
+            self._active[run.run_id] = cancel
+            stopping = self._stop.is_set()
+        if stopping:
+            # ``stop()`` ran before this claim registered.  Mirror ``_loop``'s
+            # post-claim guard: cancel immediately instead of doing new work.
+            cancel.set()
         deadline = time.monotonic() + self.budget.max_seconds
         timer = threading.Timer(max(0.0, deadline - time.monotonic()), cancel.set)
         timer.daemon = True
@@ -718,8 +771,6 @@ class FactorRunWorker:
         )
         heartbeat.start()
         checkpoint = _checkpoint_writer(self.store, run.run_id, self.owner, self.budget, cancel)
-        with self._lock:
-            self._active[run.run_id] = cancel
         try:
             status = (
                 CANCELLED
@@ -731,13 +782,20 @@ class FactorRunWorker:
         except Exception as exc:
             logger.exception("Factor tracking run failed: {}", run.run_id)
             status = FAILED
-            self.store.finish(run.run_id, self.owner, status, f"{type(exc).__name__}: {exc}")
+            try:
+                self.store.finish(run.run_id, self.owner, status, f"{type(exc).__name__}: {exc}")
+            except (OSError, sqlite3.Error) as finish_error:
+                logger.warning("因子运行队列结束记录失败: {}", finish_error)
             return
         finally:
             timer.cancel()
             heartbeat_stop.set()
+            heartbeat.join(timeout=2)
             with self._lock:
                 self._active.pop(run.run_id, None)
         if self._stop.is_set() and status == SUCCEEDED:
             status = CANCELLED
-        self.store.finish(run.run_id, self.owner, status)
+        try:
+            self.store.finish(run.run_id, self.owner, status)
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("因子运行队列结束记录失败: {}", exc)

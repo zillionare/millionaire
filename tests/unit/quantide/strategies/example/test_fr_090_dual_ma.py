@@ -18,9 +18,9 @@ from quantide.strategies.example.dual_ma import DualMAStrategy
 
 
 def test_ac_090_01_default_config():
-    """AC-090-01: 默认参数 fast=5, slow=20"""
+    """AC-090-01: 默认参数 fast=5, slow=20，并包含默认标的"""
     config = DualMAStrategy.default_config()
-    assert config == {"fast": 5, "slow": 20}
+    assert config == {"symbol": "000001.SZ", "fast": 5, "slow": 20}
     assert isinstance(config, dict)
 
 

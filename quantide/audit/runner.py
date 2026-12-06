@@ -58,12 +58,22 @@ class AuditRunner:
             try:
                 check = function(spec)
             except Exception as exc:
-                check = AuditCheck(
-                    check_id=check_id,
-                    required=required,
-                    status=AuditStatus.FAIL,
-                    message=f"{type(exc).__name__}: {exc}",
-                )
+                resource = str(getattr(exc, "resource", "") or "")
+                if resource:
+                    check = AuditCheck(
+                        check_id=check_id,
+                        required=required,
+                        status=AuditStatus.INCONCLUSIVE,
+                        message=f"执行预算不足，本次未能完成该项检查：{exc}",
+                        details={"category": "resource_budget", "resource": resource},
+                    )
+                else:
+                    check = AuditCheck(
+                        check_id=check_id,
+                        required=required,
+                        status=AuditStatus.FAIL,
+                        message=f"{type(exc).__name__}: {exc}",
+                    )
             else:
                 check = AuditCheck(
                     check_id=check.check_id or check_id,

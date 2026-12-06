@@ -7,6 +7,7 @@ import threading
 import time
 
 import pytest
+from filelock import FileLock, Timeout
 
 from quantide.service.factor_runs import (
     CANCELLED,
@@ -37,6 +38,26 @@ def _stop_workers(monkeypatch):
     yield
     for worker in workers:
         worker.stop()
+
+
+def test_fence_preserves_timeout_for_non_worker_calls(tmp_path, monkeypatch) -> None:
+    store = FactorRunStore(tmp_path / "runs.db")
+    attempts = []
+
+    def fail_acquire(lock, *args, **kwargs):
+        attempts.append(lock.timeout)
+        raise Timeout(lock.lock_file)
+
+    monkeypatch.setattr(FileLock, "acquire", fail_acquire)
+    with pytest.raises(Timeout), store._fence():
+        pytest.fail("a contended fence should not be entered")
+    assert attempts == [30]
+
+    stop = threading.Event()
+    stop.set()
+    with store._fence(stop) as acquired:
+        assert not acquired
+    assert attempts == [30]
 
 
 def _store(tmp_path) -> FactorRunStore:
@@ -181,9 +202,11 @@ def test_late_owner_cannot_publish_after_release(tmp_path) -> None:
 def test_worker_stop_cancels_never_returns_and_prevents_publish(tmp_path) -> None:
     store = _store(tmp_path)
     _enqueue(store)
+    entered = threading.Event()
     observed = {"cancel": False, "executed": False}
 
     def executor(run, cancel, checkpoint):
+        entered.set()  # ``RUNNING`` is claimed; this executor call owns the run
         while not cancel.is_set():
             time.sleep(0.01)
         observed["cancel"] = True
@@ -192,12 +215,41 @@ def test_worker_stop_cancels_never_returns_and_prevents_publish(tmp_path) -> Non
 
     worker = FactorRunWorker(store, executor, poll_seconds=0.01)
     worker.start()
-    assert _wait(lambda: store.list_runs()[0].status == RUNNING)
-    worker.stop(timeout=0.1)
-    assert _wait(lambda: observed["cancel"], timeout=2)
+    # Waiting for the RUNNING row only means the claim happened; the worker must
+    # have actually entered the executor before its cancel event exists to be set.
+    assert entered.wait(5)
+    worker.stop(timeout=2)
+    assert observed["cancel"] is True
+    assert not worker._threads or not any(thread.is_alive() for thread in worker._threads)
     run = store.list_runs()[0]
     assert run.status in {CANCELLED, INTERRUPTED, PENDING}
     assert run.result is None
+
+
+def test_stop_that_precedes_registration_still_cancels_the_claim(tmp_path) -> None:
+    """``stop()`` between claim and registration must not start new work.
+
+    ``_loop`` releases a run claimed after stop, but the claim can land just
+    before the stop flag is observed.  The executor must then see an already
+    cancelled event instead of running to completion.
+    """
+    store = _store(tmp_path)
+    _enqueue(store)
+    worker = FactorRunWorker(store, lambda *_: SUCCEEDED, poll_seconds=0.01)
+    run = store.claim(worker.owner, budget=RunBudget(lease_seconds=60))
+    assert run is not None
+    observed: dict[str, bool] = {}
+
+    def executor(run, cancel, checkpoint):
+        observed["cancel_at_entry"] = cancel.is_set()
+        return SUCCEEDED
+
+    worker.executor = executor
+    worker._stop.set()  # stop already happened before this claim registered
+    worker._execute(run)
+
+    assert observed["cancel_at_entry"] is True
+    assert store.get(run.run_id).status == CANCELLED
 
 
 def test_heartbeat_lost_lease_sets_cancel(tmp_path) -> None:
@@ -328,3 +380,28 @@ def test_tracking_executor_runs_in_isolation(monkeypatch) -> None:
     assert calls
     assert calls[0][0] is factor_tracking_worker._tracking_target
     assert calls[0][1] == (run,)
+
+
+def test_worker_exits_when_its_store_directory_is_gone(tmp_path) -> None:
+    """A removed app root must not turn polling into an unhandled thread error."""
+
+    class _GoneStore:
+        path = tmp_path / "gone" / "runs.sqlite"
+
+        def claim(self, *_args, **_kwargs):
+            raise FileNotFoundError(self.path)
+
+        def release_owner(self, _owner):
+            return 0
+
+        def recover(self):
+            return 0
+
+    executed: list[str] = []
+    worker = FactorRunWorker(_GoneStore(), lambda run, *_: executed.append(run.run_id))
+    try:
+        worker.start()
+        assert _wait(lambda: not any(t.is_alive() for t in worker._threads), timeout=5)
+        assert executed == []
+    finally:
+        worker.stop(timeout=0.2)

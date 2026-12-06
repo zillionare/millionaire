@@ -7,13 +7,14 @@ import datetime
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
-from quantide.config.dev_stubs import dev_stubs_enabled, ensure_dev_stubs_started
 from quantide.config.features import supports_live_trading
-from quantide.config.paths import get_app_db_path, normalize_data_home
+from quantide.config.paths import get_app_config_dir, get_app_db_path, normalize_data_home
 from quantide.config.settings import (
     get_data_source,
     get_dingtalk_access_token,
@@ -33,6 +34,10 @@ from quantide.core.init_wizard_steps import (
 from quantide.data.fetchers.registry import register_builtin_fetchers
 from quantide.data.models.app_state import AppState
 from quantide.data.sqlite import db
+from quantide.service.workspace_dirs import (
+    WorkspaceDirectories,
+    normalize_workspace_directories,
+)
 from quantide.web.auth.manager import AuthManager
 
 
@@ -71,6 +76,8 @@ class InitWizardService:
         settings = get_settings()
 
         state.app_home = settings.app_home
+        state.factor_dir = getattr(settings, "factor_dir", "")
+        state.strategy_dir = getattr(settings, "strategy_dir", "")
         state.app_host = settings.app_host
         state.app_port = settings.app_port
         state.app_prefix = settings.app_prefix
@@ -197,7 +204,8 @@ class InitWizardService:
         """
         state = self.get_state()
         backtest_available = state.is_fully_initialized and (
-            dev_stubs_enabled() or bool(str(state.tushare_token or "").strip())
+            bool(str(state.tushare_token or "").strip())
+            or state.data_source in {"baostock", "baostock_daily"}
         )
         gateway_available = self._is_gateway_available(state)
         # Paper/simulation uses MarketDataHub and does not require a trading
@@ -216,8 +224,6 @@ class InitWizardService:
         """判断 gateway 是否处于可用状态。"""
         if not supports_live_trading():
             return False
-        if dev_stubs_enabled() and state.is_fully_initialized:
-            return ensure_dev_stubs_started() is not None
         if not state.can_use_live_trading():
             return False
         if not str(state.gateway_server or "").strip():
@@ -268,32 +274,110 @@ class InitWizardService:
         host: str,
         port: int,
         prefix: str,
+        *,
+        factor_dir: str | None = None,
+        strategy_dir: str | None = None,
     ) -> None:
-        """保存运行环境配置.
+        """保存运行环境与三个持久化工作目录.
 
         Args:
-            home: home 目录。
+            home: 数据存储目录。
             host: 服务地址。
             port: 服务端口。
             prefix: 服务前缀。
+            factor_dir: 用户因子目录；None 表示保留当前值。
+            strategy_dir: 用户策略目录；None 表示保留当前值。
+
+        The first onboarding save (``init_completed`` is false) may select a new
+        external data home. That home is paired with the config profile's
+        ``profile_id`` before ``AppState.app_home`` is persisted. A completed
+        profile only accepts the path it already uses in this slice: changing a
+        configured root requires an explicit move/migration in a later package
+        and is refused here without creating a manifest or touching files.
         """
         from quantide.config.server_address import validate_address
+        from quantide.migrations.pairing import DataPairingError
 
         host, port = validate_address(host, port)
+        state = self.get_state()
         normalized_home = normalize_data_home(home)
 
-        state = self.get_state()
-        state.app_home = normalized_home
-        state.app_host = host.strip()
-        state.app_port = int(port)
-        state.app_prefix = prefix.strip() or "/"
-        self.save_state(state)
+        if state.init_completed:
+            self._refuse_completed_root_change(state, normalized_home)
+        try:
+            directories = self._paired_workspace_directories(
+                state,
+                normalized_home,
+                factor_dir,
+                strategy_dir,
+            )
+        except DataPairingError as error:
+            raise ValueError(str(error)) from error
+
+        updated = replace(
+            state,
+            app_home=directories.data_home,
+            factor_dir=directories.factor_dir,
+            strategy_dir=directories.strategy_dir,
+            app_host=host.strip(),
+            app_port=int(port),
+            app_prefix=prefix.strip() or "/",
+        )
+        try:
+            self.save_state(updated)
+        except Exception:
+            # The in-memory cache must not lead the persisted row to a new root.
+            self._state = state
+            raise
+        self._after_runtime_saved(state, directories)
+
+    def _after_runtime_saved(self, previous: AppState, directories: WorkspaceDirectories) -> None:
+        """Refresh factor plugins and auth binding after the saved row moved."""
+        if previous.factor_dir != directories.factor_dir:
+            from quantide.factors.plugins import clear_plugin_cache
+
+            clear_plugin_cache()
         auth = AuthManager.get_instance()
         if auth is not None:
             db_path = str(get_app_db_path().resolve())
             if getattr(auth.auth_db, "db_path", None) != db_path:
                 auth.rebind_database(db_path)
         logger.info("运行环境配置已保存")
+
+    @staticmethod
+    def _refuse_completed_root_change(state: AppState, normalized_home: str) -> None:
+        """Refuse a completed profile root change unless the root is unchanged."""
+        current = Path(normalize_data_home(state.app_home)).resolve()
+        chosen = Path(normalized_home).resolve()
+        if current != chosen:
+            raise ValueError(
+                "初始化已完成，暂不支持在设置页自动更换数据目录；"
+                "现有数据不会迁移。请继续使用当前目录，或使用后续版本提供的迁移流程。"
+            )
+
+    def _paired_workspace_directories(
+        self,
+        state: AppState,
+        normalized_home: str,
+        factor_dir: str | None,
+        strategy_dir: str | None,
+    ) -> WorkspaceDirectories:
+        """Create/probe the three dirs and pair a new onboarding data root."""
+        from quantide.migrations.pairing import pair_new_data_home, preflight_data_home
+
+        config_home = get_app_config_dir()
+        if not state.init_completed:
+            # Refuse an unsafe target before the write probe creates or touches
+            # anything in it. A missing directory is allowed and created below.
+            preflight_data_home(config_home, normalized_home)
+        directories = normalize_workspace_directories(
+            normalized_home,
+            factor_dir if factor_dir is not None else state.factor_dir,
+            strategy_dir if strategy_dir is not None else state.strategy_dir,
+        )
+        if not state.init_completed:
+            pair_new_data_home(config_home, directories.data_home, allow_create=True)
+        return directories
 
     def save_gateway_config(
         self,
@@ -379,6 +463,7 @@ class InitWizardService:
         tushare_token: str,
         history_years: int,
         data_source: str = "tushare",
+        minute30_mode: str = "example_pool",
     ) -> None:
         """保存数据初始化配置.
 
@@ -387,7 +472,10 @@ class InitWizardService:
             data_source: 当前数据源。
             tushare_token: tushare token。
             history_years: 历史下载年数。
+            minute30_mode: 30 分钟线下载档位（example_pool/all_shsz/none）。
         """
+        if minute30_mode not in {"example_pool", "all_shsz", "none"}:
+            raise ValueError(f"不支持的 30 分钟线下档位: {minute30_mode}")
         years = max(1, int(history_years))
         normalized_source = (
             str(data_source or get_data_source() or "tushare").strip().lower() or "tushare"
@@ -401,8 +489,10 @@ class InitWizardService:
         state = self.get_state()
         state.epoch = epoch
         state.data_source = normalized_source
+        state.data_source_selected = True
         state.tushare_token = normalized_token
         state.history_years = years
+        state.minute30_mode = minute30_mode
         state.history_start_date = self._compute_history_start_date(epoch, years)
         self.save_state(state)
         logger.info("数据初始化配置已保存")

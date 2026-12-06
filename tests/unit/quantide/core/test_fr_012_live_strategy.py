@@ -71,11 +71,17 @@ class TestMultiFrameData:
         sig = inspect.signature(method)
         assert "frame_type" in sig.parameters
 
-    def test_synthetic_30m_fixture_exists(self):
+    def test_synthetic_30m_fixture_exists(self, tmp_path: Path):
         """AC-012-02: synthetic 30m fixture 存在 (test-plan §1.1.2 要求)."""
         path = Path(__file__).resolve().parents[3] / "assets" / "synthetic" / "synthetic_30m_bars.parquet"
         if not path.exists():
-            pytest.skip("synthetic 30m fixture not generated; run generate_synthetic.py; tracker: .dev/memory/26-06-22.md#L1")
+            import datetime
+
+            from tests.e2e.fixtures.generate_synthetic import build_30min_bars
+
+            generated = tmp_path / "synthetic_30m_bars.parquet"
+            build_30min_bars(datetime.date(2025, 12, 31)).to_parquet(generated, index=False)
+            path = generated
         df = pl.read_parquet(path)
         assert df.shape[0] > 0
         # 验证 30m bar:同一天有多行

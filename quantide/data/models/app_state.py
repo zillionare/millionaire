@@ -15,6 +15,36 @@ from quantide.core.init_wizard_steps import WIZARD_FINAL_STEP
 from quantide.data.models.base import Entity
 
 
+def _has_explicit_data_source(state: "AppState") -> bool:
+    """Infer an existing operator choice for states persisted before the flag existed."""
+    return (
+        state.init_completed
+        or bool(state.tushare_token)
+        or state.data_source not in {"", "tushare"}
+    )
+
+
+def _coerce_int(value: Any, default: int, *, minimum: int | None = None) -> int:
+    """Return ``value`` as an int, clamped to ``minimum`` and falling back on error."""
+    try:
+        parsed = int(value)
+    except Exception:
+        return default
+    return max(minimum, parsed) if minimum is not None else parsed
+
+
+def _normalize_state_ints(state: "AppState") -> None:
+    """Coerce the persisted integer fields, keeping the historical defaults."""
+    if not isinstance(state.app_port, int):
+        state.app_port = _coerce_int(state.app_port, 8130)
+    if not isinstance(state.gateway_port, int):
+        state.gateway_port = _coerce_int(state.gateway_port, 8000)
+    if not isinstance(state.gateway_timeout, int):
+        state.gateway_timeout = _coerce_int(state.gateway_timeout, 10, minimum=1)
+    if not isinstance(state.history_years, int):
+        state.history_years = _coerce_int(state.history_years, 3, minimum=1)
+
+
 def _normalize_state_dates(self: "AppState") -> None:
     """Restore persisted dates and initialization timestamps."""
     if isinstance(self.init_started_at, str):
@@ -40,6 +70,13 @@ def _normalize_state_dates(self: "AppState") -> None:
         }
     if not isinstance(self.gateway_enabled, bool):
         self.gateway_enabled = str(self.gateway_enabled).lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+    if not isinstance(self.data_source_selected, bool):
+        self.data_source_selected = str(self.data_source_selected).lower() in {
             "1",
             "true",
             "yes",
@@ -81,13 +118,19 @@ class AppState(Entity):
     app_home: str = ""
     """应用 home 目录"""
 
+    factor_dir: str = ""
+    """用户因子插件目录"""
+
+    strategy_dir: str = ""
+    """用户策略目录"""
+
     app_host: str = "127.0.0.1"
     """应用监听地址（默认仅本机）"""
 
     app_port: int = 8130
     """应用监听端口"""
 
-    app_prefix: str = "/quantide"
+    app_prefix: str = "/millionaire"
     """应用 API 前缀"""
 
     # ========== 网关配置 ==========
@@ -153,14 +196,20 @@ class AppState(Entity):
     data_source: str = "tushare"
     """当前标准数据源适配器名称"""
 
-    cheat_on_close_time: str = "14:57"
-    """cheat_on_close 模式下 bar_tm 的撮合时间（HH:MM 格式，09:00-15:00 范围内）"""
+    data_source_selected: bool = False
+    """向导中是否已显式选择过数据源"""
+
+    cheat_on_close_lead_minutes: int = 3
+    """cheat_on_close 决策时点距收盘的分钟数（收盘前 n 分钟，默认 3，即 14:57）"""
 
     tushare_token: str = ""
     """Tushare API Token"""
 
     history_years: int = 3
     """首次历史数据下载年数"""
+
+    minute30_mode: str = "example_pool"
+    """初始化时 30 分钟线下载档位：example_pool/all_shsz/none"""
 
     # ========== 历史数据下载配置 ==========
     history_start_date: datetime.date | None = None
@@ -175,26 +224,18 @@ class AppState(Entity):
 
     def __post_init__(self) -> None:
         _normalize_state_dates(self)
-        if not isinstance(self.app_port, int):
-            try:
-                self.app_port = int(self.app_port)
-            except Exception:
-                self.app_port = 8130
-        if not isinstance(self.gateway_port, int):
-            try:
-                self.gateway_port = int(self.gateway_port)
-            except Exception:
-                self.gateway_port = 8000
-        if not isinstance(self.gateway_timeout, int):
-            try:
-                self.gateway_timeout = max(1, int(self.gateway_timeout))
-            except Exception:
-                self.gateway_timeout = 10
-        if not isinstance(self.history_years, int):
-            try:
-                self.history_years = max(1, int(self.history_years))
-            except Exception:
-                self.history_years = 3
+        _normalize_state_ints(self)
+        if self.minute30_mode not in {"example_pool", "all_shsz", "none"}:
+            self.minute30_mode = "example_pool"
+        if isinstance(self.cheat_on_close_lead_minutes, bool) or not isinstance(
+            self.cheat_on_close_lead_minutes, int
+        ):
+            # A legacy ``cheat_on_close_time`` string is not migrated (D-47).
+            self.cheat_on_close_lead_minutes = 3
+        if not self.data_source_selected and _has_explicit_data_source(self):
+            # Persisted states created before this flag existed already have an
+            # explicit source; only a pristine wizard state should use the default.
+            self.data_source_selected = True
 
     def to_dict(self) -> dict[str, Any]:
         """转换为字典，用于数据库存储"""
@@ -214,6 +255,14 @@ class AppState(Entity):
         # 过滤掉类中不存在的字段
         valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
         filtered_data = {k: v for k, v in data.items() if k in valid_fields}
+        # Older installs completed a six-step wizard and persisted step 6.
+        # Normalize that terminal value so upgrades are not treated as unfinished.
+        try:
+            legacy_final_step = int(filtered_data.get("init_step") or 0) == 6
+        except (TypeError, ValueError):
+            legacy_final_step = False
+        if filtered_data.get("init_completed") and legacy_final_step:
+            filtered_data["init_step"] = WIZARD_FINAL_STEP
         return cls(**filtered_data)
 
     def to_settings(self, timezone: datetime.tzinfo | None = None) -> "Settings":
@@ -249,4 +298,6 @@ class AppState(Entity):
         Returns:
             bool: True 表示可以使用回测功能
         """
-        return self.is_fully_initialized and bool(self.tushare_token)
+        return self.is_fully_initialized and (
+            bool(self.tushare_token) or self.data_source in {"baostock", "baostock_daily"}
+        )

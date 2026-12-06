@@ -1,0 +1,98 @@
+{
+  "app_version": "0.6.0",
+  "data_layout_version": 1,
+  "profile_id": "profile-00000000000000000000000000000001",
+  "stores": [
+    {
+      "kind": "daily_bars",
+      "path": "data/bars/daily",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "minute_bars",
+      "path": "data/bars/minute30",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "index_bars",
+      "path": "data/bars/index",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "index_weight",
+      "path": "data/index_weight",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "index_weight_file",
+      "path": "data/index_weight.parquet",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "limit_price",
+      "path": "data/limit_price",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "aux_limit_price",
+      "path": "data/aux/limit_price",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "aux_st_status",
+      "path": "data/aux/st_status",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "aux_adj_factor",
+      "path": "data/aux/adj_factor",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "aux_security_history",
+      "path": "data/aux/security_history",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "calendar",
+      "path": "data/calendar.parquet",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "security_list",
+      "path": "data/stock_list.parquet",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "daily_basic",
+      "path": "data/daily_basic.parquet",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "stock_status_pit",
+      "path": "data/stock_status_pit.parquet",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "adj_factor_file",
+      "path": "data/adj_factor.parquet",
+      "rebuildable": false,
+      "schema_version": 1
+    }
+  ],
+  "updated_at": "2026-12-03T00:00:00+09:00"
+}

@@ -12,7 +12,7 @@ from pathlib import Path
 from quantide.service.host_service import SERVICE_NAME, install_root
 from scripts.artifact_paths import artifact_root
 from scripts.build_windows_controller import compile_controller
-from scripts.verify_installer import health
+from scripts.verify_installer import legacy_health
 
 
 def _wait_for_local_tray():
@@ -54,10 +54,10 @@ def verify_tray():
     primary = subprocess.Popen([str(executable)])
     _wait_for_local_tray()
     subprocess.run([str(executable)], check=True, timeout=10)
-    before = health()
+    before = legacy_health()
     subprocess.run([str(executable), "--quit"], check=True, timeout=10)
     primary.wait(timeout=10)
-    after = health()
+    after = legacy_health()
     assert before["pid"] == after["pid"], "Quitting the tray restarted the service"
     evidence = json.loads(report.read_text(encoding="utf-8"))
     evidence.update(login_shortcut=True, single_instance=True, service_pid_unchanged_on_quit=True)

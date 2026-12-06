@@ -65,6 +65,15 @@ class MonthlyIntentStore:
         with self._lock, FileLock(str(self.path) + ".lock", timeout=10):
             return list(self._read()["pending"].values())
 
+    def ledger(self) -> dict[str, dict[str, dict[str, Any]]]:
+        """Return a snapshot of pending and completed intents keyed by state."""
+        with self._lock, FileLock(str(self.path) + ".lock", timeout=10):
+            payload = self._read()
+            return {
+                "pending": dict(payload["pending"]),
+                "completed": dict(payload["completed"]),
+            }
+
     def due(self, day: datetime.date, *, namespace: str | None = None) -> list[dict[str, Any]]:
         intents = []
         for intent in self.pending():

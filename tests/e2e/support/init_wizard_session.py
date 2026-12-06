@@ -16,8 +16,8 @@ from quantide.service.init_wizard import init_wizard
 from quantide.web.auth.manager import AuthManager
 from quantide.web.pages import init_wizard as init_wizard_page
 from quantide.web.pages import wizard_state
+from tests.e2e.support.sqlite_state import capture_sqlite_state, restore_sqlite_state
 from tests.init_access_support import AccessClient
-
 
 _SYNC_STATUS_TEMPLATE = {
     "is_running": False,
@@ -27,6 +27,12 @@ _SYNC_STATUS_TEMPLATE = {
     "message": "",
     "completed": False,
     "error": None,
+    "minute30_mode": "",
+    "minute30_running": False,
+    "minute30_done": False,
+    "minute30_progress": 0,
+    "minute30_message": "",
+    "minute30_error": None,
 }
 
 
@@ -53,24 +59,28 @@ class InitWizardE2ESession:
 
 
 @contextmanager
-def init_wizard_e2e_session():
+def init_wizard_e2e_session(*, warm_cache: bool = False):
     """Create a fully isolated init-wizard e2e session."""
-
     with TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
         app_config_dir = tmp_path / "config-home"
         market_home = tmp_path / "market-data"
 
+        previous_db = capture_sqlite_state()
         _reset_global_state()
 
         try:
             app = create_app(
                 app_config_dir=app_config_dir,
                 enforce_single_instance=False,
+                warm_cache=warm_cache,
             )
-            with TestClient(app) as client, patch(
-                "quantide.service.data_source_access.create_probe_client",
-                side_effect=lambda token: AccessClient(),
+            with (
+                TestClient(app) as client,
+                patch(
+                    "quantide.service.data_source_access.create_probe_client",
+                    side_effect=lambda token: AccessClient(),
+                ),
             ):
                 yield InitWizardE2ESession(
                     client=client,
@@ -78,5 +88,6 @@ def init_wizard_e2e_session():
                     app_config_dir=app_config_dir,
                 )
         finally:
+            restore_sqlite_state(previous_db)
             _reset_global_state()
             clear_app_config_dir_override()

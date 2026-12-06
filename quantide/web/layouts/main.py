@@ -110,6 +110,18 @@ SYSTEM_MAINTENANCE_MENU = [
                 "icon_path": "M4 4h16v12H4zM8 20h8m-4-4v4",
             },
             {
+                "title": "工作目录",
+                "url": "/system/directories",
+                "icon_path": (
+                    "M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"
+                ),
+            },
+            {
+                "title": "AI 助手",
+                "url": "/system/ai",
+                "icon_path": "M12 3l2.1 5.1L19 10l-4.9 1.9L12 17l-2.1-5.1L5 10l4.9-1.9z",
+            },
+            {
                 "title": "定时任务",
                 "url": "/system/jobs",
                 "icon_path": "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z",
@@ -126,6 +138,13 @@ SYSTEM_MAINTENANCE_MENU = [
                     "M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 "
                     "4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 "
                     "4s-8-1.79-8-4"
+                ),
+            },
+            {
+                "title": "风控扩展",
+                "url": "/system/risk-extensions",
+                ("icon_path"): (
+                    "M12 3l7 3v6c0 4.418-3.134 7.166-7 9-3.866-1.834-7-4.582-7-9V6l7-3z"
                 ),
             },
         ],

@@ -80,3 +80,33 @@ class MinuteBarsStore(BarStore):
             for asset, last in zip(df["asset"].to_list(), df["last"].to_list(), strict=True)
             if last is not None
         }
+
+    def available_sessions(
+        self,
+        assets: list[str],
+        start: datetime.date,
+        end: datetime.date,
+    ) -> dict[str, set[datetime.date]]:
+        """每只标的在区间内已入库的交易日集合。
+
+        历史库只写已收盘 bar，`date` 是 bar 收盘时刻；覆盖预检只需要交易日，
+        因此统一转换成纯日期。返回的字典只包含实际读到数据的标的，调用方
+        据此判断哪些标的完全缺失。
+        """
+        lazy = self._scan_store(keep_partition_col=False)
+        if lazy is None:
+            return {}
+        frame = (
+            lazy.with_columns(pl.col("date").cast(pl.Date))
+            .filter(pl.col("date") >= start, pl.col("date") <= end)
+            .filter(pl.col("asset").is_in(list(assets)))
+            .select(["asset", "date"])
+            .unique()
+            .collect()
+        )
+        result: dict[str, set[datetime.date]] = {}
+        for asset, day in zip(frame["asset"].to_list(), frame["date"].to_list(), strict=True):
+            if day is None:
+                continue
+            result.setdefault(str(asset), set()).add(day)
+        return result

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import itertools
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo
@@ -28,6 +29,8 @@ from quantide.data.models.calendar_frames import CalendarFrameOperations
 
 #: 日历至少从该日期开始拉取，保证 ``day_shift`` 在配置 epoch 附近可用。
 _CALENDAR_FETCH_START = datetime.date(2005, 1, 1)
+#: 默认收盘时间（正常 A 股交易日）。
+_DEFAULT_SESSION_CLOSE = datetime.time(15, 0)
 
 
 def _calendar_fetch_start() -> datetime.date:
@@ -35,6 +38,31 @@ def _calendar_fetch_start() -> datetime.date:
 
 
 Frame = datetime.datetime | datetime.date
+
+
+def _market_wall_and_tz(
+    moment: datetime.datetime | Arrow,
+) -> tuple[datetime.datetime, datetime.tzinfo | None]:
+    """Return market wall-clock fields and the timezone to attach to results.
+
+    ``Arrow`` values are interpreted by their wall-clock fields: the project
+    treats a calendar timestamp such as ``arrow.get("2020-03-26 09:45")`` as a
+    market wall time, even though Arrow defaults its tzinfo to UTC.  A Python
+    aware ``datetime`` is a true instant, so it is converted to the market
+    timezone first.
+    """
+    if isinstance(moment, Arrow):
+        value = moment.datetime
+        return value.replace(tzinfo=None), value.tzinfo
+    if moment.utcoffset() is not None:
+        value = moment.astimezone(get_timezone())
+        return value.replace(tzinfo=None), value.tzinfo
+    return moment, None
+
+
+def _market_datetime(moment: datetime.datetime | Arrow) -> datetime.datetime:
+    """Return market wall time (naive) for calendar frame arithmetic."""
+    return _market_wall_and_tz(moment)[0]
 
 
 def _calendar_frames_by_count(
@@ -97,6 +125,34 @@ class Calendar(CalendarFrameOperations):
         self.day_frames = None
         self.week_frames = None
         self.month_frames = None
+        self._close_times: dict[datetime.date, datetime.time] = {}
+
+    def set_close_time(
+        self,
+        day: datetime.date | datetime.datetime | Arrow,
+        close_time: datetime.time | None,
+    ) -> None:
+        """设置或清除指定交易日的提前收盘时间覆盖（D-47）."""
+        target = day.date() if isinstance(day, (datetime.datetime, Arrow)) else day
+        if close_time is None:
+            self._close_times.pop(target, None)
+        else:
+            self._close_times[target] = close_time
+
+    def set_session_close_times(
+        self, overrides: Mapping[datetime.date, datetime.time] | None
+    ) -> None:
+        """批量替换按日收盘时间覆盖表（默认空映射，D-47）."""
+        self._close_times = dict(overrides) if overrides else {}
+
+    def session_close_time(
+        self, day: datetime.date | datetime.datetime | Arrow | None = None
+    ) -> datetime.time:
+        """查询交易日 ``day`` 的收盘时间，无覆盖时返回默认 15:00（D-47）."""
+        if day is None:
+            return _DEFAULT_SESSION_CLOSE
+        target = day.date() if isinstance(day, (datetime.datetime, Arrow)) else day
+        return self._close_times.get(target, _DEFAULT_SESSION_CLOSE)
 
     @property
     def epoch(self) -> datetime.date:
@@ -150,11 +206,8 @@ class Calendar(CalendarFrameOperations):
         with atomic_path(self.path) as temporary:
             calendar_data.to_parquet(temporary)
 
-    def load(self, path: str | Path) -> Calendar:
-        """加载日历数据，并构建日/周/月帧。
-
-        如果指定文件不存在，则从服务器获取并保存。
-        """
+    def load(self, path: str | Path, *, fetch_missing: bool = True) -> Calendar:
+        """加载日历数据并构建日/周/月帧；缺失时默认从服务器获取。"""
         if path is not None:
             _path = Path(path).expanduser()
             parent = _path.parent
@@ -165,14 +218,28 @@ class Calendar(CalendarFrameOperations):
         try:
             self._data = pq.read_table(self.path)
         except Exception as e:
-            logger.warning("Calendar 读取日历数据失败，重新从服务器获取")
-            logger.exception(e)
-            df = get_data_fetcher().fetch_calendar(_calendar_fetch_start())
-            self._data = pa.Table.from_pandas(df)
-            self.save(df)
+            if not fetch_missing:
+                self._data = pa.table(
+                    {
+                        "date": pa.array([], type=pa.date32()),
+                        "is_open": pa.array([], type=pa.int8()),
+                    }
+                )
+            else:
+                logger.warning("Calendar 读取日历数据失败，重新从服务器获取")
+                logger.exception(e)
+                df = get_data_fetcher().fetch_calendar(_calendar_fetch_start())
+                self._data = pa.Table.from_pandas(df)
+                self.save(df)
 
         # 中文：基于 is_open==1 构建交易日、周、月帧（整数 YYYYMMDD）
-        self.day_frames, self.week_frames, self.month_frames = self._build_frames_arrow(self._data)
+        if self._data.num_rows:
+            self.day_frames, self.week_frames, self.month_frames = self._build_frames_arrow(
+                self._data
+            )
+        else:
+            empty = pa.array([], type=pa.date32())
+            self.day_frames = self.week_frames = self.month_frames = empty
         return self
 
     def update(self) -> None:
@@ -190,8 +257,13 @@ class Calendar(CalendarFrameOperations):
         self, table: pa.Table
     ) -> tuple[pa.Array[Any], pa.Array[Any], pa.Array[Any]]:
         """构建交易日、周、月帧"""
-        # 1) 只保留交易日
-        is_open = pc.equal(table.column("is_open"), 1)  # type: ignore
+        # 1) 只保留交易日。Provider 端口按接口契约输出布尔 `is_open`，
+        # Tushare/BaoStock 的历史文件则是 0/1 整数，两种都要能读。
+        column = table.column("is_open")
+        if pa.types.is_boolean(column.type):
+            is_open = pc.equal(column, pa.scalar(True))
+        else:
+            is_open = pc.equal(column, pa.scalar(1))
         ft = table.filter(is_open)
         day_frames = ft.column("date").combine_chunks()  # pa.ChunkedArray(date32)
 
@@ -604,6 +676,7 @@ class Calendar(CalendarFrameOperations):
                 end, (Arrow, datetime.datetime)
             ):
                 raise TypeError("分钟周期需要 datetime 时间")
+            start, end = _market_datetime(start), _market_datetime(end)
             tm_start = start.hour * 60 + start.minute
             tm_end = end.hour * 60 + end.minute
             days = self.count_day_frames(start.date(), end.date()) - 1
@@ -692,8 +765,10 @@ class Calendar(CalendarFrameOperations):
         if not self.is_trade_day(tm):
             return False
 
+        close_tm = self.session_close_time(tm.date())
+        close_minutes = close_tm.hour * 60 + close_tm.minute
         minutes = tm.hour * 60 + tm.minute
-        return 15 * 60 - 3 <= minutes < 15 * 60
+        return close_minutes - 3 <= minutes < close_minutes
 
     def get_frames(
         self, start: Frame, end: Frame, frame_type: FrameType
@@ -724,7 +799,8 @@ class Calendar(CalendarFrameOperations):
     ) -> list[datetime.date | datetime.datetime]:
         """取以end为结束点,周期为frame_type的n个frame
 
-        调用前请将`end`对齐到`frame_type`的边界
+        分钟帧只返回已结束的 bar。带时区的输入按市场时区计算并返回；
+        不带时区的输入视为市场本地时间，返回值也不带时区。
 
         Examples:
             >>> end = datetime.datetime(2020, 1, 6, 14, 30, tzinfo=get_timezone())
@@ -751,33 +827,31 @@ class Calendar(CalendarFrameOperations):
         }:
             if not isinstance(end, datetime.datetime):
                 raise TypeError("分钟周期需要 datetime 时间")
-            n_days = n // len(self.ticks[frame_type]) + 2
-            ticks = self.ticks[frame_type] * n_days
-
-            days = self.get_frames_by_count(
-                end.date() if isinstance(end, datetime.datetime) else end,
-                n_days,
-                FrameType.DAY,
-            )
-            repeated_days = np.repeat(
-                np.asarray(days, dtype="datetime64[ms]"), len(self.ticks[frame_type])
-            )
-
-            np_timedeltas = [np.timedelta64(t, "m") for t in ticks]
-
-            buckets = repeated_days + np_timedeltas
-
-            # a[i-] < v <= a[i]
-            pos = int(buckets.searchsorted(np.datetime64(end))) + 1
-            result = buckets[max(0, pos - n + 1) : pos + 1]
-
-            if end.tzinfo is None:
-                return cast(list[Frame], result.tolist())
-
-            # 回补时区信息
-            return [x.astype(datetime.datetime).replace(tzinfo=end.tzinfo) for x in result]
+            return self._minute_frames_by_count(end, n, frame_type)
         else:  # pragma: no cover
             raise ValueError(f"{frame_type} not support yet")
+
+    def _minute_frames_by_count(
+        self, end: datetime.datetime, n: int, frame_type: FrameType
+    ) -> list[Frame]:
+        if n <= 0:
+            return []
+        wall, tz = _market_wall_and_tz(end)
+        ticks = self.ticks[frame_type]
+        days = _calendar_frames_by_count(self, wall.date(), n // len(ticks) + 2, FrameType.DAY)
+        day_starts = np.asarray(days, dtype="datetime64[ms]")
+        offsets = np.asarray(ticks, dtype="timedelta64[m]")
+        buckets = (day_starts[:, None] + offsets).ravel()
+
+        # These buckets are market wall times, not UTC instants.  Comparing an
+        # aware datetime directly would shift the cutoff to UTC and pull in the
+        # previous session's bars (the 1002 clock-before-start bug).
+        cutoff = np.datetime64(wall)
+        stop = int(buckets.searchsorted(cutoff, side="right"))
+        frames: list[datetime.datetime] = buckets[max(0, stop - n) : stop].tolist()
+        if tz is None:
+            return cast(list[Frame], frames)
+        return [frame.replace(tzinfo=tz) for frame in frames]
 
     def replace_time(
         self,

@@ -14,7 +14,7 @@ jobs:
   quality:
     name: quality
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,14 +22,16 @@ jobs:
           python-version: '3.13'
       - name: Configure temporary artifacts
         run: python -m scripts.artifact_paths --github-env
-      - name: Install pinned quality tools
+      - name: Install pinned production and quality tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --group quality
+          python -m pip install '.[ml30m]' --group quality --group dev
       - name: Verify the gates reject counterexamples
         run: python -m unittest discover -s tests/quality -v
       - name: Production quality gate
         run: python -m scripts.check_quality
+      - name: Production type check
+        run: python -m mypy quantide
       - name: Build user documentation strictly
         run: |
           python -m pip install "mkdocs>=1.2.3,<2.0.0" "mkdocs-material>=8.1.11,<10.0.0"
@@ -47,7 +49,8 @@ jobs:
   tests:
     name: tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # Full unit + coverage + real CLI journeys run serially on 2-core runners.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 150 || 90 }}
     strategy:
       fail-fast: false
       matrix:
@@ -91,17 +94,23 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           millionaire --help
-          python -c "import lightgbm, polars_talib; from quantide.app_factory import create_app; create_app(enforce_single_instance=False)"
+          python -c "import lightgbm, polars_talib; from quantide.app_factory import create_app; from quantide.service.lifecycle import shutdown_components; app = create_app(enforce_single_instance=False); shutdown_components(app)"
       - name: Unit tests and 80 percent coverage gate (no external network)
         run: >-
           python -m pytest tests/unit --strict-markers
           --disable-socket --allow-unix-socket --allow-hosts=127.0.0.1,::1,localhost
-          --timeout=60 -o faulthandler_timeout=90
+          --timeout=300 -o faulthandler_timeout=360
           --cov=quantide --cov-fail-under=80
           --cov-report=term-missing --cov-report=xml:${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/coverage.xml
           --cov-report=json:${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/coverage.json
           --cov-report=html:${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/htmlcov
           --junitxml=${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/unit.xml
+      - name: Real CLI JSON and research journey (all platforms)
+        run: >-
+          python -m pytest tests/e2e/test_v05_research_cli_skill.py --strict-markers
+          --disable-socket --allow-unix-socket --allow-hosts=127.0.0.1,::1,localhost
+          --timeout=600
+          --junitxml=${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/cli-e2e.xml
       - name: Upload test and coverage evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -109,6 +118,7 @@ jobs:
           name: tests-${{ matrix.os }}
           path: |
             ${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/unit.xml
+            ${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/cli-e2e.xml
             ${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/coverage.xml
             ${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/coverage.json
             ${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/htmlcov/
@@ -126,7 +136,7 @@ jobs:
   acceptance:
     name: acceptance
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -138,16 +148,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install '.[ml30m]' --group test
-      - name: CE accuracy acceptance (expected failures are real failures)
+      - name: CE accuracy and exact v0.5 node acceptance (expected failures are real failures)
         env:
           XDG_CONFIG_HOME: ${{ runner.temp }}/quantide-acceptance-config
           QUANTIDE_DATA_HOME: ${{ runner.temp }}/quantide-acceptance-data
         run: >-
-          python -m pytest tests/e2e --strict-markers
-          -m 'e2e and release_gate and not private_only and not e2e_live_smoke'
-          --runxfail --timeout=60
-          --disable-socket --allow-unix-socket --allow-hosts=127.0.0.1,::1,localhost
-          --junitxml=${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/acceptance.xml
+          python -m scripts.run_v05_acceptance
+          --timeout 180
+          --junit ${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/acceptance.xml
+          --matrix-json ${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/acceptance-matrix.json
       - name: Require nonempty passing acceptance, with no skips
         run: python -m scripts.check_test_results ${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/acceptance.xml
       - name: Upload acceptance evidence
@@ -155,7 +164,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: acceptance-report
-          path: ${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/acceptance.xml
+          path: |
+            ${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/acceptance.xml
+            ${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/acceptance-matrix.json
       - name: Verify clean checkout layout
         run: python -m scripts.artifact_paths --check-layout
 

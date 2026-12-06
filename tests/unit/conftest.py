@@ -178,8 +178,12 @@ def paper_broker_cleanup_probe():
 @pytest.fixture(autouse=True)
 def close_unit_paper_brokers(paper_broker_cleanup_probe):
     """Release broker subscriptions and isolate the global market-data hub."""
+    from quantide.core.message import msg_hub
     from quantide.service.market_data_hub import market_data_hub
 
+    # A previous app lifespan may have stopped the process-wide hub; unit
+    # tests that publish directly need the normal delivery thread again.
+    msg_hub.start()
     market_data_hub._snapshots.clear()
     market_data_hub._limits.clear()
     market_data_hub._subscribed.clear()

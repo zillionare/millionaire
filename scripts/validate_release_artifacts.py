@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import re
 import tarfile
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -45,6 +46,40 @@ PRIVATE_RISK_MARKER_RE = re.compile(
     "|".join(re.escape(marker) for marker in PRIVATE_RISK_ID_MARKERS),
     re.IGNORECASE,
 )
+
+SKILL_ID = "millionaire-factor-mining"
+SKILL_MEMBER = f"quantide/skills/{SKILL_ID}/SKILL.md"
+
+
+def _skill_errors(path: Path) -> list[str]:
+    """Require the embedded official skill and the version it declares."""
+    expected = _release_version()
+    try:
+        members = _artifact_files(path)
+    except (OSError, tarfile.TarError, zipfile.BadZipFile, ValueError) as exc:
+        return [f"{path.name}: cannot read artifact: {exc}"]
+    matches = [
+        (name, content) for name, content in members if name.endswith(f"skills/{SKILL_ID}/SKILL.md")
+    ]
+    if len(matches) != 1:
+        return [f"{path.name}: expected exactly one skill resource, found {len(matches)}"]
+    name, content = matches[0]
+    if path.suffix == ".whl" and name != SKILL_MEMBER:
+        return [f"{path.name}: skill resource at unexpected wheel path: {name}"]
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        return [f"{path.name}: skill resource is not UTF-8: {name}"]
+    version = re.search(r"^skill_version: (\S+)$", text, re.MULTILINE)
+    found = version.group(1) if version else ""
+    if found != expected:
+        return [f"{path.name}: skill_version {found or 'missing'} does not match {expected}"]
+    return []
+
+
+def _release_version() -> str:
+    with (Path(__file__).resolve().parents[1] / "pyproject.toml").open("rb") as stream:
+        return tomllib.load(stream)["tool"]["poetry"]["version"]
 
 
 def _artifact_files(path: Path) -> list[tuple[str, bytes]]:
@@ -106,7 +141,11 @@ def main() -> int:
     if not artifacts:
         parser.error(f"no wheel or sdist found in {args.dist_dir}")
 
-    errors = [error for artifact in artifacts for error in _validate_artifact(artifact)]
+    errors = [
+        error
+        for artifact in artifacts
+        for error in (*_validate_artifact(artifact), *_skill_errors(artifact))
+    ]
     if errors:
         print("CE release artifact validation failed:")
         print("\n".join(f"- {error}" for error in errors))

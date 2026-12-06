@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import datetime
-import hashlib
 import json
 import math
 import threading
 import uuid
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,24 +19,20 @@ from loguru import logger
 from quantide.config.paths import get_app_config_dir
 from quantide.core.atomic_files import atomic_path, read_json_dict, write_json
 from quantide.core.market_time import market_now
-from quantide.core.scheduler import scheduler
-from quantide.factors.alpha import FACTOR_VERSION
+from quantide.core.scheduler import scheduler as _scheduler_import
 from quantide.factors.alphatest import MIN_CROSS_SECTION, load_factor_panel
-from quantide.factors.metadata import FACTOR_METADATA, Holding
+from quantide.factors.metadata import Holding
+from quantide.factors.registry import all_factor_ids, factor_version
 from quantide.factors.research import (
     STATISTICS_VERSION,
     HorizonRequest,
     common_cohort,
     study_horizon,
 )
+from quantide.factors.universe import UniverseFilterConfig, attach_universe_eligibility
+from quantide.service import factor_profiles as _fp
 from quantide.service import factor_tracking_summary as _summary
-from quantide.service.factor_profiles import (
-    PROFILE_LOCK as _PROFILE_LOCK,
-)
-from quantide.service.factor_profiles import (
-    TrackingProfile,
-    profiles_path,
-)
+from quantide.service.factor_profiles import TrackingProfile, profiles_path
 from quantide.service.factor_profiles import (
     default_profile as _default_profile,
 )
@@ -55,7 +51,7 @@ from quantide.service.factor_profiles import (
 from quantide.service.factor_profiles import (
     save_profile as _save_profile,
 )
-from quantide.service.factor_sources import (
+from quantide.service.factor_sources import (  # noqa: F401
     SOURCE_FIELDS as _SOURCE_FIELDS,
 )
 from quantide.service.factor_sources import (
@@ -76,9 +72,18 @@ from quantide.service.factor_sources import (
 from quantide.service.factor_study import calendar_version, trading_days
 from quantide.service.factor_tracking_context import RefreshContext as _RefreshContext
 from quantide.service.factor_tracking_dates import lookback_start, panel_start
-from quantide.service.scheduled_jobs import remove_owned_jobs
+from quantide.service.factor_tracking_inputs import (
+    _idempotency_key,
+    _panel_fingerprint,
+    _universe_hash,
+    dispatch_panel_groups,
+)
+from quantide.service.worker_slot import TrackingService
+
+FactorTrackingService = TrackingService
 
 HOLDING_CHOICES: tuple[Holding, ...] = (1, 2, 3, 5, 10, 20)
+scheduler = _scheduler_import
 
 
 @dataclass(frozen=True)
@@ -130,6 +135,7 @@ def save_profile(
     price_field: str = "open",
     enabled: bool = True,
     source_study_id: str | None = None,
+    universe_filter: dict[str, Any] | None = None,
 ) -> TrackingProfile:
     return _save_profile(
         _root(),
@@ -140,6 +146,7 @@ def save_profile(
         price_field=price_field,
         enabled=enabled,
         source_study_id=source_study_id,
+        universe_filter=universe_filter,
     )
 
 
@@ -264,7 +271,7 @@ def _config_changed(profile: TrackingProfile, current: dict[str, Any]) -> bool:
     return (
         current.get("profile_revision") != profile.revision
         or current.get("profile_hash") != _profile_hash(profile)
-        or current.get("factor_version") != FACTOR_VERSION
+        or current.get("factor_version") != factor_version(profile.factor_id)
         or current.get("statistics_version") != STATISTICS_VERSION
     )
 
@@ -347,50 +354,21 @@ def _attempt_payload(
 def _load_panel(
     profile: TrackingProfile, end: datetime.date
 ) -> tuple[Any, datetime.date, tuple[datetime.date, ...]]:
+    from quantide.factors.plugins import discover_factor_plugins
+    from quantide.service.factor_study import load_native_daily_panel
+
     start = panel_start(profile.lookback, end)
-    panel = load_factor_panel(start, end)
+    plugin = discover_factor_plugins().by_id(profile.factor_id)
+    panel = load_native_daily_panel(profile.factor_id, plugin, start, end)
+    if panel is None:
+        panel = load_factor_panel(start, end)
     if panel.is_empty():
         raise RuntimeError("no market data available for factor tracking")
-    data_cutoff = panel["date"].max()
-    if not isinstance(data_cutoff, datetime.date):
+    cutoff = panel["date"].max()
+    if not isinstance(cutoff, datetime.date):
         raise RuntimeError("factor panel has no data cutoff")
-    days = trading_days(start, data_cutoff)
-    return panel, data_cutoff, days
-
-
-def _panel_fingerprint(panel: Any) -> str:
-    digest = hashlib.sha256()
-    digest.update(",".join(panel.columns).encode())
-    digest.update(str(panel.shape).encode())
-    digest.update(panel.hash_rows(seed=0).to_numpy().tobytes())
-    return digest.hexdigest()
-
-
-def _universe_hash(panel: Any) -> str:
-    assets = sorted({str(asset) for asset in panel["asset"].to_list()})
-    return hashlib.sha256("\n".join(assets).encode()).hexdigest()
-
-
-def _idempotency_key(factor_id: str, profile: TrackingProfile, snapshot: dict[str, Any]) -> str:
-    payload = {
-        "factor_id": factor_id,
-        "factor_version": FACTOR_VERSION,
-        "statistics_version": STATISTICS_VERSION,
-        "dependency_hash": snapshot.get("dependency_hash"),
-        "profile_revision": profile.revision,
-        "profile_hash": _profile_hash(profile),
-        "panel_start": snapshot.get("panel_start"),
-        "evaluation_start": snapshot.get("evaluation_start"),
-        "data_hash": snapshot.get("data_hash"),
-        "universe_hash": snapshot.get("universe_hash"),
-        "calendar_version": snapshot.get("calendar_version"),
-        "data_cutoff": snapshot.get("data_cutoff"),
-        "source_token": snapshot.get("source_token"),
-    }
-    payload.update({field: snapshot.get(field) for field in _SOURCE_FIELDS})
-    return hashlib.sha1(  # noqa: S324
-        json.dumps(payload, sort_keys=True).encode()
-    ).hexdigest()
+    days = trading_days(start, cutoff)
+    return panel, cutoff, days
 
 
 def _build_snapshot(
@@ -403,14 +381,18 @@ def _build_snapshot(
     source: dict[str, Any],
     source_revision: int | None,
 ) -> dict[str, Any]:
-    evaluation_start = lookback_start(data_cutoff, profile.lookback)
+    panel, universe_diagnostics = attach_universe_eligibility(
+        panel,
+        UniverseFilterConfig.from_mapping(profile.universe_filter),
+        fill_timing="next_open" if profile.price_field == "open" else "auction_close",
+    )
     results = [
         study_horizon(
             panel,
             HorizonRequest(
                 factor=factor_id,
                 holding_days=holding,
-                start=evaluation_start,
+                start=lookback_start(data_cutoff, profile.lookback),
                 end=data_cutoff,
                 data_cutoff=data_cutoff,
                 price=profile.price_field,
@@ -422,22 +404,16 @@ def _build_snapshot(
     primary = next(
         result for result in results if result.holding_days == profile.primary_holding_days
     )
-    status = "ok" if primary.daily_ic else "insufficient"
-    latest_rows = panel.filter(panel["date"] == data_cutoff).to_dicts()
-    latest_symbols = sum(
-        1
-        for row in latest_rows
-        if isinstance(row.get(factor_id), (int, float)) and math.isfinite(row[factor_id])
-    )
+    latest_symbols = _latest_symbols(panel, factor_id, data_cutoff)
     snapshot = {
         "factor_id": factor_id,
         "profile_revision": profile.revision,
         "profile_hash": _profile_hash(profile),
-        "factor_version": FACTOR_VERSION,
+        "factor_version": factor_version(factor_id),
         "statistics_version": STATISTICS_VERSION,
         "dependency_hash": source.get("source_dependency_version"),
         "panel_start": panel_start(profile.lookback, data_cutoff).isoformat(),
-        "evaluation_start": evaluation_start.isoformat(),
+        "evaluation_start": lookback_start(data_cutoff, profile.lookback).isoformat(),
         "data_hash": _panel_fingerprint(panel),
         "universe_hash": _universe_hash(panel),
         "calendar_version": calendar_version(calendar_days),
@@ -446,11 +422,13 @@ def _build_snapshot(
         "source_revision": source_revision,
         "computed_at": now.isoformat(),
         "source_kind": "tracking",
-        "status": status,
+        "status": "ok" if primary.daily_ic else "insufficient",
         "primary_holding_days": profile.primary_holding_days,
         "primary_metrics": primary.as_dict(),
         "horizon_metrics": {str(result.holding_days): result.as_dict() for result in results},
         "common_cohort": common_cohort(results).as_dict(),
+        "universe_filter": UniverseFilterConfig.from_mapping(profile.universe_filter).as_dict(),
+        "universe_diagnostics": universe_diagnostics,
         "coverage": {
             "coverage_date": data_cutoff.isoformat(),
             "latest_symbols": latest_symbols,
@@ -461,6 +439,14 @@ def _build_snapshot(
     snapshot.update({field: source.get(field) for field in _SOURCE_FIELDS})
     snapshot["idempotency_key"] = _idempotency_key(factor_id, profile, snapshot)
     return snapshot
+
+
+def _latest_symbols(panel: Any, factor_id: str, data_cutoff: datetime.date) -> int:
+    return sum(
+        1
+        for row in panel.filter(panel["date"] == data_cutoff).to_dicts()
+        if isinstance(row.get(factor_id), (int, float)) and math.isfinite(row[factor_id])
+    )
 
 
 def _current_is_newer(state: dict[str, Any], snapshot: dict[str, Any]) -> bool:
@@ -526,7 +512,7 @@ def _publish_snapshot(
 ) -> dict[str, Any]:
     lock_path = getattr(fence, "lock_path", None)
     commit_lock = FileLock(str(lock_path), timeout=30) if lock_path else nullcontext()
-    with _PROFILE_LOCK, _STATE_LOCK:
+    with _fp.PROFILE_LOCK, _STATE_LOCK:
         if callable(fence) and not fence():
             return load_state(factor_id)
         with commit_lock:
@@ -685,6 +671,8 @@ def refresh_factor(
     fence: Any = None,
 ) -> dict[str, Any]:
     profile = load_profile(factor_id)
+    if not _fp.profile_can_track(profile, profile.lookback):
+        raise ValueError("因子风洞体检为 FAIL，禁止启用跟踪。")
     now = market_now()
     if not profile.enabled:
         return _disabled_attempt(factor_id, now)
@@ -713,7 +701,7 @@ def _requeue_if_advanced(factor_id: str, source: dict[str, Any]) -> None:
 
 def _active_profiles(factor_ids: list[str], lookback: str) -> list[TrackingProfile]:
     profiles = [load_profile(factor_id) for factor_id in factor_ids]
-    return [profile for profile in profiles if profile.enabled and profile.lookback == lookback]
+    return [profile for profile in profiles if _fp.profile_can_track(profile, lookback)]
 
 
 def _begin_group_runs(
@@ -831,6 +819,15 @@ def _refresh_group(
     checkpoint: Any = None,
     fence: Any = None,
 ) -> None:
+    if dispatch_panel_groups(
+        factor_ids,
+        lookback,
+        _refresh_group,
+        should_cancel=should_cancel,
+        checkpoint=checkpoint,
+        fence=fence,
+    ):
+        return
     now = market_now()
     current = _active_profiles(factor_ids, lookback)
     if not current:
@@ -901,19 +898,19 @@ def cancel_refresh(factor_id: str) -> bool:
     return _cancel(factor_id)
 
 
-def trigger_refresh_all() -> int:
+def trigger_refresh_all(should_stop: Callable[[], bool] | None = None) -> int:
     from quantide.service.factor_tracking_worker import (
         trigger_refresh_all as _trigger_all,
     )
 
-    return _trigger_all()
+    return _trigger_all(should_stop)
 
 
 def _recover_interrupted() -> None:
     from quantide.service.factor_tracking_worker import recover
 
     recover()
-    for factor_id in FACTOR_METADATA:
+    for factor_id in all_factor_ids():
         state = load_state(factor_id)
         attempt = state.get("last_attempt")
         if isinstance(attempt, dict) and attempt.get("status") == "running":
@@ -924,7 +921,7 @@ def _recover_interrupted() -> None:
 
 
 def _needs_backfill() -> bool:
-    for factor_id in FACTOR_METADATA:
+    for factor_id in all_factor_ids():
         profile = load_profile(factor_id)
         if not profile.enabled:
             continue
@@ -938,59 +935,30 @@ def _needs_backfill() -> bool:
 
 def _warm_summaries() -> None:
     """Migrate large snapshots to compact overview files before serving."""
-    for factor_id in FACTOR_METADATA:
+    for factor_id in all_factor_ids():
         try:
             _load_summary_state(factor_id)
         except Exception as exc:
             logger.warning("因子跟踪摘要预热失败 {}: {}", factor_id, exc)
 
 
-def _startup_catch_up() -> None:
+def _startup_catch_up(stop: threading.Event | None = None) -> None:
+    from quantide.service.factor_tracking_worker import worker_slot_closed
+
+    if stop is not None and stop.is_set():
+        return
+    if worker_slot_closed():
+        # Shutdown already began: catch-up must not rewrite state or restart
+        # pollers under a config root the process is tearing down.
+        return
     try:
         _recover_interrupted()
-        if _needs_backfill():
-            trigger_refresh_all()
+        if stop is not None and stop.is_set():
+            return
+        if _needs_backfill() and not (stop is not None and stop.is_set()):
+            trigger_refresh_all(should_stop=stop.is_set if stop is not None else None)
     except Exception as exc:
         logger.warning("因子跟踪启动补查失败: {}", exc)
 
 
-class FactorTrackingService:
-    def __init__(self) -> None:
-        self._lock = threading.RLock()
-        self._scheduled = False
-
-    def start(self, *, recover: bool = True) -> None:
-        with self._lock:
-            if self._scheduled:
-                return
-            scheduler.add_job(
-                trigger_refresh_all,
-                "cron",
-                hour=18,
-                minute=45,
-                id="factor_tracking_daily",
-                replace_existing=True,
-                coalesce=True,
-                misfire_grace_time=None,
-                name="factor_tracking.daily",
-            )
-            self._scheduled = True
-        from quantide.service.factor_study_worker import ensure_worker as ensure_study_worker
-        from quantide.service.factor_tracking_worker import ensure_worker
-
-        _warm_summaries()
-        ensure_worker()
-        ensure_study_worker()
-        if recover:
-            threading.Thread(target=_startup_catch_up, daemon=True).start()
-
-    def stop(self) -> None:
-        from quantide.service.factor_study_worker import stop_worker as stop_study_worker
-        from quantide.service.factor_tracking_worker import stop_worker
-
-        remove_owned_jobs(self, scheduler, ("factor_tracking_daily",))
-        stop_study_worker()
-        stop_worker()
-
-
-factor_tracking_service = FactorTrackingService()
+factor_tracking_service = TrackingService()

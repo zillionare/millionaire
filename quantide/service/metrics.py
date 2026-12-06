@@ -54,7 +54,7 @@ def _relative_benchmark_statistics(
 
     # 相关系数
     correlation = aligned_returns.corr(aligned_benchmark)
-    metrics_dict["Correlation"] = f"{correlation:.2f}"
+    metrics_dict["Correlation"] = "N/A" if pd.isna(correlation) else f"{correlation:.2f}"
 
 
 def bills(portfolio_id: str) -> dict[str, pl.DataFrame]:
@@ -86,6 +86,8 @@ def metrics(
     baseline_returns: pl.DataFrame | None = None,
     start: datetime.date | None = None,
     end: datetime.date | None = None,
+    *,
+    allow_partial: bool = False,
 ) -> pd.DataFrame | None:
     """计算组合评估指标
 
@@ -124,8 +126,8 @@ def metrics(
         bench_df.set_index("dt", inplace=True)
         benchmark = bench_df["returns"]
 
-        # 检查日期范围：基准必须覆盖策略的运行范围
-        if (
+        # 检查日期范围：基准必须覆盖策略的运行范围（除非调用方显式要求按共同交易日对齐）
+        if not allow_partial and (
             benchmark.index.min() > returns.index.min()
             or benchmark.index.max() < returns.index.max()
         ):
@@ -225,8 +227,6 @@ def _benchmark_statistics(
     metrics_dict: dict[str, Any],
     returns: pd.Series[float],
     benchmark: pd.Series[float] | None,
-    years: float,
-    cagr: float,
 ) -> None:
     """Benchmark statistics."""
     # 基准相关指标
@@ -238,8 +238,19 @@ def _benchmark_statistics(
 
     if aligned_returns.empty or aligned_benchmark.empty:
         return
+    # ``benchmark_cagr`` is annualised over the *aligned* window, so the strategy
+    # side must use the same window.  Reusing the full-sample ``cagr``/``years``
+    # mixes two different periods and misreports excess return, alpha and IR
+    # whenever the benchmark starts late or has gaps.
+    aligned_years = len(aligned_returns) / 252
+    aligned_cagr = 0.0
+    if aligned_years > 0:
+        aligned_total = cast(float, (1 + aligned_returns).prod()) - 1
+        aligned_cagr = float((1 + aligned_total) ** (1 / aligned_years) - 1)
     # 年化超额收益
-    _relative_benchmark_statistics(aligned_benchmark, years, cagr, metrics_dict, aligned_returns)
+    _relative_benchmark_statistics(
+        aligned_benchmark, aligned_years, aligned_cagr, metrics_dict, aligned_returns
+    )
 
 
 def _return_and_risk_statistics(
@@ -316,7 +327,7 @@ def _calculate_metrics(
         metrics_dict["Calmar Ratio"] = "N/A"
 
     _return_distribution(metrics_dict, returns)
-    _benchmark_statistics(metrics_dict, returns, benchmark, years, cagr)
+    _benchmark_statistics(metrics_dict, returns, benchmark)
     # 转换为 DataFrame
     result = pd.DataFrame(list(metrics_dict.items()), columns=["Metric", "Value"])
     result.set_index("Metric", inplace=True)

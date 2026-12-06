@@ -1,0 +1,548 @@
+"""AI assistant settings and AI studio Web entry points."""
+
+from __future__ import annotations
+
+import asyncio
+
+import lxml.html
+from fasthtml.common import to_xml
+
+from quantide.service.ai_assistant import (
+    AIAssistantConfig,
+    AIConnectivityResult,
+    load_ai_assistant_config,
+    save_ai_assistant_config,
+)
+from quantide.service.ai_studio_store import (
+    append_message,
+    create_session,
+    get_session,
+    update_session,
+)
+from quantide.web.pages.ai_config_views import ai_wizard_card
+from quantide.web.pages.factors_studio import _message_bubble, _thread_scroll_script
+from quantide.web.pages.studio_cards import code_block as _code_block
+from tests.e2e.support.system_settings_session import system_settings_e2e_session
+
+FORM = {
+    "base_url": "https://api.openai.com/v1",
+    "model": "gpt-4o-mini",
+    "api_key": "sk-web-secret-4321",
+    "timeout_seconds": "45",
+    "max_repair_rounds": "2",
+    "max_tool_steps": "9",
+}
+
+
+def test_system_ai_page_saves_and_masks_key() -> None:
+    with system_settings_e2e_session() as session:
+        blank = {**FORM, "model": "   "}
+        rejected = session.client.post("/system/ai/save", data=blank, follow_redirects=False)
+        assert rejected.status_code == 200
+        assert "模型名不能为空" in rejected.text
+        assert not (session.app_config_dir / "ai_assistant.json").exists()
+
+        response = session.client.get("/system/ai/")
+        assert response.status_code == 200
+        assert "AI 助手配置" in response.text
+        assert "测试连接并保存" in response.text
+        assert "服务商预设" not in response.text
+
+        saved = session.client.post("/system/ai/save", data=FORM, follow_redirects=False)
+        assert saved.status_code == 303
+        assert "sk-web-secret-4321" in (session.app_config_dir / "ai_assistant.json").read_text(
+            encoding="utf-8"
+        )
+
+        rendered = session.client.get("/system/ai/?saved=1")
+        assert rendered.status_code == 200
+        assert "sk-web-secret-4321" not in rendered.text
+        assert "sk-****4321" in rendered.text
+        assert "gpt-4o-mini" in rendered.text
+
+
+def test_studio_shows_inline_config_when_ai_is_not_configured() -> None:
+    with system_settings_e2e_session() as session:
+        rejected = session.client.post(
+            "/factors/studio/config",
+            data={**FORM, "model": "   "},
+            follow_redirects=False,
+        )
+        assert rejected.status_code == 200
+        assert "模型名不能为空" in rejected.text
+        assert load_ai_assistant_config() is None
+
+        response = session.client.get("/factors/studio")
+        assert response.status_code == 200
+        assert "AI 写因子" in response.text
+        assert "保存并开始" in response.text
+        assert 'name="api_key"' in response.text
+        assert "sk-web-secret" not in response.text
+
+
+def test_studio_starts_conversation_after_save() -> None:
+    with system_settings_e2e_session() as session:
+        session.client.post("/system/ai/save", data=FORM, follow_redirects=False)
+        response = session.client.get("/factors/studio")
+        assert response.status_code == 200
+        assert "新建会话" in response.text
+        assert "发送" in response.text
+        assert "继续自动修复" not in response.text
+        assert "sk-web-secret-4321" not in response.text
+
+
+def test_studio_chat_layout_keeps_composer_outside_polled_thread() -> None:
+    with system_settings_e2e_session() as session:
+        session.client.post("/system/ai/save", data=FORM, follow_redirects=False)
+        response = session.client.get("/factors/studio")
+        assert response.status_code == 200
+        tree = lxml.html.fromstring(response.text)
+
+        thread = tree.get_element_by_id("studio-thread")
+        assert thread.get("hx-trigger") == "every 2s"
+        assert thread.get("hx-swap") == "innerHTML"
+        assert thread.xpath(".//textarea[@name='message']") == []
+        content = thread.xpath("./*[1]")[0]
+        assert content.get("data-version")
+
+        composer = tree.xpath("//textarea[@name='message']")[0]
+        assert "autofocus" not in composer.attrib
+        assert "composer.focus()" in response.text
+        assert "event.shiftKey" in (composer.get("onkeydown") or "")
+        assert "!event.shiftKey" not in (composer.get("onkeydown") or "")
+        assert "scrollHeight" in (composer.get("oninput") or "")
+        assert "Shift+Enter 发送" in response.text
+
+        send = tree.xpath("//button[@aria-label='发送']")[0]
+        assert send.xpath(".//svg")
+        assert not send.text_content().strip()
+        assert (send.get("class") or "") == "q-send-icon"
+        assert "pr-11" in (composer.get("class") or "")
+        assert tree.xpath("//button[contains(@class,'q-btn--primary')]") == []
+        assert tree.xpath("//a[contains(@class,'q-btn--primary')]") == []
+
+        main = tree.get_element_by_id("studio-main")
+        sidebar = tree.get_element_by_id("studio-sidebar")
+        siblings = [child for child in main.getparent() if isinstance(child.tag, str)]
+        assert siblings.index(main) + 1 == siblings.index(sidebar)
+        assert "lg:flex-row" in (main.getparent().get("class") or "")
+        assert "重命名" in response.text
+
+
+class _WizardRequest:
+    def __init__(self, data: dict[str, str]) -> None:
+        self._data = data
+
+    async def form(self) -> dict[str, str]:
+        return self._data
+
+
+def test_wizard_ai_save_rejects_a_blank_model(tmp_path) -> None:
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.web.pages.init_wizard import save_ai_assistant
+
+    previous = set_app_config_dir_override(tmp_path / "config")
+    try:
+        html = to_xml(
+            asyncio.run(
+                save_ai_assistant(
+                    _WizardRequest({"base_url": "http://127.0.0.1:9/v1", "model": " "})
+                )
+            )
+        )
+    finally:
+        set_app_config_dir_override(previous)
+    assert "模型名不能为空" in html
+
+
+def test_studio_session_can_be_renamed() -> None:
+    with system_settings_e2e_session() as session:
+        session.client.post("/system/ai/save", data=FORM, follow_redirects=False)
+        created = create_session("旧标题")
+        session_id = str(created["session_id"])
+        response = session.client.post(
+            f"/factors/studio/sessions/{session_id}/rename",
+            data={"title": "  新标题  "},
+            follow_redirects=False,
+        )
+        assert response.status_code == 303
+        stored = get_session(session_id)
+        assert stored is not None and stored["title"] == "新标题"
+        page = session.client.get(f"/factors/studio/?session_id={session_id}")
+        assert "新标题" in page.text
+
+        update_session(session_id, status="failed", active_factor_id="ai_demo")
+        panel = session.client.get(f"/factors/studio/sessions/{session_id}/panel")
+        # FORM 配置的是 max_repair_rounds=2，按钮文案与隐藏字段必须一致。
+        assert "继续自动修复（再试 2 轮）" in panel.text
+        assert "继续修复当前因子" in panel.text
+        assert 'name="auto_repair_rounds"' in panel.text
+        assert 'value="2"' in panel.text
+        assert f"/factors/studio/sessions/{session_id}/messages" in panel.text
+
+        # Legacy failed sessions cleared active_factor_id; recover it from cards.
+        legacy = create_session("失败但已有因子")
+        legacy_id = str(legacy["session_id"])
+        append_message(legacy_id, "user", "写一个 20 日缩量反转因子")
+        append_message(
+            legacy_id,
+            "assistant",
+            "",
+            step_cards=[
+                {
+                    "stage": "generate",
+                    "status": "done",
+                    "factor_id": "rev_20d_shrink_vol",
+                }
+            ],
+        )
+        update_session(legacy_id, status="failed")
+        legacy_panel = session.client.get(f"/factors/studio/sessions/{legacy_id}/panel")
+        assert "继续自动修复（再试 2 轮）" in legacy_panel.text
+
+        # A failure before any factor was written retries the original request.
+        blank = create_session("完全失败")
+        blank_id = str(blank["session_id"])
+        append_message(blank_id, "user", "写一个因子")
+        update_session(blank_id, status="failed")
+        blank_panel = session.client.get(f"/factors/studio/sessions/{blank_id}/panel")
+        assert "重试本轮" in blank_panel.text
+        assert "写一个因子" in blank_panel.text
+
+
+def test_user_message_bubble_has_no_accent_color() -> None:
+    html = to_xml(_message_bubble({"role": "user", "content": "写一个因子"}))
+
+    assert "写一个因子" in html
+    assert "bg-[#e41815]" not in html
+    assert "bg-gray-100" in html
+
+
+def test_code_block_keeps_an_id_and_poll_restores_open_details() -> None:
+    code = to_xml(_code_block({"factor_id": "ai_momentum", "code": "x = 1"}, 2))
+    assert 'id="code-ai_momentum-2"' in code
+    assert to_xml(_code_block({"factor_id": "ai_momentum", "code": "x = 1"}, 3)) != code
+
+    script = to_xml(_thread_scroll_script())
+    assert "shouldSwap = false" in script
+    assert "data-version" in script
+    assert "openDetails" in script
+
+
+def test_wizard_ai_card_is_optional_and_masked(tmp_path) -> None:
+    from quantide.config.paths import set_app_config_dir_override
+
+    previous = set_app_config_dir_override(tmp_path / "config")
+    try:
+        save_ai_assistant_config(
+            AIAssistantConfig(
+                provider_preset="deepseek",
+                base_url="https://api.deepseek.com/v1",
+                model="deepseek-chat",
+                api_key="sk-wizard-secret-8765",
+            )
+        )
+        html = to_xml(ai_wizard_card())
+    finally:
+        set_app_config_dir_override(previous)
+
+    assert "OPTIONAL" in html
+    assert "可跳过" in html
+    assert "sk-****8765" in html
+    assert "留空表示保持不变。" in html
+    assert "自定义网关若启用了鉴权" not in html
+    assert "服务商预设" not in html
+    assert "sk-wizard-secret-8765" not in html
+    assert "/init-wizard/ai/test" in html
+    assert "q-btn q-btn--primary" not in html
+    tree = lxml.html.fromstring(html)
+    base_input = tree.xpath('//input[@name="base_url"]')[0]
+    assert "required" not in base_input.attrib
+
+
+def test_system_ai_test_saves_successful_probe(monkeypatch) -> None:
+    def fake_probe(_config: AIAssistantConfig) -> AIConnectivityResult:
+        return AIConnectivityResult(
+            True,
+            "ok",
+            "连接成功：mock-model（Chat Completions）",
+            200,
+            "chat_completions",
+            "mock-model",
+        )
+
+    monkeypatch.setattr("quantide.web.pages.system.ai.test_ai_connection", fake_probe)
+    with system_settings_e2e_session() as session:
+        response = session.client.post("/system/ai/test", data=FORM)
+        assert response.status_code == 200
+        assert "已自动保存" in response.text
+        loaded = load_ai_assistant_config()
+        assert loaded is not None
+        assert loaded.model == "mock-model"
+        assert loaded.api_protocol == "chat_completions"
+        assert loaded.api_key == "sk-web-secret-4321"
+
+
+def test_system_ai_test_does_not_save_on_failure(monkeypatch) -> None:
+    def fake_probe(_config: AIAssistantConfig) -> AIConnectivityResult:
+        return AIConnectivityResult(False, "auth_required", "端点要求鉴权")
+
+    monkeypatch.setattr("quantide.web.pages.system.ai.test_ai_connection", fake_probe)
+    with system_settings_e2e_session() as session:
+        response = session.client.post("/system/ai/test", data=FORM)
+        assert response.status_code == 200
+        assert "已自动保存" not in response.text
+        assert load_ai_assistant_config() is None
+
+
+def test_ai_fields_put_base_url_then_api_key_then_model_and_render_a_combobox() -> None:
+    from quantide.web.pages.ai_config_views import ai_config_fields
+
+    html = to_xml(ai_config_fields())
+    base = html.index('name="base_url"')
+    key = html.index('name="api_key"')
+    model = html.index('name="model"')
+    timeout = html.index('name="timeout_seconds"')
+
+    assert base < key < model < timeout
+    assert 'role="combobox"' in html
+    assert 'aria-autocomplete="list"' in html
+    assert 'data-ai-model-input="true"' in html
+    assert 'data-ai-model-panel="true"' in html
+    assert 'data-ai-model-status="true"' in html
+    assert 'class="q-combo-toggle"' in html
+    assert 'onmousedown="event.preventDefault()"' in html
+    assert "aiModelKeyInput(this)" in html
+    assert "createElement('div')" in html
+    assert "createElement('button')" not in html
+    assert "item.type = 'button'" not in html
+    assert "item.className = 'q-combo-option'" in html
+    assert "正在拉取模型列表" in html
+
+    tree = lxml.html.fromstring(html)
+    base_input = tree.xpath('//input[@name="base_url"]')[0]
+    assert "required" in base_input.attrib
+
+
+def test_wizard_ai_models_route_returns_models_without_echoing_the_key(monkeypatch) -> None:
+    import json
+
+    from quantide.service.ai_assistant import AIAssistantConfig, AIModelsResult
+    from quantide.web.pages import init_wizard as init_wizard_page
+
+    class _Request:
+        async def form(self):
+            return {"base_url": "https://api.example.com/v1", "api_key": "sk-route-secret"}
+
+    monkeypatch.setattr(
+        init_wizard_page,
+        "_ai_config_from_form",
+        lambda _form: AIAssistantConfig(
+            base_url="https://api.example.com/v1", model="m", api_key="sk-route-secret"
+        ),
+    )
+    monkeypatch.setattr(
+        init_wizard_page,
+        "fetch_ai_models",
+        lambda _config: AIModelsResult(True, "ok", "已获取 2 个模型。", ["m1", "m2"]),
+    )
+
+    response = asyncio.run(init_wizard_page.list_wizard_ai_models(_Request()))
+    payload = json.loads(response.body)
+
+    assert payload == {"ok": True, "models": ["m1", "m2"], "code": "ok", "message": "已获取 2 个模型。"}
+    assert "sk-route-secret" not in response.body.decode()
+
+
+def test_system_and_studio_model_routes_share_the_safe_catalogue(monkeypatch) -> None:
+    from quantide.service.ai_assistant import AIModelsResult
+
+    calls = []
+
+    def fake_fetch(config):
+        calls.append(config)
+        return AIModelsResult(True, "ok", "已获取 1 个模型。", ["mock-model"])
+
+    monkeypatch.setattr("quantide.web.pages.ai_config_views.fetch_ai_models", fake_fetch)
+    with system_settings_e2e_session() as session:
+        system = session.client.post("/system/ai/models", data=FORM)
+        studio = session.client.post("/factors/studio/config/models", data=FORM)
+
+    assert system.status_code == 200
+    assert studio.status_code == 200
+    assert system.json()["models"] == ["mock-model"]
+    assert studio.json()["models"] == ["mock-model"]
+    assert "sk-web-secret-4321" not in system.text
+    assert "sk-web-secret-4321" not in studio.text
+    assert len(calls) == 2
+
+
+def test_all_ai_form_builders_reuse_a_key_only_for_the_same_url(monkeypatch) -> None:
+    from quantide.service.ai_assistant import config_from_form
+    from quantide.web.pages import init_wizard as init_wizard_page
+    from quantide.web.pages.system import ai as system_ai
+
+    existing = AIAssistantConfig(
+        base_url="https://old.example.com/v1",
+        model="old-model",
+        api_key="sk-old-secret",
+    )
+    monkeypatch.setattr(system_ai, "load_ai_assistant_config", lambda: existing)
+    monkeypatch.setattr(init_wizard_page, "load_ai_assistant_config", lambda: existing)
+
+    same = {"base_url": "https://old.example.com/v1/", "model": "m", "api_key": ""}
+    changed = {"base_url": "https://new.example.com/v1", "model": "m", "api_key": ""}
+
+    assert system_ai._config_from_form(same).api_key == "sk-old-secret"
+    assert init_wizard_page._ai_config_from_form(same).api_key == "sk-old-secret"
+    assert config_from_form(same, existing=existing).api_key == "sk-old-secret"
+
+    assert system_ai._config_from_form(changed).api_key == ""
+    assert init_wizard_page._ai_config_from_form(changed).api_key == ""
+    assert config_from_form(changed, existing=existing).api_key == ""
+
+
+def test_wizard_pre_init_model_probe_does_not_forward_saved_key_to_new_url(monkeypatch) -> None:
+    from quantide.service.ai_assistant import AIModelsResult
+    from quantide.web.pages import init_wizard as init_wizard_page
+
+    existing = AIAssistantConfig(
+        base_url="https://old.example.com/v1",
+        model="old-model",
+        api_key="sk-old-secret",
+    )
+    seen: list[AIAssistantConfig] = []
+    monkeypatch.setattr(init_wizard_page, "load_ai_assistant_config", lambda: existing)
+    monkeypatch.setattr(
+        init_wizard_page,
+        "fetch_ai_models",
+        lambda config: seen.append(config) or AIModelsResult(True, "ok", "ok", ["m"]),
+    )
+
+    class _Request:
+        async def form(self):
+            return {"base_url": "https://new.example.com/v1", "api_key": ""}
+
+    asyncio.run(init_wizard_page.list_wizard_ai_models(_Request()))
+
+    assert seen[0].base_url == "https://new.example.com/v1"
+    assert seen[0].api_key == ""
+
+
+def test_system_and_studio_model_routes_do_not_reuse_key_for_new_url(monkeypatch) -> None:
+    from quantide.service.ai_assistant import AIModelsResult
+
+    calls: list[AIAssistantConfig] = []
+
+    def fake_fetch(config):
+        calls.append(config)
+        return AIModelsResult(True, "ok", "已获取 1 个模型。", ["mock-model"])
+
+    monkeypatch.setattr("quantide.web.pages.ai_config_views.fetch_ai_models", fake_fetch)
+    with system_settings_e2e_session() as session:
+        save_ai_assistant_config(
+            AIAssistantConfig(
+                base_url="https://old.example.com/v1",
+                model="old-model",
+                api_key="sk-old-secret",
+            )
+        )
+        data = {**FORM, "base_url": "https://new.example.com/v1", "api_key": ""}
+        system = session.client.post("/system/ai/models", data=data)
+        studio = session.client.post("/factors/studio/config/models", data=data)
+
+    assert system.status_code == 200
+    assert studio.status_code == 200
+    assert [config.api_key for config in calls] == ["", ""]
+    assert "sk-old-secret" not in system.text
+    assert "sk-old-secret" not in studio.text
+
+
+def test_wizard_ai_models_route_redacts_invalid_config_errors(monkeypatch) -> None:
+    import json
+
+    from quantide.web.pages import init_wizard as init_wizard_page
+
+    class _Request:
+        async def form(self):
+            return {"base_url": "", "api_key": "sk-leaked-secret"}
+
+    def _raise(_form):
+        raise ValueError("bad sk-leaked-secret")
+
+    monkeypatch.setattr(init_wizard_page, "_ai_config_from_form", _raise)
+
+    response = asyncio.run(init_wizard_page.list_wizard_ai_models(_Request()))
+    payload = json.loads(response.body)
+
+    assert payload["ok"] is False
+    assert payload["code"] == "invalid_config"
+    assert "sk-leaked-secret" not in payload["message"]
+    assert "sk-****cret" in payload["message"]
+
+
+def test_design_system_uses_monochrome_combobox_and_form_controls() -> None:
+    from pathlib import Path
+
+    css = (
+        Path(__file__).resolve().parents[4]
+        / "quantide/web/templates/design-system.css.tmpl"
+    ).read_text(encoding="utf-8")
+
+    assert ".q-combo-option" in css
+    assert "background: transparent !important" in css
+    assert 'input[type="radio"]:checked' in css
+    assert 'input[type="radio"]:checked:focus' in css
+    assert 'input[type="radio"]:active,' not in css
+    assert "--pico-border-color: var(--fg) !important" in css
+    assert 'input[type="checkbox"]:checked' in css
+    assert 'input[type="checkbox"]:checked:focus' in css
+    assert 'input[type="checkbox"]:active,' not in css
+    assert "#0172ad" not in css
+
+
+def test_design_system_tab_button_overrides_pico_defaults() -> None:
+    """PicoCSS 会给 button 蓝底/边框，因子 Tab 必须用 !important 覆盖。"""
+    from pathlib import Path
+
+    css = (
+        Path(__file__).resolve().parents[4]
+        / "quantide/web/templates/design-system.css.tmpl"
+    ).read_text(encoding="utf-8")
+
+    assert "button.q-tab {" in css
+    assert "button.q-tab:hover {" in css
+    assert 'button.q-tab[aria-selected="true"] {' in css
+    tab_block = css.split("button.q-tab {", 1)[1].split("}", 1)[0]
+    assert "background: transparent !important" in tab_block
+    assert "border: 0 !important" in tab_block
+    assert "border-bottom: 2px solid transparent !important" in tab_block
+    assert "box-shadow: none !important" in tab_block
+    assert "color: var(--fg-muted) !important" in tab_block
+
+
+def test_studio_offers_the_three_artifact_kinds() -> None:
+    with system_settings_e2e_session() as session:
+        session.client.post("/system/ai/save", data=FORM, follow_redirects=False)
+        response = session.client.get("/factors/studio")
+        assert "新建数据源会话" in response.text
+        assert "新建策略会话" in response.text
+
+
+def test_studio_kind_query_creates_a_session_of_that_kind() -> None:
+    with system_settings_e2e_session() as session:
+        session.client.post("/system/ai/save", data=FORM, follow_redirects=False)
+        for kind, label in (("data_provider", "数据源"), ("strategy", "策略")):
+            response = session.client.get(f"/factors/studio/?kind={kind}")
+            assert response.status_code == 200
+            assert f"当前{label}" in response.text or f"新的 AI {label}会话" in response.text
+            assert "sk-web-secret-4321" not in response.text
+        assert "非法工作台类型" not in response.text
+
+
+def test_studio_ignores_an_unknown_kind_query() -> None:
+    with system_settings_e2e_session() as session:
+        session.client.post("/system/ai/save", data=FORM, follow_redirects=False)
+        response = session.client.get("/factors/studio/?kind=portfolio")
+        assert response.status_code == 200
+        assert "sk-web-secret-4321" not in response.text

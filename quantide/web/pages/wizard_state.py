@@ -1,5 +1,7 @@
 """Wizard state."""
 
+from collections.abc import Mapping
+
 from fasthtml.common import *
 from fasthtml.common import (
     Request,
@@ -7,7 +9,12 @@ from fasthtml.common import (
 from loguru import logger
 from monsterui.all import *
 
-from quantide.config.paths import DEFAULT_DATA_HOME
+from quantide.config.paths import (
+    DEFAULT_DATA_HOME,
+    normalize_factor_dir,
+    normalize_strategy_dir,
+)
+from quantide.core.init_wizard_steps import WIZARD_FINAL_STEP
 from quantide.web.application import fast_app
 from quantide.web.theme import AppTheme
 
@@ -22,6 +29,12 @@ _sync_status = {
     "message": "",
     "completed": False,
     "error": None,
+    "minute30_mode": "",
+    "minute30_running": False,
+    "minute30_done": False,
+    "minute30_progress": 0,
+    "minute30_message": "",
+    "minute30_error": None,
 }
 
 
@@ -40,7 +53,7 @@ def _set_download_error(message: str | None) -> None:
 def _get_download_error(step: int, explicit_error: str | None = None) -> str | None:
     if explicit_error:
         return explicit_error
-    if step == 6:
+    if step == WIZARD_FINAL_STEP:
         return _download_error_message
     return None
 
@@ -86,6 +99,8 @@ ADMIN_FORM_FIELDS = {
 
 RUNTIME_FORM_FIELDS = {
     "home": "app_home",
+    "factor_dir": "factor_dir",
+    "strategy_dir": "strategy_dir",
     "host": "app_host",
     "port": "app_port",
     "prefix": "app_prefix",
@@ -108,11 +123,14 @@ DATA_INIT_FORM_FIELDS = {
     "data_source": "data_source",
     "tushare_token": "tushare_token",
     "history_years": "history_years",
+    "minute30_mode": "minute30_mode",
 }
 
 
 RUNTIME_FIELD_ALIASES = {
     RUNTIME_FORM_FIELDS["home"]: (RUNTIME_FORM_FIELDS["home"], "home"),
+    RUNTIME_FORM_FIELDS["factor_dir"]: (RUNTIME_FORM_FIELDS["factor_dir"],),
+    RUNTIME_FORM_FIELDS["strategy_dir"]: (RUNTIME_FORM_FIELDS["strategy_dir"],),
     RUNTIME_FORM_FIELDS["host"]: (RUNTIME_FORM_FIELDS["host"], "host"),
     RUNTIME_FORM_FIELDS["port"]: (RUNTIME_FORM_FIELDS["port"], "port"),
     RUNTIME_FORM_FIELDS["prefix"]: (RUNTIME_FORM_FIELDS["prefix"], "prefix"),
@@ -136,14 +154,17 @@ DATA_INIT_FIELD_ALIASES = {
     DATA_INIT_FORM_FIELDS["data_source"]: (DATA_INIT_FORM_FIELDS["data_source"],),
     DATA_INIT_FORM_FIELDS["tushare_token"]: (DATA_INIT_FORM_FIELDS["tushare_token"],),
     DATA_INIT_FORM_FIELDS["history_years"]: (DATA_INIT_FORM_FIELDS["history_years"],),
+    DATA_INIT_FORM_FIELDS["minute30_mode"]: (DATA_INIT_FORM_FIELDS["minute30_mode"],),
 }
 
 
 RUNTIME_DEFAULTS = {
     RUNTIME_FORM_FIELDS["home"]: DEFAULT_DATA_HOME,
+    RUNTIME_FORM_FIELDS["factor_dir"]: normalize_factor_dir(),
+    RUNTIME_FORM_FIELDS["strategy_dir"]: normalize_strategy_dir(),
     RUNTIME_FORM_FIELDS["host"]: "127.0.0.1",
     RUNTIME_FORM_FIELDS["port"]: 8130,
-    RUNTIME_FORM_FIELDS["prefix"]: "/quantide",
+    RUNTIME_FORM_FIELDS["prefix"]: "/millionaire",
 }
 
 
@@ -161,6 +182,7 @@ DATA_INIT_DEFAULTS = {
     DATA_INIT_FORM_FIELDS["data_source"]: "tushare",
     DATA_INIT_FORM_FIELDS["tushare_token"]: "",
     DATA_INIT_FORM_FIELDS["history_years"]: 1,
+    DATA_INIT_FORM_FIELDS["minute30_mode"]: "example_pool",
 }
 
 
@@ -191,3 +213,12 @@ WIZARD_STEP_WRAPPER_STYLE = (
 
 
 WIZARD_BODY_INNER_STYLE = "width: 100%; margin: 0 auto;"
+
+
+MINUTE30_MODES = frozenset({"example_pool", "all_shsz", "none"})
+
+
+def _normalize_minute30_mode(values: Mapping[str, object]) -> str:
+    """Normalize the wizard's 30-minute choice to one of the three modes."""
+    value = str(values.get(DATA_INIT_FORM_FIELDS["minute30_mode"]) or "").strip()
+    return value if value in MINUTE30_MODES else "example_pool"

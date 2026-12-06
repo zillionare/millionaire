@@ -9,6 +9,7 @@ from typing import Any
 import polars as pl
 
 from quantide.audit.checks import future_invariance_check
+from quantide.audit.cutoffs import interior_cutoffs
 from quantide.audit.future import NUMERIC_DTYPES, frame_digest
 from quantide.audit.models import (
     AuditCheck,
@@ -19,6 +20,7 @@ from quantide.audit.models import (
     canonical_hash,
 )
 from quantide.audit.runner import AuditRunner
+from quantide.core.bar_schema import OHLCV_COLUMNS
 from quantide.factors.alpha import FACTOR_VERSION, compute_alpha_features
 from quantide.factors.metadata import (
     FACTOR_METADATA,
@@ -26,6 +28,8 @@ from quantide.factors.metadata import (
     normalized_tracking_defaults,
     validate_factor_metadata,
 )
+
+FACTOR_AUDIT_VERSION = "2.0.0"
 
 _REQUIRED_RAW = {
     "date",
@@ -37,14 +41,7 @@ _REQUIRED_RAW = {
     "volume",
     "available_at",
 }
-DEFAULT_POSITIVE_COLUMNS: tuple[str, ...] = (
-    "open",
-    "high",
-    "low",
-    "close",
-    "volume",
-    "amount",
-)
+DEFAULT_POSITIVE_COLUMNS: tuple[str, ...] = tuple(OHLCV_COLUMNS)
 
 
 def _duplicate_key(frame: pl.DataFrame) -> tuple[Any, Any, int] | None:
@@ -179,14 +176,7 @@ def _metadata_check(factor: str) -> AuditCheck:
 def _interior_cutoffs(frame: pl.DataFrame, count: int = 2) -> tuple[dt.date, ...]:
     if "date" not in frame.columns:
         return ()
-    dates = sorted(set(frame["date"].to_list()))
-    if len(dates) < 2:
-        return ()
-    chosen: list[dt.date] = []
-    for index in range(1, count + 1):
-        position = min(int(len(dates) * index / (count + 1)), len(dates) - 2)
-        chosen.append(dates[max(position, 0)])
-    return tuple(dict.fromkeys(chosen))
+    return interior_cutoffs(frame["date"].to_list(), count)
 
 
 def _resolve_cutoffs(
@@ -207,6 +197,30 @@ def _resolve_cutoffs(
     return resolved
 
 
+def factor_config_hash(
+    factor: str,
+    *,
+    cutoffs: tuple[dt.date, ...] | list[dt.date],
+    modes: tuple[str, ...] = ("random", "zero", "extreme"),
+    seeds: tuple[int, ...] = (0,),
+    positive_columns: tuple[str, ...] = DEFAULT_POSITIVE_COLUMNS,
+) -> str:
+    """Return the configuration fingerprint shared with the audit spec."""
+    definition = factor_definition(factor)
+    return canonical_hash(
+        {
+            "factor": factor,
+            "group": definition.group,
+            "parameters": definition.parameters,
+            "cutoffs": [value.isoformat() for value in cutoffs],
+            "modes": list(modes),
+            "seeds": list(seeds),
+            "positive_columns": list(positive_columns),
+            "oracle_version": FACTOR_AUDIT_VERSION,
+        }
+    )
+
+
 def build_factor_spec(
     frame: pl.DataFrame,
     factor: str,
@@ -216,7 +230,6 @@ def build_factor_spec(
     seeds: tuple[int, ...] = (0,),
     positive_columns: tuple[str, ...] = DEFAULT_POSITIVE_COLUMNS,
 ) -> AuditSpec:
-    definition = factor_definition(factor)
     resolved_cutoffs = tuple(cutoffs) if cutoffs is not None else _interior_cutoffs(frame)
     return AuditSpec(
         spec_id=f"factor:{factor}:{FACTOR_VERSION}",
@@ -224,16 +237,12 @@ def build_factor_spec(
         object_id=factor,
         source_hash=FACTOR_VERSION,
         data_hash=frame_digest(frame),
-        config_hash=canonical_hash(
-            {
-                "factor": factor,
-                "group": definition.group,
-                "parameters": definition.parameters,
-                "cutoffs": [value.isoformat() for value in resolved_cutoffs],
-                "modes": list(modes),
-                "seeds": list(seeds),
-                "positive_columns": list(positive_columns),
-            }
+        config_hash=factor_config_hash(
+            factor,
+            cutoffs=resolved_cutoffs,
+            modes=modes,
+            seeds=seeds,
+            positive_columns=positive_columns,
         ),
         interval="1d",
         timezone="Asia/Shanghai",
@@ -241,6 +250,7 @@ def build_factor_spec(
         truncation_points=tuple(value.isoformat() for value in resolved_cutoffs),
         seed_set=tuple(seeds),
         statistical_profile="factor-panel",
+        oracle_version=FACTOR_AUDIT_VERSION,
     )
 
 

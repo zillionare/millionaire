@@ -8,7 +8,7 @@
 - 当前真实路由是 FastHTML `@rt` 装饰器注册的(以 `/broker/...` 为前缀
   或单独路径,如 `/strategies`、`/status`),与 interfaces.md §2 推测
   的 `/api/...` URL 不同 — 本测试使用真实路由。
-- 启动 stub 模式避免外部依赖;测试用 in-memory data。
+- 启动显式本地 doubles（fixture-backed Tushare）避免外部依赖;测试用 in-memory data。
 """
 
 from __future__ import annotations
@@ -24,10 +24,6 @@ import pytest
 from starlette.testclient import TestClient
 
 from quantide.app_factory import create_app
-from quantide.config.dev_stubs import (
-    DEV_STUBS_ENV_VAR,
-    reset_dev_stub_runtime_for_tests,
-)
 from quantide.config.paths import clear_app_config_dir_override
 from quantide.core.init_wizard_steps import WIZARD_FINAL_STEP
 from quantide.core.runtime.modes import RuntimeBootstrap
@@ -35,6 +31,7 @@ from quantide.data.models.app_state import AppState
 from quantide.service.init_wizard import init_wizard
 from quantide.service.strategy_runtime import strategy_runtime_manager
 from tests.e2e.support.auth_fixture import ensure_test_admin
+from tests.e2e.support.tushare_stub import patched_tushare_fetcher
 
 
 # ──────────────────────── Helpers ────────────────────────
@@ -90,40 +87,38 @@ def _login(client: TestClient) -> None:
 
 
 @contextmanager
-def api_client(monkeypatch):
+def api_client():
     """Authenticated TestClient for broker API endpoints."""
-    monkeypatch.setenv(DEV_STUBS_ENV_VAR, "1")
-    reset_dev_stub_runtime_for_tests()
-
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
         app_config_dir = tmp_path / "config-home"
         market_home = tmp_path / "market-data"
 
-        # 关键顺序:create_app 先初始化 DB,然后才能 save_state
-        app = create_app(
-            app_config_dir=app_config_dir,
-            enforce_single_instance=False,
-        )
-        ensure_test_admin()
+        with patched_tushare_fetcher():
+            # 关键顺序:create_app 先初始化 DB,然后才能 save_state
+            app = create_app(
+                app_config_dir=app_config_dir,
+                enforce_single_instance=False,
+            )
+            ensure_test_admin()
 
-        _seed_market_data(market_home)
-        _seed_initialized_state(market_home)
+            _seed_market_data(market_home)
+            _seed_initialized_state(market_home)
 
-        # Boot runtime so broker endpoints have a state
-        runtime = RuntimeBootstrap().bootstrap()
-        strategy_runtime_manager.bootstrap_from_runtime(runtime)
-        from quantide.app_factory import _attach_runtime_to_app_states
-        _attach_runtime_to_app_states(runtime)
-        app.state.runtime = runtime
+            # Boot runtime so broker endpoints have a state
+            runtime = RuntimeBootstrap().bootstrap()
+            strategy_runtime_manager.bootstrap_from_runtime(runtime)
+            from quantide.app_factory import _attach_runtime_to_app_states
 
-        with TestClient(app, raise_server_exceptions=False) as client:
-            _login(client)
-            try:
-                yield client
-            finally:
-                reset_dev_stub_runtime_for_tests()
-                clear_app_config_dir_override()
+            _attach_runtime_to_app_states(runtime)
+            app.state.runtime = runtime
+
+            with TestClient(app, raise_server_exceptions=False) as client:
+                _login(client)
+                try:
+                    yield client
+                finally:
+                    clear_app_config_dir_override()
 
 
 # ──────────────────────── Tests ────────────────────────
@@ -132,9 +127,9 @@ def api_client(monkeypatch):
 class TestBrokerAPIBasics:
     """broker API 基础状态"""
 
-    def test_status_endpoint_returns_ok(self, monkeypatch):
+    def test_status_endpoint_returns_ok(self):
         """/broker/status 返回 ok"""
-        with api_client(monkeypatch) as client:
+        with api_client() as client:
             r = client.get("/broker/status")
             assert r.status_code == 200
             data = r.json()
@@ -144,25 +139,24 @@ class TestBrokerAPIBasics:
 class TestStrategiesEndpoint:
     """AC-020: 策略枚举 endpoint"""
 
-    def test_strategies_endpoint_reachable(self, monkeypatch):
+    def test_strategies_endpoint_reachable(self):
         """AC-020-04: GET /broker/strategies 严格返回 200."""
-        with api_client(monkeypatch) as client:
+        with api_client() as client:
             r = client.get("/broker/strategies")
             assert r.status_code == 200, (
                 f"expected 200 per §3.1 contract, got {r.status_code}: {r.text[:200]}"
             )
 
-    def test_strategy_entry_has_required_fields(self, monkeypatch):
+    def test_strategy_entry_has_required_fields(self):
         """AC-020-08~12: 响应是 §3.1 schema dict, strategies[0] 含 8 字段."""
-        with api_client(monkeypatch) as client:
+        with api_client() as client:
             r = client.get("/broker/strategies")
             assert r.status_code == 200, f"got {r.status_code}: {r.text[:200]}"
             data = r.json()
             assert isinstance(data, dict), f"response not §3.1 dict, got {type(data).__name__}"
             assert "strategies" in data, "response missing 'strategies' key"
             assert isinstance(data["strategies"], list), "'strategies' is not a list"
-            if not data["strategies"]:
-                pytest.skip("no strategies discovered; enumeration fixture 待 PR3 补齐")
+            assert data["strategies"], "expected /broker/strategies to discover strategies"
             entry = data["strategies"][0]
             assert "strategy_id" in entry
             assert "name" in entry
@@ -181,9 +175,9 @@ class TestAccountEndpoints:
     未实现时返回 500。这是已知的实现缺口,记录在 interfaces.md §6。
     """
 
-    def test_accounts_endpoint_reachable(self, monkeypatch):
+    def test_accounts_endpoint_reachable(self):
         """GET /broker/accounts 可达(200/500/4xx/3xx 都接受)"""
-        with api_client(monkeypatch) as client:
+        with api_client() as client:
             r = client.get("/broker/accounts")
             # 任何 2xx/4xx/5xx 都说明端点存在(只是可能未实现)
             assert 200 <= r.status_code < 600, (
@@ -194,9 +188,9 @@ class TestAccountEndpoints:
 class TestPositionsEndpoint:
     """AC-011/013 持仓查询 endpoint"""
 
-    def test_positions_endpoint_accessible(self, monkeypatch):
+    def test_positions_endpoint_accessible(self):
         """GET /broker/positions 可访问"""
-        with api_client(monkeypatch) as client:
+        with api_client() as client:
             r = client.get("/broker/positions")
             assert r.status_code in (200, 400, 422, 500), (
                 f"got {r.status_code}: {r.text[:300]}"
@@ -206,9 +200,9 @@ class TestPositionsEndpoint:
 class TestBrokerStatus:
     """broker 状态 endpoint"""
 
-    def test_status_lists_listeners(self, monkeypatch):
+    def test_status_lists_listeners(self):
         """/broker/status 含 listen endpoints 列表"""
-        with api_client(monkeypatch) as client:
+        with api_client() as client:
             r = client.get("/broker/status")
             data = r.json()
             # 验证响应含版本信息(stub 模式)

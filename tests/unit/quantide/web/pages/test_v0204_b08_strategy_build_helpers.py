@@ -187,10 +187,17 @@ def test_build_benchmark_returns_with_data():
         ],
         "close": [100.0, 110.0],
     })
-    with patch.object(strategy_metrics, "db") as mock_db:
+    with patch.object(strategy_metrics, "db") as mock_db, patch.object(
+        strategy_metrics, "portfolio_benchmark", return_value="000300.SH"
+    ), patch(
+        "quantide.data.get_index_bars_store",
+        return_value=MagicMock(get=MagicMock(return_value=pl.DataFrame())),
+    ):
         mock_db.query_assets = MagicMock(return_value=fake_assets)
-        with patch.object(strategy_metrics, "daily_bars") as mock_dbars:
-            mock_dbars.get_bars_in_range = MagicMock(return_value=fake_bars)
+        with patch(
+            "quantide.service.benchmarks.daily_bars.get_bars_in_range",
+            return_value=fake_bars,
+        ):
             out = _build_benchmark_returns("p1")
     assert out is not None
 
@@ -761,24 +768,34 @@ def test_backtest_modal_no_params_original_751():
 
 @pytest.mark.asyncio
 async def test_run_backtest_unknown_strategy():
-    """Returns 'Strategy not found' for unknown."""
+    """Unknown strategy renders the unified top-layer error modal."""
+    from fasthtml.common import to_xml
+
     with patch.object(strategy_mod_alias, "strategy_loader") as mock_loader:
         mock_loader.load_from_cache = MagicMock(return_value={})
         req = MagicMock()
         req.form = AsyncMock(return_value={"start_date": "2024-01-01", "end_date": "2024-06-30"})
         resp = await run_backtest(req, name="missing")
-    assert "not found" in str(resp).lower() or resp is not None
+    html = to_xml(resp)
+    assert "not found" in html.lower()
+    assert "q-modal-overlay" in html
+    assert 'id="backtest-error-modal"' in html
+    assert "closeStrategyModal()" in html
 
 
 @pytest.mark.asyncio
 async def test_run_backtest_bad_dates():
-    """Returns error message for invalid dates."""
+    """Invalid dates render the unified top-layer error modal."""
+    from fasthtml.common import to_xml
+
     with patch.object(strategy_mod_alias, "strategy_loader") as mock_loader:
         mock_loader.load_from_cache = MagicMock(return_value={"x": MagicMock()})
         req = MagicMock()
         req.form = AsyncMock(return_value={"start_date": "garbage", "end_date": "ok"})
         resp = await run_backtest(req, name="x")
-    assert resp is not None
+    html = to_xml(resp)
+    assert "回测启动失败" in html
+    assert "q-modal-overlay" in html
 
 
 # ---------------------------------------------------------------------------

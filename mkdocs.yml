@@ -19,6 +19,9 @@ nav:
       - 编写和发现策略: strategies.md
       - 因子与 LightGBM: factors-and-ml.md
       - 因子研究: factor-analysis.md
+      - 因子风洞机制: wind-tunnel.md
+      - 多周期机器学习策略: multi-interval-strategies.md
+      - 策略风洞: strategy-wind-tunnel.md
       - 月线均线策略: monthly-strategy.md
       - 参数优化: optimization.md
       - 预测解释与收益归因: prediction-explanation.md
@@ -29,7 +32,10 @@ nav:
       - 常见问题与故障处理: troubleshooting.md
   - 接入与扩展:
       - 标准行情交换协议: SQEP.md
+      - 数据集与 Provider: data-providers.md
+      - 数据风洞: data-wind-tunnel.md
       - 实时行情与用户扩展: quote-extensions.md
+      - 用户风控扩展: risk-extensions.md
       - 自行适配交易柜台: broker-adapters.md
       - 独立模拟柜台: simulated-counter.md
   - 开发者参考:
@@ -41,8 +47,8 @@ nav:
       - 版本功能边界: design/edition_features.md
       - 风险程序扩展契约: design/risk_program_selection.md
       - 数据服务参考: design/data_service.md
-      - ML 日线决策合同: design/ml_momentum_reversal.md
-      - 30 分钟示例合同: design/ml_30m_smoke.md
+      - ML 日线决策合同: design/lightgbm_1d.md
+      - 30 分钟机器学习合同: design/lightgbm_30m.md
   - 版本状态与后续方向: roadmap.md
 
 theme:
@@ -62,3 +68,6 @@ plugins:
       lang:
         - zh
         - en
+
+hooks:
+  - scripts/mkdocs_hooks.py

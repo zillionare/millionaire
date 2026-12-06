@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import datetime
-import shutil
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
@@ -16,17 +17,14 @@ from quantide.config.paths import clear_app_config_dir_override
 from quantide.core.init_wizard_steps import WIZARD_FINAL_STEP
 from quantide.core.runtime.modes import RuntimeBootstrap
 from quantide.data.models.app_state import AppState
-from quantide.data.sqlite import db
 from quantide.service.init_wizard import init_wizard
 from quantide.service.registry import BrokerRegistry
 from quantide.service.strategy_runtime import strategy_runtime_manager
 from quantide.web.auth.manager import AuthManager
 from quantide.web.pages import init_wizard as init_wizard_page
 from tests.e2e.support.auth_fixture import ensure_test_admin
-
-TESTS_ROOT = Path(__file__).resolve().parents[2]
-ASSETS_ROOT = TESTS_ROOT / "assets"
-
+from tests.e2e.support.market_seed import seed_market_data
+from tests.e2e.support.sqlite_state import capture_sqlite_state, restore_sqlite_state
 
 _SYNC_STATUS_TEMPLATE = {
     "is_running": False,
@@ -36,6 +34,12 @@ _SYNC_STATUS_TEMPLATE = {
     "message": "",
     "completed": False,
     "error": None,
+    "minute30_mode": "",
+    "minute30_running": False,
+    "minute30_done": False,
+    "minute30_progress": 0,
+    "minute30_message": "",
+    "minute30_error": None,
 }
 
 
@@ -67,6 +71,9 @@ def _reset_global_state() -> None:
     init_wizard_page._sync_status = dict(_SYNC_STATUS_TEMPLATE)
     init_wizard_page._set_download_error(None)
     init_wizard_page._set_reconfigure_mode(False)
+    jobs_module = sys.modules.get("quantide.web.pages.system.jobs")
+    if jobs_module is not None:
+        jobs_module._job_enabled_state.clear()
     _reset_broker_registry()
     _reset_market_data_hub()
 
@@ -94,24 +101,61 @@ def _login_as_admin(client: TestClient) -> None:
 
 
 @contextmanager
+def offline_startup_maintenance():
+    """Keep app startup from contacting a real datasource.
+
+    The seeded app state carries a placeholder Tushare token, and the startup
+    ``data_maintenance_startup`` job would otherwise call ``maintain_data`` and
+    issue real network requests with it.  Patching the shared entry point also
+    covers the scheduler path, so individual tests do not each need their own
+    patch.
+    """
+    with patch(
+        "quantide.service.maintenance.maintain_data",
+        return_value="e2e startup maintenance disabled",
+    ):
+        yield
+
+
+@contextmanager
 def open_system_settings_client(app_config_dir: Path, market_home: Path | None = None):
     """Open an authenticated client against an existing app config dir."""
     if market_home is not None:
-        _seed_market_data(market_home)
-    app = create_app(
-        app_config_dir=app_config_dir,
-        enforce_single_instance=False,
-    )
-    ensure_test_admin()
-    if market_home is not None:
-        _seed_initialized_state(market_home)
-        runtime = RuntimeBootstrap().bootstrap()
-        strategy_runtime_manager.bootstrap_from_runtime(runtime)
-        app.state.runtime = runtime
-        _attach_runtime_to_app_states(runtime)
-    with TestClient(app) as client:
-        _login_as_admin(client)
-        yield client
+        # A first-install market root is an empty external directory. Pair it
+        # with the config profile before seeding files, exactly like the real
+        # onboarding save. Pairing after seeding would (correctly) refuse an
+        # existing unpaired market directory.
+        market_home.mkdir(parents=True, exist_ok=True)
+    with offline_startup_maintenance():
+        app = create_app(
+            app_config_dir=app_config_dir,
+            enforce_single_instance=False,
+        )
+        ensure_test_admin()
+        if market_home is not None:
+            from quantide.migrations.pairing import pair_new_data_home
+
+            pair_new_data_home(app_config_dir, market_home)
+            _seed_market_data(market_home)
+            _seed_initialized_state(market_home)
+            # The app was created before the seeded state existed, so its own
+            # bootstrap skipped ``init_data``.  Bind the data layer to the
+            # seeded market home explicitly; otherwise stores stay at /dev/null.
+            from quantide.config.settings import get_data_home
+            from quantide.data import init_data
+
+            # ``_seed_market_data`` already wrote the calendar and stock list,
+            # so never fetch: with the dev-stub switch on, ``stock_list.load``
+            # would otherwise call the real Tushare fetcher (dev stubs force a
+            # refresh) and trip the offline socket guard.
+            init_data(get_data_home(), init_db=False, fetch_missing=False)
+            runtime = RuntimeBootstrap().bootstrap()
+            strategy_runtime_manager.bootstrap_from_runtime(runtime)
+            app.state.runtime = runtime
+            _attach_runtime_to_app_states(runtime)
+        with TestClient(app) as client:
+            _login_as_admin(client)
+            yield client
 
 
 def _seed_initialized_state(market_home: Path) -> None:
@@ -135,12 +179,7 @@ def _seed_market_data(market_home: Path) -> None:
     Args:
         market_home: Temporary market-data home used by the reopened app.
     """
-    data_dir = market_home / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-
-    calendar_path = data_dir / "calendar.parquet"
-    if not calendar_path.exists():
-        shutil.copy2(ASSETS_ROOT / "baseline_calendar.parquet", calendar_path)
+    seed_market_data(market_home)
 
 
 @contextmanager
@@ -151,6 +190,7 @@ def system_settings_e2e_session():
         app_config_dir = tmp_path / "config-home"
         market_home = tmp_path / "market-data"
 
+        previous_db = capture_sqlite_state()
         _reset_global_state()
 
         try:
@@ -161,6 +201,6 @@ def system_settings_e2e_session():
                     app_config_dir=app_config_dir,
                 )
         finally:
-            db.close()
+            restore_sqlite_state(previous_db)
             _reset_global_state()
             clear_app_config_dir_override()

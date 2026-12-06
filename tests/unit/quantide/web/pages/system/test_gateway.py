@@ -53,19 +53,14 @@ class TestGatewayPage:
         assert "交易网关" in resp.text
         assert "连接状态" in resp.text or "连接配置" in resp.text
 
-    def test_gateway_shows_dev_stub_notice_when_enabled(self, client, monkeypatch):
-        """开发 stub 模式下展示 effective gateway 提示。"""
-        monkeypatch.setattr("quantide.web.pages.system.gateway.dev_stubs_enabled", lambda: True)
-        monkeypatch.setattr(
-            "quantide.web.pages.system.gateway.get_settings",
-            lambda: type("Settings", (), {"gateway_base_url": "/runtime-gateway"})(),
-        )
+    def test_gateway_ignores_retired_dev_stub_switch(self, client, monkeypatch):
+        """AC-6008: the retired switch no longer injects a stub notice."""
+        monkeypatch.setenv("QUANTIDE_ENABLE_DEV_STUBS", "1")
 
         resp = client.get("/system/gateway/", follow_redirects=True)
 
         assert resp.status_code == 200
-        assert "开发 Stub 运行时" in resp.text
-        assert "当前运行地址：/runtime-gateway。" in resp.text
+        assert "开发 Stub 运行时" not in resp.text
 
     def test_gateway_htmx_request_returns_layout_fragment(self, client):
         """HTMX 请求只返回 main fragment 和 sidebar OOB。"""

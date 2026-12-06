@@ -76,7 +76,7 @@ def test_replay_uses_configured_profile_and_initializes_settings(monkeypatch, tm
     loader = Mock()
     monkeypatch.setattr(replay_decision, "init_data", loader)
     monkeypatch.setattr(replay_decision, "get_strategy_runtime_state_path", lambda: state)
-    monkeypatch.setattr(replay_decision.ml, "_ensure_data_connected", lambda: True)
+    monkeypatch.setattr(replay_decision.lightgbm, "_ensure_data_connected", lambda: True)
     monkeypatch.setattr(replay_decision, "_load_quotes", lambda _args: ({}, "fixture"))
     monkeypatch.setattr(replay_decision, "build_report", lambda *_args: {"ranked": [{}]})
     monkeypatch.setattr(replay_decision.sys, "argv", ["replay", "--json"])

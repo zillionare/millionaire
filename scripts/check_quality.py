@@ -31,6 +31,7 @@ def commands(python: str) -> list[tuple[str, list[str]]]:
             "duplication-and-size",
             [python, "-m", "pylint", "--rcfile=pyproject.toml", "--score=n", *paths],
         ),
+        ("web-payload", [python, "-m", "scripts.check_web_payload"]),
     ]
 
 

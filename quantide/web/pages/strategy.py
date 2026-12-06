@@ -1,13 +1,12 @@
 """Strategy."""
 
 import asyncio
-import datetime
+import importlib
 import json
 import uuid
 from collections.abc import Mapping
 from typing import Any, cast
 
-import arrow
 import fasthtml.common as fh
 from fasthtml.common import *
 from fasthtml.common import (
@@ -44,7 +43,6 @@ from monsterui.all import (
 from starlette.requests import Request
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from quantide.core.enums import FrameType
 from quantide.core.intervals import normalize_interval
 from quantide.core.strategy import BaseStrategy
 from quantide.data.sqlite import db
@@ -60,6 +58,9 @@ from quantide.web.pages.strategy_backtest_config import (
     _append_selected_risk_programs as _append_selected_risk_programs,
 )
 from quantide.web.pages.strategy_backtest_config import (
+    _backtest_form_values as _backtest_form_values,
+)
+from quantide.web.pages.strategy_backtest_config import (
     _decode_backtest_prefill as _decode_backtest_prefill,
 )
 from quantide.web.pages.strategy_backtest_config import (
@@ -67,6 +68,7 @@ from quantide.web.pages.strategy_backtest_config import (
     _form_to_config,
     _parse_params,
     _parse_risk_program_selection,
+    apply_backtest_features,
 )
 from quantide.web.pages.strategy_backtest_config import (
     _split_backtest_params as _split_backtest_params,
@@ -130,6 +132,7 @@ from quantide.web.pages.strategy_deployment import (
     _get_live_accounts,
     _get_market_data,
     _get_registry,
+    _launch_backtest_job,
     _load_backtest_run_config,
     _render_deploy_result,
 )
@@ -178,8 +181,10 @@ from quantide.web.pages.strategy_format import (
     _htmx_indicator_style,
     _parse_checkbox,
     _strategy_dialog_modal,
+    _strategy_display_name,
+    _strategy_interval_label,
     _strategy_modal_script,
-    _supports_stock_selection,
+    strategy_close_button,
     strategy_close_footer,
 )
 from quantide.web.pages.strategy_format import (
@@ -241,6 +246,9 @@ from quantide.web.pages.strategy_report_views import (
 )
 from quantide.web.pages.strategy_report_views import (
     _build_cheat_on_close_badge as _build_cheat_on_close_badge,
+)
+from quantide.web.pages.strategy_report_views import (
+    _build_strategy_consistency_badge as _build_strategy_consistency_badge,
 )
 from quantide.web.pages.strategy_report_views import (
     _normalize_backtest_tab as _normalize_backtest_tab,
@@ -379,7 +387,11 @@ from quantide.web.session_data import SessionData
 
 
 def _strategy_backtest_history(name: str) -> Any:
-    """Strategy backtest history."""
+    """Strategy backtest history.
+
+    页面标题已经显示策略名称，这里只列报告 ID、区间与入口，避免每行重复
+    同一个策略名。
+    """
     portfolios = db.get_portfolios_by_strategy(name)
     history_rows = []
 
@@ -439,6 +451,7 @@ def index(req: Request, session: SessionData) -> Any:
                 "2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"
             ),
         },
+        {"title": "因子组合与消融", "url": "/strategy/presets"},
     ]
 
     strategy_loader.ensure_builtin_strategies()
@@ -449,12 +462,12 @@ def index(req: Request, session: SessionData) -> Any:
     strategy_table = Table(
         Thead(
             Tr(
-                Th("操作", cls="px-6 py-3 font-medium w-20"),
-                Th("名称", cls="px-6 py-3 font-medium"),
-                Th("简介", cls="px-6 py-3 font-medium"),
-                Th("版本", cls="px-6 py-3 font-medium"),
-                Th("历史回测", cls="px-6 py-3 font-medium"),
-                Th("最新回测", cls="px-6 py-3 font-medium"),
+                Th("操作", cls="px-6 py-3 font-medium w-20 whitespace-nowrap"),
+                Th("名称", cls="px-6 py-3 font-medium whitespace-nowrap"),
+                Th("简介", cls="px-6 py-3 font-medium whitespace-nowrap max-w-md"),
+                Th("版本", cls="px-6 py-3 font-medium whitespace-nowrap"),
+                Th("历史回测", cls="px-6 py-3 font-medium whitespace-nowrap"),
+                Th("最新回测", cls="px-6 py-3 font-medium whitespace-nowrap"),
                 cls="text-left text-sm text-gray-600 border-b border-gray-200",
             )
         ),
@@ -571,60 +584,43 @@ def index(req: Request, session: SessionData) -> Any:
     return layout.render(req)
 
 
+# Register literal preset routes before the dynamic strategy detail route.
+importlib.import_module("quantide.web.pages.strategy_presets")
+
+
 @rt("/{name}")
 def strategy_detail(req: Request, session: SessionData, name: str) -> Any:
-    layout = MainLayout(title=f"策略详情 - {name}", user=session.get("auth"))
-
     strategies = strategy_loader.load_from_cache()
+    display_title = _strategy_display_name(name, strategies.get(name))
+    layout = MainLayout(title=f"策略详情 - {display_title}", user=session.get("auth"))
 
     if name not in strategies:
         return RedirectResponse("/strategy")
 
     cls = strategies[name]
-    doc = cls.__doc__ or "暂无描述"
     params = _get_strategy_default_params(cls)
-
-    # Get history
-    history_table = _strategy_backtest_history(name)
-
     detail_actions: list[Any] = [
         Button(
             "运行回测",
             type="button",
             cls=(
-                "px-4 py-2 bg-[#e41815] text-white rounded-lg "
-                "hover:bg-[#c91412] text-sm font-medium"
+                "px-4 py-2 bg-[#e41815] text-white rounded-lg hover:bg-[#c91412] "
+                "text-sm font-medium"
             ),
             hx_get=f"/strategy/{name}/backtest/modal",
             hx_target="#modal-container",
             hx_indicator="#global-loading",
-        )
-    ]
-    detail_actions.append(
+        ),
         A(
             "参数优化",
             title="在样本内挑选参数并用样本外区间检验",
             href=f"/strategy/{name}/optimize",
             cls=(
-                "uk-btn px-4 py-2 bg-[#e41815] text-white rounded-lg "
-                "hover:bg-[#c91412] text-sm font-medium inline-block"
+                "uk-btn px-4 py-2 bg-[#e41815] text-white rounded-lg hover:bg-[#c91412] "
+                "text-sm font-medium inline-block"
             ),
-        )
-    )
-    if _supports_stock_selection(cls):
-        detail_actions.append(
-            Button(
-                "一键选股",
-                type="button",
-                cls=(
-                    "px-4 py-2 bg-green-600 text-white rounded-lg "
-                    "hover:bg-green-700 text-sm font-medium"
-                ),
-                hx_get=f"/strategy/{name}/select/modal",
-                hx_target="#modal-container",
-                hx_indicator="#global-loading",
-            )
-        )
+        ),
+    ]
 
     layout.set_main_block(
         lambda: Div(
@@ -636,12 +632,23 @@ def strategy_detail(req: Request, session: SessionData, name: str) -> Any:
                 ),
                 Div(
                     Div(
-                        H1(name, cls="text-3xl font-bold mb-2"),
-                        P(doc, cls="text-gray-600"),
+                        H1(
+                            _strategy_display_name(name, cls),
+                            cls="text-3xl font-bold mb-2",
+                        ),
+                        P(
+                            Span(
+                                _strategy_interval_label(cls),
+                                cls="mr-2 px-1.5 py-0.5 rounded bg-gray-100 text-xs text-gray-600",
+                            ),
+                            cls.__doc__ or "暂无描述",
+                            cls="text-gray-600",
+                        ),
                     ),
                     Div(*detail_actions, cls="flex items-center gap-3 shrink-0"),
                     cls=("flex flex-col md:flex-row md:items-start md:justify-between gap-4 mb-6"),
                 ),
+                _build_strategy_consistency_badge(cls),
                 Card(
                     CardHeader(H3("默认参数")),
                     CardBody(Pre(str(params), cls="bg-gray-50 p-4 rounded text-sm")),
@@ -649,7 +656,7 @@ def strategy_detail(req: Request, session: SessionData, name: str) -> Any:
                 ),
                 Div(
                     H3("回测历史", cls="text-xl font-bold mb-4"),
-                    history_table,
+                    _strategy_backtest_history(name),
                     cls="bg-white p-6 rounded-lg shadow-sm border border-gray-100",
                 ),
                 _strategy_modal_script(),
@@ -664,58 +671,77 @@ def strategy_detail(req: Request, session: SessionData, name: str) -> Any:
     return layout.render(req)
 
 
-def _backtest_form_values(
-    form: Mapping[str, object],
-) -> tuple[datetime.date, datetime.date, float]:
-    """Parse and validate the date and cash fields of a backtest run request."""
-    start_value = form.get("start_date")
-    end_value = form.get("end_date")
-    cash_value = form.get("initial_cash", "1000000")
-    if (
-        not isinstance(start_value, str)
-        or not isinstance(end_value, str)
-        or not isinstance(cash_value, str)
-    ):
-        raise ValueError("Invalid backtest form values")
-    return arrow.get(start_value).date(), arrow.get(end_value).date(), float(cash_value)
+def _start_backtest_from_form(name: str, form: Mapping[str, object]) -> str:
+    start_date, end_date, initial_cash = _backtest_form_values(form)
+    save_logs = _parse_checkbox(form.get("save_logs"))
+    cls, config, interval = _backtest_form_strategy(name, form)
+    config.pop("benchmark", None)
+    from quantide.service.benchmarks import validate_benchmark_selection
+    from quantide.service.data_coverage import (
+        validate_backtest_coverage,
+        validate_minute_backtest_coverage,
+    )
+    from quantide.service.run_readiness import require_run_ready
+
+    benchmark = validate_benchmark_selection(str(form.get("benchmark") or ""), start_date, end_date)
+    require_run_ready(
+        cls,
+        config=config,
+        start=start_date,
+        end=end_date,
+        interval=interval,
+    )
+    validate_backtest_coverage(start_date, end_date, config=config)
+    if normalize_interval(interval) == "30m":
+        validate_minute_backtest_coverage(start_date, end_date, config=config)
+    portfolio_id = uuid.uuid4().hex
+    strategy_runtime_manager.create_backtest_runtime(
+        portfolio_id=portfolio_id,
+        strategy_name=name,
+        config=config,
+        interval=interval,
+        start_date=str(start_date),
+        end_date=str(end_date),
+        initial_cash=initial_cash,
+        save_logs=save_logs,
+        benchmark=benchmark,
+        preset_id=str(form.get("preset_id") or "").strip()
+        if getattr(cls, "SUPPORTS_FEATURE_SELECTION", False)
+        else "",
+    )
+    _launch_backtest_job(
+        cls,
+        config,
+        start_date,
+        end_date,
+        interval,
+        initial_cash,
+        portfolio_id,
+        save_logs,
+        benchmark=benchmark,
+    )
+    return portfolio_id
 
 
 @rt("/{name}/backtest/run", methods=["POST"])
 async def run_backtest(req: Request, name: str) -> Any:
     form = await req.form()
-
     try:
-        start_date, end_date, initial_cash = _backtest_form_values(form)
-        save_logs = _parse_checkbox(form.get("save_logs"))
-        cls, config, interval = _backtest_form_strategy(name, form)
-
-        portfolio_id = uuid.uuid4().hex
-        strategy_runtime_manager.create_backtest_runtime(
-            portfolio_id=portfolio_id,
-            strategy_name=name,
-            config=config,
-            interval=interval,
-            start_date=str(start_date),
-            end_date=str(end_date),
-            initial_cash=initial_cash,
-            save_logs=save_logs,
-        )
-        _launch_backtest_job(
-            cls, config, start_date, end_date, interval, initial_cash, portfolio_id, save_logs
-        )
-        return Response(
-            "",
-            headers={"HX-Redirect": f"/strategy/backtest/{portfolio_id}"},
-        )
-
+        portfolio_id = _start_backtest_from_form(name, form)
+        return Response("", headers={"HX-Redirect": f"/strategy/backtest/{portfolio_id}"})
     except Exception as e:
         import traceback
 
         traceback.print_exc()
-        return Div(
-            Div(f"回测失败: {str(e)}", cls="text-red-500 mb-4"),
-            Button("关闭", cls="btn btn-secondary", onclick="this.closest('.modal').remove()"),
-            cls="p-4 bg-white rounded shadow",
+        # 预检/启动失败发生在向导遮罩内部，必须返回带 ``.q-modal-overlay`` 的
+        # 统一弹窗；普通 Div 会被塞进文档流底部的 #modal-container，用户看不到
+        # 错误，也无法用 closeStrategyModal() 清空容器。
+        return _strategy_dialog_modal(
+            "回测启动失败",
+            P(f"回测失败: {e}", cls="text-sm text-red-600 whitespace-pre-wrap"),
+            strategy_close_button("关闭"),
+            modal_id="backtest-error-modal",
+            width_cls="max-w-lg",
         )
 
 
@@ -725,8 +751,13 @@ def deploy_backtest_to_paper_modal(portfolio_id: str) -> Any:
     config, default_config = _load_backtest_run_config(portfolio_id)
     run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
     interval = run.interval if run is not None else "1d"
+    cash = float(getattr(run, "initial_cash", 0) or 0) if run is not None else 0.0
+    principal = (
+        str(int(cash)) if cash > 0 and cash == int(cash) else (str(cash) if cash > 0 else "1000000")
+    )
     return _paper_deploy_modal(
         portfolio_id,
+        principal=principal,
         config=config,
         default_config=default_config,
         interval=interval,
@@ -938,10 +969,15 @@ def _backtest_form_strategy(
     if not cls:
         raise Exception("Strategy not found")
     strategy_cls = cast(type[BaseStrategy], cls)
+    from quantide.web.pages.strategy_execution_keys import validate_execution_keys
+
+    validate_execution_keys(config, strategy_cls)
 
     expected_interval = BacktestRunner.strategy_interval(strategy_cls)
     submitted_interval = form.get("interval")
     interval = normalize_interval(submitted_interval or expected_interval)
+    if getattr(strategy_cls, "SUPPORTS_FEATURE_SELECTION", False):
+        apply_backtest_features(config, form, strategy_cls, str(interval))
     BacktestRunner.validate_strategy_interval(strategy_cls, config, interval)
 
     if form.get("risk_selection_present"):
@@ -949,39 +985,3 @@ def _backtest_form_strategy(
         config[RISK_PROGRAMS_KEY] = selected
         config[ALLOW_SAME_BAR_REPURCHASE_KEY] = allow_same_bar
     return strategy_cls, config, interval
-
-
-def _launch_backtest_job(
-    cls: type[BaseStrategy],
-    config: dict[str, Any],
-    start_date: datetime.date,
-    end_date: datetime.date,
-    interval: str,
-    initial_cash: float,
-    portfolio_id: str,
-    save_logs: bool,
-) -> None:
-    """Run the validated backtest and persist its terminal status."""
-    runner = BacktestRunner()
-    from quantide.service.background import run_blocking, start_background
-
-    def _job() -> None:
-        try:
-            asyncio.run(
-                runner.run(
-                    strategy_cls=cls,
-                    config=config,
-                    start_date=start_date,
-                    end_date=end_date,
-                    frame_type=FrameType(interval),
-                    initial_cash=initial_cash,
-                    portfolio_id=portfolio_id,
-                    save_logs=save_logs,
-                )
-            )
-            strategy_runtime_manager.complete_backtest_runtime(portfolio_id)
-        except Exception as e:
-            strategy_runtime_manager.complete_backtest_runtime(portfolio_id, error=str(e))
-            raise
-
-    start_background(run_blocking(_job, on_cancel=runner.stop))

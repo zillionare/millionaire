@@ -391,7 +391,9 @@ def test_build_backtest_rows_keeps_missing_metrics_blank(
     assert 'hx-get="/strategy/backtest/demo-pf/deploy/paper/modal"' in html
     assert 'hx-get="/strategy/backtest/demo-pf/deploy/live/modal"' in html
     assert "btn btn-secondary btn-sm" in html
-    assert "q-btn--paper" in html
+    assert 'aria-label="转仿真运行"' in html
+    assert 'title="转仿真运行"' in html
+    assert 'icon="play"' in html
     assert "btn btn-primary btn-sm" not in html
 
 
@@ -408,6 +410,125 @@ def test_build_backtest_name_cell_places_range_under_strategy_name() -> None:
     assert "DualMAStrategy" in html
     assert "2024-01-01 ~ 2024-01-31" in html
     assert "text-xs" in html
+
+
+class _DisplayNameStrategy:
+    DISPLAY_NAME = "双均线择时"
+
+
+def test_build_backtest_rows_shows_display_name_but_keeps_machine_route(
+    monkeypatch, private_edition_feature_override
+):
+    portfolios = pd.DataFrame(
+        [
+            {
+                "portfolio_id": "demo-pf",
+                "kind": "bt",
+                "name": "DualMAStrategy",
+                "start": "2024-01-01",
+                "end": "2024-01-31",
+                "info": "",
+            }
+        ]
+    )
+    monkeypatch.setattr(strategy_page.db, "portfolios_all", lambda: pl.from_pandas(portfolios))
+    monkeypatch.setattr(strategy_backtest_views, "_build_metrics_payload", lambda portfolio_id: {})
+    monkeypatch.setattr(strategy_backtest_views, "_strategy_version", lambda cls: "--")
+    monkeypatch.setattr(
+        strategy_page.strategy_runtime_manager,
+        "backtest_deployment_modes",
+        lambda portfolio_id: {},
+    )
+
+    rows = strategy_page._build_backtest_rows({"DualMAStrategy": _DisplayNameStrategy})
+    html = to_xml(rows[0])
+
+    assert "双均线择时" in html
+    assert "DualMAStrategy" not in html
+    assert 'href="/strategy/backtest/demo-pf"' in html
+
+
+def test_build_backtest_rows_falls_back_to_machine_name_for_unknown_strategy(
+    monkeypatch, private_edition_feature_override
+):
+    portfolios = pd.DataFrame(
+        [
+            {
+                "portfolio_id": "demo-pf",
+                "kind": "bt",
+                "name": "MyCustomStrategy",
+                "start": "2024-01-01",
+                "end": "2024-01-31",
+                "info": "",
+            }
+        ]
+    )
+    monkeypatch.setattr(strategy_page.db, "portfolios_all", lambda: pl.from_pandas(portfolios))
+    monkeypatch.setattr(strategy_backtest_views, "_build_metrics_payload", lambda portfolio_id: {})
+    monkeypatch.setattr(strategy_backtest_views, "_strategy_version", lambda cls: "--")
+    monkeypatch.setattr(
+        strategy_page.strategy_runtime_manager,
+        "backtest_deployment_modes",
+        lambda portfolio_id: {},
+    )
+
+    rows = strategy_page._build_backtest_rows({})
+    html = to_xml(rows[0])
+
+    assert "MyCustomStrategy" in html
+
+
+def test_resolve_strategy_display_name_uses_loader_and_falls_back(monkeypatch) -> None:
+    from quantide.web.pages import strategy_format
+
+    monkeypatch.setattr(
+        "quantide.service.discovery.strategy_loader.load_from_cache",
+        lambda: {"DualMAStrategy": _DisplayNameStrategy},
+    )
+
+    assert strategy_format._resolve_strategy_display_name("DualMAStrategy") == "双均线择时"
+    assert strategy_format._resolve_strategy_display_name("MyCustomStrategy") == "MyCustomStrategy"
+    assert strategy_format._resolve_strategy_display_name("") == ""
+
+
+def test_report_strategy_identity_keeps_machine_name_for_routes(monkeypatch) -> None:
+    monkeypatch.setattr(
+        strategy_page.db,
+        "get_portfolio",
+        lambda portfolio_id: Portfolio(
+            portfolio_id=portfolio_id,
+            kind=BrokerKind.BACKTEST,
+            start="2024-01-01",
+            name="DualMAStrategy",
+        ),
+    )
+    monkeypatch.setattr(
+        "quantide.service.discovery.strategy_loader.load_from_cache",
+        lambda: {"DualMAStrategy": _DisplayNameStrategy},
+    )
+
+    name, display_name = strategy_report_views._report_strategy_identity("demo-pf")
+
+    assert name == "DualMAStrategy"
+    assert display_name == "双均线择时"
+
+
+def test_strategy_backtest_history_shows_display_name(monkeypatch) -> None:
+    portfolios = pl.DataFrame(
+        {
+            "portfolio_id": ["pf-alpha"],
+            "start": [datetime.date(2024, 1, 1)],
+            "end": [datetime.date(2024, 1, 31)],
+        }
+    )
+    monkeypatch.setattr(strategy_page.db, "get_portfolios_by_strategy", lambda name: portfolios)
+
+    html = to_xml(strategy_page._strategy_backtest_history("DualMAStrategy"))
+
+    # 该表位于策略详情页，标题已经显示策略名；表内只保留报告 ID，不重复策略名。
+    assert "pf-alpha"[:8] in html
+    assert "双均线择时" not in html
+    assert "DualMAStrategy" not in html
 
 
 def test_build_backtest_rows_keeps_paper_deploy_available_when_gateway_missing(
@@ -442,7 +563,7 @@ def test_build_backtest_rows_keeps_paper_deploy_available_when_gateway_missing(
     )
     html = to_xml(rows[0])
 
-    assert 'title="请先配置交易网关，才能转实盘"' in html
+    assert 'title="转实盘：请先配置交易网关，才能转实盘"' in html
     assert 'hx-get="/strategy/backtest/demo-pf/deploy/paper/modal"' in html
     assert 'hx-get="/strategy/backtest/demo-pf/deploy/live/modal"' not in html
     assert html.count("pointer-events-none") == 1
@@ -480,7 +601,7 @@ def test_build_backtest_rows_disables_only_paper_deploy_when_runtime_missing(
     )
     html = to_xml(rows[0])
 
-    assert 'title="运行时未初始化，无法转仿真"' in html
+    assert 'title="转仿真运行：运行时未初始化，无法转仿真"' in html
     assert 'hx-get="/strategy/backtest/demo-pf/deploy/paper/modal"' not in html
     assert 'hx-get="/strategy/backtest/demo-pf/deploy/live/modal"' in html
     assert "pointer-events-none" in html
@@ -568,6 +689,121 @@ def test_backtest_result_defaults_to_overview_only(monkeypatch):
     assert 'id="backtest-deploy-panel"' not in html
     assert 'id="backtest_status"' not in html
     assert 'id="modal-container"' in html
+
+
+def test_backtest_result_links_back_to_strategy_detail_and_uses_display_name(monkeypatch):
+    monkeypatch.setattr(
+        strategy_report_views, "_resolve_backtest_status", lambda portfolio_id: ("finished", "")
+    )
+    monkeypatch.setattr(strategy_report_views, "_build_metrics_payload", lambda portfolio_id: {})
+    monkeypatch.setattr(
+        strategy_report_views, "_build_date_axis", lambda portfolio_id: ["2024-01-02"]
+    )
+    monkeypatch.setattr(
+        strategy_report_views,
+        "_build_series_payload",
+        lambda portfolio_id, date_axis: {
+            "date_axis": date_axis,
+            "total": [1.0],
+            "benchmark": [1.0],
+            "daily_pnl": [0.0],
+            "trade_count": [0],
+        },
+    )
+    monkeypatch.setattr(strategy_report_views, "_build_daily_positions", lambda portfolio_id: [])
+    monkeypatch.setattr(
+        strategy_report_views, "_build_log_rows", lambda portfolio_id, limit=200: []
+    )
+    monkeypatch.setattr(
+        strategy_log_views,
+        "_build_log_meta",
+        lambda portfolio_id: {
+            "save_requested": False,
+            "saved": False,
+            "saved_path": "/tmp/demo.jsonl",
+        },
+    )
+    monkeypatch.setattr(
+        strategy_report_views,
+        "_report_strategy_identity",
+        lambda portfolio_id: ("DualMAStrategy", "双均线择时"),
+    )
+
+    html = to_xml(strategy_page.backtest_result(FakePageRequest(), {"auth": "admin"}, "demo-pf"))
+
+    assert 'href="/strategy/DualMAStrategy"' in html
+    assert "← 返回策略详情（双均线择时）" in html
+    assert "回测报告 - 双均线择时" in html
+
+
+@pytest.mark.asyncio
+async def test_run_backtest_blocks_30m_without_minute_data(monkeypatch):
+    class _Smoke30m:
+        BAR_INTERVAL = "30m"
+        SUPPORTS_FEATURE_SELECTION = False
+
+    class _EmptyStore:
+        def available_sessions(self, assets, start, end):
+            return {}
+
+    form = {
+        "start_date": "2026-09-01",
+        "end_date": "2026-11-20",
+        "initial_cash": "1000000",
+        "interval": "30m",
+        "param_symbols": "000001.SZ",
+    }
+    monkeypatch.setattr(
+        strategy_page.strategy_loader,
+        "load_from_cache",
+        lambda: {"LightGBM30mStrategy": _Smoke30m},
+    )
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_backtest_coverage", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr("quantide.data.get_minute_bars_store", lambda: _EmptyStore())
+
+    out = await strategy_page.run_backtest(FakeRequest(form), name="LightGBM30mStrategy")
+    html = to_xml(out)
+
+    assert "30 分钟回测缺少已收盘分钟行情" in html
+    assert "000001.SZ" in html
+    assert "2026-09-01~2026-11-20" in html
+    # 预检失败必须落在顶层遮罩里，不能塞进文档流底部的 #modal-container。
+    assert "回测启动失败" in html
+    assert "q-modal-overlay" in html
+    assert 'id="backtest-error-modal"' in html
+    assert "closeStrategyModal()" in html
+
+
+def test_delete_backtest_modal_shows_display_name(monkeypatch):
+    monkeypatch.setattr(
+        strategy_page.db,
+        "get_portfolio",
+        lambda portfolio_id: Portfolio(
+            portfolio_id=portfolio_id,
+            kind=BrokerKind.BACKTEST,
+            start="2024-01-01",
+            name="DualMAStrategy",
+        ),
+    )
+    monkeypatch.setattr(
+        strategy_deploy_views, "_resolve_backtest_status", lambda portfolio_id: ("finished", "")
+    )
+    monkeypatch.setattr(
+        strategy_page.strategy_runtime_manager,
+        "backtest_deployment_modes",
+        lambda portfolio_id: {},
+    )
+    monkeypatch.setattr(
+        "quantide.service.discovery.strategy_loader.load_from_cache",
+        lambda: {"DualMAStrategy": _DisplayNameStrategy},
+    )
+
+    html = to_xml(strategy_page.delete_backtest_modal("demo-pf"))
+
+    assert "策略：双均线择时" in html
+    assert "策略：DualMAStrategy" not in html
 
 
 def test_backtest_result_logs_tab_renders_only_log_panel(monkeypatch):
@@ -778,6 +1014,7 @@ def test_build_cheat_on_close_badge_uses_resolve_after_restart(monkeypatch):
         status="finished",
         cheat_on_close=True,
         cheat_on_close_time="14:30",
+        cheat_on_close_lead_minutes=30,
     )
 
     monkeypatch.setattr(
@@ -1238,13 +1475,16 @@ def test_backtest_modal_shows_feature_step_for_feature_strategy(monkeypatch):
     assert 'data-bt-step="2"' in html
     assert 'data-bt-step="3"' in html
     assert "选择因子" in html
-    # 因子勾选项：全部因子默认勾选
+    # 默认不勾选任何因子，也不选择组合。
     assert html.count('name="param_features"') == len(FEATURE_COLS)
     assert 'value="bias_5"' in html
+    assert 'name="preset_id"' in html
+    assert "不使用组合" in html
     # 步骤切换脚本
     assert "showBacktestStep" in html
-    assert "第 1 / 3 步" in html
-    assert "下一步：选择因子" in html
+    assert "第 1 / 4 步" in html
+    assert "下一步：股票池与过滤器" in html
+    assert "下一步：训练标签与因子" in html
     assert "q-btn--outline-brand" in html
     assert "开始运行" in html
 
@@ -1289,6 +1529,19 @@ def test_parse_params_collects_repeated_feature_values():
 
     assert config["features"] == ["bias_5", "ma20_slope"]
     assert config["top_k"] == 3
+
+
+def test_parse_params_collapses_repeated_identical_scalar_values():
+    """Duplicated scalar controls should not turn label_kind into a list."""
+
+    class _Form(dict):
+        def getlist(self, key):
+            value = self[key]
+            return value if isinstance(value, list) else [value]
+
+    config = strategy_page._parse_params(_Form({"param_label_kind": ["raw_return", "raw_return"]}))
+
+    assert config == {"label_kind": "raw_return"}
 
 
 def test_parse_params_keeps_single_value_as_scalar():
@@ -1512,4 +1765,268 @@ def test_strategy_dialog_uses_golden_ratio_max_height():
     )
     assert "max-w-2xl" in html
     assert "max-h-[26rem]" in html
-    assert "overflow-y-auto" in html
+    # The overlay is a plain div: PicoCSS no longer forces dialog layout.
+    assert "q-modal-overlay" in html
+    assert "<dialog" not in html
+
+
+def test_backtest_step1_leaves_feature_panel_controls_to_step_two():
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
+
+    html = to_xml(strategy_backtest_views._build_backtest_step1(LightGBM1DStrategy, "1d", {}))
+
+    assert 'name="param_label_kind"' not in html
+    assert 'name="param_bar_interval"' not in html
+    assert 'name="param_top_k"' in html
+
+
+def test_feature_panel_owns_one_label_kind_control():
+    html = to_xml(strategy_backtest_views._build_feature_selection_panel("1d"))
+
+    assert html.count('name="param_label_kind"') == 1
+
+
+@pytest.mark.asyncio
+async def test_run_backtest_rejects_unready_datasets_before_launching(monkeypatch):
+    """Web 回测与 CLI 共用同一 readiness 预检：缺数据集时不创建 runtime。"""
+    from quantide.data.datasets.readiness import DatasetNotReady
+
+    class _Declared:
+        REQUIRED_DATASETS = ("bars:1d",)
+        BAR_INTERVAL = "1d"
+        SUPPORTS_FEATURE_SELECTION = False
+
+    def _reject(*args, **kwargs):
+        raise DatasetNotReady("所需数据集未就绪：missing_market:bars:1d[SZ]")
+
+    coverage_calls: list[object] = []
+    monkeypatch.setattr(
+        strategy_page.strategy_loader,
+        "load_from_cache",
+        lambda: {"DeclaredStrategy": _Declared},
+    )
+    monkeypatch.setattr(
+        "quantide.service.run_readiness.require_run_ready",
+        _reject,
+    )
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_backtest_coverage",
+        lambda *args, **kwargs: coverage_calls.append(args),
+    )
+    monkeypatch.setattr(
+        strategy_page.strategy_runtime_manager,
+        "create_backtest_runtime",
+        lambda **kwargs: coverage_calls.append(kwargs),
+    )
+
+    form = {
+        "start_date": "2024-01-02",
+        "end_date": "2024-01-31",
+        "initial_cash": "1000000",
+        "interval": "1d",
+        "param_symbol": "000001.SZ",
+    }
+    out = await strategy_page.run_backtest(FakeRequest(form), name="DeclaredStrategy")
+    html = to_xml(out)
+
+    assert "missing_market:bars:1d[SZ]" in html
+    assert "回测启动失败" in html
+    assert "q-modal-overlay" in html
+    assert coverage_calls == []
+
+
+def test_strategy_table_keeps_headers_and_actions_on_one_line(monkeypatch):
+    """表头与简介列：短字段不换行，简介列限制宽度并正常折行。"""
+    from fasthtml.common import to_xml
+    from quantide.web.pages import strategy as strategy_page
+
+    rows = strategy_page._build_strategy_rows(
+        {
+            "DemoStrategy": _ModalDemoStrategy,
+            "LongStrategy": type(
+                "LongStrategy",
+                (_ModalDemoStrategy,),
+                {
+                    "__doc__": "这是一个很长的策略简介，用来验证简介列不会把其他列挤成竖排文字。",
+                    "STRATEGY_ID": "LongStrategy",
+                },
+            ),
+        }
+    )
+    html = to_xml(rows[0])
+    assert "max-w-md" in html
+    assert "whitespace-normal" in html
+    assert "break-words" in html
+
+
+def test_n1_web_backtest_run_rejects_30m_cheat_on_close_with_visible_error(monkeypatch):
+    """N-1: Submitting 30m + cheat_on_close via web route returns visible modal error, not 500."""
+    from quantide.strategies.templates.rule_30m import Rule30mStrategy
+
+    monkeypatch.setattr(
+        strategy_page.strategy_loader,
+        "load_from_cache",
+        lambda: {"Rule30mStrategy": Rule30mStrategy},
+    )
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_backtest_coverage", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_minute_backtest_coverage",
+        lambda *args, **kwargs: None,
+    )
+    with system_settings_e2e_session() as session:
+        response = session.client.post(
+            "/strategy/Rule30mStrategy/backtest/run",
+            data={
+                "start_date": "2024-01-02",
+                "end_date": "2024-01-10",
+                "initial_cash": "1000000",
+                "interval": "30m",
+                "param_symbols": "000001.SZ",
+                "param_fill_mode": "cheat_on_close",
+            },
+        )
+
+    assert response.status_code == 200
+    assert "回测启动失败" in response.text
+    assert "30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6" in response.text
+
+
+def test_ac6002_web_form_reports_the_30m_lead_range_before_the_guard(monkeypatch):
+    """AC-6002 slice: an explicit out-of-window lead is explained on the real form route."""
+    from quantide.strategies.templates.rule_30m import Rule30mStrategy
+
+    monkeypatch.setattr(
+        strategy_page.strategy_loader,
+        "load_from_cache",
+        lambda: {"Rule30mStrategy": Rule30mStrategy},
+    )
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_backtest_coverage", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_minute_backtest_coverage",
+        lambda *args, **kwargs: None,
+    )
+    with system_settings_e2e_session() as session:
+        response = session.client.post(
+            "/strategy/Rule30mStrategy/backtest/run",
+            data={
+                "start_date": "2024-01-02",
+                "end_date": "2024-01-10",
+                "initial_cash": "1000000",
+                "interval": "30m",
+                "param_symbols": "000001.SZ",
+                "param_fill_mode": "cheat_on_close",
+                "param_cheat_on_close_lead_minutes": "30",
+            },
+        )
+
+    assert response.status_code == 200
+    assert "回测启动失败" in response.text
+    assert "1..29" in response.text
+    assert "30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6" not in response.text
+
+
+def test_ac6002_web_form_keeps_the_guard_for_an_in_range_lead(monkeypatch):
+    """AC-6002 slice: an in-window lead still cannot start a 30m cheat_on_close run."""
+    from quantide.strategies.templates.rule_30m import Rule30mStrategy
+
+    monkeypatch.setattr(
+        strategy_page.strategy_loader,
+        "load_from_cache",
+        lambda: {"Rule30mStrategy": Rule30mStrategy},
+    )
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_backtest_coverage", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        "quantide.service.data_coverage.validate_minute_backtest_coverage",
+        lambda *args, **kwargs: None,
+    )
+    with system_settings_e2e_session() as session:
+        response = session.client.post(
+            "/strategy/Rule30mStrategy/backtest/run",
+            data={
+                "start_date": "2024-01-02",
+                "end_date": "2024-01-10",
+                "initial_cash": "1000000",
+                "interval": "30m",
+                "param_symbols": "000001.SZ",
+                "param_fill_mode": "cheat_on_close",
+                "param_cheat_on_close_lead_minutes": "3",
+            },
+        )
+
+    assert response.status_code == 200
+    assert "30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6" in response.text
+    assert "1..29" not in response.text
+
+
+def test_n1_web_backtest_modal_rejects_30m_cheat_on_close_class_without_500(monkeypatch):
+    """N-1: Opening wizard modal for a 30m cheat_on_close class returns visible error, not 500."""
+    from quantide.core.strategy import BaseStrategy
+
+    class _Bad30mCheat(BaseStrategy):
+        BAR_INTERVAL = "30m"
+        DISPLAY_NAME = "非法30m策略"
+        cheat_on_close = True
+
+        @staticmethod
+        def default_config():
+            return {"symbols": ["000001.SZ"]}
+
+    monkeypatch.setattr(
+        strategy_page.strategy_loader,
+        "load_from_cache",
+        lambda: {"Bad30mCheat": _Bad30mCheat},
+    )
+    with system_settings_e2e_session() as session:
+        response = session.client.get("/strategy/Bad30mCheat/backtest/modal")
+
+    assert response.status_code == 200
+    assert "30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6" in response.text
+
+
+@pytest.mark.asyncio
+async def test_run_backtest_surfaces_corrupt_registry_without_500(tmp_path, monkeypatch):
+    """N-8: corrupt registry.json shows recovery hint in modal without HTTP 500."""
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.data.datasets.registry import registry_path
+
+    class _Declared:
+        REQUIRED_DATASETS = ("bars:1d",)
+        BAR_INTERVAL = "1d"
+        SUPPORTS_FEATURE_SELECTION = False
+
+    previous = set_app_config_dir_override(tmp_path / "cfg")
+    registry_path().parent.mkdir(parents=True, exist_ok=True)
+    registry_path().write_text('{"providers": []}', encoding="utf-8")
+    monkeypatch.setattr(
+        strategy_page.strategy_loader,
+        "load_from_cache",
+        lambda: {"DeclaredStrategy": _Declared},
+    )
+    monkeypatch.setattr(
+        "quantide.service.benchmarks.validate_benchmark_selection",
+        lambda *_a, **_k: None,
+    )
+    try:
+        form = {
+            "start_date": "2024-01-02",
+            "end_date": "2024-01-31",
+            "initial_cash": "1000000",
+            "interval": "1d",
+            "param_symbol": "600000.SH",
+        }
+        out = await strategy_page.run_backtest(FakeRequest(form), name="DeclaredStrategy")
+        from starlette.responses import Response
+
+        if isinstance(out, Response):
+            pytest.fail(f"expected error modal on corrupt registry, got redirect {out.status_code}")
+        html = to_xml(out)
+    finally:
+        set_app_config_dir_override(previous)
+    assert "回测启动失败" in html
+    assert "registry.json" in html

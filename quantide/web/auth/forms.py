@@ -105,7 +105,7 @@ def create_login_form(
     branding = get_branding()
 
     return Div(
-        Link(rel="stylesheet", href="/static/login.css?v=3"),
+        Link(rel="stylesheet", href="/static/login.css?v=4"),
         Div(
             Div(
                 Div(

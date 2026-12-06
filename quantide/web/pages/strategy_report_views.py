@@ -9,7 +9,9 @@ from fasthtml.common import *
 from fasthtml.common import (
     H3,
     A,
+    Button,
     Div,
+    Form,
     Input,
     P,
     Script,
@@ -20,11 +22,22 @@ from fasthtml.common import (
     Th,
     Thead,
     Tr,
+    to_xml,
 )
 from monsterui.all import *
 from monsterui.all import TableT
 from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
+from quantide.service.factor_audit import (
+    backtest_audit_binding,
+    backtest_factor_ids,
+    backtest_wind_tunnel_badge,
+    bind_backtest_audit_records,
+    latest_report_payload,
+    report_markdown,
+    strict_attribution_binding,
+)
 from quantide.service.strategy_runtime import strategy_runtime_manager
 from quantide.web.layouts.main import MainLayout
 from quantide.web.pages.strategy_format import (
@@ -57,6 +70,7 @@ from quantide.web.pages.strategy_trade_report import (
     _paginate_trade_pairs,
     _sort_trade_pair_rows,
 )
+from quantide.web.pages.wind_tunnel_ui import wind_tunnel_card
 from quantide.web.session_data import SessionData
 from quantide.web.template_assets import render_asset
 from quantide.web.theme import ECHARTS_SRC
@@ -109,6 +123,17 @@ def _trade_and_position_tables(
     return trade_table, positions_table
 
 
+def _report_overview_extras(portfolio_id: str) -> Any:
+    """Compose the overview-only evidence cards (strict attribution, gate, factors)."""
+    cards = [
+        _report_strict_attribution(portfolio_id),
+        _report_strategy_gate(portfolio_id),
+        _report_factor_evidence(portfolio_id),
+    ]
+    present = [card for card in cards if card is not None]
+    return Div(*present) if present else None
+
+
 def _render_backtest_report(
     query_params: Mapping[str, str],
     portfolio_id: str,
@@ -137,25 +162,286 @@ def _render_backtest_report(
             portfolio_id=portfolio_id, status=status, rows=_build_log_rows(portfolio_id, limit=200)
         ),
     }[active_tab]
+    extras = _report_overview_extras(portfolio_id) if active_tab == "overview" else None
+    back_link = _report_back_link(portfolio_id)
     layout.set_main_block(
         lambda: Div(
             Script(src=ECHARTS_SRC),
             Div(
                 Div(
-                    A(
-                        "← 返回策略详情",
-                        href="javascript:history.back()",
-                        cls="text-gray-500 hover:text-gray-800 mb-4 inline-block",
-                    ),
+                    back_link,
                     _report_error_panel(backtest_error),
                     _build_cheat_on_close_badge(portfolio_id),
+                    _build_consistency_warning_badge(portfolio_id),
                     active_panel,
+                    extras,
                     cls="max-w-6xl mx-auto py-8",
                 )
             ),
             _strategy_modal_script(),
             Div(id="modal-container"),
         )
+    )
+
+
+def _report_back_link(portfolio_id: str) -> Any:
+    """返回报告页的“返回策略详情”链接，标签使用用户可见策略名。"""
+    strategy_name, strategy_display_name = _report_strategy_identity(portfolio_id)
+    return A(
+        f"← 返回策略详情（{strategy_display_name}）" if strategy_display_name else "← 返回策略详情",
+        href=f"/strategy/{strategy_name}" if strategy_name else "/strategy",
+        cls="text-gray-500 hover:text-gray-800 mb-4 inline-block",
+    )
+
+
+def _report_strategy_identity(portfolio_id: str) -> tuple[str, str]:
+    """返回回测记录的策略机器名与用户可见名称。
+
+    报告页只用于展示；链接和存储仍使用机器名，未知策略回退到机器名。
+    """
+    from quantide.data.sqlite import db
+    from quantide.web.pages.strategy_format import _resolve_strategy_display_name
+
+    portfolio = db.get_portfolio(portfolio_id)
+    name = str(getattr(portfolio, "name", "") or "")
+    return name, _resolve_strategy_display_name(name) if name else ""
+
+
+def _gate_job_status_line(job: Any, error: str) -> Any:
+    if error:
+        return P(
+            f"重检失败：{error}",
+            id="strategy_gate_job_status",
+            cls="text-xs text-red-600 mt-2",
+        )
+    if job is None:
+        return None
+    if job.status == "failed":
+        return P(
+            f"重检状态：failed · {job.error or job.message}",
+            id="strategy_gate_job_status",
+            cls="text-xs text-red-600 mt-2",
+        )
+    tone = "text-green-700" if job.status == "completed" else "text-blue-600"
+    return P(
+        f"重检状态：{job.status} · {job.message}",
+        id="strategy_gate_job_status",
+        cls=f"text-xs {tone} mt-2",
+    )
+
+
+_PENDING_BACKTEST_STATUSES = frozenset({"running", "pending", "stopping"})
+
+
+def _gate_action_control(portfolio_id: str, run_status: str, job: Any) -> Any:
+    from quantide.service.strategy_gate_jobs import ACTIVE_JOB_STATUSES
+
+    active = job is not None and job.status in ACTIVE_JOB_STATUSES
+    if active:
+        label = "正在本地行情上重检…"
+        disabled = True
+    elif run_status in _PENDING_BACKTEST_STATUSES:
+        label = "回测完成后可重检"
+        disabled = True
+    elif run_status != "finished":
+        label = "回测未成功完成，不可重检"
+        disabled = True
+    else:
+        label = "在本地行情上重检"
+        disabled = False
+    return Form(
+        Button(
+            label,
+            type="submit",
+            disabled=disabled,
+            id="strategy_gate_check_btn",
+            cls="q-btn q-btn--sm mt-3",
+        ),
+        method="post",
+        action=f"/strategy/backtest/{portfolio_id}/gate/check",
+        hx_post=f"/strategy/backtest/{portfolio_id}/gate/check",
+        hx_target="#strategy_gate",
+        hx_swap="outerHTML",
+    )
+
+
+def _current_gate_job(portfolio_id: str) -> Any:
+    from quantide.service.strategy_gate_jobs import get_backtest_gate_job
+
+    try:
+        return get_backtest_gate_job(portfolio_id)
+    except Exception:
+        return None
+
+
+def _strategy_gate_verdict(portfolio_id: str) -> tuple[Any | None, Any, str]:
+    import datetime as dt
+
+    from quantide.data.datasets.wind_tunnel import Status
+    from quantide.service.factor_presets import resolve_strategy
+    from quantide.service.strategy_gate import backtest_gate_badge
+
+    run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
+    if run is None:
+        return None, Status.UNVERIFIED, "未找到回测记录"
+    run_status = str(getattr(run, "status", "finished") or "finished")
+    if run_status in _PENDING_BACKTEST_STATUSES:
+        return run, Status.UNVERIFIED, "回测运行中，完成后可核对风洞状态并发起本地重检。"
+    if run_status != "finished":
+        err = str(getattr(run, "error", "") or "").strip()
+        detail = f"：{err}" if err else ""
+        return run, Status.UNVERIFIED, f"回测状态为 {run_status}{detail}，不可发起风洞重检。"
+    verdict = backtest_gate_badge(
+        resolve_strategy(run.strategy_name),
+        config=run.config,
+        preset_id=run.preset_id or None,
+        start=dt.date.fromisoformat(str(run.start_date)),
+        end=dt.date.fromisoformat(str(run.end_date)),
+        initial_cash=getattr(run, "initial_cash", None),
+    )
+    return run, verdict.badge, verdict.reason
+
+
+def _gate_card_attrs(portfolio_id: str, polling: bool) -> dict[str, Any]:
+    attrs: dict[str, Any] = {
+        "cls": "mt-6 rounded-lg border border-gray-200 bg-white p-4",
+        "id": "strategy_gate",
+    }
+    if polling:
+        attrs.update(
+            hx_get=f"/strategy/backtest/{portfolio_id}/gate/status",
+            hx_trigger="every 1s",
+            hx_target="#strategy_gate",
+            hx_swap="outerHTML",
+        )
+    return attrs
+
+
+def _job_gate_state(portfolio_id: str, job: Any) -> tuple[Any | None, Any, str] | None:
+    """Resolve badge/reason from an active or terminal gate job without rescanning."""
+    from quantide.data.datasets.wind_tunnel import Status
+    from quantide.service.strategy_gate_jobs import ACTIVE_JOB_STATUSES
+
+    if job is None:
+        return None
+    status = str(getattr(job, "status", "") or "")
+    if status in ACTIVE_JOB_STATUSES:
+        run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
+        return run, Status.UNVERIFIED, str(getattr(job, "message", "") or "风洞重检执行中")
+    if status == "completed":
+        result = str(getattr(job, "result_status", "") or "")
+        if result:
+            run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
+            return run, Status(result), str(getattr(job, "message", "") or f"重检完成：{result}")
+    if status == "failed":
+        run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
+        err = str(getattr(job, "error", "") or getattr(job, "message", "") or "重检失败")
+        return run, Status.UNVERIFIED, err
+    return None
+
+
+def _resolve_gate_display(
+    portfolio_id: str, job: Any, *, use_job_cache: bool, error: str
+) -> tuple[Any | None, Any, str] | None:
+    from quantide.data.datasets.wind_tunnel import Status
+    from quantide.service.strategy_gate_jobs import ACTIVE_JOB_STATUSES
+
+    try:
+        use_job = job is not None and (use_job_cache or job.status in ACTIVE_JOB_STATUSES)
+        resolved = _job_gate_state(portfolio_id, job) if use_job else None
+        run, badge, reason = (
+            resolved if resolved is not None else _strategy_gate_verdict(portfolio_id)
+        )
+        if run is None and not error:
+            return None
+        return run, badge, reason
+    except Exception as exc:
+        return None, Status.UNVERIFIED, f"无法核对策略风洞：{type(exc).__name__}: {exc}"
+
+
+def _report_strategy_gate(
+    portfolio_id: str, *, error: str = "", use_job_cache: bool = False
+) -> Any:
+    """Strategy wind-tunnel gate state for this backtest; informational, never blocking."""
+    from quantide.data.datasets.wind_tunnel import Status
+    from quantide.service.strategy_gate_jobs import ACTIVE_JOB_STATUSES
+    from quantide.service.strategy_wind_tunnel import badge_label
+
+    job = _current_gate_job(portfolio_id)
+    display = _resolve_gate_display(portfolio_id, job, use_job_cache=use_job_cache, error=error)
+    if display is None:
+        return None
+    run, badge, reason = display
+    run_status = str(getattr(run, "status", "finished") or "finished")
+    polling = (job is not None and job.status in ACTIVE_JOB_STATUSES) or (
+        run is not None and run_status in _PENDING_BACKTEST_STATUSES
+    )
+    tone = "text-green-700" if badge is Status.PASS else "text-amber-700"
+    items = [
+        H3("策略风洞（仿真门禁）", cls="text-sm font-semibold mb-2"),
+        P(
+            f"{badge.value} · {badge_label(badge)}",
+            id="strategy_gate_badge",
+            cls=f"text-base font-bold {tone} mb-1",
+        ),
+        P(
+            "这是策略本身的风洞判定，决定能否转入仿真；回测结果仍可查看。",
+            cls="text-xs text-gray-500 mb-1",
+        ),
+        P(reason, cls="text-xs text-gray-600"),
+        _gate_job_status_line(job, error),
+        _gate_action_control(portfolio_id, run_status, job) if run is not None else None,
+    ]
+    return Div(
+        *[item for item in items if item is not None],
+        **_gate_card_attrs(portfolio_id, polling),
+    )
+
+
+def _report_factor_evidence(portfolio_id: str) -> Any:
+    """Show bound external-factor evidence, not a strategy verdict."""
+    if not backtest_factor_ids(portfolio_id):
+        return None
+    return wind_tunnel_card(
+        backtest_wind_tunnel_badge(portfolio_id),
+        run_url=f"/strategy/backtest/{portfolio_id}/audit/run",
+        export_url=f"/strategy/backtest/{portfolio_id}/audit/export",
+        title="外部因子风洞证据",
+    )
+
+
+def _report_strict_attribution(portfolio_id: str) -> Any:
+    """Read-only view of a completed strict CLI ablation's verified attribution.
+
+    The association is written only by ``run_strict_ablation`` onto the run's
+    existing audit binding and is keyed by the experiment id.  A run without a
+    trusted, structurally complete association renders nothing, so a missing,
+    wrong-id or cross-profile record can never surface numbers here.
+    """
+    from quantide.web.pages.studio_cards import attribution_section
+
+    association = strict_attribution_binding(portfolio_id)
+    if association is None:
+        return None
+    section = attribution_section(association.get("attribution"))
+    if section is None:
+        return None
+    runs = association.get("runs") or {}
+    role = "基线" if str(association.get("role") or "") == "baseline" else "变体"
+    peers = " · ".join(
+        f"{'基线' if label == 'baseline' else '变体'} "
+        f"{str((runs.get(label) or {}).get('portfolio_id') or '')}"
+        for label in ("baseline", "variant")
+    )
+    return Div(
+        H3("严格源周期消融归因", cls="text-sm font-semibold mb-2"),
+        P(
+            f"实验：{association.get('experiment_id')} · 本记录为{role} · {peers}",
+            cls="text-xs text-gray-600 mb-1",
+        ),
+        section,
+        cls="mt-4 rounded-lg border border-gray-200 bg-gray-50 p-3",
+        id="strict-attribution",
     )
 
 
@@ -206,10 +492,11 @@ def _build_backtest_sidebar_menu(
 
 
 def _build_cheat_on_close_badge(portfolio_id: str) -> Any:
-    """回测报告 header 区 amber badge (#49).
+    """回测报告 header 区 amber badge (#49)。
 
-    当 cheat_on_close=True 时显示 amber badge + cheat_on_close_time, 提示用户
-    此回测使用了 14:57 forming bar 撮合, 与实盘有偏差.
+    当 cheat_on_close=True 时显示 amber badge + 实际决策时刻（收盘前 n 分钟，
+    D-47），提示用户此回测基于 forming bar 撮合，与实盘有偏差。决策时刻取自
+    持久化的解析结果，不写死 "14:57"。
 
     进程重启后 _backtest_history 为空, 必须回退到 _resolve_backtest_run 从持久化
     specs 恢复 cheat metadata, 否则历史报告永远走 hidden 分支.
@@ -218,11 +505,13 @@ def _build_cheat_on_close_badge(portfolio_id: str) -> Any:
     if run is None or not getattr(run, "cheat_on_close", False):
         return Div(id="cheat_badge", cls="hidden")
     cheat_tm = getattr(run, "cheat_on_close_time", "") or "?"
+    lead = int(getattr(run, "cheat_on_close_lead_minutes", 0) or 0)
+    moment = f"收盘前 {lead} 分钟 @ {cheat_tm}" if lead else f"@ {cheat_tm}"
     return Div(
         Span(
             "⚠ ",
             Span("cheat_on_close"),
-            Span(f" @ {cheat_tm}", cls="font-mono"),
+            Span(f" {moment}", cls="font-mono"),
             cls=(
                 "inline-flex items-center px-3 py-1 rounded-full "
                 "text-xs font-semibold bg-gray-100 text-gray-700 "
@@ -238,9 +527,210 @@ def _build_cheat_on_close_badge(portfolio_id: str) -> Any:
     )
 
 
+def _consistency_badge_for_interval(interval: str) -> Any:
+    """Render non-blocking yellow D-42 warning badge for 30m runs when report warns."""
+    from quantide.core.intervals import normalize_interval
+    from quantide.data.datasets.consistency import load_consistency_report
+
+    if normalize_interval(interval or "1d") != "30m":
+        return Div(id="minute_daily_consistency_badge", cls="hidden")
+    report = load_consistency_report()
+    if not isinstance(report, dict) or str(report.get("status") or "") != "WARN":
+        return Div(id="minute_daily_consistency_badge", cls="hidden")
+    summary = str(report.get("rule_summary") or "检测到 30m 与日线一致性差异")
+    return Div(
+        Span(
+            f"⚠ 30m 与日线一致性 WARN · {summary}",
+            cls=(
+                "inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold "
+                "bg-amber-100 text-amber-800 border border-amber-300"
+            ),
+        ),
+        Span(
+            " 仅提醒，不阻断回测与仿真",
+            cls="ml-2 text-xs text-amber-700",
+        ),
+        cls="mb-4 flex items-center",
+        id="minute_daily_consistency_badge",
+    )
+
+
+def _build_consistency_warning_badge(portfolio_id: str) -> Any:
+    """Build non-blocking D-42 warning badge for a 30m backtest report."""
+    run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
+    interval = str(getattr(run, "interval", "1d") or "1d") if run is not None else "1d"
+    return _consistency_badge_for_interval(interval)
+
+
+def _build_strategy_consistency_badge(strategy_cls: Any) -> Any:
+    """Build non-blocking D-42 warning badge for a 30m strategy detail page."""
+    interval = str(getattr(strategy_cls, "BAR_INTERVAL", "1d") or "1d")
+    return _consistency_badge_for_interval(interval)
+
+
+def _require_gate_operator(req: Request) -> JSONResponse | None:
+    """Verify an active authenticated session when auth is enabled."""
+    from quantide.web.auth.manager import AuthManager
+
+    user = req.scope.get("user")
+    if user is None:
+        if AuthManager.get_instance() is not None:
+            return JSONResponse({"error": "请先登录"}, status_code=401)
+        return None
+    if not getattr(user, "active", True):
+        return JSONResponse({"error": "账户已停用"}, status_code=403)
+    role = str(getattr(user, "role", "user") or "user")
+    if role not in {"user", "manager", "admin"}:
+        return JSONResponse({"error": "无权执行策略风洞重检"}, status_code=403)
+    return None
+
+
+@rt("/backtest/{portfolio_id}/gate/check", methods=["POST"])
+async def run_backtest_gate_check(req: Request, portfolio_id: str) -> Any:
+    """Trigger an isolated single-flight local re-check for this backtest."""
+    from quantide.service.background import run_blocking
+    from quantide.service.strategy_gate import TunnelToolError
+    from quantide.service.strategy_gate_jobs import start_backtest_gate_check
+
+    denied = _require_gate_operator(req)
+    if denied is not None:
+        return denied
+    try:
+        start_backtest_gate_check(portfolio_id)
+    except TunnelToolError as exc:
+        code = 404 if exc.code == "backtest_not_found" else 409
+        message = str(exc)
+        if req.headers.get("HX-Request"):
+            # R-18: signing the whole market is blocking work; keep it off the loop.
+            rendered = await run_blocking(
+                lambda: _report_strategy_gate(portfolio_id, error=message)
+            )
+            return HTMLResponse(to_xml(rendered), status_code=code)
+        return JSONResponse({"error": str(exc), "code": exc.code}, status_code=code)
+    if req.headers.get("HX-Request"):
+        return await run_blocking(_report_strategy_gate, portfolio_id)
+    return RedirectResponse(f"/strategy/backtest/{portfolio_id}", status_code=303)
+
+
+@rt("/backtest/{portfolio_id}/gate/status")
+def backtest_gate_status(req: Request, portfolio_id: str) -> Any:
+    """Return the current gate re-check job state (HTML partial or JSON)."""
+    from quantide.service.strategy_gate_jobs import get_backtest_gate_job
+
+    denied = _require_gate_operator(req)
+    if denied is not None:
+        return denied
+    if req.query_params.get("format") == "json":
+        job = get_backtest_gate_job(portfolio_id)
+        try:
+            cached = _job_gate_state(portfolio_id, job)
+            if cached is not None:
+                run, badge, reason = cached
+            else:
+                run, badge, reason = _strategy_gate_verdict(portfolio_id)
+        except Exception as exc:
+            return JSONResponse(
+                {
+                    "portfolio_id": portfolio_id,
+                    "job": job.as_dict() if job is not None else None,
+                    "badge": "UNVERIFIED",
+                    "paper_eligible": False,
+                    "reason": f"无法核对策略风洞：{type(exc).__name__}: {exc}",
+                }
+            )
+        if run is None:
+            return JSONResponse({"error": f"回测记录不存在：{portfolio_id}"}, status_code=404)
+        return JSONResponse(
+            {
+                "portfolio_id": portfolio_id,
+                "backtest_status": str(getattr(run, "status", "finished") or "finished"),
+                "job": job.as_dict() if job is not None else None,
+                "badge": badge.value,
+                "paper_eligible": badge.value == "PASS",
+                "reason": reason,
+            }
+        )
+    return _report_strategy_gate(portfolio_id, use_job_cache=True)
+
+
+@rt("/backtest/{portfolio_id}/audit/run", methods=["post"])
+def run_backtest_wind_tunnel(req: Request, portfolio_id: str) -> RedirectResponse:
+    from quantide.service.research_cli import check_factor
+
+    for factor_id in backtest_factor_ids(portfolio_id):
+        try:
+            check_factor(factor_id)
+        except (KeyError, ValueError, FileNotFoundError, RuntimeError):
+            continue
+    bind_backtest_audit_records(portfolio_id)
+    return RedirectResponse(f"/strategy/backtest/{portfolio_id}", status_code=303)
+
+
+def _bound_report_payloads(
+    binding: dict[str, Any] | None, factor_ids: list[str]
+) -> list[dict[str, Any]]:
+    versions = (binding or {}).get("factor_versions") or {}
+    audit_run_ids = (binding or {}).get("audit_run_ids") or {}
+    payloads = []
+    for factor_id in factor_ids:
+        run_id = str(audit_run_ids.get(factor_id) or "")
+        if not run_id:
+            continue
+        payload = latest_report_payload({"run_id": run_id}, factor_id=factor_id)
+        bound = str(versions.get(factor_id) or "")
+        if payload is not None and (not bound or str(payload.get("source_hash") or "") == bound):
+            payloads.append(payload)
+    return payloads
+
+
+@rt("/backtest/{portfolio_id}/audit/export")
+def export_backtest_wind_tunnel(req: Request, portfolio_id: str) -> Response:
+    binding = backtest_audit_binding(portfolio_id)
+    factor_ids = backtest_factor_ids(portfolio_id)
+    if binding is None and factor_ids:
+        return Response(
+            "回测缺少不可变审计身份，不能导出最新报告冒充历史证据",
+            status_code=404,
+            media_type="text/plain; charset=utf-8",
+        )
+    payloads = _bound_report_payloads(binding, factor_ids)
+    if not payloads:
+        return Response("尚无风洞报告", status_code=404, media_type="text/plain; charset=utf-8")
+    view = backtest_wind_tunnel_badge(portfolio_id)
+    if req.query_params.get("format") == "md":
+        sections = [
+            "# 策略回测风洞证据",
+            f"- portfolio_id: `{portfolio_id}`",
+            f"- badge: **{view.badge_status}**",
+            "",
+        ]
+        sections.extend(report_markdown(payload) for payload in payloads)
+        return Response(
+            "\n".join(sections),
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="wind-tunnel-{portfolio_id}.md"'
+            },
+        )
+    import json
+
+    return Response(
+        json.dumps(
+            {"portfolio_id": portfolio_id, "badge": view.badge_status, "reports": payloads},
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False,
+        ),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="wind-tunnel-{portfolio_id}.json"'},
+    )
+
+
 @rt("/backtest/{portfolio_id}")
 def backtest_result(req: Request, session: SessionData, portfolio_id: str) -> Any:
-    layout = MainLayout(title="回测报告", user=session.get("auth"))
+    _, strategy_display_name = _report_strategy_identity(portfolio_id)
+    title = f"回测报告 - {strategy_display_name}" if strategy_display_name else "回测报告"
+    layout = MainLayout(title=title, user=session.get("auth"))
     layout.header_active = "策略"
     query_params = getattr(req, "query_params", {}) or {}
     active_tab = _normalize_backtest_tab(query_params.get("tab"))
@@ -261,7 +751,7 @@ REPORT_METRICS = [
     ("sharpe", "夏普比率", "number"),
     ("sortino", "索提诺比率", "number"),
     ("calmar", "卡玛比率", "number"),
-    ("alpha", "Alpha", "number"),
+    ("alpha", "Alpha", "percent"),
     ("beta", "Beta", "number"),
     ("win_rate", "胜率", "percent"),
     ("profit_factor", "盈亏比", "number"),
@@ -305,6 +795,10 @@ def _report_overview(portfolio_id: str) -> Any:
     filter_start_value = date_axis[0] if date_axis else ""
     filter_end_value = date_axis[-1] if date_axis else ""
     chart_id = f"chart_{portfolio_id}"
+    benchmark_code = str(series_payload.get("benchmark_code") or "")
+    benchmark_label = str(series_payload.get("benchmark_label") or "")
+    benchmark_notice = str(series_payload.get("benchmark_notice") or "")
+    benchmark_series_name = f"基准（{benchmark_label}）" if benchmark_label else ""
     chart_script = Script(
         render_asset(
             "backtest-chart.js.tmpl",
@@ -312,15 +806,25 @@ def _report_overview(portfolio_id: str) -> Any:
             date_axis_json=json.dumps(series_payload["date_axis"]),
             total_series_json=json.dumps(series_payload["total"]),
             benchmark_series_json=json.dumps(series_payload["benchmark"]),
+            benchmark_name_json=json.dumps(benchmark_series_name),
             daily_pnl_json=json.dumps(series_payload["daily_pnl"]),
             trade_count_json=json.dumps(series_payload["trade_count"]),
             portfolio_id=portfolio_id,
             metric_format_json=json.dumps({key: fmt for key, _, fmt in REPORT_METRICS}),
         )
     )
+    benchmark_banner = P(
+        f"比较基准：{benchmark_label}" if benchmark_code else "比较基准：不设基准",
+        cls="text-xs text-gray-500 mb-2",
+    )
+    notice_node = (
+        P(benchmark_notice, cls="text-xs text-amber-700 mb-2") if benchmark_notice else None
+    )
     overview_panel = Div(
         Div(
-            H3("收益概述", cls="text-xl font-bold mb-3"),
+            H3("收益概述", cls="text-xl font-bold mb-2"),
+            benchmark_banner,
+            notice_node,
             metrics_text,
             cls="mb-4",
             id="overview",

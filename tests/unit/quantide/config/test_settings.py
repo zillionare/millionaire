@@ -1,12 +1,10 @@
 import datetime
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from quantide.config.branding import DEFAULT_EDITION, get_branding
 from quantide.config.output_paths import temporary_runtime_dir
-import quantide.config.dev_stubs as dev_stubs_module
 import quantide.config.settings as settings_module
 from quantide.config.settings import (
     DEFAULT_TIMEZONE,
@@ -23,6 +21,30 @@ from quantide.config.settings import (
     get_tushare_token,
 )
 from quantide.data.models.app_state import AppState
+
+
+@pytest.fixture(autouse=True)
+def _restore_persisted_app_state():
+    """Keep this module's ``app_state`` writes out of later tests."""
+    from quantide.data.sqlite import db
+
+    previous = None
+    if db._initialized:
+        try:
+            previous = db["app_state"].get(1)
+        except Exception:
+            previous = None
+    try:
+        yield
+    finally:
+        if db._initialized:
+            if previous is None:
+                try:
+                    db["app_state"].delete(1)
+                except Exception:
+                    pass
+            else:
+                db["app_state"].upsert(dict(previous), pk="id")
 
 
 class FailingTable:
@@ -65,7 +87,7 @@ def test_get_settings_uses_defaults_when_db_is_unavailable(monkeypatch):
     assert settings.app_home == str(temporary_runtime_dir() / "market")
     assert settings.app_host == "127.0.0.1"
     assert settings.app_port == 8130
-    assert settings.app_prefix == "/quantide"
+    assert settings.app_prefix == "/millionaire"
     assert settings.gateway_enabled is False
     assert settings.gateway_base_url == ""
     assert settings.livequote_mode == "gateway"
@@ -76,7 +98,9 @@ def test_get_settings_uses_defaults_when_db_is_unavailable(monkeypatch):
 
 
 def test_app_state_defaults_bind_localhost():
-    assert AppState().app_host == "127.0.0.1"
+    state = AppState()
+    assert state.app_host == "127.0.0.1"
+    assert state.app_prefix == "/millionaire"
 
 
 def test_get_settings_honors_explicit_non_localhost_app_host(db):
@@ -241,8 +265,9 @@ def test_app_state_can_project_to_settings(tmp_path: Path):
     assert settings.app_prefix == "/demo"
 
 
-def test_get_settings_applies_dev_stub_overrides(monkeypatch, tmp_path: Path):
-    monkeypatch.setenv(dev_stubs_module.DEV_STUBS_ENV_VAR, "1")
+def test_get_settings_ignores_legacy_dev_stub_switch(monkeypatch, tmp_path: Path):
+    """AC-6008: the retired QUANTIDE_ENABLE_DEV_STUBS switch no longer rewrites settings."""
+    monkeypatch.setenv("QUANTIDE_ENABLE_DEV_STUBS", "1")
     monkeypatch.setattr(
         settings_module,
         "_load_app_state",
@@ -259,78 +284,59 @@ def test_get_settings_applies_dev_stub_overrides(monkeypatch, tmp_path: Path):
             tushare_token="real-token",
         ),
     )
-    monkeypatch.setattr(
-        settings_module,
-        "ensure_dev_stubs_started",
-        lambda: SimpleNamespace(
-            gateway_base_url="http://127.0.0.1:19001/qmt",
-            gateway_api_key="stub-api-key",
-            gateway_username="stub-user",
-            gateway_password="stub-password",
-            gateway_scheme="http",
-            gateway_server="127.0.0.1",
-            gateway_port=19001,
-        ),
-    )
 
     settings = get_settings()
 
-    assert settings.gateway_enabled is True
-    assert settings.gateway_base_url == "http://127.0.0.1:19001/qmt"
-    assert settings.gateway_username == "stub-user"
-    assert settings.gateway_password == "stub-password"
-    assert settings.livequote_mode == "gateway"
-    assert settings.runtime_mode == "paper"
-    assert settings.runtime_broker_adapter == "gateway"
-    assert settings.data_source == "tushare"
+    # Effective settings come only from persisted AppState; no stub overlay.
+    assert settings.gateway_enabled is False
+    assert settings.gateway_server == "real-gateway"
+    assert settings.gateway_port == 9000
+    assert settings.runtime_mode == "backtest"
+    assert settings.data_source == "csv"
+    assert not hasattr(settings_module, "_apply_dev_stub_overrides")
 
 
-def test_cheat_on_close_time_default_is_14_57(monkeypatch):
+def test_cheat_on_close_lead_minutes_default_is_3(monkeypatch):
     monkeypatch.setattr(settings_module, "_load_app_state", lambda: None)
-    assert settings_module.get_cheat_on_close_time() == "14:57"
-    assert settings_module.parse_cheat_on_close_time("14:57") == (
-        datetime.time(14, 57)
-    )
+    assert settings_module.get_cheat_on_close_lead_minutes() == 3
+    assert settings_module.parse_cheat_on_close_lead_minutes(3) == 3
+    # n=3 with a 15:00 close is the documented 14:57 instant.
+    from quantide.service.execution_clock import cheat_on_close_decision_time
+
+    assert cheat_on_close_decision_time(3) == datetime.time(14, 57)
 
 
-def test_cheat_on_close_time_rejects_out_of_range(monkeypatch):
+def test_cheat_on_close_lead_minutes_rejects_out_of_range(monkeypatch):
     monkeypatch.setattr(settings_module, "_load_app_state", lambda: None)
-    for bad in ("08:59", "15:01", "23:00", "00:00", "ab:cd", ""):
+    for bad in (0, -1, 361, "3", 3.5, True, None):
         with pytest.raises(ValueError):
-            settings_module.parse_cheat_on_close_time(bad)
-    for good in ("09:00", "09:05", "09:30", "14:57", "15:00", "14:50"):
-        h, m = map(int, good.split(":"))
-        assert settings_module.parse_cheat_on_close_time(good) == datetime.time(h, m)
+            settings_module.parse_cheat_on_close_lead_minutes(bad)
+    for good in (1, 3, 5, 29, 360):
+        assert settings_module.parse_cheat_on_close_lead_minutes(good) == good
 
 
-def test_cheat_on_close_time_loaded_from_app_state(db, tmp_path: Path):
+def test_cheat_on_close_lead_minutes_loaded_from_app_state(db, tmp_path: Path):
     db["app_state"].upsert(
-        AppState(app_home=str(tmp_path), cheat_on_close_time="14:50").to_dict(),
+        AppState(app_home=str(tmp_path), cheat_on_close_lead_minutes=5).to_dict(),
         pk="id",
     )
-    assert settings_module.get_cheat_on_close_time() == "14:50"
+    assert settings_module.get_cheat_on_close_lead_minutes() == 5
 
 
-def test_cheat_on_close_time_invalid_persisted_value_falls_back(monkeypatch, db, tmp_path: Path):
+def test_cheat_on_close_lead_minutes_invalid_persisted_value_falls_back(
+    monkeypatch, db, tmp_path: Path
+):
     db["app_state"].upsert(
-        AppState(app_home=str(tmp_path), cheat_on_close_time="99:99").to_dict(),
+        AppState(app_home=str(tmp_path), cheat_on_close_lead_minutes=0).to_dict(),
         pk="id",
     )
-    assert settings_module.get_cheat_on_close_time() == "14:57"
+    assert settings_module.get_cheat_on_close_lead_minutes() == 3
 
 
-def test_settings_from_state_normalizes_invalid_cheat_on_close_time(db, tmp_path: Path):
-    """#44 fix: 非法持久化值在 Settings.from_state 边界 normalize, 不需要每个调方都 try/except."""
-    db["app_state"].upsert(
-        AppState(app_home=str(tmp_path), cheat_on_close_time="99:99").to_dict(),
-        pk="id",
-    )
+def test_legacy_cheat_on_close_time_is_ignored_not_migrated(db, tmp_path: Path):
+    """D-47: the retired ``cheat_on_close_time`` string is ignored, default n=3 applies."""
+    db["app_state"].upsert(AppState(app_home=str(tmp_path)).to_dict(), pk="id")
     settings = settings_module.get_settings()
-    assert settings.cheat_on_close_time == "14:57"
-
-    db["app_state"].upsert(
-        AppState(app_home=str(tmp_path), cheat_on_close_time="14:50").to_dict(),
-        pk="id",
-    )
-    settings = settings_module.get_settings()
-    assert settings.cheat_on_close_time == "14:50"
+    assert settings.cheat_on_close_lead_minutes == 3
+    assert not hasattr(settings, "cheat_on_close_time")
+    assert not hasattr(AppState(app_home=str(tmp_path)), "cheat_on_close_time")

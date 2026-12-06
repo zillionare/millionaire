@@ -20,7 +20,6 @@ from monsterui.all import (
 )
 
 from quantide.core.strategy_config import stored_strategy_config
-from quantide.web.components.modal import ModalBackdrop, ModalViewport
 from quantide.web.pages.strategy_routes import (
     _MODAL_MAX_HEIGHTS,
     STRATEGY_MODAL_CLOSE_JS,
@@ -59,7 +58,7 @@ def _strategy_modal_script() -> Any:
 
 
 def _strategy_dialog_modal(
-    title: str,
+    title: Any,
     body: Any,
     footer: Any,
     *,
@@ -68,30 +67,33 @@ def _strategy_dialog_modal(
 ) -> Any:
     """渲染策略页面统一风格的对话框。
 
+    使用普通 ``Div`` 遮罩而不是原生 ``<dialog>``：PicoCSS 会给 ``dialog``
+    强制加上 ``min-width/min-height: 100%`` 和居中 flex，导致内部图表被压成
+    竖条。顶层遮罩统一用 ``.q-modal-overlay``，与顶部导航保持独立层级。
+
     内容超过黄金分割高度时在正文区域滚动，避免对话框溢出视口。
     """
-    max_height_cls = _MODAL_MAX_HEIGHTS.get(width_cls, "max-h-[26rem]")
+    max_height_cls = _MODAL_MAX_HEIGHTS.get(width_cls, "")
+    is_chart = modal_id == "trade-kline-modal"
+    title_node = (
+        title if not isinstance(title, str) else H3(title, cls="text-base leading-5 text-gray-900")
+    )
     return Div(
-        ModalBackdrop(),
         Div(
-            ModalViewport(
-                Div(
-                    Div(
-                        H3(title, cls="text-lg font-medium leading-6 text-white"),
-                        cls="px-6 py-4 bg-[#e41815] shrink-0 rounded-t-lg",
-                    ),
-                    Div(body, cls="px-6 py-5 overflow-y-auto"),
-                    Div(footer, cls="px-6 py-4 border-t border-gray-100 shrink-0"),
-                    cls=(
-                        "inline-flex flex-col w-full "
-                        f"{width_cls} {max_height_cls} overflow-hidden "
-                        "rounded-lg bg-white text-left align-middle shadow-xl"
-                    ),
-                ),
-                "flex min-h-full items-center justify-center p-4 text-center",
+            Div(title_node, cls="q-modal__header"),
+            Div(body, cls="q-modal__body"),
+            Div(footer, cls="q-modal__footer"),
+            cls=(
+                "q-modal q-modal--chart"
+                if is_chart
+                else f"q-modal {width_cls} {max_height_cls} text-left align-middle"
             ),
-            id=modal_id,
         ),
+        id=modal_id,
+        cls="q-modal-overlay",
+        role="dialog",
+        aria_modal="true",
+        aria_label="成交 K 线" if is_chart else None,
     )
 
 
@@ -318,6 +320,40 @@ def _supports_stock_selection(strategy_cls: object | None) -> bool:
     if strategy_cls is None:
         return False
     return callable(getattr(strategy_cls, "select_stocks", None))
+
+
+_INTERVAL_LABELS = {"1d": "日线", "30m": "30分钟", "60m": "60分钟", "1M": "月线"}
+
+
+def _strategy_display_name(name: str, strategy_cls: object | None = None) -> str:
+    """用户可见的策略名，回退到类名。"""
+    display = getattr(strategy_cls, "DISPLAY_NAME", "") or getattr(
+        strategy_cls, "__display_name__", ""
+    )
+    return str(display or name)
+
+
+def _resolve_strategy_display_name(name: str) -> str:
+    """把持久化的机器策略名解析为用户可见名称。
+
+    回测记录只保存策略类名；列表、报告标题等展示位置需要显示内置策略的
+    中文名。未知或自定义策略仍回退到原始机器名，保证链接与存储标识不变。
+    """
+    if not name:
+        return name
+    from quantide.service.discovery import strategy_loader
+
+    try:
+        strategy_cls = strategy_loader.load_from_cache().get(name)
+    except Exception:
+        strategy_cls = None
+    return _strategy_display_name(name, strategy_cls)
+
+
+def _strategy_interval_label(strategy_cls: object | None) -> str:
+    """把策略声明的周期显示为中文；未知周期原样返回。"""
+    interval = str(getattr(strategy_cls, "BAR_INTERVAL", "") or "1d")
+    return _INTERVAL_LABELS.get(interval, interval)
 
 
 def _format_signed_pct(value: object) -> tuple[str, str]:

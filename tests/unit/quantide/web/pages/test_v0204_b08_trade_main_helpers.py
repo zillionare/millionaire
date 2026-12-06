@@ -218,18 +218,43 @@ def test_resolve_trade_reference_dates_uses_fetcher_calendar():
 # ---------------------------------------------------------------------------
 
 
-def test_build_asset_stats_for_empty_asset():
+def test_build_asset_stats_for_empty_asset(monkeypatch):
+    """No asset means no lookup at all (never a network fallback)."""
+    import quantide.web.services.trade_quote_view as view
+
+    monkeypatch.setattr(
+        view,
+        "_load_trade_reference_bars",
+        lambda *a, **k: pytest.fail("empty asset must not load bars"),
+    )
     out = _build_asset_stats("")
     assert "visible" in out
     assert out["visible"] is False
 
 
-def test_build_asset_stats_for_normal_asset():
+def test_build_asset_stats_for_normal_asset(monkeypatch):
+    """The helper reads local/reference bars only; the test supplies them."""
+    import polars as pl
+
+    import quantide.web.services.trade_quote_view as view
+
+    frame = pl.DataFrame(
+        {
+            "date": [datetime.date(2026, 11, 19)],
+            "asset": ["000001.SZ"],
+            "close": [10.0],
+        }
+    )
+    monkeypatch.setattr(view, "_load_trade_reference_bars", lambda *a, **k: frame)
+    monkeypatch.setattr(view, "_resolve_live_current_price", lambda _asset: 0.0)
+
     out = _build_asset_stats("000001.SZ")
+
     assert isinstance(out, dict)
     # When data is unavailable, the result still has the expected keys.
     assert "close" in out
     assert "ma5" in out
+    assert out["close"] == "10.00"
 
 
 # ---------------------------------------------------------------------------

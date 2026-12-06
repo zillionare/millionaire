@@ -148,6 +148,18 @@ def test_set_clock_normal(broker):
     broker.set_clock(dt)
     assert broker._clock == dt
 
+
+def test_set_clock_normalizes_naive_exchange_local_instant(broker):
+    """A strategy's naive exchange-local instant crosses the aware clock boundary."""
+    naive = datetime.datetime(2024, 1, 3, 15, 0)
+    broker.set_clock(naive)
+    assert broker._clock.tzinfo is not None
+    assert broker._clock.replace(tzinfo=None) == naive
+
+    aware = make_dt(datetime.date(2024, 1, 4), 14, 30)
+    broker.set_clock(aware)
+    assert broker._clock == aware
+
 def test_set_clock_errors(broker):
     with pytest.raises(ClockBeforeStart):
         broker.set_clock(make_dt(datetime.date(2023, 12, 31), 9, 30))
@@ -1074,7 +1086,8 @@ def test_auction_buy_uses_close_with_epsilon_limit(broker, data_feed):
     assert len(res.trades) == 1
     assert res.trades[0].price == 10.5
     order = db.orders_all(portfolio_id="test_bt").row(-1, named=True)
-    assert order["price"] == pytest.approx(10.5 * 1.001)
+    # 10.5 × 1.001 = 10.5105；AC-6013 起保护限价也落在 0.01 价位上（买入向上取整 → 10.52）。
+    assert order["price"] == 10.52
 
 
 def test_buy_amount_at_auction_sizes_with_auction_price(broker, data_feed):
@@ -1171,17 +1184,18 @@ def test_sell_minute_missing_down_limit_rejected(minute_broker, data_feed):
         asyncio.run(minute_broker.sell("000001.SZ", 100, 10.0, dt))
 
 
-def test_buy_minute_fills_at_up_limit_when_not_fully_locked(minute_broker, data_feed):
-    """30 分钟 bar 内曾跌破涨停价：允许成交，成交价=涨停价。"""
+def test_buy_minute_rejects_when_reference_at_up_limit_even_if_not_fully_locked(
+    minute_broker, data_feed
+):
+    """AC-6013：分钟撮合参考价已到涨停时（即使未全程封死），仍按参考价拒绝成交。"""
     dt = make_dt(datetime.date(2024, 1, 2), 9, 30)
     data_feed.match_data = pl.DataFrame({
         "date": [dt], "tm": [dt], "price": [11.0],
         "open": [11.0], "close": [11.0], "high": [11.0], "low": [10.5],
         "volume": [10], "up_limit": [11.0], "down_limit": [9.0],
     })
-    res = asyncio.run(minute_broker.buy("000001.SZ", 100, 0, dt))
-    assert len(res.trades) == 1
-    assert res.trades[0].price == pytest.approx(11.0)
+    with pytest.raises(LimitPrice):
+        asyncio.run(minute_broker.buy("000001.SZ", 100, 0, dt))
 
 
 def test_buy_minute_rejects_when_fully_locked_at_up_limit(minute_broker, data_feed):
@@ -1196,8 +1210,10 @@ def test_buy_minute_rejects_when_fully_locked_at_up_limit(minute_broker, data_fe
         asyncio.run(minute_broker.buy("000001.SZ", 100, 0, dt))
 
 
-def test_sell_minute_fills_at_down_limit_when_not_fully_locked(minute_broker, data_feed):
-    """30 分钟 bar 内曾突破跌停价：允许成交，成交价=跌停价。"""
+def test_sell_minute_rejects_when_reference_at_down_limit_even_if_not_fully_locked(
+    minute_broker, data_feed
+):
+    """AC-6013：分钟撮合参考价已到跌停时（即使未全程封死），仍按参考价拒绝成交。"""
     dt = make_dt(datetime.date(2024, 1, 2), 9, 30)
     data_feed.match_data = pl.DataFrame({
         "date": [dt], "tm": [dt], "price": [9.0],
@@ -1208,9 +1224,8 @@ def test_sell_minute_fills_at_down_limit_when_not_fully_locked(minute_broker, da
         portfolio_id="test_bt_min", dt=datetime.date(2024, 1, 1), asset="000001.SZ",
         shares=1000, price=10.0, avail=1000, mv=10000, profit=0
     )
-    res = asyncio.run(minute_broker.sell("000001.SZ", 100, 0, dt))
-    assert len(res.trades) == 1
-    assert res.trades[0].price == pytest.approx(9.0)
+    with pytest.raises(LimitPrice):
+        asyncio.run(minute_broker.sell("000001.SZ", 100, 0, dt))
 
 
 def test_sell_minute_rejects_when_fully_locked_at_down_limit(minute_broker, data_feed):

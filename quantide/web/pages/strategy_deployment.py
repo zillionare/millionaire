@@ -1,5 +1,6 @@
 """Strategy deployment."""
 
+import asyncio
 from typing import Any
 
 from fasthtml.common import *
@@ -13,8 +14,10 @@ from quantide.config.features import (
     live_trading_unavailable_message,
     supports_live_trading,
 )
-from quantide.core.enums import BrokerKind
+from quantide.core.enums import BrokerKind, FrameType
+from quantide.service.background import run_blocking, start_background
 from quantide.service.discovery import strategy_loader
+from quantide.service.runner import BacktestRunner
 from quantide.service.strategy_runtime import strategy_runtime_manager
 
 
@@ -110,3 +113,41 @@ def _load_backtest_run_config(portfolio_id: str) -> tuple[dict[str, Any], dict[s
     except Exception:
         default_config = None
     return dict(run.config or {}), default_config
+
+
+def _launch_backtest_job(
+    cls: Any,
+    config: dict[str, Any],
+    start_date: Any,
+    end_date: Any,
+    interval: str,
+    initial_cash: float,
+    portfolio_id: str,
+    save_logs: bool,
+    *,
+    benchmark: str = "",
+) -> None:
+    """Run the validated backtest and persist its terminal status."""
+    runner = BacktestRunner()
+
+    def _job() -> None:
+        try:
+            asyncio.run(
+                runner.run(
+                    strategy_cls=cls,
+                    config=config,
+                    start_date=start_date,
+                    end_date=end_date,
+                    frame_type=FrameType(interval),
+                    initial_cash=initial_cash,
+                    portfolio_id=portfolio_id,
+                    save_logs=save_logs,
+                    benchmark=benchmark,
+                )
+            )
+            strategy_runtime_manager.complete_backtest_runtime(portfolio_id)
+        except Exception as e:
+            strategy_runtime_manager.complete_backtest_runtime(portfolio_id, error=str(e))
+            raise
+
+    start_background(run_blocking(_job, on_cancel=runner.stop))

@@ -31,6 +31,7 @@ import argparse
 import datetime
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -430,6 +431,11 @@ def load_factor_panel(
     start: datetime.date,
     end: datetime.date,
     assets: list[str] | None = None,
+    *,
+    universe_filter: Any = None,
+    fill_timing: str = "auction_close",
+    feature_cols: Sequence[str] | None = None,
+    strict_plugins: bool = False,
 ) -> pl.DataFrame:
     """加载日线并计算因子面板（含交易日序号）。
 
@@ -437,12 +443,14 @@ def load_factor_panel(
         start: 起始日期。
         end: 结束日期。
         assets: 限定资产；``None`` 表示全市场。
+        feature_cols: 只计算这些外部因子；``None`` 表示全部注册插件。
+        strict_plugins: 为 ``True`` 时外部因子失败直接抛出（默认只记警告并跳过）。
 
     Returns:
         pl.DataFrame: 因子面板。
     """
     from quantide.data.models.daily_bars import daily_bars
-    from quantide.factors.alpha import compute_alpha_features
+    from quantide.factors.registry import compute_feature_panel
 
     raw = daily_bars.get_bars_in_range(start, end, assets=assets, adjust=None, eager_mode=True)
     if isinstance(raw, pl.LazyFrame):
@@ -450,7 +458,13 @@ def load_factor_panel(
     if raw is None or raw.is_empty():
         return pl.DataFrame()
     raw = raw.with_columns(pl.col("date").cast(pl.Date)).sort(["asset", "date"])
-    return ensure_trading_index(compute_alpha_features(raw))
+    if universe_filter is not None:
+        from quantide.factors.universe import filter_universe_panel
+
+        raw, _ = filter_universe_panel(raw, universe_filter, fill_timing=fill_timing)
+    return ensure_trading_index(
+        compute_feature_panel(raw, feature_cols, strict_plugins=strict_plugins)
+    )
 
 
 def format_report(results: list[SingleFactorResult]) -> str:

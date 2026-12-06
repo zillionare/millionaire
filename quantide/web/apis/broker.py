@@ -468,6 +468,7 @@ async def list_strategies(req: Request) -> Any:
     """GET /broker/strategies -> interfaces.md §3.1 schema."""
     import json
 
+    strategy_loader.ensure_builtin_strategies()
     info_list = strategy_loader.list_strategies()
     builtin_dir = strategy_loader.get_builtin_scan_directory()
 
@@ -588,5 +589,7 @@ async def run_backtest_job(req: Request) -> Any:
             portfolio_id=params.get("portfolio_id"),
         )
         return result
+    except ValueError as e:
+        return Response(f"Backtest failed: {str(e)}", status_code=400)
     except Exception as e:
         return Response(f"Backtest failed: {str(e)}", status_code=500)

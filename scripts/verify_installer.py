@@ -11,8 +11,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import time
-import urllib.request
 from pathlib import Path
 
 from scripts.artifact_paths import artifact_root, external_path
@@ -23,12 +21,35 @@ def run(command, environment):
     subprocess.run(list(map(str, command)), check=True, env=environment, timeout=120)
 
 
-def health(previous_pid=None):
-    """Wait for a responsive service, optionally requiring a new process."""
-    deadline = time.monotonic() + 45
+def health(previous_pid=None, expected=None, *, url=None, timeout=45.0):
+    """Wait for a strictly healthy service, optionally requiring a new process.
+
+    The default expectation comes from this program's version definitions. The
+    installer passes an expectation read from the installed artifact itself, so
+    a response cannot define its own acceptance criteria.
+    """
+    from quantide.service.health_acceptance import HealthExpectation, wait_for_health
+
+    if expected is None:
+        expected = HealthExpectation.from_current()
+    return wait_for_health(
+        url or "http://127.0.0.1:8130/api/health",
+        expected,
+        previous_pid=previous_pid,
+        timeout=timeout,
+    )
+
+
+def legacy_health(previous_pid=None, *, url=None, timeout=45.0):
+    """Preserve the port-only contract used by tray/menu lifetime checks."""
+    import time
+    import urllib.request
+
+    target = url or "http://127.0.0.1:8130/api/health"
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen("http://127.0.0.1:8130/api/health", timeout=1) as response:
+            with urllib.request.urlopen(target, timeout=1) as response:
                 payload = json.load(response)
             if payload["pid"] != previous_pid:
                 return payload
@@ -51,18 +72,30 @@ class NativeInstallation:
     def __init__(self, artifact, directory):
         self.artifact = artifact.resolve()
         self.directory = directory
+        if os.name == "nt":
+            service_home = directory / "service-data"
+            config_home = service_home / "config"
+            data_home = service_home / "data"
+        elif sys.platform == "darwin":
+            service_home = directory / "service-data"
+            config_home = directory / "config"
+            data_home = directory / "data"
+        else:
+            service_home = Path("/var/lib/millionaire")
+            config_home = service_home / "config"
+            data_home = service_home / "data"
         self.environment = {
             **os.environ,
             "MILLIONAIRE_SERVICE_NAME": "millionaire-ci",
-            "MILLIONAIRE_SERVICE_HOME": str(directory / "service-data"),
+            "MILLIONAIRE_SERVICE_HOME": str(service_home),
             "MILLIONAIRE_INSTALL_ROOT": str(directory / "installed"),
             "MILLIONAIRE_BIN_DIR": str(directory / "bin"),
             "MILLIONAIRE_APPLICATIONS_DIR": str(directory / "Applications"),
-            "QUANTIDE_CONFIG_HOME": str(directory / "config"),
-            "QUANTIDE_DATA_HOME": str(directory / "data"),
+            "QUANTIDE_CONFIG_HOME": str(config_home),
+            "QUANTIDE_DATA_HOME": str(data_home),
         }
         self.python = None
-        self.config = directory / "config"
+        self.config = config_home
         self.source = directory / "extracted"
 
     def install(self):
@@ -105,6 +138,25 @@ class NativeInstallation:
         )
         return [entry]
 
+    def expected_health(self):
+        """Read acceptance versions from the installed artifact, not the response."""
+        from quantide.service.health_acceptance import HealthExpectation
+
+        if self.python is None or not self.python.exists():
+            return HealthExpectation.from_current()
+        probe = (
+            "import json; from dataclasses import asdict; "
+            "from quantide.service.health_acceptance import HealthExpectation; "
+            "print(json.dumps(asdict(HealthExpectation.from_current())))"
+        )
+        output = subprocess.check_output(
+            [str(self.python), "-c", probe],
+            env=self.environment,
+            text=True,
+            timeout=60,
+        )
+        return HealthExpectation(**json.loads(output))
+
     def service(self, action):
         run([*self.command(), "service", action], self.environment)
 
@@ -133,7 +185,8 @@ def verify(installation):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 8130))
     installation.install()
-    first = health()
+    expected = installation.expected_health()
+    first = health(expected=expected)
     run([*installation.command(), "--help"], installation.environment)
     controller = subprocess.check_output(
         [str(installation.python), str(Path(__file__).with_name("verify_controller.py"))],
@@ -148,16 +201,17 @@ def verify(installation):
     extension.write_text("# retained user extension\n", encoding="utf-8")
     installation.service("stop")
     installation.service("start")
-    restarted = health(first["pid"])
+    restarted = health(first["pid"], expected=expected)
     if os.name == "nt":
         run(["taskkill", "/PID", str(restarted["pid"]), "/F"], installation.environment)
     else:
         import signal
 
         os.kill(restarted["pid"], signal.SIGKILL)
-    recovered = health(restarted["pid"])
+    recovered = health(restarted["pid"], expected=expected)
     installation.install()
-    upgraded = health(recovered["pid"])
+    expected = installation.expected_health()
+    upgraded = health(recovered["pid"], expected=expected)
     assert marker.read_text(encoding="utf-8").startswith("must survive")
     installation.uninstall()
     with socket.socket() as probe:
@@ -202,6 +256,8 @@ def main():
             result = verify(installation)
             (evidence / "verified.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         finally:
+            for log in Path(temporary).rglob("*.log"):
+                shutil.copy2(log, evidence / log.name)
             if os.name == "nt" and (Path(temporary) / "installed/unins000.exe").exists():
                 installation.uninstall()
             if installation.python is not None and installation.python.exists():

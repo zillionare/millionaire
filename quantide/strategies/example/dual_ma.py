@@ -6,11 +6,17 @@ from quantide.core.strategy import BaseStrategy
 
 
 class DualMAStrategy(BaseStrategy):
-    """双均线策略示例 (FR-090)"""
+    """按日线收盘价计算快慢双均线（默认 5 日与 20 日），金叉买入、死叉卖出。"""
+
+    STRATEGY_ID = "DualMAStrategy"
+    VERSION = "1.0.0"
+    DISPLAY_NAME = "双均线择时"
+    BAR_INTERVAL = "1d"
+    REQUIRED_DATASETS = ("bars:1d",)
 
     @staticmethod
     def default_config() -> dict[str, Any]:
-        return {"fast": 5, "slow": 20}
+        return {"symbol": "000001.SZ", "fast": 5, "slow": 20}
 
     def __init__(self, broker: StrategyBroker, config: dict[str, Any]) -> None:
         super().__init__(broker, config)

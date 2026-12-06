@@ -45,7 +45,7 @@ pre_close 必须结合历史原始收盘与历史因子，不能独自代替完�
 - https://tushare.pro/document/2?doc_id=28 （adj_factor）
 
 多源组合、能力矩阵、分钟/指数适配和安全热切换已规划到
-`.louke/project/specs/v0.4-002-data-sources/story.md`。
+`.louke/project/specs/v0.5-002-data-sources/story.md`。
 
 ## 验证与边界
 

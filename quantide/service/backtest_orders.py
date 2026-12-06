@@ -25,6 +25,7 @@ from quantide.core.errors import (
 from quantide.core.ports.broker import ExecutionResult
 from quantide.data.models import Order, Position, Trade
 from quantide.data.sqlite import db
+from quantide.service.backtest_fill_prices import ensure_bar_tradable, select_match_bars
 
 if TYPE_CHECKING:
     from quantide.service.bar_views import HistBarView
@@ -52,6 +53,7 @@ def _prepare_backtest_buy_order(
     # 3. 根据报单价格（考虑涨停）和 shares 确定现金是否充足
     # 日线取第一行，分钟线也取第一行作为报单时的参考价
     row = bars.row(0, named=True)
+    ensure_bar_tradable(asset, row)
     up_limit = row.get("up_limit", 0.0)
 
     # 处理 extra 信息
@@ -150,6 +152,7 @@ def _prepare_backtest_sell_order(
 
     # 2. 确定基准价格
     row = bars.row(0, named=True)
+    ensure_bar_tradable(asset, row)
     down_limit = row.get("down_limit", 0.0)
     ask_price = price
     if ask_price == 0 and self.is_auction_time(order_time):
@@ -217,6 +220,7 @@ class BacktestOrders:
         def _validate_sell_shares(self, pos: Position, shares: float) -> None: ...
         def is_auction_time(self, tm: datetime.datetime) -> bool: ...
         def _auction_bid_price(self, bars: pl.DataFrame, side: OrderSide) -> float: ...
+        def _apply_slippage(self, price: float, side: OrderSide) -> float: ...
         def _price_for_match(
             self, asset: str, tm: datetime.datetime, fill_timing: str = ""
         ) -> pl.DataFrame | None: ...
@@ -254,9 +258,12 @@ class BacktestOrders:
         # 1. 份额必须是 100 的整数倍
         if int(shares) % 100 != 0:
             raise NonMultipleOfLotSize(asset, shares)
+        shares = self.apply_buy_guards(asset, shares, price, order_time)  # type: ignore[attr-defined]
+        if shares <= 0:
+            return ExecutionResult.empty()
 
         # 2. 获取撮合所需的行情数据
-        bars = self._price_for_match(asset, order_time, str(kwargs.get("fill_timing", "")).lower())
+        bars = select_match_bars(self, asset, order_time, kwargs)
         order = _prepare_backtest_buy_order(self, bars, asset, order_time, kwargs, price, shares)
         assert bars is not None  # The preparation helper rejects missing bars.
         db.insert_order(order)
@@ -283,6 +290,30 @@ class BacktestOrders:
             )
             raise e
 
+    def _day_fill_prices(
+        self, order: Order, row: dict[str, Any], side: OrderSide, limit: float
+    ) -> tuple[float, float]:
+        from quantide.service.backtest_fill_prices import day_fill_prices
+
+        return day_fill_prices(self, order, row, side, limit)
+
+    def _clamp_fill_to_limit(self, order: Order, price: float, side: OrderSide) -> float:
+        from quantide.service.backtest_fill_prices import clamp_fill_to_limit
+
+        return clamp_fill_to_limit(order, price, side)
+
+    def _minute_fill_price(
+        self,
+        order: Order,
+        mean_price: float,
+        side: OrderSide,
+        up_limit: float,
+        down_limit: float,
+    ) -> float:
+        from quantide.service.backtest_fill_prices import minute_fill_price
+
+        return minute_fill_price(self, order, mean_price, side, up_limit, down_limit)
+
     def _match_bid_day(self, order: Order, bars: pl.DataFrame) -> Trade:
         """日线撮合逻辑：不考虑成交量，直接全额成交
 
@@ -302,36 +333,22 @@ class BacktestOrders:
         # 用以计算当天的市值
         close = row["close"]
 
-        market_open = datetime.time(9, 30)
-        match_price = row["open"] if order.tm.time() <= market_open else row["close"]
+        base_price, match_price = self._day_fill_prices(
+            order, row, OrderSide.BUY, float(up_limit or 0.0)
+        )
 
-        # 缺少涨停价数据：无法判断能否成交，保守拒绝并告警
-        if up_limit <= 0:
+        if bid_price > 0 and bid_price < base_price:
             self._log(
                 "WARNING",
-                f"资产 {order.asset} 在 {row['date']} 缺少涨停价数据，拒绝成交",
+                f"资产 {order.asset} 委托价 {bid_price} 低于撮合价 {base_price}，无法成交",
                 dt=order.tm,
             )
-            raise LimitPrice(order.asset, match_price)
+            raise PriceNotMeet(order.asset, bid_price, base_price)
 
-        # 成交时间点已涨停，不允许成交
-        if match_price >= up_limit:
-            self._log(
-                "WARNING",
-                f"资产 {order.asset} 在 {row['date']} 处于涨停，无法成交",
-                dt=order.tm,
-            )
-            raise LimitPrice(order.asset, match_price)
-
-        if bid_price > 0 and bid_price < match_price:
-            self._log(
-                "WARNING",
-                f"资产 {order.asset} 委托价 {bid_price} 低于撮合价 {match_price}，无法成交",
-                dt=order.tm,
-            )
-            raise PriceNotMeet(order.asset, bid_price, match_price)
-
-        estimated_amount = order.shares * bid_price
+        fill_price = self._clamp_fill_to_limit(order, match_price, OrderSide.BUY)
+        # Reserve cash against the worst price this order may actually fill at.
+        cash_price = max(bid_price, fill_price)
+        estimated_amount = order.shares * cash_price
         required_cash = estimated_amount + self._calc_fee(estimated_amount, OrderSide.BUY)
         if required_cash > self._cash:
             self._log(
@@ -342,7 +359,7 @@ class BacktestOrders:
                     ", 资金("
                     f"{self._cash:.2f}"
                     ")不足以按价格 "
-                    f"{bid_price:.2f}"
+                    f"{cash_price:.2f}"
                     " 购买 "
                     f"{order.shares}"
                     " 股。"
@@ -351,7 +368,7 @@ class BacktestOrders:
             )
             raise InsufficientCash(self._portfolio_name, required_cash, self._cash)
 
-        return self._execute_trade(order, match_price, close=close)
+        return self._execute_trade(order, fill_price, close=close)
 
     def _match_bid_minute(self, order: Order, bars: pl.DataFrame) -> Trade:
         """分钟线撮合逻辑：按成交量匹配，并计算出成交均价
@@ -389,7 +406,7 @@ class BacktestOrders:
 
         return self._execute_trade(
             order,
-            mean_price,
+            self._minute_fill_price(order, mean_price, OrderSide.BUY, up_limit, 0.0),
             close=close,
             tm=tm,
             shares=filled,
@@ -542,17 +559,11 @@ class BacktestOrders:
         return trade
 
     def market_value(self) -> float:
-        """获取当前总市值
-
-        本方法使用内存中的 positions 缓存快速计算，不刷新数据，最终结果为近似值。
-        """
+        """Return cached position market value; this snapshot is approximate."""
         return float(np.sum([pos.mv for pos in self._positions.values()]))
 
     def total_asset(self) -> float:
-        """获取当前总资产
-
-        本方法使用内存中的 positions 缓存与 cash 快速计算，不刷新数据，最终结果为近似值。
-        """
+        """Return cash plus cached market value; this snapshot is approximate."""
         return self._cash + self.market_value()
 
     async def buy_percent(
@@ -630,7 +641,7 @@ class BacktestOrders:
         self.set_clock(order_time)
 
         # 1. 获取撮合所需的行情数据
-        bars = self._price_for_match(asset, order_time, str(kwargs.get("fill_timing", "")).lower())
+        bars = select_match_bars(self, asset, order_time, kwargs)
         order = _prepare_backtest_sell_order(self, bars, asset, order_time, price, shares, kwargs)
         assert bars is not None  # The preparation helper rejects missing bars.
         db.insert_order(order)
@@ -668,34 +679,20 @@ class BacktestOrders:
         # 用以计算当天的市值
         close = row["close"]
 
-        market_open = datetime.time(9, 30)
-        match_price = row["open"] if order.tm.time() <= market_open else row["close"]
+        base_price, match_price = self._day_fill_prices(
+            order, row, OrderSide.SELL, float(down_limit or 0.0)
+        )
 
-        if down_limit <= 0:
-            self._log(
-                "WARNING",
-                f"资产 {order.asset} 在 {row['date']} 缺少跌停价数据，拒绝成交",
-                dt=order.tm,
-            )
-            raise LimitPrice(order.asset, match_price)
-
-        if match_price <= down_limit:
-            self._log(
-                "WARNING",
-                f"资产 {order.asset} 在 {row['date']} 处于跌停，无法成交",
-                dt=order.tm,
-            )
-            raise LimitPrice(order.asset, match_price)
-
-        if ask_price > 0 and ask_price > match_price:
+        if ask_price > 0 and ask_price > base_price:
             self._log(
                 "WARNING",
                 f"资产 {order.asset} 委托价 {ask_price} 高于撮合价 {match_price}，无法成交",
                 dt=order.tm,
             )
-            raise PriceNotMeet(order.asset, ask_price, match_price)
+            raise PriceNotMeet(order.asset, ask_price, base_price)
 
-        return self._execute_trade(order, match_price, close=close)
+        fill_price = self._clamp_fill_to_limit(order, match_price, OrderSide.SELL)
+        return self._execute_trade(order, fill_price, close=close)
 
     def _match_ask_minute(self, order: Order, bars: pl.DataFrame) -> Trade:
         """分钟线撮合逻辑：按成交量匹配"""
@@ -724,7 +721,7 @@ class BacktestOrders:
 
         return self._execute_trade(
             order,
-            mean_price,
+            self._minute_fill_price(order, mean_price, OrderSide.SELL, 0.0, down_limit),
             close=close,
             tm=tm,
             shares=filled,

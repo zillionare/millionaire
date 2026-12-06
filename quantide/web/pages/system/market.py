@@ -35,6 +35,7 @@ from starlette.requests import Request
 from quantide.data.models.daily_bars import daily_bars
 from quantide.data.models.stocks import stock_list
 from quantide.web.application import fast_app
+from quantide.web.components.data_status import build_data_status_card, data_status
 from quantide.web.components.data_tables import (
     DatasetPagination,
     DatasetTable,
@@ -432,6 +433,7 @@ async def index(req: Request) -> Any:
             ),
             cls="mb-6",
         ),
+        build_data_status_card(data_status()),
         _filter_row(state),
         Div(_build_market_table(data, total, state), id="market-content"),
         cls="p-8",

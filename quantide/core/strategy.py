@@ -17,6 +17,12 @@ from quantide.core.ports.broker import ExecutionResult, StrategyBroker
 
 
 class Strategy(ABC):
+    # Optional for legacy plugins. Built-in strategies declare all three;
+    # the loader still uses the Python class name to find implementations.
+    STRATEGY_ID: str = ""
+    VERSION: str = ""
+    DISPLAY_NAME: str = ""
+
     def __init__(self, broker: StrategyBroker, config: dict[str, Any]) -> None:
         self.broker: StrategyBroker = broker
         self.config = config

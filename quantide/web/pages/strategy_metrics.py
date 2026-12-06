@@ -11,8 +11,14 @@ from monsterui.all import *
 
 from quantide.core.enums import FrameType, OrderSide
 from quantide.data.models.calendar import calendar
-from quantide.data.models.daily_bars import daily_bars
+from quantide.data.models.daily_bars import daily_bars as daily_bars
 from quantide.data.sqlite import db
+from quantide.service.benchmarks import (
+    benchmark_label,
+    benchmark_returns_frame,
+    load_benchmark_series,
+    portfolio_benchmark,
+)
 from quantide.service.metrics import metrics
 from quantide.service.strategy_runtime import strategy_runtime_manager
 from quantide.web.pages.strategy_format import (
@@ -20,7 +26,7 @@ from quantide.web.pages.strategy_format import (
     _normalize_stats,
 )
 from quantide.web.pages.strategy_routes import (
-    BENCHMARK_ASSET,
+    BENCHMARK_ASSET as BENCHMARK_ASSET,
 )
 
 
@@ -102,6 +108,32 @@ def _build_date_axis(portfolio_id: str) -> list[str]:
     return [arrow.get(dt).format("YYYY-MM-DD") for dt in dates]
 
 
+def _benchmark_series_info(
+    portfolio_id: str,
+    total_series: list[float | None],
+    date_axis: list[str],
+) -> tuple[list[float | None], str, str, str]:
+    benchmark_code = portfolio_benchmark(portfolio_id)
+    series: list[float | None] = [None for _ in date_axis]
+    if not benchmark_code or not date_axis:
+        return series, benchmark_code, benchmark_label(benchmark_code) if benchmark_code else "", ""
+    label = benchmark_label(benchmark_code)
+    notice = ""
+    try:
+        resolved = load_benchmark_series(
+            benchmark_code, arrow.get(date_axis[0]).date(), arrow.get(date_axis[-1]).date()
+        )
+        label, notice, frame = resolved.label, resolved.notice, resolved.frame
+    except Exception:
+        frame = pl.DataFrame()
+    return (
+        _append_benchmark_series(frame, total_series, date_axis, series),
+        benchmark_code,
+        label,
+        notice,
+    )
+
+
 def _build_series_payload(portfolio_id: str, date_axis: list[str]) -> dict[str, Any]:
     """构建曲线及日度序列。
 
@@ -114,10 +146,14 @@ def _build_series_payload(portfolio_id: str, date_axis: list[str]) -> dict[str, 
     """
     assets_df = db.query_assets(portfolio_id)
     if assets_df.is_empty() or not date_axis:
+        benchmark_code = portfolio_benchmark(portfolio_id)
         return {
             "date_axis": date_axis,
             "total": [None for _ in date_axis],
             "benchmark": [None for _ in date_axis],
+            "benchmark_code": benchmark_code,
+            "benchmark_label": benchmark_label(benchmark_code) if benchmark_code else "",
+            "benchmark_notice": "",
             "daily_pnl": [None for _ in date_axis],
             "trade_count": [0 for _ in date_axis],
         }
@@ -141,42 +177,27 @@ def _build_series_payload(portfolio_id: str, date_axis: list[str]) -> dict[str, 
         )
         trade_count_series.append(trade_count_by_date.get(dt, 0))
 
-    benchmark_series: list[float | None] = [None for _ in date_axis]
-    try:
-        start_date = arrow.get(date_axis[0]).date()
-        end_date = arrow.get(date_axis[-1]).date()
-        benchmark_df = daily_bars.get_bars_in_range(
-            start_date,
-            end_date,
-            assets=[BENCHMARK_ASSET],
-            eager_mode=True,
-        )
-    except Exception:
-        benchmark_df = pl.DataFrame()
-
-    benchmark_series = _append_benchmark_series(
-        benchmark_df, total_series, date_axis, benchmark_series
+    benchmark_series, benchmark_code, benchmark_label_text, benchmark_notice = (
+        _benchmark_series_info(portfolio_id, total_series, date_axis)
     )
 
     return {
         "date_axis": date_axis,
         "total": total_series,
         "benchmark": benchmark_series,
+        "benchmark_code": benchmark_code,
+        "benchmark_label": benchmark_label_text,
+        "benchmark_notice": benchmark_notice,
         "daily_pnl": daily_pnl_series,
         "trade_count": trade_count_series,
     }
 
 
 def _build_benchmark_returns(portfolio_id: str) -> pl.DataFrame | None:
-    """构建用于绩效指标计算的基准收益序列。
-
-    Args:
-        portfolio_id: 组合 ID。
-
-    Returns:
-        pl.DataFrame | None: 包含 ``dt`` 与 ``returns`` 列的基准收益率序列；
-        若无法构建，则返回 ``None``。
-    """
+    """构建用于绩效指标计算的基准收益序列（未设基准时返回 None）。"""
+    benchmark_code = portfolio_benchmark(portfolio_id)
+    if not benchmark_code:
+        return None
     assets_df = db.query_assets(portfolio_id)
     if assets_df.is_empty():
         return None
@@ -185,27 +206,8 @@ def _build_benchmark_returns(portfolio_id: str) -> pl.DataFrame | None:
     start_date = assets_df.row(0, named=True)["dt"]
     end_date = assets_df.row(-1, named=True)["dt"]
 
-    try:
-        benchmark_df = daily_bars.get_bars_in_range(
-            start_date,
-            end_date,
-            assets=[BENCHMARK_ASSET],
-            eager_mode=True,
-        )
-    except Exception:
-        return None
-
-    if benchmark_df.is_empty():
-        return None
-
-    returns_df = (
-        benchmark_df.sort("date")
-        .select([pl.col("date").cast(pl.Date).alias("dt"), pl.col("close")])
-        .with_columns(pl.col("close").pct_change().alias("returns"))
-        .drop_nulls("returns")
-        .select(["dt", "returns"])
-    )
-    return returns_df if not returns_df.is_empty() else None
+    returns_df, _ = benchmark_returns_frame(benchmark_code, start_date, end_date)
+    return returns_df
 
 
 METRIC_ALIASES = {
@@ -243,7 +245,11 @@ def _build_metrics_payload(portfolio_id: str) -> dict[str, Any]:
     Returns:
         dict: 指标键值对
     """
-    stats = metrics(portfolio_id, baseline_returns=_build_benchmark_returns(portfolio_id))
+    baseline = _build_benchmark_returns(portfolio_id)
+    try:
+        stats = metrics(portfolio_id, baseline_returns=baseline, allow_partial=True)
+    except TypeError:
+        stats = metrics(portfolio_id, baseline_returns=baseline)
     stats_dict = _normalize_stats(stats)
     return {key: _metric_value(stats_dict, *aliases) for key, aliases in METRIC_ALIASES.items()}
 

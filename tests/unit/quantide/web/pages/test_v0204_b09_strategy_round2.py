@@ -77,8 +77,10 @@ def test_build_series_payload_appends_none_when_dt_beyond_last_date(monkeypatch)
         "date": [dt.date(2024, 1, 1), dt.date(2024, 1, 5)],
         "close": [10.0, 10.5],
     })
+    monkeypatch.setattr(strategy_metrics, "portfolio_benchmark", lambda _pid: "000300.SH")
     monkeypatch.setattr(
-        strategy_metrics.daily_bars, "get_bars_in_range", lambda *a, **k: benchmark_df
+        "quantide.service.benchmarks.daily_bars.get_bars_in_range",
+        lambda *a, **k: benchmark_df,
     )
     # date_axis beyond last asset row (2024-01-05).
     date_axis = ["2024-01-01", "2024-01-05", "2024-01-10"]

@@ -206,6 +206,10 @@ POSITIONS_TABS: dict[str, str] = {
     "orders": "委托",
 }
 
+#: Tab that only makes sense once an account (portfolio) is selected.
+SIGNALS_TAB = "signals"
+SIGNALS_TAB_TITLE = "信号"
+
 
 DEFAULT_POSITIONS_TAB = "positions"
 
@@ -213,23 +217,33 @@ DEFAULT_POSITIONS_TAB = "positions"
 POSITIONS_TABS_PANEL_ID = "positions-orders-tab-panel"
 
 
-def _normalize_positions_tab(value: Any) -> str:
+def _normalize_positions_tab(value: Any, available: dict[str, str] | None = None) -> str:
     """规范化持仓/委托 tab 参数.
 
     Args:
         value: 任意传入值（request.query_params、字典、字符串、None 均可）。
+        available: 当前可用的 tab 集合；默认只含持仓与委托。
 
     Returns:
-        合法的 tab key（``positions`` / ``orders``），非法值回退到 ``DEFAULT_POSITIONS_TAB``。
+        合法的 tab key，非法值回退到 ``DEFAULT_POSITIONS_TAB``。
     """
+    tabs = POSITIONS_TABS if available is None else available
     if isinstance(value, str):
         key = value.strip().lower()
     else:
         key = str(value or "").strip().lower()
-    return key if key in POSITIONS_TABS else DEFAULT_POSITIONS_TAB
+    return key if key in tabs else DEFAULT_POSITIONS_TAB
 
 
-def PositionsOrdersTabs(positions: list[Position], orders: list[Order], active_tab: str) -> Any:
+def PositionsOrdersTabs(
+    positions: list[Position],
+    orders: list[Order],
+    active_tab: str,
+    *,
+    portfolio_id: str | None = None,
+    bar_interval: str = "1d",
+    preferred_slot: str | None = None,
+) -> Any:
     """持仓/委托 tab 容器 (Issue #30, #41).
 
     服务端只渲染当前 tab 对应内容；tab 链接走 HTMX 局部刷新（参
@@ -241,11 +255,17 @@ def PositionsOrdersTabs(positions: list[Position], orders: list[Order], active_t
         positions: 持仓数据。
         orders: 当日委托数据。
         active_tab: 当前激活的 tab key（非法值会回退到默认）。
+        portfolio_id: 已选账户组合；给出时才提供「信号」tab。
+        bar_interval: 该账户实际运行的 K 线周期，决定读取哪一组信号记录。
+        preferred_slot: 最近一个闭合槽；为空时由信号存储决定。
 
     Returns:
         包含 tab 导航条 + 当前 tab 内容的 ``Div``，整体带 id 供 HTMX swap。
     """
-    active_tab = _normalize_positions_tab(active_tab)
+    available = dict(POSITIONS_TABS)
+    if portfolio_id:
+        available[SIGNALS_TAB] = SIGNALS_TAB_TITLE
+    active_tab = _normalize_positions_tab(active_tab, available)
 
     nav_items = [
         A(
@@ -269,13 +289,21 @@ def PositionsOrdersTabs(positions: list[Position], orders: list[Order], active_t
             hx_push_url="true",
             hx_select=f"#{POSITIONS_TABS_PANEL_ID}",
         )
-        for tab_key, title in POSITIONS_TABS.items()
+        for tab_key, title in available.items()
     ]
 
-    panels = {
+    panels: dict[str, Any] = {
         "positions": PositionTable(positions),
         "orders": TodayOrdersTable(orders),
     }
+    if portfolio_id:
+        from quantide.web.components.signal_panels import TradeSignalPanel
+
+        # The account may run 30m; reading its signals as 1d would always show
+        # "尚无记录" even though the account has produced a selection.
+        panels[SIGNALS_TAB] = TradeSignalPanel(
+            portfolio_id, preferred_slot, bar_interval=bar_interval
+        )
     active_panel = panels[active_tab]
 
     return Div(

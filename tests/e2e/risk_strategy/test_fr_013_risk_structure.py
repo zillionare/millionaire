@@ -142,28 +142,126 @@ class TestHostLifecycleV2:
             f"RiskStrategy.__init__ signature should match Strategy; got {params}"
 
     def test_backtest_runner_rejects_risk_strategy(self):
-        """AC-013-05-02: BacktestRunner 拒绝 RiskStrategy 实例
-        抛 RiskStrategyNotBacktestable (具体调用入口由 impl 决定)
-        """
+        """AC-013-05-02: BacktestRunner 拒绝 RiskStrategy 实例并抛 RiskStrategyNotBacktestable."""
+        import asyncio
+
+        from quantide.core.enums import FrameType
         from quantide.core.errors import RiskStrategyNotBacktestable
-        assert issubclass(RiskStrategyNotBacktestable, Exception)
+        from quantide.core.strategy import RiskStrategy
+        from quantide.service.runner import BacktestRunner
+
+        class _SampleRisk(RiskStrategy):
+            @staticmethod
+            def default_config():
+                return {}
+
+            async def on_check(self, tm):
+                pass
+
+        runner = BacktestRunner()
+        with pytest.raises(RiskStrategyNotBacktestable):
+            asyncio.run(
+                runner.run(
+                    _SampleRisk,
+                    {},
+                    datetime.date(2024, 1, 2),
+                    datetime.date(2024, 1, 5),
+                    FrameType.DAY,
+                )
+            )
 
     def test_stop_does_not_withdraw_orders(self):
-        """AC-013-05-03: 单独停止 RiskStrategy → 已发订单不撤回
-        框架层行为(FR-125), 单元不可测
-        """
-        pytest.skip("see FR-125 (e2e test); tracker: .dev/memory/26-06-22.md#L11")
+        """AC-013-05-03: 停止 RiskStrategy 后，宿主持有/已发订单不被撤回。"""
+        import asyncio
+        from types import SimpleNamespace
+
+        from quantide.core.strategy import RiskStrategy
+        from quantide.data.models.calendar import calendar as calendar_model
+        from quantide.data.sqlite import db
+        from quantide.service.sim_broker import PaperBroker
+        from quantide.service.strategy_session import StrategySession
+        from tests.e2e.fixtures.minimal_assets import (
+            ASSETS_ROOT_LOCAL,
+            TEST_ASSET,
+            TEST_DATE,
+            TEST_DOWN_LIMIT,
+            TEST_UP_LIMIT,
+        )
+
+        class _HostStrategy(BaseStrategy):
+            @staticmethod
+            def default_config():
+                return {}
+
+        class _GuardRisk(RiskStrategy):
+            @staticmethod
+            def default_config():
+                return {}
+
+            async def on_check(self, tm):
+                pass
+
+        async def _exercise() -> None:
+            db.init(":memory:")
+            calendar_model.load(ASSETS_ROOT_LOCAL / "baseline_calendar.parquet")
+            broker = PaperBroker(portfolio_id="fr125-stop-no-withdraw", principal=500_000)
+            try:
+                broker._clock = datetime.datetime.combine(TEST_DATE, datetime.time(9, 35))
+                broker._limits[TEST_ASSET] = {"up": TEST_UP_LIMIT, "down": TEST_DOWN_LIMIT}
+                order_task = asyncio.create_task(
+                    broker.buy(TEST_ASSET, 100, price=10.0, timeout=2.0)
+                )
+                await asyncio.sleep(0.05)
+                assert len(broker._active_orders.get(TEST_ASSET, [])) == 1
+
+                host = _HostStrategy(broker, {})
+                risk = _GuardRisk(broker, {})
+                manager = SimpleNamespace(_lock=__import__("threading").Lock(), _runtime_specs={})
+                runtime = SimpleNamespace(runtime_id="rt-fr125", broker=broker)
+                session = StrategySession(
+                    manager=manager,
+                    runtime=runtime,
+                    strategy=host,
+                    risks=[risk],
+                    broker=broker,
+                    interval="1d",
+                    timing="next_open",
+                    proxies=(lambda b: b, lambda b: b),
+                )
+                await session.start()
+                await session.stop()
+                # Stopping strategy session / risk program must leave active orders untouched.
+                assert len(broker._active_orders.get(TEST_ASSET, [])) == 1
+                assert not order_task.done()
+                order_task.cancel()
+                try:
+                    await order_task
+                except asyncio.CancelledError:
+                    pass
+            finally:
+                broker.close()
+
+        asyncio.run(_exercise())
 
     def test_restart_new_activation(self):
-        """AC-013-05-04: 重新启动后开启新"开启区间"
-        activation_id 由 framework 分配(FR-360 AC-360-02)
-        """
-        pytest.skip("see FR-360 AC-360-02 (e2e test); tracker: .dev/memory/26-06-22.md#L12")
+        """AC-013-05-04: 重新启动 RiskStrategy 后分配新的 activation_id (UUID)."""
+        import re
+        from unittest.mock import MagicMock
 
+        from quantide.core.strategy import RiskStrategy
 
-class TestKnownGapsV2:
-    """impl 落地后删除"""
+        class _GuardRisk(RiskStrategy):
+            @staticmethod
+            def default_config():
+                return {}
 
-    def test_backtest_runner_not_yet_extended(self):
-        """BacktestRunner 拒测逻辑待 impl"""
-        pytest.skip("backtest runner reject logic pending impl; tracker: .dev/memory/26-06-22.md#L13")
+            async def on_check(self, tm):
+                pass
+
+        broker = MagicMock()
+        first = _GuardRisk(broker, {})
+        second = _GuardRisk(broker, {})
+        uuid_re = re.compile(r"^[0-9a-f-]{36}$")
+        assert uuid_re.match(first.activation_id)
+        assert uuid_re.match(second.activation_id)
+        assert first.activation_id != second.activation_id

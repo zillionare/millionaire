@@ -1,4 +1,5 @@
 import datetime
+import os
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,10 +49,11 @@ def test_load(mock_get_data_fetcher, mock_logger):
             assert mock_save.called
 
 
-@patch("quantide.data.models.stocks.dev_stubs_enabled", return_value=True)
 @patch("quantide.data.models.stocks.get_data_fetcher")
-def test_load_forces_refresh_in_dev_stub_mode(mock_get_data_fetcher, _mock_dev_stubs_enabled, tmp_path):
-    stub_frame = pd.DataFrame(
+def test_load_ignores_retired_dev_stub_switch(mock_get_data_fetcher, tmp_path):
+    """AC-6008: the retired switch no longer forces a stock-list refresh."""
+    path = tmp_path / "stocks.parquet"
+    pd.DataFrame(
         {
             "asset": ["000001.SZ"],
             "name": ["平安银行"],
@@ -59,25 +61,14 @@ def test_load_forces_refresh_in_dev_stub_mode(mock_get_data_fetcher, _mock_dev_s
             "list_date": [datetime.date(1991, 4, 3)],
             "delist_date": [pd.NaT],
         }
-    )
-    mock_get_data_fetcher.return_value.fetch_stock_list.return_value = stub_frame
-
-    path = tmp_path / "stocks.parquet"
-    pd.DataFrame(
-        {
-            "asset": ["000001.SZ"],
-            "name": ["000001.SZ"],
-            "pinyin": ["000001"],
-            "list_date": [datetime.date(1991, 4, 3)],
-            "delist_date": [pd.NaT],
-        }
     ).to_parquet(path, index=False)
 
-    stock_list.load(path)
+    with patch.dict(os.environ, {"QUANTIDE_ENABLE_DEV_STUBS": "1"}):
+        stock_list.load(path)
 
-    assert mock_get_data_fetcher.return_value.fetch_stock_list.called
+    # The existing file is used as-is; no fetch is triggered by the old switch.
+    mock_get_data_fetcher.return_value.fetch_stock_list.assert_not_called()
     assert stock_list.get_name("000001.SZ") == "平安银行"
-    assert stock_list.get_pinyin("000001.SZ") == "PAYH"
 
 
 @freeze_time("2025-01-01")

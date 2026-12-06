@@ -36,16 +36,20 @@ from fasthtml.common import (
 )
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import PlainTextResponse, RedirectResponse
+from starlette.responses import PlainTextResponse, RedirectResponse, Response
 
-from quantide.factors.alpha import FEATURE_GROUPS
 from quantide.factors.metadata import (
-    FACTOR_METADATA,
     FactorDefinition,
     factor_definition,
     list_factor_definitions,
 )
+from quantide.factors.registry import factor_metadata, feature_groups, plugin_skipped_entries
 from quantide.factors.research import summarize_ic
+from quantide.service.factor_audit import (
+    factor_wind_tunnel_badge,
+    latest_report_payload,
+    report_markdown,
+)
 from quantide.service.factor_study import CustomStudy
 from quantide.service.factor_study_worker import (
     cancel_study,
@@ -108,6 +112,7 @@ from quantide.web.pages.factors_ui import (
 from quantide.web.pages.factors_ui import (
     status_badge as _status_badge,
 )
+from quantide.web.pages.wind_tunnel_ui import wind_tunnel_badge, wind_tunnel_card
 from quantide.web.theme import ECHARTS_SRC, AppTheme
 
 factor_app, rt = fast_app(hdrs=AppTheme.headers())
@@ -115,13 +120,19 @@ factor_app, rt = fast_app(hdrs=AppTheme.headers())
 
 def _factor_menu(active_url: str = "") -> list[dict[str, Any]]:
     menu: list[dict[str, Any]] = [
-        {"title": "因子总览", "url": "/factors/", "active": active_url == "/factors/"}
+        {"title": "因子总览", "url": "/factors/", "active": active_url == "/factors/"},
+        {
+            "title": "AI 写因子",
+            "url": "/factors/studio",
+            "active": active_url.startswith("/factors/studio"),
+        },
     ]
-    for group, ids in FEATURE_GROUPS.items():
+    metadata = factor_metadata()
+    for group, ids in feature_groups().items():
         children = [
             {
-                "title": FACTOR_METADATA[factor_id].display_name,
-                "search": f"{FACTOR_METADATA[factor_id].display_name} {factor_id}",
+                "title": metadata[factor_id].display_name,
+                "search": f"{metadata[factor_id].display_name} {factor_id}",
                 "url": f"/factors/{factor_id}",
                 "active": active_url == f"/factors/{factor_id}",
             }
@@ -129,6 +140,36 @@ def _factor_menu(active_url: str = "") -> list[dict[str, Any]]:
         ]
         menu.append({"title": group, "children": children})
     return menu
+
+
+def _known_factor(factor_id: str) -> bool:
+    return factor_id in factor_metadata()
+
+
+def _plugin_diagnostics() -> Any:
+    entries = plugin_skipped_entries()
+    if not entries:
+        return None
+    rows = [
+        Tr(
+            Td(entry.file_path, cls="px-3 py-2 text-xs text-gray-600"),
+            Td(entry.reason.value, cls="px-3 py-2 text-xs text-amber-700"),
+            Td(entry.detail, cls="px-3 py-2 text-xs text-gray-500"),
+        )
+        for entry in entries
+    ]
+    return Details(
+        Summary(
+            f"外部因子诊断：{len(entries)} 个文件未加载",
+            cls="cursor-pointer text-sm font-medium text-amber-700",
+        ),
+        Table(
+            Thead(Tr(Th("文件"), Th("原因"), Th("详情"))),
+            Tbody(*rows),
+            cls="mt-2 w-full text-left",
+        ),
+        cls="rounded-xl border border-amber-200 bg-amber-50 p-4",
+    )
 
 
 def _layout(title: str, active_url: str) -> MainLayout:
@@ -199,7 +240,14 @@ def _status_strip(meta: FactorDefinition, view: TrackingView) -> Div:
         ),
         Div(
             Span(_profile_text(view.profile), cls="text-sm text-gray-600"),
-            _status_badge(view.status),
+            Div(
+                wind_tunnel_badge(
+                    factor_wind_tunnel_badge(meta.factor_id),
+                    href=f"/factors/{meta.factor_id}?tab=report",
+                ),
+                _status_badge(view.status),
+                cls="flex items-center gap-2",
+            ),
             P(right, cls="mt-1 text-sm font-medium text-gray-900"),
             P(
                 f"数据截至 {current.get('data_cutoff') or '—'} · "
@@ -285,6 +333,11 @@ def _card_tab(meta: FactorDefinition, view: TrackingView) -> Div:
             cls="rounded-xl border border-gray-100 bg-white p-4 shadow-sm",
         ),
         _coverage_section(meta, view),
+        wind_tunnel_card(
+            factor_wind_tunnel_badge(meta.factor_id),
+            run_url=f"/factors/{meta.factor_id}/audit/run",
+            export_url=f"/factors/{meta.factor_id}/audit/export",
+        ),
         cls="mt-4 space-y-4",
     )
 
@@ -391,6 +444,11 @@ def _empty_report(
         error_block,
         task_block,
         custom_block,
+        wind_tunnel_card(
+            factor_wind_tunnel_badge(meta.factor_id),
+            run_url=f"/factors/{meta.factor_id}/audit/run",
+            export_url=f"/factors/{meta.factor_id}/audit/export",
+        ),
         Div(
             P("尚未建立跟踪。", cls="text-sm font-medium text-gray-700"),
             P(
@@ -534,6 +592,11 @@ def _report_tab(
         error_block,
         task_block,
         custom_block,
+        wind_tunnel_card(
+            factor_wind_tunnel_badge(meta.factor_id),
+            run_url=f"/factors/{meta.factor_id}/audit/run",
+            export_url=f"/factors/{meta.factor_id}/audit/export",
+        ),
         _metric_cards(current),
         Div(
             H2("检验报告", cls="text-lg font-semibold text-gray-900"),
@@ -691,8 +754,18 @@ def index(req: Request) -> Any:
                 "在策略使用前，先验证因子与未来收益的统计关系。",
                 cls="mt-1 text-sm text-gray-500",
             ),
+            A(
+                "✦ AI 写因子（AI 因子工坊）",
+                href="/factors/studio",
+                cls=(
+                    "inline-flex rounded-lg bg-[#e41815] px-4 py-2 text-sm font-medium "
+                    "text-white shadow-sm hover:bg-[#c91512]"
+                ),
+            ),
+            cls="flex flex-wrap items-end justify-between gap-3",
         ),
         _overview_summary(entries),
+        _plugin_diagnostics(),
         _tracking_onboarding(entries),
         Div(
             _overview_toolbar(
@@ -726,10 +799,46 @@ def refresh_all(req: Request) -> RedirectResponse:
     return RedirectResponse("/factors/", status_code=303)
 
 
+@rt("/{factor_id}/audit/run", methods=["post"])
+def run_wind_tunnel_audit(req: Request, factor_id: str) -> RedirectResponse:
+    _require_maintenance(req)
+    if not _known_factor(factor_id):
+        return RedirectResponse("/factors/", status_code=303)
+    from quantide.service.research_cli import check_factor
+
+    try:
+        check_factor(factor_id)
+    except (KeyError, ValueError, FileNotFoundError, RuntimeError):
+        pass
+    return RedirectResponse(f"/factors/{factor_id}?tab=report", status_code=303)
+
+
+@rt("/{factor_id}/audit/export")
+def export_wind_tunnel_audit(req: Request, factor_id: str) -> Response:
+    if not _known_factor(factor_id):
+        return PlainTextResponse("因子不存在", status_code=404)
+    payload = latest_report_payload(factor_id=factor_id)
+    if payload is None:
+        return PlainTextResponse("尚无风洞报告", status_code=404)
+    if req.query_params.get("format") == "md":
+        return Response(
+            report_markdown(payload),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="wind-tunnel-{factor_id}.md"'},
+        )
+    import json
+
+    return Response(
+        json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="wind-tunnel-{factor_id}.json"'},
+    )
+
+
 @rt("/{factor_id}/refresh", methods=["post"])
 def refresh_one(req: Request, factor_id: str) -> RedirectResponse:
     _require_maintenance(req)
-    if factor_id not in FACTOR_METADATA:
+    if not _known_factor(factor_id):
         return RedirectResponse("/factors/", status_code=303)
     trigger_refresh(factor_id)
     return RedirectResponse(f"/factors/{factor_id}?tab=report", status_code=303)
@@ -738,7 +847,7 @@ def refresh_one(req: Request, factor_id: str) -> RedirectResponse:
 @rt("/{factor_id}/profile/reset", methods=["post"])
 def reset_tracking_profile(req: Request, factor_id: str) -> RedirectResponse:
     _require_maintenance(req)
-    if factor_id not in FACTOR_METADATA:
+    if not _known_factor(factor_id):
         return RedirectResponse("/factors/", status_code=303)
     reset_profile(factor_id)
     trigger_refresh(factor_id)
@@ -748,7 +857,7 @@ def reset_tracking_profile(req: Request, factor_id: str) -> RedirectResponse:
 @rt("/{factor_id}/profile/from-study", methods=["post"])
 async def profile_from_study(req: Request, factor_id: str) -> Any:
     _require_maintenance(req)
-    if factor_id not in FACTOR_METADATA:
+    if not _known_factor(factor_id):
         return RedirectResponse("/factors/", status_code=303)
     form = await req.form()
     holdings = [int(value) for value in form.getlist("holding_days") if isinstance(value, str)]
@@ -771,7 +880,7 @@ async def profile_from_study(req: Request, factor_id: str) -> Any:
 @rt("/{factor_id}/study", methods=["post"])
 async def custom_study(req: Request, factor_id: str) -> Any:
     _require_maintenance(req)
-    if factor_id not in FACTOR_METADATA:
+    if not _known_factor(factor_id):
         return PlainTextResponse("因子不存在", status_code=404)
     meta = factor_definition(factor_id)
     form = await req.form()
@@ -796,7 +905,7 @@ async def custom_study(req: Request, factor_id: str) -> Any:
 @rt("/{factor_id}/study/{run_id}/cancel", methods=["post"])
 async def cancel_custom_study(req: Request, factor_id: str, run_id: str) -> Any:
     _require_maintenance(req)
-    if factor_id not in FACTOR_METADATA:
+    if not _known_factor(factor_id):
         return PlainTextResponse("因子不存在", status_code=404)
     task = study_run(run_id)
     if task is not None and factor_id in task.factor_ids:
@@ -807,7 +916,7 @@ async def cancel_custom_study(req: Request, factor_id: str, run_id: str) -> Any:
 @rt("/{factor_id}/profile", methods=["post"])
 async def update_profile(req: Request, factor_id: str) -> Any:
     _require_maintenance(req)
-    if factor_id not in FACTOR_METADATA:
+    if not _known_factor(factor_id):
         return RedirectResponse("/factors/", status_code=303)
     form = await req.form()
     try:
@@ -849,6 +958,11 @@ def _render_detail(
     layout = _layout(meta.display_name, f"/factors/{meta.factor_id}")
     content = Div(
         _status_strip(meta, view),
+        A(
+            "✦ 用 AI 继续改进或组合这个因子 →",
+            href="/factors/studio",
+            cls="mt-3 inline-block text-sm font-medium text-[#e41815]",
+        ),
         Div(
             _tab_link(meta.factor_id, "card", "因子卡片", tab == "card"),
             _tab_link(meta.factor_id, "report", "检验报告", tab == "report"),
@@ -865,7 +979,7 @@ def _render_detail(
 
 @rt("/{factor_id}")
 def detail(req: Request, factor_id: str) -> Any:
-    if factor_id not in FACTOR_METADATA:
+    if not _known_factor(factor_id):
         return PlainTextResponse("因子不存在", status_code=404)
     meta = factor_definition(factor_id)
     view = tracking_view(factor_id)

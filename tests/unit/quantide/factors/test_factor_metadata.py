@@ -17,6 +17,8 @@ def test_catalog_coverage_and_fields() -> None:
     validate_factor_metadata()
     definitions = list_factor_definitions()
     assert list(FACTOR_METADATA) == FEATURE_COLS
+    # The unfiltered catalog stays the daily builtins; the 30m built-ins are
+    # only surfaced under interval="30m" (D-40).
     assert [item.factor_id for item in definitions] == FEATURE_COLS
     assert len({item.display_name for item in definitions}) == len(FEATURE_COLS)
     for item in definitions:

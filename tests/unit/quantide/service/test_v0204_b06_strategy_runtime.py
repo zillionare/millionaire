@@ -567,6 +567,10 @@ def test_deploy_to_paper_full_flow_with_mocked_dependencies(monkeypatch):
     Covers L283-L295, L305 (post-early-return main flow)."""
     import threading as _threading
 
+    import quantide.service.strategy_gate as strategy_gate
+
+    monkeypatch.setattr(strategy_gate, "require_backtest_paper_gate", lambda *a, **k: None)
+
     class _NoStartThread:
         def __init__(self, target, args, daemon, name):
             pass
@@ -612,6 +616,10 @@ def test_deploy_to_paper_full_flow_with_mocked_dependencies(monkeypatch):
 def test_deploy_to_paper_passes_fee_config(monkeypatch):
     """策略转仿真时把佣金/印花税/过户费/最低佣金/滑点带到 PaperBroker。"""
     import threading as _threading
+
+    import quantide.service.strategy_gate as strategy_gate
+
+    monkeypatch.setattr(strategy_gate, "require_backtest_paper_gate", lambda *a, **k: None)
 
     class _NoStartThread:
         def __init__(self, target, args, daemon, name):
@@ -754,6 +762,10 @@ def test_start_strategy_runtime_direct_success_path(monkeypatch):
             started.append(self.name)
 
     monkeypatch.setattr(_threading, "Thread", _FakeThread)
+    # R-05: a paper start re-checks the gate; this test exercises the launcher.
+    monkeypatch.setattr(
+        strategy_runtime_manager, "_require_restart_gate", lambda *args, **kwargs: None
+    )
     fake_broker = SimpleNamespace()
     runtime = strategy_runtime_manager._start_strategy_runtime(
         mode="paper",

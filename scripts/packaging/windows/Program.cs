@@ -11,7 +11,8 @@ namespace Millionaire {
         static int Main(string[] arguments) {
             try { return Run(arguments); }
             catch (Exception error) {
-                if (Array.IndexOf(arguments, "--service-action") < 0)
+                if (Array.IndexOf(arguments, "--service-action") < 0
+                    && Array.IndexOf(arguments, "--quit") < 0)
                     MessageBox.Show(error.Message, "Millionaire");
                 return 1;
             }

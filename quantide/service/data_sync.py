@@ -12,8 +12,10 @@
 from __future__ import annotations
 
 import datetime
+import inspect
 import json
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,6 +23,15 @@ from loguru import logger
 
 from quantide.core.message import msg_hub
 from quantide.data.coverage import trading_sessions
+from quantide.data.fetchers.budget import (
+    BATCH_FATAL_KINDS,
+    SOURCE_ERROR_LABELS,
+    DataSourceErrorKind,
+    SourceSyncError,
+    fatal_for_batch,
+    primary_error_kind,
+    source_error_kind,
+)
 from quantide.data.models.sync_task import (
     STATUS_CANCELLED,
     STATUS_DONE,
@@ -223,7 +234,7 @@ class DataSyncService:
                     }
                 )
                 try:
-                    self._run_stage(stage, params)
+                    self._invoke_stage(stage, params, task_id)
                 except Exception as exc:
                     logger.exception("同步阶段失败: {}", stage)
                     self._update_task(
@@ -274,7 +285,34 @@ class DataSyncService:
     # ------------------------------------------------------------------
     # 各阶段实现
     # ------------------------------------------------------------------
-    def _run_stage(self, stage: str, params: SyncParams) -> None:
+    @staticmethod
+    def _accepts_task_id(stage_runner: Callable[..., Any]) -> bool:
+        """Keep two-argument monkeypatches and subclasses working."""
+        side_effect = getattr(stage_runner, "side_effect", None)
+        if callable(side_effect):
+            stage_runner = side_effect
+        try:
+            parameters = inspect.signature(stage_runner).parameters.values()
+        except (TypeError, ValueError):
+            return True
+        positional = [
+            parameter
+            for parameter in parameters
+            if parameter.kind
+            in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        return len(positional) >= 3 or any(
+            parameter.kind is inspect.Parameter.VAR_POSITIONAL for parameter in parameters
+        )
+
+    def _invoke_stage(self, stage: str, params: SyncParams, task_id: str) -> None:
+        runner = self._run_stage
+        if self._accepts_task_id(runner):
+            runner(stage, params, task_id)
+        else:
+            runner(stage, params)
+
+    def _run_stage(self, stage: str, params: SyncParams, task_id: str | None = None) -> None:
         """执行单个同步阶段。"""
         if stage == "calendar":
             self._sync_calendar(params)
@@ -283,7 +321,7 @@ class DataSyncService:
         elif stage == "daily_bars":
             self._sync_daily_bars(params)
         elif stage == "daily_basic":
-            self._sync_daily_basic(params)
+            self._sync_daily_basic(params, task_id)
         elif stage == "index_bars":
             self._sync_index_bars(params)
         elif stage == "index_weight":
@@ -342,26 +380,54 @@ class DataSyncService:
                 return
             daily_bars.fetch(chunk_start, chunk_end)
 
-    def _sync_daily_basic(self, params: SyncParams) -> None:
-        """同步市值/换手（按月批量）。"""
+    def _sync_daily_basic(self, params: SyncParams, task_id: str | None = None) -> None:
+        """同步市值/换手（按月批量，受限时保留已下载部分）。"""
+        from quantide.config.settings import get_data_source
+        from quantide.data.fetchers.capabilities import supports_dataset
         from quantide.data.models.calendar import calendar
         from quantide.data.models.daily_basic import daily_basic
 
+        if not supports_dataset(get_data_source(), "daily_basic"):
+            return
         daily_basic.load()
-        available = (
-            set(daily_basic.data["date"].to_list()) if not daily_basic.data.is_empty() else set()
-        )
-        for chunk_start, chunk_end in self._month_ranges(params.start_date, params.end_date):
+        available = _missing_or_existing_dates(daily_basic.data)
+        chunks = self._month_ranges(params.start_date, params.end_date)
+        failures: list[BaseException] = []
+        for index, (chunk_start, chunk_end) in enumerate(chunks, start=1):
             if self._cancel.is_set():
                 return
             dates = sorted(set(trading_sessions(calendar, chunk_start, chunk_end)) - available)
-            if not dates:
-                continue
-            daily_basic.update(dates=dates)
+            failure = _update_daily_basic_month(daily_basic, dates)
+            if failure is not None:
+                failures.append(failure)
+                if _needs_user_action(failure):
+                    self._report_stage_progress(task_id, "daily_basic", index, len(chunks))
+                    break
+            # Only dates the store persisted become "already available"; a
+            # failed date must be requested again on the next run.
+            available |= _missing_or_existing_dates(daily_basic.data)
+            self._report_stage_progress(task_id, "daily_basic", index, len(chunks))
+        _raise_month_failures(failures)
+
+    def _report_stage_progress(
+        self, task_id: str | None, stage: str, done: int, total: int
+    ) -> None:
+        """Advance the persisted bar inside a slow stage without skipping its slot."""
+        if not task_id or total <= 0:
+            return
+        slot = 100 / len(SYNC_STAGES)
+        offset = SYNC_STAGES.index(stage) * slot
+        percent = min(99, int(offset + slot * done / total))
+        self._update_task(
+            task_id, progress=percent, message=f"正在同步 {stage}（{done}/{total}）..."
+        )
 
     def _sync_index_bars(self, params: SyncParams) -> None:
         """同步指数日线。"""
-        if not params.index_codes:
+        from quantide.config.settings import get_data_source
+        from quantide.data.fetchers.capabilities import supports_dataset
+
+        if not params.index_codes or not supports_dataset(get_data_source(), "index_bars"):
             return
         from quantide.data import get_index_bars_store
         from quantide.data.fetchers.registry import get_data_fetcher
@@ -384,7 +450,10 @@ class DataSyncService:
 
     def _sync_index_weight(self, params: SyncParams) -> None:
         """同步指数成分（逐期抓取，绕过 7000 行上限）。"""
-        if not params.index_codes:
+        from quantide.config.settings import get_data_source
+        from quantide.data.fetchers.capabilities import supports_dataset
+
+        if not params.index_codes or not supports_dataset(get_data_source(), "index_weights"):
             return
         from quantide.data import get_index_weight_store
         from quantide.data.fetchers.registry import get_data_fetcher
@@ -400,6 +469,55 @@ class DataSyncService:
         if frame is None or len(frame) == 0:
             return
         store.append_data(frame)
+
+
+def _missing_or_existing_dates(data: Any) -> set[datetime.date]:
+    """Return the dates already stored, tolerating a store that is not created yet."""
+    if data.is_empty():
+        return set()
+    return set(data["date"].to_list())
+
+
+def _update_daily_basic_month(store: Any, dates: list[datetime.date]) -> BaseException | None:
+    """Fetch one month, returning its structured failure instead of aborting."""
+    if not dates:
+        return None
+    try:
+        store.update(dates=dates)
+    except Exception as exc:
+        # The model persisted the days that succeeded; later months may still work.
+        logger.warning(
+            "daily_basic {}~{} 未完成（{}）",
+            dates[0],
+            dates[-1],
+            source_error_kind(exc).value,
+        )
+        return exc
+    return None
+
+
+def _needs_user_action(failure: BaseException) -> bool:
+    """Credential, permission and hard-quota failures repeat for every month."""
+    kind = getattr(failure, "kind", None)
+    if isinstance(kind, DataSourceErrorKind):
+        return kind in BATCH_FATAL_KINDS
+    return fatal_for_batch(failure)
+
+
+def _raise_month_failures(failures: list[BaseException]) -> None:
+    """Raise one structured summary; the wizard shows this line verbatim."""
+    if not failures:
+        return
+    first = failures[0]
+    if isinstance(first, SourceSyncError):
+        summary = str(first)
+    else:
+        label = SOURCE_ERROR_LABELS[source_error_kind(first)]
+        summary = f"daily_basic 未完成（{label}）"
+    if len(failures) > 1:
+        summary = f"{summary}（另有 {len(failures) - 1} 个月份未完成）"
+    kind = primary_error_kind([source_error_kind(failure) for failure in failures])
+    raise SourceSyncError(summary, kind=kind)
 
 
 def _to_minute_bars_frame(frame: Any) -> Any:

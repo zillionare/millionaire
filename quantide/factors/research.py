@@ -339,6 +339,15 @@ def _prepare_panel(panel: pl.DataFrame, calendar: Sequence[dt.date] | None) -> _
     return _PreparedPanel(rows, days, positions, indexed)
 
 
+def prepare_panel(panel: pl.DataFrame, calendar: Sequence[dt.date] | None = None) -> _PreparedPanel:
+    """Build the immutable row index once for a batch of horizons.
+
+    ``study_horizon`` accepts the result so a multi-horizon study converts the
+    full panel to Python rows once instead of once per holding period.
+    """
+    return _prepare_panel(panel, calendar)
+
+
 def _validate_request(panel: pl.DataFrame, request: HorizonRequest) -> None:
     if request.effective_holding < 1 or request.start > request.end:
         raise ValueError("invalid holding period or interval")
@@ -358,6 +367,8 @@ def _positive_price(row: dict[str, Any], price: str) -> bool:
 def _label_exclusion(
     row: dict[str, Any], prepared: _PreparedPanel, request: HorizonRequest
 ) -> str | None:
+    if row.get("_eligible") is False:
+        return "ineligible_universe"
     index = prepared.positions[row["date"]]
     exit_index = index + request.effective_holding + 1
     if exit_index >= len(prepared.days) or prepared.days[exit_index] > request.data_cutoff:
@@ -391,6 +402,8 @@ def _matured_dates(prepared: _PreparedPanel, request: HorizonRequest) -> list[dt
 def _forward_for_row(
     row: dict[str, Any], prepared: _PreparedPanel, request: HorizonRequest
 ) -> tuple[float | None, str | None]:
+    if row.get("_eligible") is False:
+        return None, "ineligible_universe"
     if _late(row.get("available_at"), request.data_cutoff):
         return None, "unavailable_factor"
     index = prepared.positions[row["date"]]
@@ -431,6 +444,7 @@ def _collect_pairs(
         "late_factor": 0,
         "unavailable_price": 0,
         "invalid_factor": 0,
+        "ineligible_universe": 0,
     }
     pairs: list[dict[str, Any]] = []
     for row in selected:
@@ -477,9 +491,17 @@ def _diagnostics(
     )
 
 
-def study_horizon(panel: pl.DataFrame, request: HorizonRequest) -> HorizonResult:
+def study_horizon(
+    panel: pl.DataFrame,
+    request: HorizonRequest,
+    *,
+    prepared: _PreparedPanel | None = None,
+) -> HorizonResult:
     _validate_request(panel, request)
-    prepared = _prepare_panel(panel, request.calendar)
+    if prepared is None:
+        prepared = _prepare_panel(panel, request.calendar)
+    elif request.calendar is not None and prepared.days != sorted(set(request.calendar)):
+        raise ValueError("prepared panel calendar does not match the request")
     allowed = _matured_dates(prepared, request)
     coverage = sorted(
         {
@@ -616,8 +638,9 @@ def study_panel(
 ) -> dict[str, HorizonResult]:
     """Run each available factor independently; missing columns do not affect others."""
     results: dict[str, HorizonResult] = {}
+    prepared = _prepare_panel(panel, request.calendar)
     for factor in factors:
         if factor not in panel.columns:
             continue
-        results[factor] = study_horizon(panel, replace(request, factor=factor))
+        results[factor] = study_horizon(panel, replace(request, factor=factor), prepared=prepared)
     return results

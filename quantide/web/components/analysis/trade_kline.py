@@ -492,19 +492,23 @@ def render_trade_kline_chart(
     return Div(
         summary,
         Div(
-            Div(id=TRADE_KLINE_CHART_ID, cls="w-full h-[520px]"),
+            Div(id=TRADE_KLINE_CHART_ID, cls="flex-1 min-w-0 h-full min-h-[420px]"),
             Div(
                 _render_panel_tabs(payload, tab_urls),
                 Div(
                     _render_active_panel(payload),
-                    cls="max-h-[478px] overflow-y-auto pr-1",
+                    cls="flex-1 min-h-0 overflow-y-auto pr-1",
                 ),
                 id=TRADE_KLINE_PANEL_ID,
-                cls="w-80 shrink-0 pl-3 border-l border-gray-200",
+                cls=(
+                    "w-72 shrink-0 pl-3 border-l border-gray-200 "
+                    "flex flex-col min-h-0 overflow-y-auto"
+                ),
             ),
-            cls="flex gap-2 items-start",
+            cls="flex flex-1 min-h-0 w-full gap-3 items-stretch",
         ),
         Script(_chart_script(payload)),
+        cls="flex flex-col h-full min-h-0 w-full",
     )
 
 

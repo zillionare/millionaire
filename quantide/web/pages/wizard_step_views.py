@@ -5,7 +5,6 @@ from typing import Any
 
 from fasthtml.common import *
 from fasthtml.common import (
-    H3,
     Div,
     Li,
     Ol,
@@ -16,18 +15,15 @@ from fasthtml.common import (
 )
 from fasthtml.common import Input as _Input
 from fasthtml.common import Label as _Label
+from fasthtml.common import Select as PlainSelect
 from monsterui.all import *
 from monsterui.all import (
     Input,
-    Select,
 )
 
-from quantide.config.dev_stubs import (
-    dev_stubs_enabled,
-    ensure_dev_stubs_started,
-)
 from quantide.config.features import supports_live_trading
-from quantide.config.paths import normalize_data_home
+from quantide.config.paths import normalize_data_home, normalize_factor_dir, normalize_strategy_dir
+from quantide.web.pages.ai_config_views import ai_wizard_card
 from quantide.web.pages.wizard_components import (
     FormLabel,
     FormRow,
@@ -54,20 +50,24 @@ def Step1_Welcome() -> Any:
     """步骤1：欢迎页"""
     gateway_text = "配置实时行情数据源，按需选择一次 30 天演示"
     data_text = "配置数据源并检查账号权限；确认全部配置后再开始下载。"
-    if dev_stubs_enabled():
-        gateway_text = "确认开发 Stub 自动注入的交易/实时行情网关"
-        data_text = "导入开发 Stub 内置样本数据。"
+    ai_text = "配置 AI 助手的大模型提供商（可跳过）。"
     return Div(
         P("本向导将引导您完成以下工作：", style=FONT_STYLES["description"], cls="mb-4 mt-6"),
         Ol(
             Li("配置运行时环境，比如数据存放目录。", style=FONT_STYLES["description"]),
             Li("配置管理员密码", style=FONT_STYLES["description"]),
+            Li(ai_text, style=FONT_STYLES["description"]),
             Li(data_text, style=FONT_STYLES["description"]),
             Li(gateway_text, style=FONT_STYLES["description"]),
             cls="list-decimal pl-6 space-y-2",
         ),
         cls="w-full",
     )
+
+
+def Step4_AI() -> Any:
+    """步骤4：可选的 AI 助手大模型配置。"""
+    return Div(ai_wizard_card(), cls="w-full")
 
 
 def _check_password_strength(password: str) -> tuple[str, str]:
@@ -206,6 +206,34 @@ def Step2_Runtime(state: dict[str, Any] | None = None) -> Any:
                 placeholder=normalize_data_home(),
                 cls="uk-input mb-4",
             ),
+            # 用户因子目录
+            FormLabel(
+                "用户因子目录",
+                tooltip=(
+                    "AI 或你编写的因子插件保存在这里，系统会自动发现并挂载。"
+                    "默认位于系统配置目录下，升级时保留。"
+                ),
+            ),
+            Input(
+                name=RUNTIME_FORM_FIELDS["factor_dir"],
+                value=values[RUNTIME_FORM_FIELDS["factor_dir"]],
+                placeholder=normalize_factor_dir(),
+                cls="uk-input mb-4",
+            ),
+            # 用户策略目录
+            FormLabel(
+                "用户策略目录",
+                tooltip=(
+                    "自定义策略保存在这里，保存后会自动加入策略扫描目录。"
+                    "默认位于系统配置目录下，升级时保留。"
+                ),
+            ),
+            Input(
+                name=RUNTIME_FORM_FIELDS["strategy_dir"],
+                value=values[RUNTIME_FORM_FIELDS["strategy_dir"]],
+                placeholder=normalize_strategy_dir(),
+                cls="uk-input mb-4",
+            ),
             # 只允许本机访问
             Div(
                 _Label(
@@ -239,7 +267,7 @@ def Step2_Runtime(state: dict[str, Any] | None = None) -> Any:
                 Input(
                     name=RUNTIME_FORM_FIELDS["prefix"],
                     value=values[RUNTIME_FORM_FIELDS["prefix"]],
-                    placeholder="/quantide",
+                    placeholder="/millionaire",
                     cls="uk-input",
                 ),
                 tooltip="可选。如果不明白含义，可保持默认。",
@@ -255,8 +283,6 @@ def Step4_Gateway(state: dict[str, Any] | None = None) -> Any:
         from quantide.web.pages.wizard_data_views import RealtimeSetup
 
         return RealtimeSetup()
-    if dev_stubs_enabled():
-        return _stub_gateway_step()
 
     values = _gateway_form_state(state)
     enabled = bool(values[GATEWAY_FORM_FIELDS["enabled"]])
@@ -362,77 +388,161 @@ def _render_download_range_info(years: int) -> Any:
     )
 
 
+_DATA_SOURCE_OPTIONS = (
+    ("tushare", "Tushare Pro（需要访问密钥）"),
+    ("baostock", "BaoStock 免积分历史日线（无需 Token）"),
+)
+_DATA_SOURCE_VALUES = {value for value, _ in _DATA_SOURCE_OPTIONS}
+
+
+def _normalize_data_source(value: Any) -> str:
+    source = str(value or "").strip().lower()
+    return source if source in _DATA_SOURCE_VALUES else "tushare"
+
+
+def _data_source_next_label(source: Any) -> str:
+    del source
+    return "检测并继续"
+
+
+def _data_source_description(source: Any) -> Any:
+    source = _normalize_data_source(source)
+    descriptions = {
+        "tushare": (
+            "使用 Tushare Pro 需要访问密钥；下一步只检查所选历史窗口的接口权限，"
+            "不会开始批量下载历史数据。"
+        ),
+        "baostock": (
+            "免积分、无需 Token；下一步只检查交易日历和证券列表样本，不会开始批量下载。"
+            "覆盖沪深历史日线、复权与交易日历；无市值字段时市值过滤自动降级为成交额流动性"
+            "截断。30 分钟历史由 BaoStock 提供。"
+        ),
+    }
+    return P(descriptions[source], style=FONT_STYLES["description"], cls="mb-4")
+
+
+_MINUTE30_OPTIONS = (
+    ("example_pool", "仅示例标的（默认勾选，约 30 只沪深标的、最近 1 年）"),
+    ("all_shsz", "全部沪深标的（后台下载，可中断续传；北交所不在覆盖内）"),
+    ("none", "暂不下载（30 分钟策略页显示补齐入口）"),
+)
+
+
+def _minute30_form_row(values: dict[str, Any]) -> Any:
+    """Render the three documented 30-minute download choices."""
+    from quantide.web.components.baostock_usage import baostock_usage_notice
+
+    current = str(values.get(DATA_INIT_FORM_FIELDS["minute30_mode"]) or "example_pool")
+    row = FormRow(
+        "30 分钟线",
+        PlainSelect(
+            *(
+                Option(label, value=value, selected=current == value)
+                for value, label in _MINUTE30_OPTIONS
+            ),
+            name=DATA_INIT_FORM_FIELDS["minute30_mode"],
+            id="minute30-mode-select",
+            cls="uk-input w-full",
+        ),
+        required=False,
+        tooltip=(
+            "30 分钟线是可选数据集：仅示例标的量小、可很快完成，足以展示 30 分钟策略；"
+            "全部沪深标的在后台执行，不阻塞向导完成；暂不下载时 30 分钟策略页会显示补齐入口。"
+        ),
+    )
+    return Div(row, baostock_usage_notice(notice_id="baostock-usage-notice"), cls="w-full")
+
+
+def _provider_registry_notice() -> Any:
+    """Read-only diagnostic when ``providers/registry.json`` cannot be parsed.
+
+    The wizard never writes the registry, so a structurally corrupt file is
+    shown here with the same ``provider_registry_corrupt`` code and self-rescue
+    hint the readiness gate and data-source page use.  The file is neither
+    repaired nor echoed: only the structural reason and the field name are
+    shown -- never the raw JSON values or a filesystem path.  A missing file
+    (fresh install) is a normal empty registry, not an error.
+    """
+    from quantide.data.datasets.registry import ProviderRegistryError, load_registry
+
+    try:
+        load_registry()
+    except ProviderRegistryError:
+        return Div(
+            P(
+                "Provider 注册表无法读取（provider_registry_corrupt）："
+                "providers/registry.json 结构损坏，已启用的自定义数据源暂时无法确认。",
+                cls="font-semibold text-red-800",
+            ),
+            P(
+                "请检查、修复或重置注册表文件 registry.json（providers 配置）后重试；"
+                "本页只读取该文件，不会修改或清空它。",
+                cls="text-sm text-red-700 mt-1",
+            ),
+            cls="mb-4 rounded border border-red-200 bg-red-50 px-3 py-2",
+            role="alert",
+            data_provider_registry_error="provider_registry_corrupt",
+        )
+    return None
+
+
 def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
     """Configure and check the historical source, now displayed as step four."""
-    if dev_stubs_enabled():
-        state = state or {}
-        app_home = normalize_data_home(state.get(RUNTIME_FORM_FIELDS["home"]))
-        return Div(
-            Div(
-                P(
-                    (
-                        "当前进程已启用开发 Stub 模式。向导将直接导入内置样本数据到本地数"
-                        "据目录，不会访问真实 Tushare，也不需要填写 Tushare Token。"
-                    ),
-                    style=FONT_STYLES["description"],
-                    cls="mb-4",
-                ),
-                Div(
-                    Div(
-                        Span("数据目录", cls="font-medium text-gray-700 mr-2"),
-                        Span(app_home, cls="text-gray-900"),
-                        cls="mb-2",
-                    ),
-                    Div(
-                        Span("数据源", cls="font-medium text-gray-700 mr-2"),
-                        Span("fixture-backed Tushare stub", cls="text-gray-900"),
-                        cls="mb-2",
-                    ),
-                    Div(
-                        Span("导入内容", cls="font-medium text-gray-700 mr-2"),
-                        Span(
-                            "证券日历、全A证券列表、历史日线样本、复权因子、涨跌停价格、ST 数据",
-                            cls="text-gray-900",
-                        ),
-                    ),
-                    cls="rounded-lg border border-gray-200 bg-gray-50 px-4 py-4",
-                ),
-                P(
-                    "点击下一步后，系统会快速导入这组内置样本，并直接进入完成页，不再弹出首次下载对话框。",
-                    style=FONT_STYLES["description"],
-                    cls="mt-4",
-                ),
-            ),
-            cls="w-full",
-        )
-
+    notice = _provider_registry_notice()
     values = _data_init_form_state(state)
     epoch = values[DATA_INIT_FORM_FIELDS["epoch"]]
-    data_source = (
-        str(values[DATA_INIT_FORM_FIELDS["data_source"]] or "tushare").strip().lower() or "tushare"
-    )
+    data_source = _normalize_data_source(values[DATA_INIT_FORM_FIELDS["data_source"]])
     years_raw = values[DATA_INIT_FORM_FIELDS["history_years"]]
     try:
         years = _parse_positive_int_input(years_raw, "首次下载时长", 1)
     except ValueError:
         years = 1
 
-    # 计算下载起止时间
-    download_start, download_end = _calculate_download_range(years)
+    children: list[Any] = [
+        *([notice] if notice is not None else []),
+        FormRow(
+            "当前数据源",
+            PlainSelect(
+                *(
+                    Option(label, value=value, selected=data_source == value)
+                    for value, label in _DATA_SOURCE_OPTIONS
+                ),
+                name=DATA_INIT_FORM_FIELDS["data_source"],
+                id="data-source-select",
+                cls="uk-input w-full",
+                hx_post=_with_force_query("/init-wizard/update-data-source"),
+                hx_target="#wizard-main-container",
+                hx_swap="innerHTML",
+                hx_include="[name]",
+                hx_trigger="change",
+            ),
+            required=True,
+            tooltip="Tushare 或 BaoStock 是可选的历史数据源；Tushare 需要访问密钥。",
+        ),
+        _data_source_description(data_source),
+    ]
 
-    return Div(
-        Div(
+    if data_source == "tushare":
+        children.append(
             FormRow(
-                "当前数据源",
-                Select(
-                    Option("Tushare", value="tushare", selected=data_source == "tushare"),
-                    name=DATA_INIT_FORM_FIELDS["data_source"],
-                    cls="uk-select",
+                "Tushare 访问密钥",
+                Input(
+                    name=DATA_INIT_FORM_FIELDS["tushare_token"],
+                    value=values[DATA_INIT_FORM_FIELDS["tushare_token"]],
+                    placeholder="请输入 Tushare Token",
+                    type="password",
+                    autocomplete="off",
+                    cls="uk-input",
                 ),
                 required=True,
-                tooltip="当前版本先接入 Tushare，后续可以在同一标准接口下扩展更多数据源。",
-            ),
-            # 数据起始日
+                tooltip="仅 Tushare 数据源需要访问密钥。",
+            )
+        )
+
+    children.append(_minute30_form_row(values))
+
+    children.extend(
+        [
             FormRow(
                 "数据起始日",
                 Input(
@@ -444,26 +554,10 @@ def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
                 ),
                 required=True,
                 tooltip=(
-                    "行情数据的起始日，为确保数据有效、一致，不建议配置太早的起始日。比如"
-                    "，tushare 的数据集中，ST/涨跌停历史数据可能会从2016年起。"
+                    "行情数据的起始日。为确保数据有效、一致，不建议配置太早；"
+                    "Tushare 的 ST/涨跌停历史数据可能从 2016 年起才完整。"
                 ),
             ),
-            # Tushare 访问密钥
-            FormRow(
-                "Tushare 访问密钥",
-                Input(
-                    name=DATA_INIT_FORM_FIELDS["tushare_token"],
-                    value=values[DATA_INIT_FORM_FIELDS["tushare_token"]],
-                    placeholder="请输入您的 tushare token",
-                    type="password",
-                    autocomplete="off",
-                    required=True,
-                    cls="uk-input",
-                ),
-                required=True,
-                tooltip="访问 tushare 需要密钥，请在 https://tushare.pro/user/token 页面获取。",
-            ),
-            # 首次下载时长
             FormRow(
                 "首次下载时长（年）",
                 Input(
@@ -479,23 +573,53 @@ def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
                     hx_include="[name='history_years']",
                 ),
                 required=True,
-                tooltip="本次初始化时，会下载从今天起往前推若干年的数据，默认为1年。后续还会有后台任务继续下载，所以为使您快速进入系统使用，建议就设置为1年。下载一年的数据，大约需要30分钟左右，也取决于您账号的限速。",
+                tooltip=(
+                    "本次初始化会下载从今天起往前推若干年的数据，默认 1 年；"
+                    "后续还会由后台任务继续补齐。"
+                ),
             ),
-        ),
-        # 下载范围描述
-        Div(
-            _render_download_range_info(years),
-            id="download-range-info",
-        ),
-        _access_report_view(),
-        cls="w-full",
+            Div(_render_download_range_info(years), id="download-range-info"),
+            _access_report_view(data_source),
+        ]
     )
+
+    return Div(*children, cls="w-full")
+
+
+def _consistency_wizard_notice() -> Any:
+    """Render D-42 30m-vs-1d consistency summary on wizard completion."""
+    from quantide.data.datasets.consistency import load_consistency_report
+    from quantide.web.pages import wizard_state
+
+    report = wizard_state._sync_status.get("consistency_report") or load_consistency_report()
+    if not isinstance(report, dict) or not report:
+        return None
+    status = str(report.get("status") or "OK")
+    summary = str(report.get("rule_summary") or "")
+    tone = (
+        "mt-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800"
+        if status == "WARN"
+        else "mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs "
+        "text-emerald-700"
+    )
+    return Div(
+        f"数据准备一致性检查 [{status}]：{summary}",
+        cls=tone,
+        id="wizard_consistency_notice",
+    )
+
+
+def _minute30_background_notice() -> Any:
+    """Show the optional 30-minute background job without overstating it."""
+    from quantide.web.components.baostock_usage import minute30_background_notice
+
+    return minute30_background_notice()
 
 
 def Step6_Complete(state: dict[str, Any] | None = None) -> Any:
     """步骤6：完成页面"""
     state = state or {}
-    if not state.get("init_completed") and not dev_stubs_enabled():
+    if not state.get("init_completed"):
         from quantide.web.pages.wizard_data_views import HistoryConfirmation
 
         return HistoryConfirmation(state)
@@ -513,6 +637,8 @@ def Step6_Complete(state: dict[str, Any] | None = None) -> Any:
             cls="text-center mt-6",
             style=FONT_STYLES["description"],
         ),
+        _consistency_wizard_notice(),
+        _minute30_background_notice(),
         P(
             "已经运行的服务更换实时源后，请通过服务控件重启服务，使新配置生效。",
             cls="text-sm text-gray-500 mt-2",
@@ -523,71 +649,10 @@ def Step6_Complete(state: dict[str, Any] | None = None) -> Any:
     )
 
 
-def _stub_gateway_step() -> Any:
-    """Render connection facts from the locally running demonstration gateway."""
-    runtime = ensure_dev_stubs_started()
-    gateway_url = getattr(runtime, "gateway_base_url", "") if runtime is not None else ""
-    gateway_server = getattr(runtime, "gateway_server", "") if runtime is not None else ""
-    gateway_port = getattr(runtime, "gateway_port", "") if runtime is not None else ""
-    gateway_prefix = getattr(runtime, "gateway_prefix", "/") if runtime is not None else "/"
-    return Div(
-        Div(
-            H3(
-                "开发 Stub 模式已自动配置交易网关",
-                cls="text-lg font-semibold text-gray-900 mb-3",
-            ),
-            P(
-                (
-                    "当前进程已自动启动并启用本地 gateway "
-                    "stub。初始化向导在该模式下不会要求你手动填写地址、端口或路径前缀"
-                    "。"
-                ),
-                style=FONT_STYLES["description"],
-                cls="mb-4",
-            ),
-            Div(
-                Div(
-                    Span("运行地址", cls="font-medium text-gray-700 mr-2"),
-                    Span(gateway_url or "未初始化", cls="text-gray-900"),
-                    cls="mb-2",
-                ),
-                Div(
-                    Span("服务器", cls="font-medium text-gray-700 mr-2"),
-                    Span(str(gateway_server or "未初始化"), cls="text-gray-900"),
-                    cls="mb-2",
-                ),
-                Div(
-                    Span("端口", cls="font-medium text-gray-700 mr-2"),
-                    Span(str(gateway_port or "未初始化"), cls="text-gray-900"),
-                    cls="mb-2",
-                ),
-                Div(
-                    Span("路径前缀", cls="font-medium text-gray-700 mr-2"),
-                    Span(str(gateway_prefix or "/"), cls="text-gray-900"),
-                ),
-                cls="rounded-lg border border-gray-200 bg-gray-50 px-4 py-4",
-            ),
-            P(
-                (
-                    "点击下一步后，向导会把这组 stub gateway "
-                    "配置写入初始化状态，用于当前开发态演示与验收。"
-                ),
-                style=FONT_STYLES["description"],
-                cls="mt-4",
-            ),
-        ),
-        cls="w-full",
-    )
-
-
-def _access_report_view() -> Any:
+def _access_report_view(source: str) -> Any:
     from quantide.web.pages.wizard_data_views import AccessReport
 
     return Div(
-        P(
-            "日线与参考数据使用 Tushare；30 分钟历史由 BaoStock 提供，无需额外 Token。",
-            cls="text-sm mt-4",
-        ),
         P("正在检测数据源权限，请稍候…", id="data-source-checking", cls="htmx-indicator mt-4"),
-        AccessReport(),
+        AccessReport(source=source),
     )

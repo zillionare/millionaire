@@ -1,0 +1,61 @@
+{
+  "app_version": "0.6.0",
+  "config_version": 1,
+  "last_migration": {
+    "applied_at": "2026-12-03T00:00:00+09:00",
+    "checksum": "sha256:21bf0ceb97f6b30490e96e3052440c6e88a692adf7b08bdf27819b7795185bca",
+    "name": "v1_baseline"
+  },
+  "profile_id": "profile-00000000000000000000000000000001",
+  "stores": [
+    {
+      "kind": "database",
+      "path": "quantide.db",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "user_factors",
+      "path": "factors",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "user_strategies",
+      "path": "strategies",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "user_extensions",
+      "path": "extensions",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "model_metadata",
+      "path": "models",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "backtest_logs",
+      "path": "backtest_logs",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "strategy_reports",
+      "path": "strategies/strategy_reports.json",
+      "rebuildable": false,
+      "schema_version": 1
+    },
+    {
+      "kind": "installed_samples",
+      "path": "samples",
+      "rebuildable": true,
+      "schema_version": 1
+    }
+  ],
+  "updated_at": "2026-12-03T00:00:00+09:00"
+}

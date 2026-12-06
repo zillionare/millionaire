@@ -1,5 +1,6 @@
 """Strategy backtest views."""
 
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -34,22 +35,25 @@ from quantide.config.features import (
 from quantide.core.enums import BrokerKind
 from quantide.core.strategy import Strategy
 from quantide.data.sqlite import db
-from quantide.factors import FEATURE_DOCS, FEATURE_GROUPS
 from quantide.service.backtest_params import (
     default_backtest_params,
     format_changed_params,
 )
 from quantide.service.discovery import strategy_loader
+from quantide.service.factor_presets import example_presets, list_presets
 from quantide.service.risk_programs import (
     ALLOW_SAME_BAR_REPURCHASE_KEY,
     available_risk_programs,
 )
 from quantide.service.runner import BacktestRunner
 from quantide.service.strategy_runtime import strategy_runtime_manager
+from quantide.web.components.factor_picker import factor_picker
 from quantide.web.components.risk_inputs import RiskParameterInput, RiskProgramCheckbox
 from quantide.web.pages.strategy_backtest_config import (
     _decode_backtest_prefill,
+    _default_wizard_features,
     _split_backtest_params,
+    default_features_outside_catalog,
 )
 from quantide.web.pages.strategy_format import (
     _extract_params_from_info,
@@ -60,16 +64,18 @@ from quantide.web.pages.strategy_format import (
     _format_range,
     _get_strategy_default_params,
     _params_to_text,
+    _strategy_dialog_modal,
+    _strategy_display_name,
+    _strategy_interval_label,
     _strategy_version,
-    _supports_stock_selection,
     strategy_close_button,
 )
 from quantide.web.pages.strategy_metrics import (
     _build_metrics_payload,
 )
+from quantide.web.pages.strategy_param_meta import param_field, universe_param_field
 from quantide.web.pages.strategy_routes import (
     BACKTEST_WIZARD_SCRIPT,
-    TRADE_PARAM_LABELS,
     rt,
 )
 
@@ -117,25 +123,32 @@ def _build_backtest_deploy_button(
     is_available: bool,
     unavailable_reason: str,
     tone_cls: str = "",
+    icon: str | None = None,
 ) -> Any:
     """构建回测报告列表中的投放按钮。"""
-    button_cls = " ".join(filter(None, ("btn btn-secondary btn-sm", tone_cls)))
+    button_cls = (
+        "q-btn q-btn--ghost q-btn--icon" if icon else f"btn btn-secondary btn-sm {tone_cls}"
+    )
+    content = UkIcon(icon, size=16) if icon else label
     if is_available:
         return Button(
-            label,
+            content,
             cls=button_cls,
             type="button",
+            title=label,
+            aria_label=label,
             hx_get=modal_path,
             hx_target="#modal-container",
         )
     return Span(
         Button(
-            label,
+            content,
             cls=f"{button_cls} opacity-50 cursor-not-allowed pointer-events-none",
             type="button",
             disabled=True,
+            aria_label=label,
         ),
-        title=unavailable_reason,
+        title=f"{label}：{unavailable_reason}" if unavailable_reason else label,
         cls="inline-flex",
     )
 
@@ -169,11 +182,11 @@ def _build_backtest_action_cell(
     else:
         controls.append(
             _build_backtest_deploy_button(
-                "转仿真",
+                "转仿真运行",
                 f"/strategy/backtest/{portfolio_id}/deploy/paper/modal",
                 is_available=paper_available,
                 unavailable_reason=paper_unavailable_reason,
-                tone_cls="q-btn--paper",
+                icon="play",
             )
         )
 
@@ -231,6 +244,7 @@ def _build_strategy_rows(strategies: dict[str, Any]) -> list[Any]:
     rows = []
     for name, cls in strategies.items():
         doc = cls.__doc__ or "暂无描述"
+        display_name = _strategy_display_name(name, cls)
         version = _strategy_version(cls)
         portfolios = db.get_portfolios_by_strategy(name)
         history_count = portfolios.height if hasattr(portfolios, "height") else 0
@@ -271,27 +285,24 @@ def _build_strategy_rows(strategies: dict[str, Any]) -> list[Any]:
                 cls="q-btn q-btn--sm",
             )
         )
-        if _supports_stock_selection(cls):
-            action_controls.append(
-                fh.Button(
-                    "选股",
-                    title="运行机器学习模型选出当日个股",
-                    hx_get=f"/strategy/{name}/select/modal",
-                    hx_target="#modal-container",
-                    hx_indicator="#global-loading",
-                    cls="q-btn q-btn--sm q-btn--success",
-                    type="button",
-                )
-            )
-
         rows.append(
             Tr(
-                Td(Div(*action_controls, cls="strategy-actions flex items-center gap-2")),
-                Td(name, cls="text-gray-900 font-medium"),
-                Td(doc, cls="text-gray-600"),
-                Td(version, cls="text-gray-900"),
-                Td(f"{history_count}次", cls="text-gray-900"),
-                Td(latest_cell),
+                Td(
+                    Div(*action_controls, cls="strategy-actions flex items-center gap-2"),
+                    cls="whitespace-nowrap",
+                ),
+                Td(
+                    Span(display_name, cls="text-gray-900 font-medium"),
+                    Span(
+                        _strategy_interval_label(cls),
+                        cls="ml-2 px-1.5 py-0.5 rounded bg-gray-100 text-[11px] text-gray-600",
+                    ),
+                    cls="text-gray-900",
+                ),
+                Td(doc, cls="text-gray-600 max-w-md whitespace-normal break-words"),
+                Td(version, cls="text-gray-900 whitespace-nowrap"),
+                Td(f"{history_count}次", cls="text-gray-900 whitespace-nowrap"),
+                Td(latest_cell, cls="whitespace-nowrap"),
                 cls="border-b border-gray-200 hover:bg-gray-50",
             )
         )
@@ -342,72 +353,147 @@ def _build_param_inputs(
     *,
     labeled: bool,
     overrides: dict[str, Any] | None = None,
+    link_universe: bool = False,
 ) -> list[Any]:
     """构建参数输入行。
 
     Args:
         params: 参数默认值。
-        labeled: 是否显示中文标签。
+        labeled: 是否显示中文标签与说明。
         overrides: 覆盖值（如参数优化结果回填）。
+        link_universe: 股票池模式专属参数是否带联动标记。
 
     Returns:
         list: 输入行。
     """
-    inputs = []
-    override_map = overrides or {}
-    for k, v in params.items():
-        label = f"{TRADE_PARAM_LABELS.get(k, k)} {k}" if labeled else k
-        value = override_map.get(k, v)
-        inputs.append(
+    if not labeled:
+        return [
             Div(
-                Span(label, cls="text-sm font-medium text-gray-500 w-48 shrink-0"),
-                Input(name=f"param_{k}", value=str(value), cls="q-input w-full"),
+                Span(k, cls="text-sm font-medium text-gray-500 w-48 shrink-0"),
+                Input(
+                    name=f"param_{k}",
+                    value=str((overrides or {}).get(k, v)),
+                    cls="q-input w-full",
+                ),
                 cls="flex items-center gap-2 mb-2",
             )
-        )
-    return inputs
+            for k, v in params.items()
+        ]
+    rows: list[Any] = []
+    for key, value in params.items():
+        if link_universe and key in {
+            "index_pool_codes",
+            "universe_seed",
+            "universe_size",
+            "market_cap_trim_pct",
+        }:
+            rows.append(universe_param_field(key, value, overrides=overrides))
+        else:
+            rows.append(param_field(key, value, overrides=overrides))
+    return rows
 
 
-def _build_feature_selection_panel() -> Any:
-    """构建因子勾选面板（向导第二步）。"""
-    groups: list[Any] = []
-    for group, names in FEATURE_GROUPS.items():
-        items: list[Any] = []
-        for name in names:
-            doc = FEATURE_DOCS.get(name, "")
-            items.append(
-                Div(
-                    fh.Label(
-                        fh.Input(
-                            type="checkbox",
-                            name="param_features",
-                            value=name,
-                            checked=True,
-                            cls="checkbox checkbox-sm",
-                        ),
-                        Span(name, cls="text-xs font-medium text-gray-700"),
-                        title=doc,
-                        cls="flex items-center gap-2 cursor-pointer",
-                    ),
-                    cls="py-0.5",
-                )
-            )
-        groups.append(
-            Div(
-                Div(group, cls="text-xs font-semibold text-gray-600 mb-1"),
-                Div(*items, cls="grid grid-cols-2 gap-x-3"),
-                cls="mb-2",
-            )
+def _preset_selector(interval: str | None = None) -> Any:
+    """因子组合下拉：只读示例与用户组合，默认不选。"""
+    presets = [
+        preset for preset in list_presets() if interval is None or preset.bar_interval == interval
+    ]
+    examples = example_presets() if interval in (None, "1d") else ()
+    example_options = [
+        fh.Option(
+            f"示例：{example.name}",
+            value=f"example:{example.preset_id}",
+            data_features=json.dumps(list(example.features)),
+            data_example="1",
         )
+        for example in examples
+    ]
+    user_options = [
+        fh.Option(
+            f"{preset.name} ({preset.preset_id})",
+            value=preset.preset_id,
+            data_features=json.dumps(list(preset.features)),
+        )
+        for preset in presets
+    ]
     return Div(
         Div(
-            H4("选择因子", cls="text-sm font-semibold text-gray-600 mb-1"),
-            P(
-                "取消勾选即不参与训练与打分（全部取消表示使用全部因子）。鼠标悬停因子名可查看计算方法、含义与示例。",
-                cls="text-xs text-gray-500 mb-2",
+            Span(
+                "因子组合",
+                cls="w-16 whitespace-nowrap shrink-0 text-xs font-medium text-gray-600",
             ),
-            *groups,
+            fh.Select(
+                fh.Option("不使用组合（手动勾选因子）", value="", selected=True),
+                *example_options,
+                *user_options,
+                name="preset_id",
+                data_factor_preset="1",
+                onchange="qFactorPickerPreset(this)",
+                cls="q-input h-8 flex-1 min-w-0",
+            ),
+            A(
+                "管理组合",
+                href="/strategy/presets",
+                cls="whitespace-nowrap shrink-0 text-xs text-[#e41815]",
+            ),
+            cls="mb-3 flex items-center gap-2",
+        ),
+        P(
+            "选择组合后由组合决定因子，手选区会清空并禁用；切回「不使用组合」可恢复手选。"
+            "组合不绑定训练标签，标签以本步第一行为准。",
+            cls="mb-2 text-xs text-gray-500",
+        ),
+    )
+
+
+def _build_feature_selection_panel(
+    interval: str = "1d",
+    strategy_cls: Any = None,
+    prefill: Mapping[str, Any] | None = None,
+) -> Any:
+    """构建因子选择面板（向导第二步）。
+
+    顺序固定为「训练标签」→「因子组合」→「选择因子」；日线默认不选组合、
+    不勾任何因子；含 ``DEFAULT_FEATURES`` 的策略预勾选其默认因子集。
+    默认因子不在因子目录中时（1M 月度特征），本步允许不勾选而沿用默认集。
+    """
+    optional_default = default_features_outside_catalog(strategy_cls, interval)
+    return Div(
+        H4("因子与训练标签", cls="text-sm font-semibold text-gray-600 mb-2"),
+        Div(
+            Span(
+                "训练标签",
+                cls="w-16 whitespace-nowrap shrink-0 text-xs font-medium text-gray-600",
+            ),
+            fh.Select(
+                fh.Option("raw_return（未来收益）", value="raw_return", selected=True),
+                fh.Option("excess_mean（截面超额）", value="excess_mean"),
+                fh.Option("cs_rank（截面秩）", value="cs_rank"),
+                name="param_label_kind",
+                cls="q-input h-8 flex-1 min-w-0",
+            ),
+            cls="mb-2 flex items-center gap-2",
+        ),
+        P(
+            "训练标签决定模型学习的目标；因子组合只提供因子清单。",
+            cls="mb-3 text-xs text-gray-500",
+        ),
+        P(
+            "不勾选因子或组合时，沿用策略默认特征："
+            + " / ".join(str(item) for item in getattr(strategy_cls, "DEFAULT_FEATURES", ()) or ())
+            + "。",
+            cls="mb-3 text-xs text-gray-500",
         )
+        if optional_default
+        else None,
+        factor_picker(
+            interval,
+            field="param_features",
+            preset_select=_preset_selector(interval),
+            heading="选择因子",
+            selected=_default_wizard_features(strategy_cls, prefill),
+        ),
+        data_bt_features_optional="1" if optional_default else None,
     )
 
 
@@ -460,7 +546,29 @@ def _build_risk_selection_panel(
             )
         )
     if not cards:
-        cards.append(P("当前周期没有可安全回测的风控程序。", cls="text-sm text-gray-500"))
+        cards.append(
+            Div(
+                P(
+                    "当前没有可用于回测的风控程序。可以选择以下任一方式继续：",
+                    cls="text-sm text-gray-700",
+                ),
+                P(
+                    "1. 升级到 millionaire pro：内置真实交易与三重障碍风控程序，"
+                    "可直接在本步骤勾选。",
+                    cls="mt-2 text-sm text-gray-600",
+                ),
+                P(
+                    A(
+                        "2. 前往「系统维护 → 系统设置 → 风控扩展」编写用户风控扩展",
+                        href="/system/risk-extensions",
+                        cls="text-[#e41815] hover:underline",
+                    ),
+                    "：点「复制教学模板并启用」后自行编写，重启服务，再回到本向导勾选。",
+                    cls="mt-1 text-sm text-gray-600",
+                ),
+                cls="rounded-lg border border-amber-200 bg-amber-50 p-3 mb-2",
+            )
+        )
     return Div(
         Input(type="hidden", name="risk_selection_present", value="1"),
         H4("选择风控程序", cls="text-sm font-semibold text-gray-600 mb-1"),
@@ -487,14 +595,63 @@ def _build_risk_selection_panel(
     )
 
 
-def _build_backtest_step1(cls: Any, interval: str, prefill: dict[str, Any]) -> Any:
-    """Build the date, cash, strategy and trade parameter step."""
-    default_params = _get_strategy_default_params(cls)
-    strategy_params, trade_params = _split_backtest_params(default_params)
-    prefill_params = prefill.get("params") or {}
-    param_inputs = _build_param_inputs(strategy_params, labeled=False, overrides=prefill_params)
-    trade_param_inputs = _build_param_inputs(trade_params, labeled=True)
+_FEATURE_PANEL_PARAMS = {"bar_interval", "features", "label_kind"}
+
+
+def _benchmark_field(prefill: dict[str, Any]) -> Any:
+    """Render the optional benchmark input shared by every strategy backtest."""
+    from quantide.service.benchmarks import available_benchmark_options
+
+    options = available_benchmark_options()
+    datalist_options = [fh.Option("不设基准", value="")]
+    for opt in options:
+        suffix = "" if opt.available else "（本地暂无数据）"
+        datalist_options.append(fh.Option(f"{opt.label}{suffix}", value=opt.code))
     return Div(
+        Div(
+            Span("比较基准", cls="text-sm font-medium text-gray-500 w-24 shrink-0"),
+            Div(
+                Input(
+                    name="benchmark",
+                    type="text",
+                    list="backtest-benchmark-options",
+                    value=str(prefill.get("benchmark") or ""),
+                    placeholder="留空不设基准；可选指数或输入股票/ETF 代码",
+                    autocomplete="off",
+                    cls="q-input w-full",
+                ),
+                fh.Datalist(*datalist_options, id="backtest-benchmark-options"),
+                P(
+                    "默认不设基准；支持本地已同步的指数（如 000300.SH）或个股/ETF 代码。",
+                    cls="text-xs text-gray-500 mt-1",
+                ),
+                cls="flex-1",
+            ),
+            cls="flex items-start gap-2 mb-2",
+        )
+    )
+
+
+_ML_MODEL_PARAM_KEYS = ("top_k", "train_window", "future_return_horizon", "retrain_days")
+_ML_UNIVERSE_PARAM_KEYS = (
+    "universe_mode",
+    "index_pool_codes",
+    "universe_seed",
+    "market_cap_trim_pct",
+    "universe_size",
+    "universe_rebalance_days",
+)
+_ML_FILTER_PARAM_KEYS = (
+    "exclude_st",
+    "exclude_suspended",
+    "exclude_limit_locked_on_close",
+    "min_listing_days",
+)
+
+
+def _base_backtest_fields(interval: str, prefill: dict[str, Any]) -> list[Any]:
+    """Build the date, period, benchmark and log controls shared by every strategy."""
+    return [
         Div(
             Span("开始日期", cls="text-sm font-medium text-gray-500 w-24 shrink-0"),
             Input(
@@ -518,16 +675,6 @@ def _build_backtest_step1(cls: Any, interval: str, prefill: dict[str, Any]) -> A
             cls="flex items-center gap-2 mb-2",
         ),
         Div(
-            Span("初始资金", cls="text-sm font-medium text-gray-500 w-24 shrink-0"),
-            Input(
-                name="initial_cash",
-                type="number",
-                value="1000000",
-                cls="q-input w-full",
-            ),
-            cls="flex items-center gap-2 mb-2",
-        ),
-        Div(
             Span("周期", cls="text-sm font-medium text-gray-500 w-24 shrink-0"),
             Input(type="hidden", name="interval", value=interval),
             Span(
@@ -537,6 +684,7 @@ def _build_backtest_step1(cls: Any, interval: str, prefill: dict[str, Any]) -> A
             Span("（由策略固定）", cls="text-xs text-gray-500"),
             cls="flex items-center gap-2 mb-2",
         ),
+        _benchmark_field(prefill),
         Div(
             Span("日志保存", cls="text-sm font-medium text-gray-500 w-24 shrink-0"),
             fh.Label(
@@ -550,20 +698,104 @@ def _build_backtest_step1(cls: Any, interval: str, prefill: dict[str, Any]) -> A
             "开启后会在回测运行时同步写入本地 backtest_logs 目录，报告页可反复加载。",
             cls="ml-[6.75rem] mb-2 text-xs text-gray-500",
         ),
-        Div(H4("策略参数", cls="text-sm font-semibold text-gray-600 mt-3 mb-2"), *param_inputs),
-        Details(
-            Summary(
-                "交易参数（风险程序 / 滑点 / 手续费，一般无需修改）",
-                cls="cursor-pointer text-sm font-semibold text-gray-600",
-            ),
-            P(
-                "这些参数决定风险程序、成交与费用口径，默认按上次使用的值。",
-                cls="text-xs text-gray-500 mt-2 mb-2",
-            ),
-            *trade_param_inputs,
-            cls="mt-3 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2",
+    ]
+
+
+def _trade_parameter_group(trade_params: dict[str, Any], prefill: dict[str, Any]) -> Any:
+    """Build the folded cash, fill-mode, slippage and fee group."""
+    return Details(
+        Summary(
+            "交易参数（初始资金 / 成交模式 / 滑点 / 手续费）",
+            cls="cursor-pointer text-sm font-semibold text-gray-600",
         ),
+        P(
+            "这些参数决定初始资金、成交模式、滑点与费用口径；风控程序在后续步骤单独选择。",
+            cls="text-xs text-gray-500 mt-2 mb-2",
+        ),
+        Div(
+            Span("初始资金", cls="text-sm font-medium text-gray-500 w-48 shrink-0"),
+            Input(
+                name="initial_cash",
+                type="number",
+                value=str(prefill.get("initial_cash") or "1000000"),
+                cls="q-input w-full",
+            ),
+            cls="flex items-center gap-2 mb-2",
+        ),
+        *_build_param_inputs(trade_params, labeled=True, overrides=prefill.get("params") or {}),
+        cls="mt-3 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2",
+    )
+
+
+def _build_backtest_step1(
+    cls: Any,
+    interval: str,
+    prefill: dict[str, Any],
+    *,
+    feature_selection: bool = False,
+) -> Any:
+    """Build the date/cash/model parameter step.
+
+    For machine-learning strategies this step only carries the four model
+    parameters; the stock pool, filters and factors live in later steps so the
+    form has room to breathe.
+    """
+    default_params = _get_strategy_default_params(cls)
+    strategy_params, trade_params = _split_backtest_params(default_params, cls)
+    # ``bar_interval`` is fixed by the strategy and shown read-only above; never
+    # render it as an editable parameter.
+    strategy_params.pop("bar_interval", None)
+    if feature_selection:
+        strategy_params = {
+            key: strategy_params[key] for key in _ML_MODEL_PARAM_KEYS if key in strategy_params
+        }
+    else:
+        strategy_params = {
+            key: value for key, value in strategy_params.items() if key not in _FEATURE_PANEL_PARAMS
+        }
+    prefill_params = prefill.get("params") or {}
+    param_inputs = _build_param_inputs(strategy_params, labeled=True, overrides=prefill_params)
+    return Div(
+        *_base_backtest_fields(interval, prefill),
+        Div(
+            H4(
+                "模型参数" if feature_selection else "策略参数",
+                cls="text-sm font-semibold text-gray-600 mt-3 mb-2",
+            ),
+            *param_inputs,
+        ),
+        _trade_parameter_group(trade_params, prefill),
         data_bt_step="1",
+    )
+
+
+def _build_universe_filter_step(cls: Any, prefill: dict[str, Any]) -> Any:
+    """Build the stock-pool and exclusion-rule step used by ML strategies."""
+    default_params = _get_strategy_default_params(cls)
+    prefill_params = prefill.get("params") or {}
+    universe_params = {
+        key: default_params[key] for key in _ML_UNIVERSE_PARAM_KEYS if key in default_params
+    }
+    filter_params = {
+        key: default_params[key] for key in _ML_FILTER_PARAM_KEYS if key in default_params
+    }
+    return Div(
+        H4("股票池构建", cls="text-sm font-semibold text-gray-600 mb-1"),
+        P(
+            "所有模式都按各交易日当时可见的数据构建股票池，不会引入未来信息。",
+            cls="text-xs text-gray-500 mb-2",
+        ),
+        *_build_param_inputs(
+            universe_params, labeled=True, overrides=prefill_params, link_universe=True
+        ),
+        H4("股票过滤器（剔除规则）", cls="text-sm font-semibold text-gray-600 mt-4 mb-1"),
+        P(
+            "这些规则适用于所有股票池模式。",
+            cls="text-xs text-gray-500 mb-2",
+        ),
+        *_build_param_inputs(filter_params, labeled=True, overrides=prefill_params),
+        data_bt_step="2",
+        cls="hidden",
     )
 
 
@@ -572,82 +804,73 @@ def _build_backtest_steps(
     cls: Any,
     interval: str,
     supports_feature_selection: bool,
-) -> list[Any]:
+    *,
+    prefill: dict[str, Any],
+) -> tuple[list[Any], list[str]]:
     """Build only the steps relevant to the selected strategy."""
-    steps: list[Any] = [step1]
     if supports_feature_selection:
-        steps.append(Div(_build_feature_selection_panel(), data_bt_step="2", cls="hidden"))
-    steps.append(
+        nodes: list[Any] = [
+            step1,
+            _build_universe_filter_step(cls, prefill),
+            Div(
+                _build_feature_selection_panel(interval, strategy_cls=cls, prefill=prefill),
+                data_bt_step="3",
+                cls="hidden",
+            ),
+            Div(
+                _build_risk_selection_panel(cls, interval),
+                data_bt_step="4",
+                cls="hidden",
+            ),
+        ]
+        labels = ["基础与模型参数", "股票池与过滤器", "训练标签与因子", "选择风控"]
+        return nodes, labels
+    nodes = [
+        step1,
         Div(
             _build_risk_selection_panel(cls, interval),
-            data_bt_step="3" if supports_feature_selection else "2",
+            data_bt_step="2",
             cls="hidden",
-        )
-    )
-    return steps
-
-
-def _build_backtest_footer(name: str, supports_feature_selection: bool) -> list[Any]:
-    """Build wizard navigation controls for the available steps."""
-    controls: list[Any] = [
-        strategy_close_button("取消", data_bt_show="1"),
-        Button(
-            "上一步",
-            type="button",
-            cls="btn btn-ghost",
-            onclick="showBacktestStep(1)",
-            data_bt_show="2",
         ),
     ]
-    next_class = "q-btn q-btn--outline-brand"
-    if supports_feature_selection:
-        controls.extend(
-            [
-                Button(
-                    "上一步",
-                    type="button",
-                    cls="btn btn-ghost",
-                    onclick="showBacktestStep(2)",
-                    data_bt_show="3",
-                ),
-                Button(
-                    "下一步：选择因子",
-                    type="button",
-                    cls=next_class,
-                    onclick="showBacktestStep(2)",
-                    data_bt_show="1",
-                ),
-                Button(
-                    "下一步：选择风控",
-                    type="button",
-                    cls=next_class,
-                    onclick="showBacktestStep(3)",
-                    data_bt_show="2",
-                ),
-            ]
-        )
-        start_step = "3"
-    else:
+    return nodes, ["基础与参数", "选择风控"]
+
+
+def _build_backtest_footer(name: str, labels: list[str]) -> list[Any]:
+    """Build wizard navigation controls for the available steps."""
+    total = len(labels)
+    controls: list[Any] = [strategy_close_button("取消", data_bt_show="1")]
+    for step in range(2, total + 1):
         controls.append(
             Button(
-                "下一步：选择风控",
+                "上一步",
                 type="button",
-                cls=next_class,
-                onclick="showBacktestStep(2)",
-                data_bt_show="1",
+                cls="btn btn-ghost",
+                onclick=f"showBacktestStep({step - 1})",
+                data_bt_show=str(step),
             )
         )
-        start_step = "2"
+    next_class = "q-btn q-btn--outline-brand"
+    for step in range(1, total):
+        controls.append(
+            Button(
+                f"下一步：{labels[step]}",
+                type="button",
+                cls=next_class,
+                onclick=f"showBacktestStep({step + 1})",
+                data_bt_show=str(step),
+            )
+        )
     controls.append(
         Button(
             "开始运行",
             type="button",
             cls="q-btn",
-            onclick="this.disabled=true;this.setAttribute('aria-busy','true');this.textContent='启动中...';",
+            data_bt_submit="1",
             hx_post=f"/strategy/{name}/backtest/run",
             hx_target="#modal-container",
             hx_include="closest form",
-            data_bt_show=start_step,
+            data_bt_show=str(total),
         )
     )
     return controls
@@ -666,20 +889,33 @@ def backtest_modal(name: str, req: Request | None = None) -> Any:
     if not cls:
         return "Strategy not found"
 
-    interval = BacktestRunner.strategy_interval(cls)
-    prefill = _decode_backtest_prefill(req)
-    supports_feature_selection = bool(getattr(cls, "SUPPORTS_FEATURE_SELECTION", False))
-    steps = _build_backtest_steps(
-        _build_backtest_step1(cls, interval, prefill),
-        cls,
-        interval,
-        supports_feature_selection,
-    )
-    footer_controls = _build_backtest_footer(name, supports_feature_selection)
+    try:
+        interval = BacktestRunner.strategy_interval(cls)
+        display_name = _strategy_display_name(name, cls)
+        prefill = _decode_backtest_prefill(req)
+        supports_feature_selection = bool(getattr(cls, "SUPPORTS_FEATURE_SELECTION", False))
+        steps, labels = _build_backtest_steps(
+            _build_backtest_step1(
+                cls, interval, prefill, feature_selection=supports_feature_selection
+            ),
+            cls,
+            interval,
+            supports_feature_selection,
+            prefill=prefill,
+        )
+    except ValueError as exc:
+        return _strategy_dialog_modal(
+            "回测配置无效",
+            P(str(exc), cls="text-sm text-red-600 whitespace-pre-wrap"),
+            strategy_close_button("关闭"),
+            modal_id="backtest-error-modal",
+            width_cls="max-w-lg",
+        )
+    footer_controls = _build_backtest_footer(name, labels)
     return Div(
         Div(
             Div(
-                H3(f"运行回测 - {name}", cls="text-lg font-bold"),
+                H3(f"运行回测 - {display_name}", cls="text-lg font-bold"),
                 Span(
                     f"第 1 / {len(steps)} 步",
                     id="backtest-step-indicator",
@@ -695,7 +931,7 @@ def backtest_modal(name: str, req: Request | None = None) -> Any:
             cls="backtest-dialog",
             role="dialog",
             aria_modal="true",
-            aria_label=f"运行回测 - {name}",
+            aria_label=f"运行回测 - {display_name}",
         ),
         Script(BACKTEST_WIZARD_SCRIPT),
         cls="backtest-dialog-overlay",
@@ -722,6 +958,7 @@ def _backtest_report_row(
         return None
     name = str(row.get("name") or "--")
     strategy_cls = strategies.get(name)
+    display_name = _strategy_display_name(name, strategy_cls)
     params_text = _backtest_parameters_text(
         _extract_params_from_info(row.get("info")), strategy_cls
     )
@@ -741,7 +978,7 @@ def _backtest_report_row(
     )
 
     return Tr(
-        _build_backtest_name_cell(name, portfolio_id, row.get("start"), row.get("end")),
+        _build_backtest_name_cell(display_name, portfolio_id, row.get("start"), row.get("end")),
         Td(_strategy_version(strategy_cls), cls="text-gray-600"),
         _foldable_cell(params_text),
         Td(_format_percent(annual_return), cls=f"{annual_cls} font-medium"),

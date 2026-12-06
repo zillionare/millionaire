@@ -3,6 +3,10 @@
         var dateAxis = @@date_axis_json@@;
         var totalSeries = @@total_series_json@@;
         var benchmarkSeries = @@benchmark_series_json@@;
+        var benchmarkName = @@benchmark_name_json@@;
+        var hasBenchmark = Boolean(benchmarkName) && benchmarkSeries.some(function(v) {
+            return v !== null && v !== undefined;
+        });
         var dailyPnlSeries = @@daily_pnl_json@@;
         var tradeCountSeries = @@trade_count_json@@;
         var seriesData = {
@@ -14,6 +18,13 @@
         };
         var option = {
             tooltip: { trigger: 'axis' },
+            legend: {
+                top: 6,
+                icon: 'roundRect',
+                itemWidth: 10,
+                itemHeight: 10,
+                data: hasBenchmark ? ['总资产', benchmarkName] : ['总资产']
+            },
             grid: [
                 { left: 60, right: 20, top: 40, height: 200 },
                 { left: 60, right: 20, top: 260, height: 110 },
@@ -44,9 +55,9 @@
                     itemStyle: { color: '#d9534f' }
                 },
                 {
-                    name: '基准',
+                    name: benchmarkName || '基准',
                     type: 'line',
-                    data: benchmarkSeries,
+                    data: hasBenchmark ? benchmarkSeries : [],
                     smooth: true,
                     xAxisIndex: 0,
                     yAxisIndex: 0,
@@ -130,9 +141,19 @@
             return filtered;
         }
 
+        function hasBenchmarkData(name, values) {
+            return Boolean(name) && Array.isArray(values) && values.some(function(v) {
+                return v !== null && v !== undefined;
+            });
+        }
+
         function updateChart(series) {
             var filtered = filterSeries(series);
+            var showBenchmark = hasBenchmarkData(benchmarkName, filtered.benchmark);
             chart.setOption({
+                legend: {
+                    data: showBenchmark ? ['总资产', benchmarkName] : ['总资产']
+                },
                 xAxis: [
                     { data: filtered.dateAxis },
                     { data: filtered.dateAxis },
@@ -140,7 +161,10 @@
                 ],
                 series: [
                     { data: filtered.total },
-                    { data: filtered.benchmark },
+                    {
+                        name: benchmarkName || '基准',
+                        data: showBenchmark ? filtered.benchmark : []
+                    },
                     { data: filtered.dailyPnl },
                     { data: filtered.tradeCount }
                 ]
@@ -243,6 +267,11 @@
                 var data = JSON.parse(event.data);
                 if (data.series) {
                     var series = data.series;
+                    if (series.benchmark_label) {
+                        benchmarkName = '基准（' + series.benchmark_label + '）';
+                    } else if (series.benchmark_code === '') {
+                        benchmarkName = '';
+                    }
                     seriesData = {
                         dateAxis: series.date_axis,
                         total: series.total,

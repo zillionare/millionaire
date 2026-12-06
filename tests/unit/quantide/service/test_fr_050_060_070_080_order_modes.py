@@ -111,12 +111,12 @@ def test_fr_050_060_070_modes_are_string_enum():
         assert isinstance(mode, str)
 
 def test_fill_timing_auction_close_resolves_to_1457():
-    """fill_timing=auction_close → 14:57 决策/成交."""
+    """D-47: auction_close and close merge; default n=3 → 14:57 decision/execution."""
     runner = BacktestRunner()
     timing, cheat, tm = runner._resolve_fill_timing(
         _DummyBase, {"fill_timing": "auction_close"}
     )
-    assert timing == "auction_close"
+    assert timing == "cheat_on_close"
     assert cheat is True
     assert tm == (14, 57)
 
@@ -138,6 +138,6 @@ def test_fill_timing_defaults_to_legacy_cheat_on_close():
     timing, cheat, tm = runner._resolve_fill_timing(
         _DummyBase, {"cheat_on_close": True}
     )
-    assert timing == "close"
+    assert timing == "cheat_on_close"
     assert cheat is True
     assert tm == runner._resolve_cheat_on_close_time(True)

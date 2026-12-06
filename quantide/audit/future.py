@@ -9,7 +9,7 @@ import math
 import random
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import polars as pl
 
@@ -59,8 +59,19 @@ class PerturbationResult:
 
 
 def frame_digest(frame: pl.DataFrame) -> str:
+    """Return a content digest that ignores buffer layout, not just values.
+
+    Two frames can compare equal (``DataFrame.equals``) yet serialize to
+    different IPC bytes when one keeps a source validity bitmap or a multi-chunk
+    layout — e.g. a filtered prefix of a column that had nulls later on.  The
+    future-invariance check compares digests, so hashing raw bytes would report a
+    spurious leak (the built-in ``m30_limit_distance`` hit exactly that).  Gather
+    into one fresh, tightly packed copy first; it is content-preserving and
+    leaves genuinely different frames different.
+    """
+    canonical = frame.gather(pl.arange(frame.height, eager=True)) if frame.height else frame
     buffer = io.BytesIO()
-    frame.write_ipc(buffer, compression="uncompressed")
+    canonical.write_ipc(buffer, compression="uncompressed")
     return hashlib.sha256(buffer.getvalue()).hexdigest()
 
 
@@ -84,10 +95,52 @@ def _is_future(value: Any, cutoff: Any) -> bool:
     return bool(value > cutoff)
 
 
+def _aligned_cutoff(series: pl.Series, cutoff: Any) -> tuple[pl.Series, Any]:
+    """Align a column and cutoff on the comparison ``_is_future`` performs.
+
+    ``_is_future`` never converts between zones: a naive side adopts the other
+    side's tzinfo, so the wall time is compared as written.  Polars rejects any
+    mixed naive/aware comparison, so a naive column drops the cutoff's tzinfo
+    (wall clock preserved) and an aware column compares instants in UTC or,
+    against a naive cutoff, its own wall clock.
+    """
+    dtype = series.dtype
+    if dtype == pl.Date:
+        return series, cutoff.date() if isinstance(cutoff, dt.datetime) else cutoff
+    if not isinstance(dtype, pl.Datetime):
+        return series, cutoff
+    limit = cutoff if isinstance(cutoff, dt.datetime) else dt.datetime.combine(cutoff, dt.time.max)
+    if dtype.time_zone is None:
+        return series, limit.replace(tzinfo=None)
+    if limit.tzinfo is None:
+        return series.dt.replace_time_zone(None), limit
+    return series.dt.convert_time_zone("UTC"), limit.astimezone(dt.UTC)
+
+
+def _strictly_after(series: pl.Series, limit: Any) -> list[int]:
+    """Row indices whose value is strictly after ``limit``; nulls never match."""
+    return [int(index) for index in series.gt(limit).fill_null(False).arg_true().to_list()]
+
+
 def _future_rows(frame: pl.DataFrame, cutoff: Any, available_col: str) -> list[int]:
+    """Return row indices whose availability is strictly after the cutoff.
+
+    Date and microsecond-or-coarser naive Datetime columns take a vectorized
+    comparison; tz-aware dtypes, nanosecond columns (whose Python conversion
+    historically truncates to microseconds) and exotic dtypes keep the
+    per-value contract so the comparison semantics stay identical.
+    """
     if available_col not in frame.columns:
         raise ValueError(f"frame missing availability column: {available_col}")
-    values = frame[available_col].to_list()
+    series = frame[available_col]
+    dtype = series.dtype
+    if dtype == pl.Date:
+        _, limit = _aligned_cutoff(series, cutoff)
+        return _strictly_after(series, limit)
+    if isinstance(dtype, pl.Datetime) and dtype.time_zone is None and dtype.time_unit != "ns":
+        aligned, limit = _aligned_cutoff(series, cutoff)
+        return _strictly_after(aligned, limit)
+    values = series.to_list()
     return [
         index
         for index, value in enumerate(values)
@@ -100,14 +153,23 @@ def _is_null(value: Any) -> bool:
 
 
 def _bounds(series: pl.Series) -> tuple[float, float]:
-    finite = [
-        float(value)
-        for value in series.to_list()
-        if isinstance(value, (int, float)) and math.isfinite(float(value))
-    ]
-    if not finite:
+    if series.dtype not in NUMERIC_DTYPES:
+        finite = [
+            float(value)
+            for value in series.to_list()
+            if isinstance(value, (int, float)) and math.isfinite(float(value))
+        ]
+        if not finite:
+            return 0.0, 0.0
+        return min(finite), max(finite)
+    values = series.cast(pl.Float64)
+    values = values.filter(values.is_finite())
+    if values.len() == 0:
         return 0.0, 0.0
-    return min(finite), max(finite)
+    return (
+        cast(float, values.min()),
+        cast(float, values.max()),
+    )
 
 
 def _replacements(
@@ -148,7 +210,8 @@ def perturb_frame(
     if not future:
         return frame.clone()
     positive = set(positive_columns)
-    result = frame.clone()
+    result = frame
+    changed = False
     for column in frame.columns:
         dtype = frame[column].dtype
         if column == available_col or dtype not in NUMERIC_DTYPES:
@@ -156,27 +219,37 @@ def perturb_frame(
         replacements = _replacements(
             frame[column], mode, seed, column in positive, column, len(future)
         )
-        values = frame[column].to_list()
-        for index, value in zip(future, replacements, strict=True):
-            values[index] = round(value) if dtype in INTEGER_DTYPES else value
-        result = result.with_columns(pl.Series(column, values, dtype=dtype))
-    return result
+        if dtype in INTEGER_DTYPES:
+            replacements = [round(value) for value in replacements]
+        scattered = frame[column].scatter(future, pl.Series(column, replacements, dtype=dtype))
+        result = result.with_columns(scattered.alias(column))
+        changed = True
+    return result if changed else frame.clone()
 
 
 def _before_cutoff(frame: pl.DataFrame, date_col: str, cutoff: Any) -> pl.DataFrame:
     if date_col not in frame.columns:
         raise ValueError(f"pipeline output missing date column: {date_col}")
-    dtype = frame[date_col].dtype
-    if dtype == pl.Datetime and not isinstance(cutoff, dt.datetime):
-        cutoff = dt.datetime.combine(cutoff, dt.time.max)
-    elif dtype == pl.Date and isinstance(cutoff, dt.datetime):
-        cutoff = cutoff.date()
-    return frame.filter(pl.col(date_col) <= cutoff)
+    series, limit = _aligned_cutoff(frame[date_col], cutoff)
+    return frame.filter(series.le(limit))
 
 
 def _first_difference(
     expected: pl.DataFrame, actual: pl.DataFrame, date_col: str
 ) -> dict[str, Any]:
+    primitive = all(not dtype.is_nested() for dtype in expected.schema.values())
+    # The historical to_dicts path converts datetimes to Python microseconds;
+    # keep that contract for nanosecond columns instead of reporting a
+    # sub-microsecond difference the old evidence could not see.
+    no_sub_microsecond = all(
+        not (isinstance(dtype, pl.Datetime) and dtype.time_unit == "ns")
+        for dtype in expected.schema.values()
+    )
+    if expected.schema == actual.schema and primitive and no_sub_microsecond:
+        try:
+            return _first_difference_frame(expected, actual, date_col)
+        except (pl.exceptions.PolarsError, TypeError):
+            pass
     expected_rows = expected.to_dicts()
     actual_rows = actual.to_dicts()
     for index, (left, right) in enumerate(zip(expected_rows, actual_rows, strict=False)):
@@ -207,6 +280,51 @@ def _first_difference(
     return {}
 
 
+def _first_difference_frame(
+    expected: pl.DataFrame, actual: pl.DataFrame, date_col: str
+) -> dict[str, Any]:
+    """Vectorized first-difference scan for equal primitive schemas."""
+    limit = min(expected.height, actual.height)
+    first: tuple[int, str] | None = None
+    for column in sorted(expected.columns):
+        left = expected[column].head(limit)
+        right = actual[column].head(limit)
+        different = (left != right) | (left.is_null() != right.is_null())
+        if left.dtype in (pl.Float32, pl.Float64):
+            # Python compares NaN as unequal even against itself.
+            different = different | (left.is_nan() & right.is_nan())
+        hits = different.fill_null(False).arg_true()
+        if hits.len() == 0:
+            continue
+        index = int(hits[0])
+        if first is None or index < first[0]:
+            first = (index, column)
+    if first is not None:
+        index, column = first
+        left_row = expected.row(index, named=True) if index < expected.height else {}
+        right_row = actual.row(index, named=True) if index < actual.height else {}
+        return {
+            "row": index,
+            "time": str(left_row.get(date_col, "")),
+            "asset": str(left_row.get("asset", "")),
+            "column": column,
+            "expected": left_row.get(column),
+            "actual": right_row.get(column),
+            "kind": "future_dependency",
+        }
+    if expected.height != actual.height:
+        return {
+            "row": limit,
+            "time": "",
+            "asset": "",
+            "column": "",
+            "expected": expected.height,
+            "actual": actual.height,
+            "kind": "row_count_mismatch",
+        }
+    return {}
+
+
 def _numeric_columns(frame: pl.DataFrame, available_col: str) -> list[str]:
     return [
         column
@@ -223,9 +341,10 @@ def _changed_cells(
 ) -> int:
     changed = 0
     for column in columns:
-        before = original[column].to_list()
-        after = perturbed[column].to_list()
-        changed += sum(1 for index in indices if before[index] != after[index])
+        before = original[column].gather(indices)
+        after = perturbed[column].gather(indices)
+        different = (before != after) | (before.is_null() != after.is_null())
+        changed += int(different.fill_null(False).sum())
     return changed
 
 
@@ -235,11 +354,7 @@ def effective_values(frame: pl.DataFrame) -> int:
     for column in frame.columns:
         if column in _KEY_COLUMNS or frame[column].dtype not in NUMERIC_DTYPES:
             continue
-        total += sum(
-            1
-            for value in frame[column].to_list()
-            if isinstance(value, (int, float)) and math.isfinite(float(value))
-        )
+        total += int(frame[column].is_finite().sum())
     return total
 
 

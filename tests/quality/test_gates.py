@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts import check_quality, check_test_results
+from scripts import check_quality, check_test_results, check_web_payload
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -132,7 +132,13 @@ class EvidenceGateTests(unittest.TestCase):
             path.write_text("VALUE = 1\n")
         with patch.object(check_quality, "ROOT", self.directory):
             commands = check_quality.commands(sys.executable)
-        for _, command in commands:
+        analyzers = [
+            command
+            for _, command in commands
+            if any(tool in command for tool in ("ruff", "flake8", "pylint"))
+        ]
+        self.assertTrue(analyzers)
+        for command in analyzers:
             self.assertIn("quantide/service/runtime.py", command)
             self.assertIn("scripts/check.py", command)
 
@@ -173,6 +179,7 @@ class EvidenceGateTests(unittest.TestCase):
             {"name": "lint", "exit_code": 1},
             {"name": "complexity", "exit_code": 0},
             {"name": "duplication", "exit_code": 0},
+            {"name": "web-payload", "exit_code": 0},
         ]
         with (
             patch.object(check_quality, "tool_versions", return_value={}),
@@ -181,7 +188,7 @@ class EvidenceGateTests(unittest.TestCase):
         ):
             code = check_quality.main(["--report", str(report)])
         self.assertEqual(code, 1)
-        self.assertEqual(scans.call_count, 3)
+        self.assertEqual(scans.call_count, 4)
         self.assertFalse(json.loads(report.read_text())["passed"])
 
     def test_a_source_change_during_the_scan_cannot_receive_passing_evidence(self):
@@ -195,6 +202,79 @@ class EvidenceGateTests(unittest.TestCase):
             code = check_quality.main(["--report", str(report)])
         self.assertEqual(code, 1)
         self.assertIn("changed during scan", json.loads(report.read_text())["error"])
+
+
+class WebPayloadGateTests(unittest.TestCase):
+    """A page may not silently grow past the compressed payload budget."""
+
+    def test_shared_head_counts_local_pico_stylesheet(self):
+        assert "/static/vendor/pico-2.1.1.min.css" in check_web_payload.shared_head_urls()
+
+    def test_query_versioned_references_are_still_measured(self):
+        urls = check_web_payload.static_references(
+            '<script src="/static/app.js?v=2026-11"></script>'
+            "<link href='/static/vendor/lib-1.2.3.css?cache=1'>"
+        )
+
+        self.assertEqual(urls, {"/static/app.js", "/static/vendor/lib-1.2.3.css"})
+
+    def test_dynamic_references_are_not_treated_as_concrete_assets(self):
+        urls = check_web_payload.static_references(
+            '<script src="/static/{name}.js"></script>'
+            '<script src="/static/${name}.js"></script>'
+        )
+
+        self.assertEqual(urls, set())
+
+    def test_oversized_single_asset_is_rejected(self):
+        sizes = [
+            check_web_payload.AssetSize(
+                url="/static/vendor/huge.js",
+                raw=check_web_payload.ASSET_BUDGET + 1,
+                compressed=check_web_payload.ASSET_BUDGET + 1,
+            )
+        ]
+
+        problems = check_web_payload.budget_violations(
+            sizes, total_budget=check_web_payload.PAGE_BUDGET, label="page"
+        )
+
+        self.assertTrue(any("huge.js" in problem for problem in problems))
+
+    def test_total_payload_over_budget_is_rejected(self):
+        sizes = [
+            check_web_payload.AssetSize(
+                url=f"/static/vendor/part-{index}.js", raw=1024, compressed=1024
+            )
+            for index in range(3)
+        ]
+
+        problems = check_web_payload.budget_violations(
+            sizes, total_budget=2048, label="shared head"
+        )
+
+        self.assertEqual(len(problems), 1)
+        self.assertIn("shared head", problems[0])
+
+    def test_uncompressed_huge_file_is_rejected(self):
+        sizes = [
+            check_web_payload.AssetSize(
+                url="/static/vendor/raw.bin",
+                raw=check_web_payload.RAW_ASSET_LIMIT + 1,
+                compressed=128 * 1024,
+            )
+        ]
+
+        problems = check_web_payload.budget_violations(
+            sizes, total_budget=check_web_payload.PAGE_BUDGET, label="page"
+        )
+
+        self.assertTrue(any("raw.bin" in problem for problem in problems))
+
+    def test_current_tree_fits_the_budgets(self):
+        problems, summary = check_web_payload.collect_violations()
+
+        self.assertEqual(problems, [], "\n".join(summary))
 
 
 if __name__ == "__main__":

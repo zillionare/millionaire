@@ -1,3 +1,4 @@
+import os
 import sys
 import textwrap
 from collections.abc import Generator
@@ -74,6 +75,57 @@ def test_scan_and_cache_prefers_user_directory_when_strategy_name_conflicts(
     sys.modules.pop(module_name, None)
 
 
+def test_load_from_cache_refreshes_stale_docstring_description(db: Any, tmp_path: Path) -> None:
+    """加载缓存时应把已修改的 ``__doc__`` 同步回 ``strategy_info``。"""
+    from quantide.data.models.strategy_config import StrategyInfo
+    from quantide.service.discovery import StrategyLoader
+
+    module_name = f"doc_sync_{uuid4().hex}"
+    strategy_file = tmp_path / f"{module_name}.py"
+
+    def write_doc(doc: str) -> None:
+        strategy_file.write_text(
+            "from quantide.core.strategy import BaseStrategy\n\n\n"
+            "class DocSyncStrategy(BaseStrategy):\n"
+            f'    """{doc}"""\n',
+            encoding="utf-8",
+        )
+
+    write_doc("旧简介")
+    db["strategy_info"].insert(
+        StrategyInfo(
+            name="DocSyncStrategy",
+            module_path=module_name,
+            file_path=str(strategy_file),
+            description="旧简介",
+            version="1.0.0",
+            params="{}",
+            scan_dir=str(tmp_path),
+            strategy_type="independent",
+        ).to_dict(),
+        pk=StrategyInfo.__pk__,
+    )
+
+    loader = StrategyLoader()
+    sys.path.insert(0, str(tmp_path))
+    try:
+        loader.load_from_cache()
+        assert loader.get_strategy_info("DocSyncStrategy").description == "旧简介"
+
+        write_doc("更新后的中文简介")
+        stat = strategy_file.stat()
+        os.utime(strategy_file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+        loader.load_from_cache()
+
+        info = loader.get_strategy_info("DocSyncStrategy")
+        assert info is not None
+        assert info.description == "更新后的中文简介"
+    finally:
+        sys.modules.pop(module_name, None)
+        if str(tmp_path) in sys.path:
+            sys.path.remove(str(tmp_path))
+
+
 def test_automatic_builtin_registration_keeps_user_override(db: Any, tmp_path: Path) -> None:
     from quantide.service.discovery import StrategyLoader
 
@@ -94,7 +146,7 @@ def test_automatic_builtin_registration_keeps_user_override(db: Any, tmp_path: P
     loader.ensure_builtin_strategies()
     result = loader.load_from_cache()
     assert result["DualMAStrategy"].__module__ == "custom_dual"
-    assert "MLMomentumReversalStrategy" in result
+    assert "LightGBM1DStrategy" in result
     sys.modules.pop("custom_dual", None)
 
 

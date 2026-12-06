@@ -21,9 +21,6 @@ from monsterui.all import (
 )
 
 from quantide.config.branding import get_branding
-from quantide.config.dev_stubs import (
-    dev_stubs_enabled,
-)
 from quantide.core.init_wizard_steps import WIZARD_TOTAL_STEPS, build_wizard_steps
 from quantide.service.init_wizard import init_wizard
 from quantide.web.layouts.base import BaseLayout
@@ -46,9 +43,11 @@ from quantide.web.pages.wizard_step_views import (
     Step1_Welcome,
     Step2_Runtime,
     Step3_Admin,
+    Step4_AI,
     Step4_Gateway,
     Step5_DataSetup,
     Step6_Complete,
+    _data_source_next_label,
 )
 
 
@@ -57,9 +56,10 @@ def _build_step_content(step: int, state_dict: dict[str, Any]) -> Any:
         1: Step1_Welcome,
         2: lambda: Step2_Runtime(state_dict),
         3: lambda: Step3_Admin(state_dict),
-        4: lambda: Step5_DataSetup(state_dict),
-        5: lambda: Step4_Gateway(state_dict),
-        6: lambda: Step6_Complete(state_dict),
+        4: Step4_AI,
+        5: lambda: Step5_DataSetup(state_dict),
+        6: lambda: Step4_Gateway(state_dict),
+        7: lambda: Step6_Complete(state_dict),
     }
     builder = step_content_builders.get(step, Step1_Welcome)
     return builder()
@@ -90,10 +90,12 @@ def _render_wizard_body(step_content: Any) -> Any:
     )
 
 
-def _render_wizard_footer(step: int, *, show_buttons: bool = True) -> Any:
+def _render_wizard_footer(
+    step: int, *, show_buttons: bool = True, next_label: str | None = None
+) -> Any:
     children: list[Any] = []
     if show_buttons:
-        children.append(WizardButtons(step))
+        children.append(WizardButtons(step, next_label=next_label))
     return Div(*children, id="wizard-footer-region", cls="wizard-region")
 
 
@@ -104,12 +106,13 @@ def _render_wizard_form(
     current_step_value: int | None = None,
     error_message: str | None = None,
     show_buttons: bool = True,
+    next_label: str | None = None,
 ) -> Any:
     children: list[Any] = [
         Input(type="hidden", name="_current_step", value=str(current_step_value or step)),
         _render_wizard_header(step, error_message),
         _render_wizard_body(Div(step_content, id="wizard-content")),
-        _render_wizard_footer(step, show_buttons=show_buttons),
+        _render_wizard_footer(step, show_buttons=show_buttons, next_label=next_label),
     ]
     return Form(*children, cls="flex-1", id="wizard-form-container")
 
@@ -123,6 +126,7 @@ def _render_wizard_main_content(
     error_message: str | None = None,
     show_buttons: bool = True,
     extra_nodes: tuple[Any, ...] = (),
+    next_label: str | None = None,
 ) -> FT:
     resolved_error_message = _get_download_error(step, error_message)
     form = _render_wizard_form(
@@ -131,6 +135,7 @@ def _render_wizard_main_content(
         current_step_value=current_step_value,
         error_message=resolved_error_message,
         show_buttons=show_buttons,
+        next_label=next_label,
     )
     return Div(
         Div(
@@ -155,9 +160,8 @@ def _navigation_button(title: Any, target: Any, nav: Any, primary: Any = False) 
         type="submit",
         name="nav",
         value=nav,
-        cls="btn px-5 py-2.5 rounded-md font-medium text-sm",
-        style=f"background: {PRIMARY_COLOR if primary else 'white'}; "
-        f"color: {'white' if primary else '#374151'}; border: 1px solid #d1d5db;",
+        cls="q-btn q-btn--primary" if primary else "q-btn",
+        style="min-width: 96px;",
         hx_post=_with_force_query(target),
         hx_target="#wizard-main-container",
         hx_swap="innerHTML",
@@ -167,11 +171,13 @@ def _navigation_button(title: Any, target: Any, nav: Any, primary: Any = False) 
     )
 
 
-def WizardButtons(current_step: int, total_steps: int = WIZARD_TOTAL_STEPS) -> Any:
+def WizardButtons(
+    current_step: int, total_steps: int = WIZARD_TOTAL_STEPS, *, next_label: str | None = None
+) -> Any:
     """Keep configuration navigation separate from the explicit history download."""
     if current_step >= total_steps:
         state = init_wizard.get_state()
-        if not state.init_completed and not dev_stubs_enabled():
+        if not state.init_completed:
             return _download_buttons()
         return Div(
             _navigation_button("进入系统", "/init-wizard/complete", "next", True),
@@ -182,7 +188,10 @@ def WizardButtons(current_step: int, total_steps: int = WIZARD_TOTAL_STEPS) -> A
         previous.append(
             _navigation_button("上一步", f"/init-wizard/step/{current_step - 1}", "prev")
         )
-    label = "检测并继续" if current_step == 4 and not dev_stubs_enabled() else "下一步"
+    if next_label is None and current_step == 5:
+        state = init_wizard.get_state()
+        next_label = _data_source_next_label(getattr(state, "data_source", "tushare"))
+    label = next_label or ("检测并继续" if current_step == 5 else "下一步")
     return Div(
         Div(*previous),
         _navigation_button(label, f"/init-wizard/step/{current_step + 1}", "next", True),
@@ -193,7 +202,7 @@ def WizardButtons(current_step: int, total_steps: int = WIZARD_TOTAL_STEPS) -> A
 def _download_buttons() -> Any:
     """Start history download only after the user confirms all configuration."""
     return Div(
-        _navigation_button("上一步", "/init-wizard/step/5", "prev"),
+        _navigation_button("上一步", "/init-wizard/step/6", "prev"),
         _navigation_button("开始下载历史数据", "/init-wizard/download", "next", True),
         cls="flex justify-between items-center",
     )
@@ -214,7 +223,7 @@ def InitWizardPage(step: int = 1, form_data: dict[str, Any] | None = None) -> FT
 
     return BaseLayout(
         Div(
-            Link(rel="stylesheet", href="/static/init-wizard.css?v=2"),
+            Link(rel="stylesheet", href="/static/init-wizard.css?v=5"),
             Div(_render_wizard_main_content(step, state_dict), id="wizard-main-container"),
         ),
         page_title=f"系统初始化 - {get_branding().product_name}",
@@ -223,6 +232,9 @@ def InitWizardPage(step: int = 1, form_data: dict[str, Any] | None = None) -> FT
 
 def SyncProgressDialog() -> Any:
     """同步进度对话框"""
+    from quantide.service.baostock_usage import read_local_usage, usage_lines
+
+    headline, detail = usage_lines(read_local_usage())
     return Div(
         # 遮罩层
         Div(
@@ -254,6 +266,18 @@ def SyncProgressDialog() -> Any:
                     "正在连接数据源...",
                     id="sync-status",
                     cls="text-sm text-gray-500 mb-4",
+                ),
+                P("", id="sync-minute30", cls="text-sm text-sky-700 mb-2"),
+                P(f"{headline}；{detail}", id="sync-usage", cls="text-xs text-gray-500 mb-4"),
+                Button(
+                    "进入系统",
+                    type="button",
+                    id="sync-enter-button",
+                    cls="btn px-4 py-2 rounded-md font-medium text-sm",
+                    style=(
+                        "display: none; background: white; color: #374151; border: 1px "
+                        "solid #d1d5db;"
+                    ),
                 ),
                 Button(
                     "返回表单",

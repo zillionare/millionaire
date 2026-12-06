@@ -1,4 +1,4 @@
-"""True monthly 3/12 moving-average strategy example."""
+"""月线均线择时策略示例：按已收盘月线计算 3 月与 12 月均线。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from quantide.config.settings import get_timezone
 from quantide.core.enums import FrameType
 from quantide.core.ports.broker import StrategyBroker
 from quantide.core.strategy import BaseStrategy
+from quantide.data.datasets.schema import DatasetId
 from quantide.data.models.calendar import calendar
 from quantide.service.monthly_bars import aggregate_monthly, monthly_ma_signals
 from quantide.service.monthly_intents import (
@@ -23,10 +24,13 @@ from quantide.service.monthly_intents import (
 
 
 class MonthlyMAStrategy(BaseStrategy):
-    """Fixed 1M strategy: 3-month/12-month crossover on closed bars."""
+    """按每月已收盘月线计算 3 月与 12 月均线，金叉于下月首个交易日买入、死叉卖出。"""
 
     BAR_INTERVAL = "1M"
+    STRATEGY_ID = "MonthlyMAStrategy"
     VERSION = "1.0.0"
+    DISPLAY_NAME = "月线均线择时"
+    REQUIRED_DATASETS: tuple[DatasetId, ...] = ("bars:1d",)
     fill_timing = "next_open"
     HISTORY_TRADING_DAYS = 800
     PARAMS: dict[str, Any] = {
@@ -89,7 +93,9 @@ class MonthlyMAStrategy(BaseStrategy):
         """Execute due intents, then persist at most one signal for a closed month."""
         day = tm.date() if isinstance(tm, datetime.datetime) else tm
         await self._execute_due(day)
-        if isinstance(tm, datetime.datetime) and tm.time() < datetime.time(15):
+        from quantide.service.execution_clock import session_close_time
+
+        if isinstance(tm, datetime.datetime) and tm.time() < session_close_time(calendar, day):
             return
         days = tuple(
             calendar.get_trade_dates(calendar.day_shift(day, -self.HISTORY_TRADING_DAYS), day)

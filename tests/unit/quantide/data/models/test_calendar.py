@@ -866,3 +866,34 @@ def test_update(tmp_path):
         opens = [d for d, o in zip(dates2, [1, 1, 0, 1]) if o == 1]
         got = tf.get_trade_dates(opens[0], opens[-1])
         assert got == opens
+
+
+def test_loads_a_calendar_whose_is_open_is_boolean(tmp_path):
+    """The provider contract says ``is_open`` is a boolean, not 0/1."""
+    frame = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-03"]).date,
+            "is_open": [False, True, True],
+        }
+    )
+    path = tmp_path / "bool_calendar.parquet"
+    frame.to_parquet(path)
+    loaded = Calendar().load(path, fetch_missing=False)
+    assert [value.as_py() for value in loaded.day_frames] == [
+        datetime.date(2024, 1, 2),
+        datetime.date(2024, 1, 3),
+    ]
+    assert loaded.is_trade_day(datetime.date(2024, 1, 2))
+    assert not loaded.is_trade_day(datetime.date(2024, 1, 1))
+
+
+def test_loads_the_committed_sample_calendar_without_rewriting_it():
+    from quantide.data.datasets.samples import bundled_sample_dir
+
+    loaded = Calendar().load(bundled_sample_dir() / "calendar.parquet", fetch_missing=False)
+    assert len(loaded.day_frames) > 0
+
+
+def test_integer_is_open_still_loads(tf):
+    # The baseline fixture predates the boolean contract and uses 0/1 integers.
+    assert len(tf.day_frames) > 0

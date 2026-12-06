@@ -2,9 +2,7 @@
 
 本文档面向仓库开发者，而不是最终用户。
 
-代码质量预算、三平台安装/测试、离线测试隔离及发布硬门禁见
-[代码质量与发布门禁](quality.md)。发布 CI 使用 `--runxfail` 并拒绝跳过，
-不能用下列普通 pytest 命令中的 xfail/skip 作为发布通过证据。
+代码质量预算、三平台安装/测试、离线测试隔离及发布硬门禁见[代码质量与发布门禁](quality.md)。发布 CI 使用 `--runxfail` 并拒绝跳过，不能用下列普通 pytest 命令中的 xfail/skip 作为发布通过证据。
 
 目标只有两个：
 
@@ -16,8 +14,7 @@
 本文档覆盖当前仓库里最常见的两类开发动作：
 
 1. 修改策略、交易链路或页面后，先在本地验证核心流程没有断。
-2. 需要在不连接真实 Tushare、真实 qmt-gateway/QMT 的情况下，使用 stub 走通
-   开发态纸面/仿真验证。
+2. 需要在不连接真实 Tushare、真实 qmt-gateway/QMT 的情况下，使用 stub 走通开发态纸面/仿真验证。
 
 本文档不替代仓库中的测试用例和 CI 发布门禁；后者仍然是工程约束和发布态验收基线。
 
@@ -37,11 +34,12 @@ source .venv/bin/activate
 # 3. 安装 Poetry（如果尚未安装）
 pip install poetry
 
-# 4. 通过 Poetry 安装项目依赖
-poetry install
+# 4. 通过 Poetry（或 pip）安装包含 ML 与质量工具的完整开发依赖
+poetry install -E ml30m --with dev,quality,test --without doc
+# 或：python -m pip install -e '.[ml30m]' --group dev --group quality --group test
 ```
 
-如果当前 shell 没有激活环境，则在命令前用 `.venv/bin/` 前缀直接调用：
+如果当前 shell 没有激活环境，则在命令前用 `.venv/bin/` 前缀直接调用（运行 pytest 时建议配合 `.venv/bin/python -m scripts.artifact_paths --run` 避免在根目录生成 `.pytest_cache`）：
 
 ```bash
 .venv/bin/python -m pytest ...
@@ -76,76 +74,71 @@ uvicorn quantide.app:app --reload
 
 ### 开发态 Stub 启动
 
+源码 checkout 使用独立启动脚本（不再有 `--stub` 参数或 `QUANTIDE_ENABLE_DEV_STUBS` 开关）：
+
 ```bash
-QUANTIDE_ENABLE_DEV_STUBS=1 uvicorn quantide.app:app --reload
+.venv/bin/python scripts/dev_stub_server.py --port 8130 --no-browser
 ```
 
-或：
+或经由 Unix 辅助脚本转发：
 
 ```bash
 ./start.sh --stub
 ```
 
-启用 `QUANTIDE_ENABLE_DEV_STUBS=1` 后，当前进程会：
+该脚本会：
 
-1. 启动本地 gateway stub，并把 effective gateway 配置指向它。
+1. 启动本地 gateway stub，并把隔离 profile 的 gateway 配置指向它。
 2. 用 fixture-backed 数据替代默认 Tushare fetcher。
-3. 在已完成初始化的前提下，开放开发态的 simulation/paper 链路；CE
-   不开放 live 链路。
+3. 在已完成初始化的前提下，开放开发态的 simulation/paper 链路；CE 不开放 live 链路。
 
 注意：
 
-1. 这个开关只覆盖当前进程的 effective settings，不会改写数据库里持久化的 gateway 配置。
-2. 系统维护页的"连接测试通过"只能说明表单里的地址可连通，不等于当前 runtime 已经切换到那套配置。
-3. 如果你看到旧的 dev server 日志，不足以说明当前 stub 模式失败；应以本次实际启动命令对应的日志为准。
+1. 脚本使用一次性临时 profile 与行情目录，退出即删；显式目录只接受全新空目标，且不得位于源码 checkout 或用户符号链接之下。
+2. 它依赖仓库内 `tests/` fixture，只适用于源码 checkout，不是安装 wheel 的运行依赖。
+3. 系统维护页的"连接测试通过"只能说明表单里的地址可连通，不等于当前 runtime 已经切换到那套配置。
 
 ## 4. 提交前最小自动化验收
 
-### 全量 release gate
+### 全量 release gate 与 v0.5 AC 矩阵
 
 ```bash
-.venv/bin/python -m pytest -m "e2e and release_gate" tests/e2e -q
+ce_artifacts=$(.venv/bin/python -m scripts.artifact_paths)
+.venv/bin/python -m scripts.run_v05_acceptance \
+  --junit "$ce_artifacts/quality/acceptance.xml" \
+  --matrix-json "$ce_artifacts/quality/acceptance-matrix.json"
 ```
 
-用途：确认已经纳入发布态证据的 E2E 主链路没有回归。
+用途：执行已收集的 v0.5 全部验收测试节点（覆盖 `AC-50/52/53` 共 81 项、79 项有效，`AC-5224` 为编号跳空撤销、`AC-5325` 按 D-41 延至 v0.6）与 CE `release_gate` e2e 主链路（开启 `--strict-markers --runxfail --disable-socket`），并核验 JUnit 零失败/零 skip/零 xfail 及 `release_ready == True`。e2e 合成行情夹具会在 pytest 临时目录自动生成（无需手工维护 `tests/assets/synthetic/`，要求 0 skip）。
 
 ### 三模式一致性定向核查
 
 ```bash
-.venv/bin/python -m pytest tests/e2e/three_mode/test_ce_parity.py -q
+.venv/bin/python -m scripts.artifact_paths --run .venv/bin/pytest tests/e2e/three_mode/test_ce_parity.py -q
 ```
 
-用途：对同一个策略分别运行回测、Paper 和独立 HTTP 模拟柜台，比较订单、成交、
-持仓、现金和每日权益。柜台使用独立数据库，不依赖 QMT 或真实交易接口。
-用例包含零费用和非零费用的人工核算基准，以及重复提交、部分成交、撤单、
-柜台进程强制退出后恢复。详见[模拟柜台与一致性](simulated-counter.md)。
+用途：对同一个策略分别运行回测、Paper 和独立 HTTP 模拟柜台，比较订单、成交、持仓、现金和每日权益。柜台使用独立数据库，不依赖 QMT 或真实交易接口。用例包含零费用和非零费用的人工核算基准，以及重复提交、部分成交、撤单、柜台进程强制退出后恢复。详见[模拟柜台与一致性](simulated-counter.md)。
 
 ### 开发态 stub UI 流程核查
 
 ```bash
-.venv/bin/python -m pytest tests/e2e/web/test_dev_stub_mode.py -q
+.venv/bin/python -m scripts.artifact_paths --run .venv/bin/pytest tests/e2e/web/test_dev_stub_mode.py -q
 ```
 
-用途：确认开发态 stub 不是"只能启动"，而是真能支撑策略页、回测报告、转仿真
-和纸面交易入口路径。
+用途：确认开发态 stub 不是"只能启动"，而是真能支撑策略页、回测报告、转仿真和纸面交易入口路径。
 
 ## 5. 提交前最小手工验收
 
 当改动涉及策略页、交易页、runtime 装配、gateway/tushare stub 或导航时，至少手工检查下面几项：
 
-1. 使用 `QUANTIDE_ENABLE_DEV_STUBS=1` 启动后，日志能确认本地 stub 已启动；
-   CE 不要求配置真实 live gateway。
-2. 策略页能正常打开，已有回测报告时，"转仿真"不会被错误禁用；"转实盘"
-   在 CE 中应保持隐藏或不可用。
+1. 使用 `QUANTIDE_ENABLE_DEV_STUBS=1` 启动后，日志能确认本地 stub 已启动；CE 不要求配置真实 live gateway。
+2. 策略页能正常打开，已有已完成且采用显式 `next_open` 并通过本地策略风洞（当前指纹 `PASS`）的回测报告时，"转仿真运行"可用；未通过风洞时应被门禁明确阻止并提示重检；"转实盘"在 CE 中应保持隐藏或不可用。
 3. `/trade/simulation` 可访问。
 4. `/trade/live` 在 CE 中返回明确的不可用响应（当前为 HTTP 503）。
 5. 旧入口 `/strategy/live` 不得绕过 CE 的 live feature gate。
 6. 如果本次改动涉及交易逻辑，至少再跑一次 backtest/paper parity 定向用例。
 
-millionaire pro 专属的 gateway/live UI 合同用例使用 `private_only` marker，不能作为
-CE 验收证据。需要验证这些共享内部实现时，必须显式启用
-`QUANTIDE_ENABLE_EDITION_OVERRIDE=1 QUANTIDE_EDITION=zillionaire`；普通 CE
-运行不应启动 live broker，也不应恢复持久化的 live runtime。
+millionaire pro 专属的 gateway/live UI 合同用例使用 `private_only` marker，不能作为 CE 验收证据。需要验证这些共享内部实现时，必须显式启用 `QUANTIDE_ENABLE_EDITION_OVERRIDE=1 QUANTIDE_EDITION=zillionaire`；普通 CE 运行不应启动 live broker，也不应恢复持久化的 live runtime。
 
 ## 6. 如何理解"验收通过"
 

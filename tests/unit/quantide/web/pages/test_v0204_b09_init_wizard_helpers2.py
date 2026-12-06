@@ -5,11 +5,8 @@ from __future__ import annotations
 import pytest
 
 from quantide.web.pages.init_wizard import (
-    DATA_INIT_FIELD_ALIASES,
     DATA_INIT_FORM_FIELDS,
-    GATEWAY_FIELD_ALIASES,
     GATEWAY_FORM_FIELDS,
-    GATEWAY_DEFAULTS,
     RUNTIME_DEFAULTS,
     RUNTIME_FIELD_ALIASES,
     RUNTIME_FORM_FIELDS,
@@ -23,7 +20,6 @@ from quantide.web.pages.init_wizard import (
     _parse_positive_int_input,
     _runtime_form_state,
 )
-
 
 # ---------------------------------------------------------------------------
 # _parse_int_input edge cases

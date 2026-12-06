@@ -35,6 +35,7 @@ def test_module_entrypoint_defers_app_creation_until_server_import(monkeypatch):
                 "kwargs": {
                     "app_config_dir": None,
                     "enforce_single_instance": True,
+                    "warm_cache": True,
                 },
             }
         ]

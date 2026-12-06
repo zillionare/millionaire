@@ -25,16 +25,17 @@ from quantide.data.models.calendar import Calendar
 
 
 @pytest.fixture(scope="module")
-def cal():
-    """加载测试日历(复用 conftest.py 的 calendar fixture 或直接加载)"""
+def cal(synthetic_assets_dir):
+    """加载测试日历(复用 baseline 或回退 session 级 synthetic 夹具)"""
     from pathlib import Path
     from quantide.data.models.calendar import Calendar
-    asset_dir = (
-        Path(__file__).resolve().parents[2] / "assets"
-    )
+
+    asset_dir = Path(__file__).resolve().parents[2] / "assets"
     cal_file = asset_dir / "baseline_calendar.parquet"
     if not cal_file.exists():
-        pytest.skip(f"calendar fixture missing: {cal_file}; tracker: .dev/memory/26-06-22.md#L10")
+        cal_file = synthetic_assets_dir / "synthetic_calendar.parquet"
+    if not cal_file.exists():
+        pytest.fail(f"calendar fixture missing: {cal_file}")
     c = Calendar()
     c.load(cal_file)
     return c

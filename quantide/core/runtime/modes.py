@@ -7,7 +7,7 @@ import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from quantide.config.features import supports_live_trading
+from quantide.config.features import is_live_mode, supports_live_trading
 from quantide.config.settings import get_settings
 from quantide.core.enums import BrokerKind
 from quantide.core.ports import MarketDataPort
@@ -80,9 +80,10 @@ class RuntimeBootstrap:
                   测试侧可传入 `VirtualClock` (见 tests/e2e/support/virtual_clock.py) 替换时间.
         """
         requested_mode = mode or self._resolve_mode()
-        self._mode = (
-            "paper" if requested_mode == "live" and not supports_live_trading() else requested_mode
-        )
+        if is_live_mode(requested_mode) and not supports_live_trading():
+            self._mode: RuntimeMode = "paper"
+        else:
+            self._mode = requested_mode
         self._clock = clock if clock is not None else SystemClockAdapter()
 
     def bootstrap(self) -> RuntimeContext:

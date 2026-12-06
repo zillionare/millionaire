@@ -101,6 +101,10 @@ def test_start_strategy_runtime_happy_path_starts_runtime(monkeypatch):
     Covers L363-L399 happy path (no block, spec exists, account unblocked).
     """
     started = _install_fake_thread(monkeypatch)
+    # R-05: a paper restart re-checks the gate; stub it so this launcher test runs.
+    monkeypatch.setattr(
+        strategy_runtime_manager, "_require_restart_gate", lambda *args, **kwargs: None
+    )
     strategy_runtime_manager._registry = SimpleNamespace(
         get=lambda kind, pid: SimpleNamespace(),
     )

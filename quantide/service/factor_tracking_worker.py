@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from quantide.factors.metadata import FACTOR_METADATA
+from quantide.factors.registry import all_factor_ids
 from quantide.service import factor_tracking as ft
 from quantide.service.factor_runs import (
     CANCELLED,
@@ -111,8 +112,23 @@ def ensure_worker() -> FactorRunWorker:
     return _SLOT.ensure()
 
 
+def reopen_worker() -> None:
+    """Re-arm the slot for a fresh app lifespan after a previous shutdown."""
+    _SLOT.reopen()
+
+
+def worker_slot_closed() -> bool:
+    """Whether this worker's owner has begun shutdown."""
+    return _SLOT.closed
+
+
 def stop_worker() -> None:
     _SLOT.stop()
+
+
+def shutdown_worker() -> None:
+    """Terminal stop used when the owning service begins shutdown."""
+    _SLOT.shutdown()
 
 
 def enqueue(
@@ -121,7 +137,18 @@ def enqueue(
     lookback: str | None = None,
     profile_revisions: dict[str, int] | None = None,
 ) -> list[str]:
+    if _SLOT.closed:
+        # Shutdown is in progress: do not create a run store, touch profile
+        # files or start a poller over a config root being torn down.
+        return []
     profiles = {factor_id: ft.load_profile(factor_id) for factor_id in factor_ids}
+    blocked = [
+        factor_id
+        for factor_id, profile in profiles.items()
+        if not ft._fp.profile_can_track(profile, profile.lookback)
+    ]
+    if blocked:
+        raise ValueError(f"因子 {blocked[0]} 的风洞体检为 FAIL，禁止启用跟踪。")
     if lookback is None:
         lookbacks = {profile.lookback for profile in profiles.values()}
         if len(lookbacks) != 1:
@@ -152,20 +179,26 @@ def cancel_refresh(factor_id: str) -> bool:
     return bool(run_store().cancel_factors([factor_id]))
 
 
-def trigger_refresh_all() -> int:
+def trigger_refresh_all(should_stop: Callable[[], bool] | None = None) -> int:
     groups: dict[str, list[str]] = {}
-    for factor_id in FACTOR_METADATA:
+    for factor_id in all_factor_ids():
         profile = ft.load_profile(factor_id)
-        if profile.enabled:
+        if ft._fp.profile_can_track(profile, profile.lookback):
             groups.setdefault(profile.lookback, []).append(factor_id)
     count = 0
     for lookback, factor_ids in groups.items():
+        if should_stop is not None and should_stop():
+            break
         if enqueue(factor_ids, lookback=lookback):
             count += len(factor_ids)
     return count
 
 
 def recover() -> int:
+    if _SLOT.closed:
+        # Called by the startup catch-up thread; it must not recreate the run
+        # store after the owning service has begun shutting down.
+        return 0
     return run_store().recover()
 
 

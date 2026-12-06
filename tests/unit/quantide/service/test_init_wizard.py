@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import pytest
 
 import quantide.service.init_wizard as init_wizard_module
-from quantide.config.paths import DEFAULT_DATA_HOME
 from quantide.core.init_wizard_steps import WIZARD_FINAL_STEP, WIZARD_TOTAL_STEPS
 from quantide.data.models.app_state import AppState
 from quantide.service.init_wizard import InitWizardService
@@ -43,16 +42,10 @@ def test_get_state_loads_defaults_from_config(db, monkeypatch):
         epoch=datetime.date(2015, 1, 1),
     )
     monkeypatch.setattr(init_wizard_module, "get_settings", lambda: fake_settings)
-    monkeypatch.setattr(
-        init_wizard_module, "get_dingtalk_access_token", lambda: "dt-token"
-    )
+    monkeypatch.setattr(init_wizard_module, "get_dingtalk_access_token", lambda: "dt-token")
     monkeypatch.setattr(init_wizard_module, "get_dingtalk_secret", lambda: "dt-secret")
-    monkeypatch.setattr(
-        init_wizard_module, "get_dingtalk_keyword", lambda: "dt-keyword"
-    )
-    monkeypatch.setattr(
-        init_wizard_module, "get_mail_receivers", lambda: ["to@example.com"]
-    )
+    monkeypatch.setattr(init_wizard_module, "get_dingtalk_keyword", lambda: "dt-keyword")
+    monkeypatch.setattr(init_wizard_module, "get_mail_receivers", lambda: ["to@example.com"])
     monkeypatch.setattr(init_wizard_module, "get_mail_sender", lambda: "from@example.com")
     monkeypatch.setattr(init_wizard_module, "get_mail_server", lambda: "smtp.example.com")
     monkeypatch.setattr(init_wizard_module, "get_tushare_token", lambda: "ts-cfg-token")
@@ -242,7 +235,9 @@ def test_save_admin_password_updates_existing_admin(db, monkeypatch):
             return True
 
     fake_auth = SimpleNamespace(user_repo=FakeRepo())
-    monkeypatch.setattr(init_wizard_module.AuthManager, "get_instance", staticmethod(lambda: fake_auth))
+    monkeypatch.setattr(
+        init_wizard_module.AuthManager, "get_instance", staticmethod(lambda: fake_auth)
+    )
 
     service = InitWizardService()
     service.save_admin_password("new-secret")
@@ -261,6 +256,7 @@ def test_get_progress_uses_new_step_labels(db):
         "欢迎",
         "运行环境",
         "管理员密码",
+        "配置 AI 助手",
         "配置数据源",
         "配置实时行情",
         "数据准备与完成",
@@ -308,8 +304,10 @@ def test_save_runtime_config_keeps_auth_on_fixed_config_db(db, monkeypatch, tmp_
     assert rebound["db_path"] == str((tmp_path / "config" / "quantide.db").resolve())
 
 
-def test_save_runtime_config_defaults_blank_home_and_expands_user(db, monkeypatch):
+def test_save_runtime_config_defaults_blank_home_and_expands_user(db, monkeypatch, tmp_path):
     monkeypatch.delenv("QUANTIDE_DATA_HOME", raising=False)
+    blank_home = tmp_path / "blank-market"
+    monkeypatch.setenv("QUANTIDE_DATA_HOME", str(blank_home))
     service = InitWizardService()
 
     service.save_runtime_config(
@@ -320,7 +318,8 @@ def test_save_runtime_config_defaults_blank_home_and_expands_user(db, monkeypatc
     )
 
     state = service.get_state(force_refresh=True)
-    assert state.app_home == str(Path(DEFAULT_DATA_HOME).expanduser())
+    assert state.app_home == str(blank_home)
+    assert (blank_home / "data_manifest.json").is_file()
 
 
 def test_save_data_init_config_requires_tushare_token(db):
@@ -426,9 +425,7 @@ class TestFeatureStatusWithRealReachableGateway:
         from tests.e2e.support.gateway_stub import running_gateway_stub
 
         monkeypatch.setattr(init_wizard_module, "supports_live_trading", lambda: True)
-        monkeypatch.setattr(
-            "quantide.data.models.app_state.supports_live_trading", lambda: True
-        )
+        monkeypatch.setattr("quantide.data.models.app_state.supports_live_trading", lambda: True)
         service = InitWizardService()
         service.save_state(
             AppState(
@@ -457,3 +454,48 @@ class TestFeatureStatusWithRealReachableGateway:
         assert status["backtest"] is True
         assert status["simulation"] is True
         assert status["live_trading"] is True
+
+
+def test_save_runtime_config_persists_workspace_directories(db, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        init_wizard_module.AuthManager,
+        "get_instance",
+        staticmethod(lambda: None),
+    )
+    service = InitWizardService()
+    factor_dir = tmp_path / "factors"
+    strategy_dir = tmp_path / "strategies"
+
+    service.save_runtime_config(
+        home=str(tmp_path / "market"),
+        host="127.0.0.1",
+        port=8130,
+        prefix="/",
+        factor_dir=str(factor_dir),
+        strategy_dir=str(strategy_dir),
+    )
+
+    state = service.get_state(force_refresh=True)
+    assert state.factor_dir == str(factor_dir.resolve())
+    assert state.strategy_dir == str(strategy_dir.resolve())
+    assert factor_dir.is_dir()
+    assert strategy_dir.is_dir()
+
+
+def test_baostock_source_is_token_free_and_keeps_backtest_available(db):
+    service = InitWizardService()
+    service.save_data_init_config(
+        epoch=datetime.date(2024, 1, 1),
+        tushare_token="",
+        history_years=2,
+        data_source="baostock",
+    )
+    state = service.get_state(force_refresh=True)
+    assert state.data_source == "baostock"
+    assert state.tushare_token == ""
+    state.init_completed = True
+    state.init_step = WIZARD_FINAL_STEP
+    state.app_home = "/tmp/baostock-market"
+    service.save_state(state)
+    assert service.get_feature_status()["backtest"] is True
+    assert state.can_use_backtest() is True

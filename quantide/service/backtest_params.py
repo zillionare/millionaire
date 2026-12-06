@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 DEFAULT_FEE_PARAMS: dict[str, float] = {
@@ -21,6 +22,90 @@ FEE_PARAM_KEYS = tuple(DEFAULT_FEE_PARAMS)
 #: 因子选择参数名。
 FEATURE_PARAM_KEY = "features"
 
+#: R-04: the legacy fee key accepted on input; ``stamp_duty`` is the canonical name.
+_STAMP_DUTY_ALIAS = "stamp_tax"
+
+
+def _present_value(mapping: dict[str, Any], key: str) -> bool:
+    if key not in mapping or mapping[key] is None:
+        return False
+    value = mapping[key]
+    return not (isinstance(value, str) and not value.strip())
+
+
+def _parse_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} 必须是数字，不能是布尔值: {value!r}")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} 必须是有效数字: {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} 必须是有限数字: {value!r}")
+    return parsed
+
+
+def _try_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def normalize_fee_keys(config: dict[str, Any] | None) -> dict[str, Any]:
+    """Fold legacy fee aliases into canonical keys and reject conflicting pairs.
+
+    ``stamp_tax`` folds into ``stamp_duty``. Supplying both ``stamp_duty`` and
+    ``stamp_tax`` (or both ``slippage`` and ``slippage_pct`` as finite numbers)
+    with unequal values raises ``ValueError`` (N-6, R-04).
+    """
+    out = dict(config or {})
+    has_duty = _present_value(out, "stamp_duty")
+    has_tax = _present_value(out, _STAMP_DUTY_ALIAS)
+    if has_duty and has_tax:
+        duty_val = _parse_finite_float(out["stamp_duty"], "stamp_duty")
+        tax_val = _parse_finite_float(out[_STAMP_DUTY_ALIAS], _STAMP_DUTY_ALIAS)
+        if not math.isclose(duty_val, tax_val, rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError(f"费用参数冲突：stamp_duty={duty_val} 与 stamp_tax={tax_val} 不一致")
+    elif has_tax and not has_duty:
+        out["stamp_duty"] = out[_STAMP_DUTY_ALIAS]
+    out.pop(_STAMP_DUTY_ALIAS, None)
+
+    slip = _try_finite_float(out.get("slippage"))
+    slip_pct = _try_finite_float(out.get("slippage_pct"))
+    if (
+        slip is not None
+        and slip_pct is not None
+        and not math.isclose(slip, slip_pct, rel_tol=1e-9, abs_tol=1e-12)
+    ):
+        raise ValueError(f"滑点参数冲突：slippage={slip} 与 slippage_pct={slip_pct} 不一致")
+    return out
+
+
+def resolve_fee_config(config: dict[str, Any] | None) -> dict[str, float]:
+    """Return canonical fee and slippage settings from one shared entry point (N-6, R-04)."""
+    from quantide.service.backtest_options import resolve_slippage
+
+    cleaned = normalize_fee_keys(config)
+
+    def _fee(key: str, default: float) -> float:
+        parsed = _try_finite_float(cleaned.get(key))
+        return parsed if parsed is not None else default
+
+    return {
+        "commission": _fee("commission", DEFAULT_FEE_PARAMS["commission"]),
+        "stamp_duty": _fee("stamp_duty", DEFAULT_FEE_PARAMS["stamp_duty"]),
+        "transfer_fee": _fee("transfer_fee", DEFAULT_FEE_PARAMS["transfer_fee"]),
+        "min_commission": _fee("min_commission", DEFAULT_FEE_PARAMS["min_commission"]),
+        "slippage": float(resolve_slippage(cleaned)),
+        "auction_epsilon": _fee("auction_epsilon", 0.001),
+    }
+
 
 def default_backtest_params(strategy_cls: Any = None) -> dict[str, Any]:
     """回测的默认参数。
@@ -31,10 +116,14 @@ def default_backtest_params(strategy_cls: Any = None) -> dict[str, Any]:
     Returns:
         dict: 默认参数字典。
     """
-    from quantide.factors import FEATURE_COLS
+    from quantide.factors.registry import all_factor_ids
 
+    interval = str(getattr(strategy_cls, "BAR_INTERVAL", "1d")) if strategy_cls else "1d"
     defaults: dict[str, Any] = dict(DEFAULT_FEE_PARAMS)
-    defaults[FEATURE_PARAM_KEY] = list(FEATURE_COLS)
+    default_features = getattr(strategy_cls, "DEFAULT_FEATURES", None) if strategy_cls else None
+    defaults[FEATURE_PARAM_KEY] = (
+        list(default_features) if default_features is not None else list(all_factor_ids(interval))
+    )
     if strategy_cls is not None:
         params = getattr(strategy_cls, "PARAMS", None)
         if not isinstance(params, dict):
