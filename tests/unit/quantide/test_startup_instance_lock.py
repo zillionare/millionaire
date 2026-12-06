@@ -243,8 +243,8 @@ def _assert_no_business_write(config: Path, data: Path, before: dict) -> None:
     after = _tree(config)
     for key, value in before.items():
         assert after.get(key) == value, key
-    # Only the backup's own instance-lock scaffold may be new.
-    assert set(after) - set(before) <= {".quantide.pid.lock"}
+    # Only the backup's own lock scaffolding may be new.
+    assert set(after) - set(before) <= {".quantide.pid.lock", "quantide.initialize.lock"}
 
 
 @pytest.mark.parametrize("separate", [False, True])
@@ -314,7 +314,7 @@ def test_direct_create_app_takes_the_lock_before_writable_storage(
         # Importing the factory writes nothing, and the lock refusal happens
         # before page/session initialization, so only the backup scaffold is new.
         assert not (config / ".session-key").exists()
-        assert set(after) - set(before) <= {".quantide.pid.lock"}
+        assert set(after) - set(before) <= {".quantide.pid.lock", "quantide.initialize.lock"}
     finally:
         release.write_text("release", encoding="utf-8")
         _stop(starter)

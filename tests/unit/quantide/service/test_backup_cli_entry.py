@@ -135,7 +135,7 @@ def test_real_backup_output_saves_sqlite_config_and_orders_without_secrets(
 
     # The candidate contains the SQLite snapshot, both paired manifests and the
     # config user facts (factors); the session key and the cache are excluded.
-    files = {str(path.relative_to(target)) for path in target.rglob("*") if path.is_file()}
+    files = {path.relative_to(target).as_posix() for path in target.rglob("*") if path.is_file()}
     assert "profile_core/config/quantide.db" in files
     assert "profile_core/config/config_manifest.json" in files
     assert "profile_core/data_manifest.json" in files
