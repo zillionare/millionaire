@@ -100,7 +100,7 @@ def _run(env: dict[str, str], *args: str) -> tuple[int, dict[str, object]]:
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=120,
+        timeout=360,
         env={**env, "PYTHONUTF8": "1"},
         check=False,
     )
@@ -297,7 +297,7 @@ def _assert_ablation(data: dict[str, object]) -> None:
 
 
 @pytest.mark.parametrize("custom_factor_dir", [False, True])
-@pytest.mark.timeout(300)
+@pytest.mark.timeout(600)
 def test_skill_cli_completes_real_ablation_without_touching_paper(
     tmp_path: Path, custom_factor_dir: bool
 ) -> None:

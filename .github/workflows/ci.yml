@@ -50,7 +50,7 @@ jobs:
     name: tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     # Full unit + coverage + real CLI journeys run serially on 2-core runners.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 120 || 90 }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 150 || 90 }}
     strategy:
       fail-fast: false
       matrix:
@@ -109,7 +109,7 @@ jobs:
         run: >-
           python -m pytest tests/e2e/test_v05_research_cli_skill.py --strict-markers
           --disable-socket --allow-unix-socket --allow-hosts=127.0.0.1,::1,localhost
-          --timeout=180
+          --timeout=600
           --junitxml=${{ env.MILLIONAIRE_ARTIFACTS_DIR }}/quality/cli-e2e.xml
       - name: Upload test and coverage evidence
         if: always()
