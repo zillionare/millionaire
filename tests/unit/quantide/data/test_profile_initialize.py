@@ -663,3 +663,29 @@ def test_matched_profile_files_moved_to_new_roots_are_idempotent(
     assert result.created is False
     assert result.inspection.state is StorageState.CURRENT
     assert (_snapshot(moved_config), _snapshot(moved_data)) == moved_before
+
+
+def test_fresh_install_allows_host_service_logs_but_refuses_unknown_log_files(
+    tmp_path: Path,
+) -> None:
+    """launchd pre-creates logs/service*.log before first boot; arbitrary files still refuse."""
+    fresh = tmp_path / "fresh"
+    logs = fresh / "logs"
+    logs.mkdir(parents=True)
+    (logs / "service.log").write_bytes(b"")
+    (logs / "service-error.log").write_text("booting\n", encoding="utf-8")
+
+    result = initialize_v1_profile(fresh)
+
+    assert result.created is True
+    assert result.inspection.state is StorageState.CURRENT
+
+    dirty = tmp_path / "dirty"
+    dirty_logs = dirty / "logs"
+    dirty_logs.mkdir(parents=True)
+    (dirty_logs / "development.log").write_text("legacy\n", encoding="utf-8")
+
+    with pytest.raises(ProfileInitError) as caught:
+        initialize_v1_profile(dirty)
+
+    assert caught.value.stage == "freshness"

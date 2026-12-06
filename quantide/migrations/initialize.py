@@ -60,6 +60,7 @@ from quantide.migrations.manifests import (
     ManifestError,
     create_config_manifest,
     create_data_manifest,
+    is_service_log_scaffolding,
     new_profile_id,
 )
 from quantide.migrations.profile import inspect_production_profile
@@ -234,7 +235,9 @@ def _is_own_lock_file(entry: Path) -> bool:
 
 
 def _is_bootstrap_scaffolding(entry: Path) -> bool:
-    """Known app-owned files that may exist before the profile is created."""
+    """Known app-owned files or service log dir that may exist before profile creation."""
+    if is_service_log_scaffolding(entry):
+        return True
     if entry.name not in BOOTSTRAP_FILE_NAMES:
         return False
     if entry.is_symlink() or not entry.is_file():

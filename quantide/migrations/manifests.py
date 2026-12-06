@@ -510,9 +510,32 @@ def _is_verified_v1_database(entry: Path) -> bool:
 
 
 _BOOTSTRAP_FILE_NAMES = frozenset({".session-key", ".session-key.lock", ".quantide.pid"})
+_SERVICE_LOG_FILES = frozenset({"service.log", "service-error.log"})
+
+
+def is_service_log_scaffolding(entry: Path) -> bool:
+    """Return whether ``entry`` is the host service's own ``logs`` directory.
+
+    macOS launchd creates ``<config_home>/logs/service.log`` and
+    ``service-error.log`` before the application process starts on a fresh
+    install. Only a real (non-symlink) ``logs`` directory containing nothing
+    other than those exact regular log files qualifies.
+    """
+    if entry.name != "logs" or entry.is_symlink() or not entry.is_dir():
+        return False
+    try:
+        children = tuple(entry.iterdir())
+    except OSError:
+        return False
+    return all(
+        child.name in _SERVICE_LOG_FILES and not child.is_symlink() and child.is_file()
+        for child in children
+    )
 
 
 def _is_bootstrap_scaffolding(entry: Path) -> bool:
+    if is_service_log_scaffolding(entry):
+        return True
     if entry.name not in _BOOTSTRAP_FILE_NAMES:
         return False
     if entry.is_symlink() or not entry.is_file():

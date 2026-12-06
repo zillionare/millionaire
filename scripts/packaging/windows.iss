@@ -41,7 +41,7 @@ Name: "{commondesktop}\Millionaire"; Filename: "{app}\MillionaireTray.exe"; Work
 Name: "{commonstartup}\Millionaire"; Filename: "{app}\MillionaireTray.exe"; WorkingDir: "{app}"
 
 [Run]
-Filename: "{app}\MillionaireTray.exe"; Flags: nowait runasoriginaluser
+Filename: "{app}\MillionaireTray.exe"; Flags: nowait runasoriginaluser; Check: ShouldLaunchTray
 
 [UninstallRun]
 Filename: "{app}\MillionaireTray.exe"; Parameters: "--quit"; Flags: runhidden waituntilterminated; RunOnceId: "QuitMillionaireTray"
@@ -55,6 +55,11 @@ var
 function GetCustomSetupExitCode(): Integer;
 begin
   if ServiceInstallFailed then Result := 10 else Result := 0;
+end;
+
+function ShouldLaunchTray(): Boolean;
+begin
+  Result := not ServiceInstallFailed;
 end;
 
 function RunCandidateHelper(Parameters: String): Integer;

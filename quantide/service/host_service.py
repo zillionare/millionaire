@@ -450,6 +450,36 @@ def _windows_install_roots(base: Path, root: Path) -> tuple[Path, Path]:
     return _windows_profile_roots(base)
 
 
+def _is_empty_or_absent(path: Path) -> bool:
+    if not path.exists() and not path.is_symlink():
+        return True
+    if path.is_symlink() or not path.is_dir():
+        return False
+    try:
+        return not any(path.iterdir())
+    except OSError:
+        return False
+
+
+def _initialize_fresh_windows_pair(root: Path, config_dir: Path, data_dir: Path) -> None:
+    """Create a paired v1 profile for a brand-new separate-root Windows install.
+
+    Fresh Windows installs register ``<base>/config`` and ``<base>/data`` in
+    WinSW. Initializing that pair explicitly ensures first boot and subsequent
+    upgrades both observe one genuinely paired profile instead of a
+    same-directory fallback that diverges from ``QUANTIDE_DATA_HOME``.
+    """
+    from quantide.migrations.initialize import initialize_v1_profile
+
+    if (root / "millionaire-service.xml").exists() or config_dir.resolve() == data_dir.resolve():
+        return
+    if not (_is_empty_or_absent(config_dir) and _is_empty_or_absent(data_dir)):
+        return
+    config_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    initialize_v1_profile(config_dir, data_home=data_dir)
+
+
 def _install_windows() -> None:
     root = external_runtime_path(install_root())
     base = _windows_base()
@@ -461,6 +491,7 @@ def _install_windows() -> None:
             "Windows 服务无法安全持久化该 profile 根；恢复目录必须位于 "
             f"{base} 之下，拒绝写入配置或调用服务管理器。"
         )
+    _initialize_fresh_windows_pair(root, config, data)
     directory = base
     directory.mkdir(parents=True, exist_ok=True)
     service = Element("service")

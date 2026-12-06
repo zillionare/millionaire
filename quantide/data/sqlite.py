@@ -152,7 +152,7 @@ class SQLiteDB:
         try:
             database = su.Database(connection)
             if db_path != ":memory:":
-                database.enable_wal()  # type: ignore[no-untyped-call]
+                connection.execute("PRAGMA busy_timeout = 30000")
             if create_schema:
                 self._init_tables(database)
             connection.commit()
@@ -232,6 +232,8 @@ class SQLiteDB:
             timeout=30,
             check_same_thread=False,
         )
+        if self.db_path != ":memory:":
+            connection.execute("PRAGMA busy_timeout = 30000")
         self._connections.add(connection)
         return connection
 

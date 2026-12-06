@@ -72,18 +72,30 @@ class NativeInstallation:
     def __init__(self, artifact, directory):
         self.artifact = artifact.resolve()
         self.directory = directory
+        if os.name == "nt":
+            service_home = directory / "service-data"
+            config_home = service_home / "config"
+            data_home = service_home / "data"
+        elif sys.platform == "darwin":
+            service_home = directory / "service-data"
+            config_home = directory / "config"
+            data_home = directory / "data"
+        else:
+            service_home = Path("/var/lib/millionaire")
+            config_home = service_home / "config"
+            data_home = service_home / "data"
         self.environment = {
             **os.environ,
             "MILLIONAIRE_SERVICE_NAME": "millionaire-ci",
-            "MILLIONAIRE_SERVICE_HOME": str(directory / "service-data"),
+            "MILLIONAIRE_SERVICE_HOME": str(service_home),
             "MILLIONAIRE_INSTALL_ROOT": str(directory / "installed"),
             "MILLIONAIRE_BIN_DIR": str(directory / "bin"),
             "MILLIONAIRE_APPLICATIONS_DIR": str(directory / "Applications"),
-            "QUANTIDE_CONFIG_HOME": str(directory / "config"),
-            "QUANTIDE_DATA_HOME": str(directory / "data"),
+            "QUANTIDE_CONFIG_HOME": str(config_home),
+            "QUANTIDE_DATA_HOME": str(data_home),
         }
         self.python = None
-        self.config = directory / "config"
+        self.config = config_home
         self.source = directory / "extracted"
 
     def install(self):
@@ -244,6 +256,8 @@ def main():
             result = verify(installation)
             (evidence / "verified.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         finally:
+            for log in Path(temporary).rglob("*.log"):
+                shutil.copy2(log, evidence / log.name)
             if os.name == "nt" and (Path(temporary) / "installed/unins000.exe").exists():
                 installation.uninstall()
             if installation.python is not None and installation.python.exists():

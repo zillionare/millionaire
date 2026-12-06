@@ -15,12 +15,12 @@ from pathlib import Path
 
 
 @contextmanager
-def open_connection(path: str | Path, *, timeout: float = 10) -> Iterator[sqlite3.Connection]:
-    """Open one WAL connection, commit on success, and always close it."""
+def open_connection(path: str | Path, *, timeout: float = 30) -> Iterator[sqlite3.Connection]:
+    """Open one connection, commit on success, and always close it."""
     connection = sqlite3.connect(path, timeout=timeout)
     try:
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
         with connection:
             yield connection
     finally:
