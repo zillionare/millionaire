@@ -39,7 +39,11 @@ def trial_status(now: datetime.datetime | None = None) -> TrialStatus:
     if not db._initialized:
         return TrialStatus()
     connection = db.db.conn
-    connection.execute(SCHEMA)
+    exists = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tencent_trial'"
+    ).fetchone()
+    if exists is None:
+        return TrialStatus()
     row = connection.execute(
         "SELECT enabled, first_enabled_at, expires_at, expired FROM tencent_trial WHERE id=1"
     ).fetchone()
