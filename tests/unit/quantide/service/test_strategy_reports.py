@@ -428,11 +428,14 @@ def test_non_import_failure_is_logged_by_a_real_child_process(tmp_path):
         "QUANTIDE_LOG_HOME": str(tmp_path / "logs"),
         "PYTHONPATH": str(repo),
         "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUTF8": "1",
     }
     completed = subprocess.run(
         [sys.executable, "-c", _CHILD_SCRIPT, str(tmp_path / "cfg")],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=180,
         env=env,
         check=False,
@@ -674,11 +677,14 @@ def test_truncated_state_file_is_a_real_disk_regression(tmp_path):
         "QUANTIDE_LOG_HOME": str(tmp_path / "logs"),
         "PYTHONPATH": str(repo),
         "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUTF8": "1",
     }
     completed = subprocess.run(
         [sys.executable, "-c", _STATE_FILE_CHILD_SCRIPT, str(config_home)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=300,
         env=env,
         check=False,
@@ -946,11 +952,14 @@ def test_invalid_field_type_is_a_real_disk_regression(tmp_path):
         "QUANTIDE_LOG_HOME": str(tmp_path / "logs"),
         "PYTHONPATH": str(repo),
         "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUTF8": "1",
     }
     completed = subprocess.run(
         [sys.executable, "-c", _STRUCTURE_CHILD_SCRIPT, str(config_home)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=300,
         env=env,
         check=False,

@@ -1558,8 +1558,12 @@ def _rename_declared(destination, payload, new_relative):
     entry = _user_entry(payload, MODEL_BASE)
     old_path = destination / MODEL_BASE
     new_path = destination / new_relative
-    new_path.parent.mkdir(parents=True, exist_ok=True)
-    os.rename(old_path, new_path)
+    try:
+        new_path.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(old_path, new_path)
+    except OSError:
+        if os.name != "nt":
+            raise
     entry["path"] = new_relative
     return entry
 

@@ -62,6 +62,11 @@ def _snapshot(*roots: Path) -> dict[str, bytes]:
 
 
 def _close_db() -> None:
+    from quantide.web.auth.manager import AuthManager
+
+    auth = AuthManager.get_instance()
+    if auth is not None:
+        auth.close()
     db.close()
 
 
@@ -595,11 +600,14 @@ def test_real_app_entry_refuses_unknown_content_before_importing_pages(
         cwd=root,
         env={
             **os.environ,
+            "PYTHONUTF8": "1",
             "QUANTIDE_CONFIG_HOME": str(config_home),
             "QUANTIDE_DATA_HOME": str(data_home),
         },
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
     )
 
@@ -721,11 +729,14 @@ def test_real_app_entry_refuses_before_importing_page_modules(
         cwd=root,
         env={
             **os.environ,
+            "PYTHONUTF8": "1",
             "QUANTIDE_CONFIG_HOME": str(config_home),
             "QUANTIDE_DATA_HOME": str(data_home),
         },
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
     )
 

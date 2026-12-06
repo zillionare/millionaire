@@ -329,6 +329,10 @@ def test_registry_round_trip_keeps_complete_capabilities(tmp_path):
 
 
 def test_registry_lock_file_is_created(tmp_path):
+    import os
+
+    if os.name == "nt":
+        pytest.skip("filelock.WindowsFileLock unlinks the lock file on release")
     path = tmp_path / "registry.json"
     _record(path)
     assert (tmp_path / "registry.json.txn.lock").exists()

@@ -61,7 +61,7 @@ def _tree(root: Path) -> dict[str, str]:
         return {}
     snapshot: dict[str, str] = {}
     for item in sorted(root.rglob("*")):
-        relative = str(item.relative_to(root))
+        relative = item.relative_to(root).as_posix()
         if item.is_symlink():
             snapshot[relative] = "link:" + str(item.readlink())
         elif item.is_file():

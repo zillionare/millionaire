@@ -142,8 +142,12 @@ import hashlib, json
 from pathlib import Path
 from quantide.app_factory import create_app
 from quantide.data.sqlite import db
+from quantide.web.auth.manager import AuthManager
 cfg = Path({str(config)!r})
 app = create_app(app_config_dir=cfg, enforce_single_instance=True)
+auth = AuthManager.get_instance()
+if auth is not None:
+    auth.close()
 db.close()
 files = {{n: hashlib.sha256((cfg / n).read_bytes()).hexdigest()
           for n in ("quantide.db", "config_manifest.json", "data_manifest.json")}}
@@ -158,8 +162,12 @@ import hashlib, json
 from pathlib import Path
 from quantide.app_factory import create_app
 from quantide.data.sqlite import db
+from quantide.web.auth.manager import AuthManager
 cfg = Path({str(config)!r})
 app = create_app(app_config_dir=cfg, enforce_single_instance=True)
+auth = AuthManager.get_instance()
+if auth is not None:
+    auth.close()
 db.close()
 files = {{n: hashlib.sha256((cfg / n).read_bytes()).hexdigest()
           for n in ("quantide.db", "config_manifest.json", "data_manifest.json")}}

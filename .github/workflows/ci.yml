@@ -94,7 +94,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           millionaire --help
-          python -c "import lightgbm, polars_talib; from quantide.app_factory import create_app; create_app(enforce_single_instance=False)"
+          python -c "import lightgbm, polars_talib; from quantide.app_factory import create_app; from quantide.service.lifecycle import shutdown_components; app = create_app(enforce_single_instance=False); shutdown_components(app)"
       - name: Unit tests and 80 percent coverage gate (no external network)
         run: >-
           python -m pytest tests/unit --strict-markers

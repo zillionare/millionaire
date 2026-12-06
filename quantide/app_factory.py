@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import os
 import sqlite3
 from functools import lru_cache
@@ -434,8 +436,29 @@ def _bootstrap_application_runtime(
     return runtime, reg, ""
 
 
+_DATABASE_ATEXIT_REGISTERED = False
+
+
+def _shutdown_process_databases() -> None:
+    """Close auth and app SQLite handles in order so WAL sidecars merge on exit."""
+    auth = AuthManager.get_instance()
+    if auth is not None:
+        with contextlib.suppress(Exception):
+            auth.close()
+    with contextlib.suppress(Exception):
+        db.close()
+
+
+def _register_database_atexit() -> None:
+    global _DATABASE_ATEXIT_REGISTERED
+    if not _DATABASE_ATEXIT_REGISTERED:
+        atexit.register(_shutdown_process_databases)
+        _DATABASE_ATEXIT_REGISTERED = True
+
+
 def _bind_auth_database(auth: AuthManager, db_path: Path) -> None:
     """Bind the auth process singleton to this factory's config database."""
+    _register_database_atexit()
     auth_db_path = Path(auth.auth_db.db_path).expanduser()
     if auth_db_path != db_path.expanduser():
         auth.rebind_database(str(db_path))

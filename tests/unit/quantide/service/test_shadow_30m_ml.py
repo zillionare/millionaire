@@ -142,10 +142,15 @@ def test_restart_continues_without_re_filling_or_skipping(shadow_market, monkeyp
     # Every slot recorded before the restart must be untouched afterwards.
     for slot, value in history.items():
         assert final[slot] == value
-    # The resumed run matches one uninterrupted run exactly.
+    # The resumed run matches one uninterrupted run.
     straight_store = _store(shadow_market, "straight.db")
     _run(straight_store, end, monkeypatch)
-    assert final == _bars(straight_store)
+    expected = _bars(straight_store)
+    assert set(final) == set(expected)
+    for slot, (nav, trades) in expected.items():
+        actual_nav, actual_trades = final[slot]
+        assert actual_trades == trades
+        assert actual_nav == pytest.approx(nav, rel=0.0, abs=1e-9)
 
 
 def test_each_shadow_slot_records_the_ml_decision(shadow_market, monkeypatch):

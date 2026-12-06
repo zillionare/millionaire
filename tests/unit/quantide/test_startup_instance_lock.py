@@ -85,7 +85,15 @@ def _tree(root: Path) -> dict[str, tuple[str, str]]:
         if item.is_symlink():
             snapshot[key] = ("link", str(item.readlink()))
         elif item.is_file():
-            snapshot[key] = ("file", hashlib.sha256(item.read_bytes()).hexdigest())
+            try:
+                digest = hashlib.sha256(item.read_bytes()).hexdigest()
+            except PermissionError:
+                if os.name != "nt":
+                    raise
+                info = item.stat()
+                snapshot[key] = ("locked", f"{info.st_size}:{info.st_mtime_ns}")
+            else:
+                snapshot[key] = ("file", digest)
         else:
             snapshot[key] = ("dir", "")
     return snapshot

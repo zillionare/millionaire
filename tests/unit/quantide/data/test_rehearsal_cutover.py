@@ -994,6 +994,10 @@ def test_no_previous_selection_refuses_rollback(tmp_path, monkeypatch):
     assert read_rehearsal_selection(rehearsal).name == "beta"
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows forbids renaming a directory containing an open lock handle",
+)
 def test_rollback_refuses_replaced_root_and_preserves_both(tmp_path, monkeypatch):
     rehearsal, _alpha, _beta, alpha_slot, beta_slot = _rehearsal(tmp_path)
     select_rehearsal_slot(rehearsal, "alpha")

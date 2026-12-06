@@ -932,7 +932,7 @@ def test_same_directory_rehearsal_relocates_external_workspaces_like_the_drill(t
     assert restored.strategy_dir == by_name["strategies"].stored_value
 
 
-def test_same_directory_explicit_data_root_must_pass_literal_checks(tmp_path):
+def test_same_directory_explicit_data_root_must_pass_literal_checks(tmp_path, monkeypatch):
     bundle = _same_directory_bundle(tmp_path)
     base = (tmp_path / "target").resolve()
     base.mkdir()
@@ -962,6 +962,7 @@ def test_same_directory_explicit_data_root_must_pass_literal_checks(tmp_path):
         config_home=config,
         data_home="relative/profile",
     )
+    monkeypatch.chdir(tmp_path)
     relative_to_root = _error(
         plan_restore,
         bundle,

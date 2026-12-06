@@ -392,7 +392,7 @@ def test_foreign_marker_and_slot_link_are_reported_but_never_cleaned(tmp_path):
     assert assessment.observed_slot is None
     assert "marker_foreign" in assessment.reasons
     assert marker.is_symlink()
-    assert os.readlink(marker) == str(outside)
+    assert os.readlink(marker).removeprefix("\\\\?\\") == str(outside)
     assert outside.read_bytes() == b"do-not-touch"
     assert linked_slot.is_symlink()
     assert [slot.name for slot in assessment.slots] == ["alpha", "beta"]
