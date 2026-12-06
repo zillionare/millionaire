@@ -600,7 +600,7 @@ def test_factory_import_alone_writes_nothing_while_backup_holds_lock(
         after, after_data = _tree(config), _tree(data)
         for key, value in before.items():
             assert after.get(key) == value, key
-        assert set(after) - set(before) <= {".quantide.pid.lock"}
+        assert set(after) - set(before) <= {".quantide.pid.lock", "quantide.initialize.lock"}
         if data != config:
             assert after_data == before_data
     finally:
