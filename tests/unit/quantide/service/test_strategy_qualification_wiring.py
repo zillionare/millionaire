@@ -214,7 +214,12 @@ def test_restart_gate_rechecks_qualification(monkeypatch):
             strategy_name="RuleRotationStrategy",
             config={},
             gate_fingerprint=fingerprint,
-            gate_snapshot={"fingerprint": fingerprint, "start": "2024-01-02", "end": "2024-03-29"},
+            gate_snapshot={
+                "fingerprint": fingerprint,
+                "strategy_id": "RuleRotationStrategy",
+                "start": "2024-01-02",
+                "end": "2024-03-29",
+            },
         )
 
 
@@ -222,7 +227,8 @@ def test_restart_verifies_structural_identity_without_any_report(monkeypatch):
     """No report is required: a matching structural fingerprint passes restart."""
     from quantide.service.runtime_state import _verify_deployed_gate_fast
 
-    fingerprint = qualification_for(RuleRotationStrategy, config={}).fingerprint
+    legal = {"pool": ["000001.SZ"], "fill_mode": "next_open", "top_k": 7, "commission": 0.003}
+    fingerprint = qualification_for(RuleRotationStrategy, config=legal).fingerprint
 
     def _forbid(*_a, **_k):
         raise AssertionError("restart must not load an exact-run report or replay")
@@ -231,9 +237,14 @@ def test_restart_verifies_structural_identity_without_any_report(monkeypatch):
     monkeypatch.setattr("quantide.service.strategy_gate.read_market_for", _forbid)
     _verify_deployed_gate_fast(
         strategy_name="RuleRotationStrategy",
-        config={"top_k": 7, "commission": 0.003},
+        config=legal,
         gate_fingerprint=fingerprint,
-        gate_snapshot={"fingerprint": fingerprint, "start": "2024-07-01", "end": "2024-08-30"},
+        gate_snapshot={
+            "fingerprint": fingerprint,
+            "strategy_id": "RuleRotationStrategy",
+            "start": "2024-07-01",
+            "end": "2024-08-30",
+        },
     )
 
 

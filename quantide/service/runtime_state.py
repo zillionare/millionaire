@@ -93,34 +93,45 @@ def _verify_deployed_gate_fast(
     gate_fingerprint: str,
     gate_snapshot: dict[str, Any],
 ) -> None:
-    """Re-verify implementation qualification and persisted integrity, no market replay.
+    """Re-verify qualification, persisted structural identity and execution legality.
 
-    Restart is gated by the *implementation's* qualification (structural
-    identity, never an exact-run S1–S5 report) plus a checksum match against the
-    structural identity captured at deploy time.  Changing a legal range,
-    capital, fees, ordinary parameters or refreshing market data therefore does
-    not force a re-check; editing the strategy source, its version, required
-    datasets or an external custom factor changes the identity and refuses.
+    Restart is gated by the implementation's qualification (never an exact-run
+    S1–S5 report), a structural-identity checksum that must agree with both the
+    saved ``gate_fingerprint`` and the persisted snapshot, and the *same*
+    execution-legality check the deploy path applies.  A missing, empty or
+    mismatched snapshot is not accepted; changing a legal range, capital, fees,
+    ordinary parameters or refreshing market data is still allowed.
     """
     from quantide.service import strategy_gate as sg
     from quantide.service.strategy_qualification import qualification_for
     from quantide.service.strategy_wind_tunnel import SimulationGateError
 
+    recorded = str(gate_fingerprint or "").strip()
+    snapshot = gate_snapshot if isinstance(gate_snapshot, dict) else {}
+    snapshot_fp = str(snapshot.get("fingerprint") or "").strip()
+    if not recorded or not snapshot_fp or snapshot_fp != recorded:
+        raise SimulationGateError(
+            "持久化门禁快照缺失或与门禁指纹不一致，不能作为恢复依据；请重新完成风洞检验后再启动仿真"
+        )
     try:
         strategy_cls = sg.resolve_strategy(strategy_name)
     except ValueError as exc:
         raise SimulationGateError(f"找不到策略 {strategy_name}，无法核对实现资格：{exc}") from exc
+    if str(snapshot.get("strategy_id") or "").strip() != sg._strategy_id(strategy_cls):
+        raise SimulationGateError("持久化门禁快照的策略身份与解析到的策略不一致，拒绝恢复仿真")
     verdict = qualification_for(strategy_cls, config=config)
     if not verdict.qualified:
         raise SimulationGateError(
             f"{verdict.strategy_id} 的实现资格为 {verdict.status}，拒绝恢复仿真。{verdict.reason}"
         )
-    recorded = str(gate_fingerprint or "").strip()
-    if recorded and recorded != verdict.fingerprint:
+    if verdict.fingerprint != recorded:
         raise SimulationGateError(
             "策略实现或外部自定义因子源码已变化，部署时的结构身份与当前不一致；"
             "请重新完成风洞检验后再启动仿真"
         )
+    gap = sg.paper_execution_gap(strategy_cls, config)
+    if gap is not None:
+        raise SimulationGateError(f"仿真成交模型不合法，拒绝恢复：{gap}")
 
 
 class RuntimeStatePersistence:

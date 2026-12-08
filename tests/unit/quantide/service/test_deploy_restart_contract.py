@@ -226,7 +226,7 @@ def test_restart_survives_legal_parameter_fee_and_data_changes(tmp_path, monkeyp
 
 
 def test_restart_refuses_when_structural_identity_changed(tmp_path, monkeypatch):
-    """A deploy-time identity that no longer matches the implementation refuses."""
+    """A gate_fingerprint that disagrees with the persisted snapshot is refused."""
     _forbid_market(monkeypatch)
     monkeypatch.setattr(
         "quantide.service.discovery.strategy_loader.load_from_cache",
@@ -235,7 +235,7 @@ def test_restart_refuses_when_structural_identity_changed(tmp_path, monkeypatch)
     manager = _manager(tmp_path)
     manager._backtest_history["bt-deploy"] = _run()
     _, snapshot = _deploy_snapshot(DualMAStrategy, CFG)
-    with pytest.raises(SimulationGateError, match="结构身份"):
+    with pytest.raises(SimulationGateError, match="门禁快照"):
         manager._require_restart_gate(
             "paper",
             "bt-deploy",
@@ -264,3 +264,111 @@ def test_restart_refuses_legacy_spec_without_structural_identity(tmp_path, monke
             gate_fingerprint="",
             gate_snapshot=None,
         )
+
+
+# ------------------------------------------ deploy -> restart contrast (real path)
+
+
+def _patch_resolver(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "quantide.service.discovery.strategy_loader.load_from_cache",
+        lambda: {"DualMAStrategy": DualMAStrategy},
+    )
+    monkeypatch.setattr(
+        "quantide.service.strategy_gate.resolve_strategy", lambda _n: DualMAStrategy
+    )
+
+
+def test_same_illegal_config_is_refused_by_both_deploy_and_restart(tmp_path, monkeypatch):
+    """An execution model deploy rejects must not be accepted by restart.
+
+    DualMAStrategy with ``cheat_on_close`` is refused at deploy by
+    ``paper_execution_gap``; restart must apply the same legality check and also
+    refuse, even though the structural qualification fingerprint is unchanged.
+    """
+    _forbid_market(monkeypatch)
+    _patch_resolver(monkeypatch)
+    illegal = {**CFG, "fill_mode": "cheat_on_close"}
+
+    # Deploy refuses the illegal execution model.
+    deploy = deploy_gate_verdict(
+        DualMAStrategy, config=illegal, preset_id=None, start=START, end=END
+    )
+    assert deploy.badge is Status.INCONCLUSIVE
+    with pytest.raises(SimulationGateError, match="next_open"):
+        require_backtest_paper_gate(_run(config=illegal), None)
+
+    # The structural identity is unchanged by the illegal config, so a naive
+    # restart would pass; restart must instead refuse on legality too.
+    fingerprint = qualification_for(DualMAStrategy, config=illegal).fingerprint
+    assert fingerprint == qualification_for(DualMAStrategy, config=CFG).fingerprint
+    manager = _manager(tmp_path)
+    manager._backtest_history["bt-deploy"] = _run()
+    with pytest.raises(SimulationGateError, match="成交模型"):
+        manager._require_restart_gate(
+            "paper",
+            "bt-deploy",
+            illegal,
+            strategy_name="DualMAStrategy",
+            gate_fingerprint=fingerprint,
+            gate_snapshot={
+                "fingerprint": fingerprint,
+                "strategy_id": "DualMAStrategy",
+                "preset_id": None,
+                "start": START.isoformat(),
+                "end": END.isoformat(),
+            },
+        )
+    assert any("门禁" in event.get("title", "") for event in manager._risk_events)
+
+
+def test_legal_config_passes_both_deploy_and_restart(tmp_path, monkeypatch):
+    """A legal config (only ordinary/fee/capital changes) deploys and restarts."""
+    _forbid_market(monkeypatch)
+    _patch_resolver(monkeypatch)
+    legal = {**CFG, "fast": 3, "slow": 12, "commission": 0.0009, "initial_cash": 250_000.0}
+
+    assert require_backtest_paper_gate(_run(config=legal), None).badge is Status.PASS
+
+    fingerprint = qualification_for(DualMAStrategy, config=legal).fingerprint
+    manager = _manager(tmp_path)
+    manager._backtest_history["bt-deploy"] = _run()
+    manager._require_restart_gate(
+        "paper",
+        "bt-deploy",
+        legal,
+        strategy_name="DualMAStrategy",
+        gate_fingerprint=fingerprint,
+        gate_snapshot={
+            "fingerprint": fingerprint,
+            "strategy_id": "DualMAStrategy",
+            "preset_id": None,
+            "start": START.isoformat(),
+            "end": END.isoformat(),
+        },
+    )
+    assert manager._risk_events == []
+
+
+def test_restart_refuses_bad_or_empty_snapshot_identity(tmp_path, monkeypatch):
+    """A snapshot whose structural identity disagrees is not accepted."""
+    _forbid_market(monkeypatch)
+    _patch_resolver(monkeypatch)
+    fingerprint = qualification_for(DualMAStrategy, config=CFG).fingerprint
+    manager = _manager(tmp_path)
+    manager._backtest_history["bt-deploy"] = _run()
+    for snapshot in (
+        {},
+        {"fingerprint": "", "strategy_id": "DualMAStrategy"},
+        {"fingerprint": "other", "strategy_id": "DualMAStrategy"},
+        {"fingerprint": fingerprint, "strategy_id": "SomeOtherStrategy"},
+    ):
+        with pytest.raises(SimulationGateError):
+            manager._require_restart_gate(
+                "paper",
+                "bt-deploy",
+                CFG,
+                strategy_name="DualMAStrategy",
+                gate_fingerprint=fingerprint,
+                gate_snapshot=snapshot,
+            )
