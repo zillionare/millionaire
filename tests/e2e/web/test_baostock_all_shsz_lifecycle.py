@@ -127,8 +127,8 @@ def test_all_shsz_background_job_is_visible_and_not_reported_finished():
         assert "sync-progress-bar" in response.text
         assert 'id="sync-minute30"' in response.text
         assert 'id="sync-usage"' in response.text
-        assert "本地观测" in response.text
-        assert REMOTE_NOTE in response.text
+        assert "本地观测" not in response.text
+        assert "限流保护" not in response.text
 
         assert minute_started.wait(25), "the all_shsz background task never started"
         _wait_until(lambda: init_wizard.get_state(force_refresh=True).init_completed)
@@ -147,7 +147,7 @@ def test_all_shsz_background_job_is_visible_and_not_reported_finished():
         assert "30 分钟线" in page.text
         assert "正在后台下载" in page.text
         assert "主初始化完成不代表" in page.text
-        assert REMOTE_NOTE in page.text
+        assert "本地观测" not in page.text
         assert str(session.app_config_dir) not in page.text
 
         # Release the background job shortly after the stream starts so the real
@@ -164,9 +164,7 @@ def test_all_shsz_background_job_is_visible_and_not_reported_finished():
         assert first["minute30"]["running"] is True
         assert first["minute30"]["done"] is False
         assert first["minute30"]["completed"] is False
-        assert "本地观测" in first["minute30"]["usage"]
-        assert REMOTE_NOTE in first["minute30"]["usage"]
-        assert "/" not in first["minute30"]["usage"]
+        assert first["minute30"]["usage"] == ""
 
         last = frames[-1]
         assert last["minute30"]["done"] is True

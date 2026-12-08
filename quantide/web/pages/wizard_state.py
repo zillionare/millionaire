@@ -1,6 +1,7 @@
 """Wizard state."""
 
 from collections.abc import Mapping
+from typing import Any
 
 from fasthtml.common import *
 from fasthtml.common import (
@@ -9,6 +10,7 @@ from fasthtml.common import (
 from loguru import logger
 from monsterui.all import *
 
+from quantide.config.branding import get_branding
 from quantide.config.paths import (
     DEFAULT_DATA_HOME,
     normalize_factor_dir,
@@ -18,10 +20,23 @@ from quantide.core.init_wizard_steps import WIZARD_FINAL_STEP
 from quantide.web.application import fast_app
 from quantide.web.theme import AppTheme
 
-init_wizard_app, rt = fast_app(hdrs=AppTheme.headers())
+init_wizard_app, rt = fast_app(
+    hdrs=AppTheme.headers(),
+    title=f"{get_branding().product_name} - 匡醍量化",
+)
 
 
-_sync_status = {
+DEFAULT_MINUTE30_STATUS: dict[str, Any] = {
+    "minute30_mode": "",
+    "minute30_running": False,
+    "minute30_done": False,
+    "minute30_progress": 0,
+    "minute30_message": "",
+    "minute30_error": None,
+}
+
+
+_sync_status: dict[str, Any] = {
     "is_running": False,
     "current_task": "",
     "progress": 0,
@@ -29,12 +44,7 @@ _sync_status = {
     "message": "",
     "completed": False,
     "error": None,
-    "minute30_mode": "",
-    "minute30_running": False,
-    "minute30_done": False,
-    "minute30_progress": 0,
-    "minute30_message": "",
-    "minute30_error": None,
+    **DEFAULT_MINUTE30_STATUS,
 }
 
 

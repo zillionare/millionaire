@@ -26,7 +26,7 @@ def test_load_datasource_config_exception_uses_settings_branch():
         mock_db.__getitem__.return_value = table
         out = _load_datasource_config()
     assert "data_source" in out
-    assert out["history_years"] == 3
+    assert out["history_years"] == 1
 
 
 def test_load_datasource_config_row_none_falls_to_settings():
@@ -35,7 +35,7 @@ def test_load_datasource_config_row_none_falls_to_settings():
         table.get = MagicMock(return_value=None)
         mock_db.__getitem__.return_value = table
         out = _load_datasource_config()
-    assert out["history_years"] == 3
+    assert out["history_years"] == 1
 
 
 @pytest.mark.asyncio
@@ -55,7 +55,9 @@ async def test_save_config_success_renders_success_message():
         "epoch": 7,
         "history_years": 5,
     }
-    with patch.object(ds_mod, "_load_datasource_config") as load, patch.object(
+    with patch("quantide.web.pages.system._auth.require_admin", return_value=None), patch.object(
+        ds_mod, "_load_datasource_config"
+    ) as load, patch.object(
         ds_mod, "init_wizard"
     ) as mock_iw, patch.object(ds_mod, "_render_page", return_value="rendered") as render:
         load.side_effect = [{}, saved_cfg]
@@ -79,7 +81,9 @@ async def test_save_config_invalid_epoch_renders_error_message():
             "history_years": "3",
         }
     )
-    with patch.object(ds_mod, "_load_datasource_config", return_value={}), patch.object(
+    with patch("quantide.web.pages.system._auth.require_admin", return_value=None), patch.object(
+        ds_mod, "_load_datasource_config", return_value={}
+    ), patch.object(
         ds_mod, "init_wizard"
     ) as mock_iw, patch.object(ds_mod, "_render_page", return_value="rendered") as render:
         mock_iw.save_data_init_config = MagicMock(side_effect=ValueError("bad date"))
@@ -112,7 +116,9 @@ async def test_save_config_offloads_blocking_calls_via_run_blocking():
         offloaded.append(getattr(func, "__name__", repr(func)))
         return func(*args, **kwargs)
 
-    with patch.object(ds_mod, "_load_datasource_config", side_effect=[{}, saved_cfg]), patch.object(
+    with patch("quantide.web.pages.system._auth.require_admin", return_value=None), patch.object(
+        ds_mod, "_load_datasource_config", side_effect=[{}, saved_cfg]
+    ), patch.object(
         ds_mod, "init_wizard"
     ) as mock_iw, patch.object(
         ds_mod, "provider_listing", return_value={"providers": [], "skipped": [], "enabled": {}}

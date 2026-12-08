@@ -71,10 +71,15 @@ def register_builtin_fetchers(
 
 
 def get_data_fetcher(name: str | None = None) -> HistoricalDataFetcherPort:
-    from quantide.config.settings import get_data_source
+    """Return the unified multi-source aggregator, or a named underlying adapter."""
+    from quantide.data.fetchers.multi import MultiSourceDataFetcher
 
     registry = register_builtin_fetchers()
-    resolved_name = str(name or get_data_source() or registry.default_name or "").strip().lower()
+    if name is None or not str(name).strip():
+        return MultiSourceDataFetcher(dynamic=True)
+    resolved_name = str(name).strip().lower()
+    if resolved_name == "multi":
+        return MultiSourceDataFetcher(dynamic=True)
     return registry.get(resolved_name)
 
 

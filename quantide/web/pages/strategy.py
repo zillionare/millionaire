@@ -723,9 +723,24 @@ def _start_backtest_from_form(name: str, form: Mapping[str, object]) -> str:
     return portfolio_id
 
 
+def _backtest_error_modal(error: Exception, form: Mapping[str, object]) -> Any:
+    from quantide.web.pages.strategy_backtest_config import build_backtest_error_modal
+
+    return build_backtest_error_modal(
+        error, form, dialog_modal=_strategy_dialog_modal, close_button=strategy_close_button
+    )
+
+
 @rt("/{name}/backtest/run", methods=["POST"])
 async def run_backtest(req: Request, name: str) -> Any:
     form = await req.form()
+    from quantide.web.pages.strategy_backtest_config import maybe_backtest_range_confirm_modal
+
+    confirm_modal = maybe_backtest_range_confirm_modal(
+        name, form, dialog_modal=_strategy_dialog_modal, close_button=strategy_close_button
+    )
+    if confirm_modal is not None:
+        return confirm_modal
     try:
         portfolio_id = _start_backtest_from_form(name, form)
         return Response("", headers={"HX-Redirect": f"/strategy/backtest/{portfolio_id}"})
@@ -736,13 +751,7 @@ async def run_backtest(req: Request, name: str) -> Any:
         # 预检/启动失败发生在向导遮罩内部，必须返回带 ``.q-modal-overlay`` 的
         # 统一弹窗；普通 Div 会被塞进文档流底部的 #modal-container，用户看不到
         # 错误，也无法用 closeStrategyModal() 清空容器。
-        return _strategy_dialog_modal(
-            "回测启动失败",
-            P(f"回测失败: {e}", cls="text-sm text-red-600 whitespace-pre-wrap"),
-            strategy_close_button("关闭"),
-            modal_id="backtest-error-modal",
-            width_cls="max-w-lg",
-        )
+        return _backtest_error_modal(e, form)
 
 
 @rt("/backtest/{portfolio_id}/deploy/paper/modal")

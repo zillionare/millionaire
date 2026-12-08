@@ -93,6 +93,8 @@ class _FakeAggregator:
 
 
 def _patch(monkeypatch, store):
+    monkeypatch.setattr("quantide.config.settings.get_data_source", lambda: "baostock")
+    monkeypatch.setattr("quantide.config.settings.get_tushare_token", lambda: "")
     monkeypatch.setattr("quantide.data.get_minute_bars_store", lambda: store)
     monkeypatch.setattr(
         "quantide.data.fetchers.baostock_minute.BaostockMinuteFetcher",

@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime
 import threading
 from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
 import pandas as pd
 from loguru import logger
@@ -13,9 +13,6 @@ from loguru import logger
 from quantide.core.enums import FrameType
 from quantide.core.market_time import market_now
 from quantide.data.fetchers.capabilities import SOURCE_CAPABILITIES, require_source_asset
-
-if TYPE_CHECKING:
-    from quantide.data.fetchers.multi import BaostockMinuteAdapter
 
 MINUTE_HISTORY_START = datetime.date(2020, 1, 2)
 MINUTE_HISTORY_READY_TIME = datetime.time(17, 30)
@@ -46,20 +43,54 @@ def _minute_history_end(
         return None
 
 
-def resolve_minute_assets(explicit: Iterable[str] | None) -> list[str]:
-    """Default to supported Shanghai/Shenzhen assets; explicitly reject other markets."""
+def resolve_minute_assets(
+    explicit: Iterable[str] | None,
+    *,
+    source: str | None = None,
+    exchanges: Iterable[str] | None = None,
+) -> list[str]:
+    """Resolve supported minute assets from user scope intersected with source capability."""
     from quantide.data.models.stocks import stock_list
 
+    active_source = source
+    if not active_source:
+        from quantide.data.fetchers.registry import get_data_fetcher
+
+        fetcher = get_data_fetcher()
+        active_source = (
+            fetcher.minute_source_name() if hasattr(fetcher, "minute_source_name") else "baostock"
+        )
+    capability = SOURCE_CAPABILITIES.get(active_source, SOURCE_CAPABILITIES["baostock"])
+    requested_exchanges = {str(ex).strip().upper() for ex in (exchanges or ()) if str(ex).strip()}
+    allowed_exchanges = (
+        set(capability.exchanges) & requested_exchanges
+        if requested_exchanges
+        else set(capability.exchanges)
+    )
     if explicit:
         assets = list(dict.fromkeys(str(asset).strip().upper() for asset in explicit))
+        if requested_exchanges:
+            assets = [
+                asset for asset in assets if asset.rsplit(".", 1)[-1].upper() in requested_exchanges
+            ]
         for asset in assets:
-            require_source_asset("baostock", asset)
+            require_source_asset(active_source, asset)
         return assets
     if stock_list.size == 0:
         raise RuntimeError("分钟同步需要证券列表，当前为空")
-    supported = SOURCE_CAPABILITIES["baostock"].supports
-    assets = [str(asset) for asset in stock_list.data["asset"].to_list() if supported(str(asset))]
-    logger.info("BaoStock 分钟源只覆盖沪深；北交所需由扩展提供。此次 {} 个标的", len(assets))
+    assets = [
+        str(asset)
+        for asset in stock_list.data["asset"].to_list()
+        if capability.supports(str(asset))
+        and str(asset).rsplit(".", 1)[-1].upper() in allowed_exchanges
+    ]
+    logger.info(
+        "分钟源 {} 覆盖市场 {}（本次过滤 {}），此次 {} 个标的",
+        active_source,
+        capability.exchanges,
+        sorted(allowed_exchanges),
+        len(assets),
+    )
     return assets
 
 
@@ -114,7 +145,7 @@ def pending_ranges(
 
 
 def _inactive_session_evidence(
-    adapter: BaostockMinuteAdapter,
+    adapter: Any,
     asset: str,
     frame: pd.DataFrame,
     start: datetime.date,
@@ -127,8 +158,29 @@ def _inactive_session_evidence(
 
     if not missing_minute_sessions(frame, start, end, period, calendar):
         return set()
-    status = adapter.fetch_trading_status(asset, start, end)
+    fetch_status = getattr(adapter, "fetch_trading_status", None)
+    if fetch_status is None:
+        return set()
+    status = fetch_status(asset, start, end)
+    if status is None or status.empty:
+        return set()
     return {row["date"] for row in status.to_dict("records") if str(row["tradestatus"]) == "0"}
+
+
+def _raise_if_auth_error(errors: Iterable[Any]) -> None:
+    from quantide.data.fetchers.budget import (
+        DataSourceErrorKind,
+        SourceSyncError,
+        source_error_kind,
+    )
+
+    for item in errors:
+        msg = item[2] if len(item) > 2 else item[-1]
+        if source_error_kind(msg) is DataSourceErrorKind.AUTH_ERROR:
+            raise SourceSyncError(
+                f"分钟同步中止（账户鉴权失败）：{msg}",
+                kind=DataSourceErrorKind.AUTH_ERROR,
+            )
 
 
 class MinuteBackfill:
@@ -153,10 +205,17 @@ class MinuteBackfill:
 
     def run(self) -> None:
         """Close the source on all exits and fail the task for any incomplete asset."""
-        from quantide.data.fetchers.baostock_minute import BaostockMinuteFetcher
-        from quantide.data.fetchers.multi import BaostockMinuteAdapter
+        from quantide.data.fetchers.registry import get_data_fetcher
 
-        assets = resolve_minute_assets(self.params.minute_assets)
+        fetcher = get_data_fetcher()
+        minute_source = (
+            fetcher.minute_source_name() if hasattr(fetcher, "minute_source_name") else "baostock"
+        )
+        assets = resolve_minute_assets(
+            self.params.minute_assets,
+            source=minute_source,
+            exchanges=getattr(self.params, "minute_exchanges", None),
+        )
         if self.end is None:
             raise RuntimeError("无法确定已收盘的分钟回补日期，请检查交易日历")
         from quantide.service.minute_gaps import coverage_starts
@@ -171,28 +230,45 @@ class MinuteBackfill:
         )
         if not pending:
             return
-        fetcher = BaostockMinuteFetcher()
         failures = 0
         try:
-            adapter = BaostockMinuteAdapter(fetcher)
             for index, (asset, start, end) in enumerate(pending, start=1):
                 if self.cancel.is_set():
                     return
-                if not self._commit_asset(adapter, asset, start, end):
+                if not self._commit_asset(fetcher, asset, start, end):
                     failures += 1
                 self._progress(index, len(pending))
         finally:
-            fetcher.close()
+            if hasattr(fetcher, "close"):
+                fetcher.close()
         if failures:
             raise RuntimeError(f"分钟回补有 {failures} 只标的失败，未覆盖的内存数据予以保留")
 
-    def _commit_asset(
-        self, adapter: BaostockMinuteAdapter, asset: str, start: datetime.date, end: datetime.date
-    ) -> bool:
-        from quantide.data.fetchers.baostock_minute import BaostockThrottledError
-        from quantide.data.models.calendar import calendar
+    def _persist_asset_result(
+        self,
+        asset: str,
+        start: datetime.date,
+        end: datetime.date,
+        frame: pd.DataFrame,
+        inactive: set[datetime.date],
+    ) -> None:
         from quantide.service.data_sync import _to_minute_bars_frame
         from quantide.service.minute_bar_aggregator import minute_bar_aggregator
+        from quantide.service.minute_gaps import record_suspensions
+
+        if not frame.empty and set(frame["asset"]) != {asset}:
+            raise RuntimeError(f"分钟源返回了不匹配的标的: {asset}")
+        if not frame.empty:
+            self.store.append_data(_to_minute_bars_frame(frame))
+        record_suspensions(self.store, asset, start, end, inactive)
+        minute_bar_aggregator.clear_between(start, end, assets=[asset])
+
+    def _commit_asset(
+        self, adapter: Any, asset: str, start: datetime.date, end: datetime.date
+    ) -> bool:
+        from quantide.data.fetchers.baostock_minute import BaostockThrottledError
+        from quantide.data.fetchers.budget import SourceSyncError
+        from quantide.data.models.calendar import calendar
         from quantide.service.minute_coverage import require_minute_coverage
 
         try:
@@ -200,22 +276,16 @@ class MinuteBackfill:
                 asset, start, end, period=self.period, count=100000
             )
             if errors:
+                _raise_if_auth_error(errors)
                 raise RuntimeError(str(errors))
             inactive = _inactive_session_evidence(adapter, asset, frame, start, end, self.period)
             require_minute_coverage(frame, start, end, self.period, calendar, inactive)
-            if not frame.empty and set(frame["asset"]) != {asset}:
-                raise RuntimeError(f"分钟源返回了不匹配的标的: {asset}")
-            if not frame.empty:
-                self.store.append_data(_to_minute_bars_frame(frame))
-            from quantide.service.minute_gaps import record_suspensions
-
-            record_suspensions(self.store, asset, start, end, inactive)
-        except BaostockThrottledError:
+            self._persist_asset_result(asset, start, end, frame, inactive)
+        except (BaostockThrottledError, SourceSyncError):
             raise
         except Exception as exc:
-            logger.warning("BaoStock 分钟回补失败 {}: {}", asset, exc)
+            logger.warning("分钟回补失败 {}: {}", asset, exc)
             return False
-        minute_bar_aggregator.clear_between(start, end, assets=[asset])
         return True
 
     def _progress(self, index: int, total: int) -> None:

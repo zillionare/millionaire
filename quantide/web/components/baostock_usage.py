@@ -22,22 +22,23 @@ _SCOPE = {
 
 
 def baostock_usage_notice(*, notice_id: str | None = None) -> Any:
-    """Render the read-only local BaoStock usage notice.
+    """Render a BaoStock diagnostic notice only when throttling/freeze is active.
 
-    Never raises: an unreadable record degrades to an explanatory line.
+    Never raises: an unreadable or non-throttled record renders nothing.
     """
-    from quantide.service.baostock_usage import BaostockUsage, read_local_usage, usage_lines
+    from quantide.service.baostock_usage import read_local_usage, throttle_diagnostic_text
 
     try:
-        usage = read_local_usage()
+        text = throttle_diagnostic_text(read_local_usage())
     except Exception:  # pragma: no cover - defence in depth for a page render
-        usage = BaostockUsage(state="unreadable", used_today=None)
-    headline, detail = usage_lines(usage)
+        return None
+    if not text:
+        return None
     return Div(
-        P(headline, cls="text-sm font-medium text-gray-700"),
-        Small(detail, cls="block text-xs text-gray-500"),
+        P("BaoStock 限流诊断", cls="text-sm font-medium text-amber-800"),
+        Small(text, cls="block text-xs text-amber-700"),
         id=notice_id,
-        cls="mt-2 rounded border border-gray-200 bg-gray-50 px-3 py-2",
+        cls="mt-2 rounded border border-amber-200 bg-amber-50 px-3 py-2",
     )
 
 
@@ -71,9 +72,16 @@ def minute30_background_notice(*, notice_id: str = "minute30-background-notice")
     else:
         state_text = "后台下载尚未开始"
         tone = "border-gray-200 bg-gray-50 text-gray-700"
+    from quantide.service.baostock_usage import active_minute_uses_baostock
+
+    usage_node = (
+        baostock_usage_notice(notice_id=f"{notice_id}-usage")
+        if active_minute_uses_baostock()
+        else None
+    )
     return Div(
         P(f"30 分钟线（{_SCOPE[mode]}）：{state_text}", cls="text-sm font-medium"),
-        baostock_usage_notice(notice_id=f"{notice_id}-usage"),
+        usage_node,
         cls=f"mt-4 rounded-lg border px-4 py-3 {tone}",
         id=notice_id,
     )

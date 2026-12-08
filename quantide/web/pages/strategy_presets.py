@@ -394,6 +394,9 @@ def _ablation_form() -> Any:
         )
         for preset in presets
     ]
+    from quantide.service.data_coverage import default_backtest_date_window
+
+    default_start, default_end, _ = default_backtest_date_window("1d")
     return Div(
         H2("一键消融对比", cls="text-lg font-semibold"),
         P(
@@ -408,8 +411,8 @@ def _ablation_form() -> Any:
             ),
             Div(*variant_boxes, cls="mt-2"),
             Div(
-                Input(name="start", type="date", value="2024-01-01", cls="q-input"),
-                Input(name="end", type="date", value=dt.date.today().isoformat(), cls="q-input"),
+                Input(name="start", type="date", value=default_start, cls="q-input"),
+                Input(name="end", type="date", value=default_end, cls="q-input"),
                 Input(name="principal", type="number", value="1000000", cls="q-input"),
                 Button("运行消融对比", type="submit", cls="q-btn q-btn--primary"),
                 cls="mt-2 flex flex-wrap items-center gap-2",

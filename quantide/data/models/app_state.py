@@ -42,7 +42,7 @@ def _normalize_state_ints(state: "AppState") -> None:
     if not isinstance(state.gateway_timeout, int):
         state.gateway_timeout = _coerce_int(state.gateway_timeout, 10, minimum=1)
     if not isinstance(state.history_years, int):
-        state.history_years = _coerce_int(state.history_years, 3, minimum=1)
+        state.history_years = _coerce_int(state.history_years, 1, minimum=1)
 
 
 def _normalize_state_dates(self: "AppState") -> None:
@@ -205,7 +205,7 @@ class AppState(Entity):
     tushare_token: str = ""
     """Tushare API Token"""
 
-    history_years: int = 3
+    history_years: int = 1
     """首次历史数据下载年数"""
 
     minute30_mode: str = "example_pool"

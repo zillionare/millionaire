@@ -144,6 +144,37 @@ class TushareDataFetcher:
     ) -> tuple[pd.DataFrame, ErrorRecord]:
         return fetch_index_weights(index_codes, snapshot_dates)
 
+    def fetch_minute_bars(
+        self,
+        asset: str,
+        start_date: datetime.date | None = None,
+        end_date: datetime.date | None = None,
+        period: str = "30",
+        count: int = 100000,
+        *,
+        token_snapshot: str | None = None,
+    ) -> tuple[pd.DataFrame, ErrorRecord]:
+        from quantide.data.fetchers.tushare_minute import fetch_tushare_minute_bars
+
+        return fetch_tushare_minute_bars(
+            asset,
+            start_date=start_date,
+            end_date=end_date,
+            period=period,
+            count=count,
+            token_snapshot=token_snapshot,
+        )
+
+    def fetch_trading_status(
+        self,
+        asset: str,
+        start_date: datetime.date,
+        end_date: datetime.date,
+    ) -> pd.DataFrame:
+        from quantide.data.fetchers.tushare_minute import fetch_tushare_trading_status
+
+        return fetch_tushare_trading_status(asset, start_date, end_date)
+
 
 def _fetch_by_dates(
     func_name: str, dates: Iterable[datetime.date] | datetime.date, **kwargs: Any

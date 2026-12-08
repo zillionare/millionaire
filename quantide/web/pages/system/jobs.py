@@ -40,6 +40,7 @@ from monsterui.all import (
 )
 from starlette.requests import Request
 
+from quantide.config.settings import get_timezone
 from quantide.core.scheduler import scheduler
 from quantide.data.models.calendar import calendar as trade_calendar
 from quantide.data.models.stocks import stock_list
@@ -310,15 +311,44 @@ JOB_FUNCTIONS = {
 _job_enabled_state: dict[str, bool] = {}
 
 
+def _ensure_scheduler_started() -> None:
+    if not scheduler._is_running:
+        scheduler.init()
+        scheduler.start()
+
+
+def _scheduler_timezone() -> Any:
+    """Return the effective market timezone the scheduler was configured with."""
+    return getattr(scheduler.scheduler, "timezone", None) or get_timezone()
+
+
+def _register_predefined_job(job_id: str) -> None:
+    job_def = PREDEFINED_JOBS.get(job_id)
+    func = JOB_FUNCTIONS.get(job_id)
+    if not job_def or func is None:
+        return
+    # ``CronTrigger`` defaults to the *host* timezone. Without the explicit
+    # market timezone a UTC host fires every crontab field hours late even
+    # though the scheduler object itself is configured for Shanghai.
+    trigger = CronTrigger.from_crontab(job_def["cron"], timezone=_scheduler_timezone())
+    scheduler.add_job(
+        func,
+        trigger=trigger,
+        id=job_id,
+        name=job_def["name"],
+        replace_existing=True,
+        coalesce=True,
+        misfire_grace_time=None,
+        max_instances=1,
+    )
+
+
 def _init_scheduler_jobs() -> None:
     """初始化调度器任务"""
     _init_job_history_table()
     _job_enabled_state.update(_load_persisted_job_enabled_state())
 
-    # 确保调度器已初始化
-    if not scheduler._is_running:
-        scheduler.init()
-        scheduler.start()
+    _ensure_scheduler_started()
 
     # 注册预置任务
     for job_id, job_def in PREDEFINED_JOBS.items():
@@ -335,20 +365,7 @@ def _init_scheduler_jobs() -> None:
             elif not enabled and existing_job.next_run_time:
                 scheduler.scheduler.pause_job(job_id)
         elif enabled:
-            # 添加新任务
-            trigger = CronTrigger.from_crontab(job_def["cron"])
-            func = JOB_FUNCTIONS.get(job_id)
-            if func:
-                scheduler.add_job(
-                    func,
-                    trigger=trigger,
-                    id=job_id,
-                    name=job_def["name"],
-                    replace_existing=True,
-                    coalesce=True,
-                    misfire_grace_time=None,
-                    max_instances=1,
-                )
+            _register_predefined_job(job_id)
 
     if _job_enabled_state.get("daily_bars_sync", True):
         scheduler.add_job(
@@ -365,12 +382,17 @@ def _toggle_job(job_id: str, enabled: bool) -> None:
     _job_enabled_state[job_id] = enabled
     _save_job_enabled_state(job_id, enabled)
 
-    job = scheduler.scheduler.get_job(job_id)
-    if job:
+    if enabled:
+        _ensure_scheduler_started()
+    sched_obj = getattr(scheduler, "scheduler", None)
+    job = sched_obj.get_job(job_id) if sched_obj is not None else None
+    if sched_obj is not None and job is not None:
         if enabled:
-            scheduler.scheduler.resume_job(job_id)
+            sched_obj.resume_job(job_id)
         else:
-            scheduler.scheduler.pause_job(job_id)
+            sched_obj.pause_job(job_id)
+    elif enabled:
+        _register_predefined_job(job_id)
 
 
 def _run_job_now(job_id: str) -> None:
@@ -408,7 +430,8 @@ def _run_job_now(job_id: str) -> None:
 
 def _get_job_status(job_id: str) -> dict[str, Any]:
     """获取任务状态"""
-    job = scheduler.scheduler.get_job(job_id)
+    sched_obj = getattr(scheduler, "scheduler", None)
+    job = sched_obj.get_job(job_id) if sched_obj is not None else None
     job_def = PREDEFINED_JOBS.get(job_id, {})
     enabled = _job_enabled_state.get(job_id, job_def.get("enabled", True))
 
@@ -627,8 +650,9 @@ def _build_sync_all_form() -> Any:
 
 @rt("/")
 async def index(req: Request) -> Any:
-    """任务列表页面"""
-    _init_scheduler_jobs()
+    """任务列表页面（只读，不触发任务调度副作用）"""
+    _init_job_history_table()
+    _job_enabled_state.update(_load_persisted_job_enabled_state())
 
     jobs_status = [_get_job_status(job_id) for job_id in PREDEFINED_JOBS]
     query = getattr(req, "query_params", {}) or {}
@@ -697,13 +721,20 @@ async def sync_all(req: Request) -> Any:
 
 
 @rt("/toggle/{job_id}")
-async def toggle_job(job_id: str) -> Any:
+async def toggle_job(req: Request, job_id: str) -> Any:
     """启用/禁用任务"""
+    denied = require_admin(req)
+    if denied is not None:
+        return denied
     job_def = PREDEFINED_JOBS.get(job_id)
     if not job_def:
         return RedirectResponse("/system/jobs/", status_code=303)
 
-    current_enabled = _job_enabled_state.get(job_id, job_def["enabled"])
+    if job_id in _job_enabled_state:
+        current_enabled = _job_enabled_state[job_id]
+    else:
+        persisted = _load_persisted_job_enabled_state()
+        current_enabled = persisted.get(job_id, job_def["enabled"])
     new_enabled = not current_enabled
     _toggle_job(job_id, new_enabled)
 
@@ -711,8 +742,11 @@ async def toggle_job(job_id: str) -> Any:
 
 
 @rt("/run/{job_id}")
-async def run_job(job_id: str) -> Any:
+async def run_job(req: Request, job_id: str) -> Any:
     """手动执行任务"""
+    denied = require_admin(req)
+    if denied is not None:
+        return denied
     job_def = PREDEFINED_JOBS.get(job_id)
     if not job_def:
         return RedirectResponse("/system/jobs/", status_code=303)

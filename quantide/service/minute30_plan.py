@@ -27,6 +27,7 @@ class Minute30Request:
 
     mode: str
     assets: tuple[str, ...] = ()
+    exchanges: tuple[str, ...] = ()
     start: dt.date | None = None
     end: dt.date | None = None
     background: bool = False
@@ -71,6 +72,7 @@ def minute30_request(
         return Minute30Request(
             "example_pool",
             assets=tuple(EXAMPLE_POOL_30M),
+            exchanges=("SH", "SZ"),
             start=_one_year_before(window_end),
             end=window_end,
             note="仅下载示例标的池最近 1 年的 30 分钟线。",
@@ -78,6 +80,7 @@ def minute30_request(
     return Minute30Request(
         "all_shsz",
         assets=(),
+        exchanges=("SH", "SZ"),
         start=_one_year_before(window_end),
         end=window_end,
         background=True,
@@ -91,13 +94,30 @@ class MinuteSyncFields:
 
     include_minute: bool
     minute_assets: tuple[str, ...] = ()
+    minute_exchanges: tuple[str, ...] = ()
 
 
 def sync_params_fields(request: Minute30Request) -> MinuteSyncFields:
     """Fields a ``SyncParams`` needs for this request (empty when no download)."""
     if not request.downloads:
         return MinuteSyncFields(include_minute=False)
-    return MinuteSyncFields(include_minute=True, minute_assets=request.assets)
+    return MinuteSyncFields(
+        include_minute=True,
+        minute_assets=request.assets,
+        minute_exchanges=request.exchanges,
+    )
+
+
+def saved_minute_sync_fields() -> MinuteSyncFields:
+    """Resolve minute sync scope from persisted ``AppState.minute30_mode``."""
+    from quantide.service.init_wizard import init_wizard
+
+    try:
+        raw_mode = str(getattr(init_wizard.get_state(), "minute30_mode", "example_pool") or "none")
+    except Exception:
+        raw_mode = "none"
+    mode = raw_mode if raw_mode in {"example_pool", "all_shsz", "none"} else "none"
+    return sync_params_fields(minute30_request(mode))
 
 
 __all__ = [
@@ -106,5 +126,6 @@ __all__ = [
     "Minute30Request",
     "MinuteSyncFields",
     "minute30_request",
+    "saved_minute_sync_fields",
     "sync_params_fields",
 ]

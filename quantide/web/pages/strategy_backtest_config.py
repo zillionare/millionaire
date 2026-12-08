@@ -336,3 +336,185 @@ def _deployment_risk_config(
                 frame_type=interval,
             )
     return config, ""
+
+
+def backtest_date_defaults_and_hint(interval: str) -> tuple[str, str, Any | None]:
+    """Return ``(default_start, default_end, hint_node)`` aligned to local bars."""
+    import fasthtml.common as fh
+
+    from quantide.service.data_coverage import default_backtest_date_window
+
+    default_start, default_end, local_range = default_backtest_date_window(interval)
+    if local_range is None:
+        return default_start, default_end, None
+    hint = fh.P(
+        f"本地已有数据：{local_range[0]} ～ {local_range[1]}（如需更早历史，可前往 ",
+        fh.A(
+            "行情数据 → 手动补全",
+            href="/data/market?tab=update",
+            cls="text-blue-600 underline hover:text-blue-700",
+        ),
+        "）。",
+        cls="text-xs text-gray-500 mb-2 pl-26",
+    )
+    return default_start, default_end, hint
+
+
+def _missing_data_modal_parts(error: Exception, form: Mapping[str, object]) -> tuple[Any, str]:
+    import fasthtml.common as fh
+
+    from quantide.service.data_coverage import default_backtest_date_window
+
+    req_start = str(form.get("start_date") or "").strip()
+    req_end = str(form.get("end_date") or "").strip()
+    _, _, local_range = default_backtest_date_window(str(form.get("interval") or "1d").strip())
+    if local_range is not None:
+        summary = (
+            f"所选回测区间（{req_start or '?'} ～ {req_end or '?'}）超出本地已有数据范围"
+            f"（{local_range[0]} ～ {local_range[1]}），或包含尚未同步的交易日。"
+        )
+        tip = (
+            f"可将开始日期调整至 {local_range[0]} 之后重新运行，"
+            "或前往「行情数据 → 手动补全」同步更早的历史数据。"
+        )
+    else:
+        summary = "所选回测区间缺少必要的本地历史数据，暂时无法运行回测。"
+        tip = "请先前往「行情数据 → 手动补全」同步所需时间段的历史数据后再重试。"
+    params = ["tab=update"]
+    if req_start:
+        params.append(f"start_date={req_start}")
+    if req_end:
+        params.append(f"end_date={req_end}")
+    body = fh.Div(
+        fh.P(summary, cls="text-sm text-red-700 font-medium mb-2"),
+        fh.P(tip, cls="text-sm text-gray-600 mb-3"),
+        fh.Details(
+            fh.Summary("查看技术详情", cls="cursor-pointer text-xs text-gray-500 select-none"),
+            fh.P(str(error), cls="mt-2 text-xs text-gray-500 whitespace-pre-wrap break-all"),
+            cls="rounded border border-gray-200 bg-gray-50 px-3 py-2",
+        ),
+    )
+    return body, f"/data/market?{'&'.join(params)}"
+
+
+def build_backtest_error_modal(
+    error: Exception,
+    form: Mapping[str, object],
+    *,
+    dialog_modal: Any,
+    close_button: Any,
+) -> Any:
+    """Build the backtest failure modal with actionable guidance for missing local history."""
+    import fasthtml.common as fh
+
+    from quantide.data.datasets.readiness import DatasetNotReady
+    from quantide.service.data_coverage import DataCoverageError
+
+    if isinstance(error, (DatasetNotReady, DataCoverageError)):
+        body, repair_href = _missing_data_modal_parts(error, form)
+        actions = fh.Div(
+            fh.A("前往补齐历史数据", href=repair_href, cls="q-btn q-btn--primary text-sm"),
+            close_button("返回调整日期"),
+            cls="flex items-center justify-end gap-2",
+        )
+        return dialog_modal(
+            "回测启动失败", body, actions, modal_id="backtest-error-modal", width_cls="max-w-lg"
+        )
+    return dialog_modal(
+        "回测启动失败",
+        fh.P(f"回测失败: {error}", cls="text-sm text-red-600 whitespace-pre-wrap"),
+        close_button("关闭"),
+        modal_id="backtest-error-modal",
+        width_cls="max-w-lg",
+    )
+
+
+def _adjusted_hidden_inputs(form: Mapping[str, object], adj_start: str, adj_end: str) -> list[Any]:
+    import fasthtml.common as fh
+
+    pairs = list(form.multi_items()) if hasattr(form, "multi_items") else list(form.items())
+    nodes = [
+        fh.Input(type="hidden", name=str(key), value=str(val))
+        for key, val in pairs
+        if str(key) not in {"start_date", "end_date"} and isinstance(val, str)
+    ]
+    nodes.append(fh.Input(type="hidden", name="start_date", value=adj_start))
+    nodes.append(fh.Input(type="hidden", name="end_date", value=adj_end))
+    return nodes
+
+
+def _parse_range_mismatch(
+    form: Mapping[str, object],
+) -> tuple[tuple[str, str], tuple[str, str], tuple[str, str]] | None:
+    from quantide.service.data_coverage import check_local_backtest_range
+
+    raw_start = str(form.get("start_date") or "").strip()
+    raw_end = str(form.get("end_date") or "").strip()
+    try:
+        req_start = datetime.date.fromisoformat(raw_start)
+        req_end = datetime.date.fromisoformat(raw_end)
+    except ValueError:
+        return None
+    if req_start > req_end:
+        return None
+    interval = str(form.get("interval") or "1d").strip() or "1d"
+    mismatch = check_local_backtest_range(req_start, req_end, interval)
+    if mismatch is None:
+        return None
+    return (raw_start, raw_end), mismatch[0], mismatch[1]
+
+
+def maybe_backtest_range_confirm_modal(
+    name: str,
+    form: Mapping[str, object],
+    *,
+    dialog_modal: Any,
+    close_button: Any,
+) -> Any | None:
+    """Prompt user to adjust dates to local coverage when requested range exceeds local bars."""
+    import fasthtml.common as fh
+
+    parsed = _parse_range_mismatch(form)
+    if parsed is None:
+        return None
+    raw_range, local_range, adjusted = parsed
+    body = fh.Div(
+        fh.P(
+            f"所选回测区间（{raw_range[0]} ～ {raw_range[1]}）超出本地已有数据范围"
+            f"（{local_range[0]} ～ {local_range[1]}）。",
+            cls="text-sm text-amber-800 font-medium mb-2",
+        ),
+        fh.P(
+            f"是否自动调整为本地可用范围（{adjusted[0]} ～ {adjusted[1]}）并立即开始回测？",
+            cls="text-sm text-gray-700",
+        ),
+    )
+    confirm_form = fh.Form(
+        *_adjusted_hidden_inputs(form, adjusted[0], adjusted[1]),
+        fh.Button(
+            f"按本地范围回测（{adjusted[0]} ～ {adjusted[1]}）",
+            type="submit",
+            cls="q-btn q-btn--primary text-sm",
+        ),
+        hx_post=f"/strategy/{name}/backtest/run",
+        hx_target="#modal-container",
+        hx_swap="innerHTML",
+        cls="inline-flex",
+    )
+    actions = fh.Div(
+        confirm_form,
+        fh.A(
+            "去补齐历史数据",
+            href=f"/data/market?tab=update&start_date={raw_range[0]}&end_date={raw_range[1]}",
+            cls="q-btn text-sm",
+        ),
+        close_button("取消"),
+        cls="flex flex-wrap items-center justify-end gap-2",
+    )
+    return dialog_modal(
+        "回测日期超出本地数据范围",
+        body,
+        actions,
+        modal_id="backtest-range-confirm-modal",
+        width_cls="max-w-lg",
+    )

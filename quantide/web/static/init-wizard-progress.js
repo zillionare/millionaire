@@ -49,8 +49,14 @@
                     if (minute30Text) {
                         minute30Text.textContent = payload.message || '30 分钟线状态未知';
                     }
-                    if (usageText && payload.usage) {
-                        usageText.textContent = payload.usage;
+                    if (usageText) {
+                        if (payload.usage) {
+                            usageText.textContent = payload.usage;
+                            usageText.classList.remove('hidden');
+                        } else {
+                            usageText.textContent = '';
+                            usageText.classList.add('hidden');
+                        }
                     }
                 }
 

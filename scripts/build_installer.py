@@ -37,8 +37,13 @@ def verify_wheel_source(wheel):
         "quantide/web/templates",
         "quantide/assets",
         "quantide/skills",
+        "quantide/resources",
     ):
-        paths.extend(path for path in (ROOT / directory).rglob("*") if path.is_file())
+        paths.extend(
+            path
+            for path in (ROOT / directory).rglob("*")
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+        )
     with zipfile.ZipFile(wheel) as archive:
         for path in paths:
             relative = path.relative_to(ROOT).as_posix()

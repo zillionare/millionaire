@@ -10,7 +10,7 @@ from loguru import logger
 from quantide.config.paths import get_app_config_dir
 from quantide.config.settings import get_settings
 from quantide.core.atomic_files import write_json
-from quantide.core.market_time import market_today
+from quantide.core.market_time import market_now, market_today
 from quantide.data.coverage import trading_sessions
 from quantide.data.models.calendar import calendar
 from quantide.service.data_backfill import BackfillWindow
@@ -21,8 +21,66 @@ if TYPE_CHECKING:
 
 MAJOR_INDICES = ["000001.SH", "000300.SH", "000905.SH", "399001.SZ", "399006.SZ"]
 
+#: Default schedule for ``daily_bars_sync`` (17:35 main run, 18:35 retry on weekdays).
+DEFAULT_DAILY_SYNC_CRON = "35 17,18 * * 1-5"
+DEFAULT_DAILY_READY_TIME = datetime.time(17, 35)
 
 MAX_BACKFILL_WINDOWS_PER_RUN = 12
+
+
+def _parse_earliest_cron_time(cron_expr: str) -> datetime.time:
+    """Extract the earliest daily (hour, minute) from a 5-field cron expression."""
+    fields = str(cron_expr or "").strip().split()
+    if len(fields) < 2:
+        return DEFAULT_DAILY_READY_TIME
+    minute_part, hour_part = fields[0], fields[1]
+    try:
+        minutes = sorted(int(token) for token in minute_part.split(",") if token.isdigit())
+        hours = sorted(int(token) for token in hour_part.split(",") if token.isdigit())
+        if minutes and hours:
+            return datetime.time(hours[0], minutes[0])
+    except ValueError:
+        pass
+    return DEFAULT_DAILY_READY_TIME
+
+
+def daily_sync_ready_time() -> datetime.time:
+    """Return the configured daily sync cutoff time shared with the scheduler."""
+    try:
+        from quantide.web.pages.system.jobs import PREDEFINED_JOBS
+
+        cron_expr = str(
+            PREDEFINED_JOBS.get("daily_bars_sync", {}).get("cron") or DEFAULT_DAILY_SYNC_CRON
+        )
+        return _parse_earliest_cron_time(cron_expr)
+    except Exception:
+        return DEFAULT_DAILY_READY_TIME
+
+
+def published_history_end(
+    end_date: datetime.date | None = None,
+    *,
+    now: datetime.datetime | None = None,
+) -> datetime.date | None:
+    """Return the latest trade date whose EOD data is expected to be published.
+
+    Uses the same cutoff time as the scheduled ``daily_bars_sync`` job so an
+    initialization run before EOD publication (e.g. 15:47 before 17:35) stops at
+    the previous trading day and lets the scheduled job fetch today cleanly.
+    """
+    moment = now or market_now()
+    today = moment.date()
+    candidate = end_date if end_date is not None else calendar.last_trade_date()
+    if candidate is None:
+        return None
+    if candidate < today:
+        return candidate
+    if calendar.is_trade_day(today) and moment.time() >= daily_sync_ready_time():
+        return today
+    try:
+        return calendar.day_shift(today, -1)
+    except Exception:
+        return candidate
 
 
 def maintain_data() -> str:
@@ -127,6 +185,28 @@ def _source_budget() -> "DataSourceBudget":
         return NoQuotaBudget(get_settings().data_source)
 
 
+def _build_backfill_sync_params(window: BackfillWindow) -> SyncParams:
+    """Build ``SyncParams`` for one maintenance window respecting saved ``minute30_mode``."""
+    if window.phase != "tail":
+        return SyncParams(
+            window.start,
+            window.end,
+            index_codes=MAJOR_INDICES,
+            include_minute=False,
+        )
+    from quantide.service.minute30_plan import saved_minute_sync_fields
+
+    fields = saved_minute_sync_fields()
+    return SyncParams(
+        window.start,
+        window.end,
+        index_codes=MAJOR_INDICES,
+        include_minute=fields.include_minute,
+        minute_assets=list(fields.minute_assets),
+        minute_exchanges=list(fields.minute_exchanges),
+    )
+
+
 def _run_backfill_window(window: BackfillWindow) -> str:
     from quantide.data.fetchers.budget import BudgetDecision, DataSourceErrorKind, retryable
     from quantide.service.data_gaps import record_data_gap, resolve_data_gap
@@ -137,13 +217,7 @@ def _run_backfill_window(window: BackfillWindow) -> str:
         return "quota_exhausted"
     if decision is BudgetDecision.DELAY:
         return "rate_limited"
-    params = SyncParams(
-        window.start,
-        window.end,
-        index_codes=MAJOR_INDICES,
-        include_minute=window.phase == "tail",
-    )
-    task = data_sync_service.create_task(params)
+    task = data_sync_service.create_task(_build_backfill_sync_params(window))
     if data_sync_service.run(task.task_id):
         for dataset in window.datasets:
             resolve_data_gap(dataset=dataset, start=window.start, end=window.end)

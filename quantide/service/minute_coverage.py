@@ -21,6 +21,9 @@ def _require_session_minutes(
         raise RuntimeError("分钟线与停牌状态证据冲突")
     period = int(period)
     per_session = 240 // period
+    extra_days = sorted(set(dates.dt.date) - set(expected))
+    if extra_days:
+        raise RuntimeError(f"分钟线包含请求区间之外的日期: {extra_days[:5]}")
     missing = [day for day in expected if counts.get(day, 0) != per_session]
     if missing:
         raise RuntimeError(f"分钟线缺失或不完整的交易日: {missing[:5]}")

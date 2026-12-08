@@ -266,3 +266,24 @@ def test_lines_never_contain_a_filesystem_path() -> None:
         headline, detail = usage_lines(usage)
         assert "/" not in headline + detail
         assert "\\" not in headline + detail
+
+
+def test_throttle_diagnostic_text_only_emits_when_freeze_is_active() -> None:
+    from quantide.service.baostock_usage import BaostockUsage, throttle_diagnostic_text
+
+    assert throttle_diagnostic_text(BaostockUsage(state="no_record")) == ""
+    assert throttle_diagnostic_text(BaostockUsage(state="unreadable", used_today=None)) == ""
+    assert throttle_diagnostic_text(BaostockUsage(state="ok", used_today=99, day="2026-01-05")) == ""
+    msg = throttle_diagnostic_text(
+        BaostockUsage(
+            state="ok",
+            used_today=99,
+            day="2026-01-05",
+            blocked_until="2026-01-05T18:05:00",
+        )
+    )
+    assert "限流保护" in msg
+    assert "99" in msg
+    assert "2026-01-05T18:05:00" in msg
+    assert "/" not in msg
+    assert "\\" not in msg

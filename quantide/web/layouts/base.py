@@ -26,9 +26,13 @@ class BaseLayout:
         self.content = content
         self.page_title = page_title or get_branding().product_name
 
-    def __ft__(self) -> Any:
-        """渲染页面"""
+    def render(self) -> tuple[Any, Any]:
+        """渲染页面（返回顶层元组，确保 FastHTML 将 Title 提升到 <head>）."""
         return Title(self.page_title), Container(
             *self.content,
             cls="min-h-screen bg-gray-50 dark:bg-gray-900 py-8",
         )
+
+    def __ft__(self) -> Any:
+        """兼容组件形式渲染。"""
+        return self.render()

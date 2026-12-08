@@ -32,11 +32,19 @@ if TYPE_CHECKING:
     import pandas as pd
 
 
+def _format_failed_dates(errors: list[list[object]]) -> str:
+    failed_dates = [
+        row[1].isoformat() for row in errors if len(row) > 1 and isinstance(row[1], datetime.date)
+    ]
+    return f"；失败日期：{', '.join(failed_dates[:5])}" if failed_dates else ""
+
+
 def _describe_failures(
     errors: list[list[object]],
     *,
     requested: int,
     frame: pd.DataFrame | None,
+    dates: list[datetime.date] | None = None,
 ) -> SourceSyncError:
     """Summarize a partial download and retain its failure classification."""
     from collections import Counter
@@ -48,16 +56,16 @@ def _describe_failures(
         f"{SOURCE_ERROR_LABELS.get(kind, kind.value)} {count} 天"
         for kind, count in counts.most_common()
     )
+    range_note = f"（{dates[0]}~{dates[-1]}）" if dates else ""
     suffix = f"，未请求 {unattempted} 天" if unattempted else ""
     hint = "已保存成功部分，重新同步会继续补齐" if saved else "尚未写入数据，重新同步会重试"
-    kind = primary_error_kind(list(counts))
     message = (
-        f"daily_basic 未完成：请求 {requested} 个交易日，成功 {saved} 天，"
-        f"失败 {len(errors)} 天（{detail}）{suffix}。{hint}。"
+        f"daily_basic{range_note} 未完成：请求 {requested} 个交易日，成功 {saved} 天，"
+        f"失败 {len(errors)} 天（{detail}{_format_failed_dates(errors)}）{suffix}。{hint}。"
     )
     return SourceSyncError(
         message,
-        kind=kind,
+        kind=primary_error_kind(list(counts)),
         failures=tuple(counts.items()),
     )
 
@@ -225,7 +233,7 @@ class DailyBasic:
             # run then only requests what is still missing.
             rows = self._merge_and_save(frame, target)
         if errors:
-            raise _describe_failures(errors, requested=len(dates), frame=frame)
+            raise _describe_failures(errors, requested=len(dates), frame=frame, dates=dates)
         require_date_coverage(frame, dates, "daily_basic")
         return rows
 

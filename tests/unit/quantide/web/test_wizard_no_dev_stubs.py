@@ -60,7 +60,7 @@ def test_welcome_step_renders_real_production_text(legacy_stub_switch) -> None:
 def test_step_meta_stays_on_the_real_steps(legacy_stub_switch) -> None:
     from quantide.web.pages.wizard_components import _get_step_meta
 
-    assert _get_step_meta(5)["title"] == "配置数据源"
+    assert _get_step_meta(5)["title"] == "配置历史数据"
     assert _get_step_meta(6)["title"] == "配置实时行情数据源"
     assert "Stub" not in _get_step_meta(5)["description"]
     assert "Stub" not in _get_step_meta(6)["description"]

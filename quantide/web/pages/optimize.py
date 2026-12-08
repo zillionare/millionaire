@@ -154,7 +154,9 @@ def _optimization_form_and_task(
         sort_key = DEFAULT_SORT
     sort_desc = str(query_params.get("dir") or "desc") != "asc"
 
-    today = arrow.now().format("YYYY-MM-DD")
+    from quantide.service.data_coverage import default_backtest_date_window
+
+    default_start, default_end, _ = default_backtest_date_window("1d")
     form = Form(
         Div(
             Div(
@@ -199,7 +201,7 @@ def _optimization_form_and_task(
                     Input(
                         name="start_date",
                         type="date",
-                        value="2024-01-01",
+                        value=default_start,
                         required=True,
                         cls="input input-sm w-full",
                     ),
@@ -210,7 +212,7 @@ def _optimization_form_and_task(
                     Input(
                         name="end_date",
                         type="date",
-                        value=today,
+                        value=default_end,
                         required=True,
                         cls="input input-sm w-full",
                     ),

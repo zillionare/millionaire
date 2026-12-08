@@ -4,7 +4,6 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-import arrow
 import fasthtml.common as fh
 from fasthtml.common import *
 from fasthtml.common import (
@@ -651,13 +650,16 @@ _ML_FILTER_PARAM_KEYS = (
 
 def _base_backtest_fields(interval: str, prefill: dict[str, Any]) -> list[Any]:
     """Build the date, period, benchmark and log controls shared by every strategy."""
+    from quantide.web.pages.strategy_backtest_config import backtest_date_defaults_and_hint
+
+    default_start, default_end, range_hint = backtest_date_defaults_and_hint(interval)
     return [
         Div(
             Span("开始日期", cls="text-sm font-medium text-gray-500 w-24 shrink-0"),
             Input(
                 name="start_date",
                 type="date",
-                value=str(prefill.get("start_date") or "2024-01-01"),
+                value=str(prefill.get("start_date") or default_start),
                 required=True,
                 cls="q-input w-full",
             ),
@@ -668,12 +670,13 @@ def _base_backtest_fields(interval: str, prefill: dict[str, Any]) -> list[Any]:
             Input(
                 name="end_date",
                 type="date",
-                value=str(prefill.get("end_date") or arrow.now().format("YYYY-MM-DD")),
+                value=str(prefill.get("end_date") or default_end),
                 required=True,
                 cls="q-input w-full",
             ),
             cls="flex items-center gap-2 mb-2",
         ),
+        *([] if range_hint is None else [range_hint]),
         Div(
             Span("周期", cls="text-sm font-medium text-gray-500 w-24 shrink-0"),
             Input(type="hidden", name="interval", value=interval),

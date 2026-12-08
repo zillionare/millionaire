@@ -322,7 +322,8 @@ from quantide.web.pages.system.jobs import (
 @pytest.mark.asyncio
 async def test_run_job_unknown():
     """Unknown job_id → redirect to /system/jobs/."""
-    resp = await run_job("unknown-job")
+    with patch("quantide.web.pages.system.jobs.require_admin", return_value=None):
+        resp = await run_job(MagicMock(), "unknown-job")
     assert "redirect" in str(resp).lower() or "system/jobs" in str(resp).lower()
 
 
@@ -330,10 +331,12 @@ async def test_run_job_unknown():
 async def test_run_job_success(db):
     """Known job_id → calls _run_job_now."""
     from quantide.web.pages.system.jobs import _run_job_now, PREDEFINED_JOBS
-    with patch("quantide.web.pages.system.jobs._run_job_now") as mock_run:
+    with patch("quantide.web.pages.system.jobs.require_admin", return_value=None), patch(
+        "quantide.web.pages.system.jobs._run_job_now"
+    ) as mock_run:
         # Pick a real predefined job
         jid = list(PREDEFINED_JOBS.keys())[0]
-        resp = await run_job(jid)
+        resp = await run_job(MagicMock(), jid)
     mock_run.assert_called_once_with(jid)
 
 
@@ -341,10 +344,12 @@ async def test_run_job_success(db):
 async def test_run_job_exception(db):
     """When _run_job_now raises, still redirects."""
     from quantide.web.pages.system.jobs import PREDEFINED_JOBS
-    with patch("quantide.web.pages.system.jobs._run_job_now") as mock_run:
+    with patch("quantide.web.pages.system.jobs.require_admin", return_value=None), patch(
+        "quantide.web.pages.system.jobs._run_job_now"
+    ) as mock_run:
         mock_run.side_effect = Exception("boom")
         jid = list(PREDEFINED_JOBS.keys())[0]
-        resp = await run_job(jid)
+        resp = await run_job(MagicMock(), jid)
     assert resp is not None
 
 
@@ -418,7 +423,8 @@ from quantide.web.pages.system.jobs import toggle_job, _job_enabled_state
 @pytest.mark.asyncio
 async def test_toggle_job_unknown():
     """Unknown job_id → redirect."""
-    resp = await toggle_job("unknown-job")
+    with patch("quantide.web.pages.system.jobs.require_admin", return_value=None):
+        resp = await toggle_job(MagicMock(), "unknown-job")
     assert resp is not None
 
 
@@ -426,12 +432,14 @@ async def test_toggle_job_unknown():
 async def test_toggle_job_toggle_enable(db):
     """When currently disabled → enables."""
     from quantide.web.pages.system.jobs import PREDEFINED_JOBS
-    with patch("quantide.web.pages.system.jobs._toggle_job") as mock_toggle:
+    with patch("quantide.web.pages.system.jobs.require_admin", return_value=None), patch(
+        "quantide.web.pages.system.jobs._toggle_job"
+    ) as mock_toggle:
         jid = list(PREDEFINED_JOBS.keys())[0]
         # Force current state to False
         _job_enabled_state[jid] = False
         try:
-            resp = await toggle_job(jid)
+            resp = await toggle_job(MagicMock(), jid)
         finally:
             _job_enabled_state.pop(jid, None)
         mock_toggle.assert_called_once_with(jid, True)
@@ -441,11 +449,13 @@ async def test_toggle_job_toggle_enable(db):
 async def test_toggle_job_toggle_disable(db):
     """When currently enabled → disables."""
     from quantide.web.pages.system.jobs import PREDEFINED_JOBS
-    with patch("quantide.web.pages.system.jobs._toggle_job") as mock_toggle:
+    with patch("quantide.web.pages.system.jobs.require_admin", return_value=None), patch(
+        "quantide.web.pages.system.jobs._toggle_job"
+    ) as mock_toggle:
         jid = list(PREDEFINED_JOBS.keys())[0]
         _job_enabled_state[jid] = True
         try:
-            resp = await toggle_job(jid)
+            resp = await toggle_job(MagicMock(), jid)
         finally:
             _job_enabled_state.pop(jid, None)
         mock_toggle.assert_called_once_with(jid, False)

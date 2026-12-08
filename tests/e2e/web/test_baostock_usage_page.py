@@ -15,26 +15,39 @@ pytestmark = [pytest.mark.e2e]
 REMOTE_NOTE = "BaoStock 未提供公开额度接口"
 
 
-def _seed_budget(app_config_dir, used: int):
+def _seed_budget(app_config_dir, used: int, blocked_until: str = ""):
     path = app_config_dir / "baostock-budget.json"
     today = market_now().date().isoformat()
-    path.write_text(json.dumps({"day": today, "used": used}), encoding="utf-8")
+    payload = {"day": today, "used": used}
+    if blocked_until:
+        payload["blocked_until"] = blocked_until
+    path.write_text(json.dumps(payload), encoding="utf-8")
     return path
 
 
 @pytest.mark.release_gate
-def test_datasource_page_shows_local_usage_and_unknown_remote_quota():
+def test_datasource_page_hides_usage_when_normal_and_shows_when_throttled():
+    import datetime
+
     with system_settings_e2e_session() as session:
         _seed_budget(session.app_config_dir, used=123)
 
         page = session.client.get("/system/datasource/", follow_redirects=False)
 
         assert page.status_code == 200
-        assert "本地观测" in page.text
-        assert "123" in page.text
-        assert REMOTE_NOTE in page.text
-        assert "远端剩余预算无法展示" in page.text
+        assert "本地观测" not in page.text
+        assert "BaoStock 限流诊断" not in page.text
         assert str(session.app_config_dir) not in page.text
+
+        future = (market_now() + datetime.timedelta(hours=2)).replace(microsecond=0).isoformat()
+        _seed_budget(session.app_config_dir, used=123, blocked_until=future)
+        throttled = session.client.get("/system/datasource/", follow_redirects=False)
+
+        assert throttled.status_code == 200
+        assert "BaoStock 限流诊断" in throttled.text
+        assert "123" in throttled.text
+        assert future in throttled.text
+        assert str(session.app_config_dir) not in throttled.text
 
 
 @pytest.mark.release_gate
@@ -47,14 +60,19 @@ def test_datasource_page_never_500s_on_corrupt_budget_record():
         page = session.client.get("/system/datasource/", follow_redirects=False)
 
         assert page.status_code == 200
-        assert "无法读取" in page.text
-        assert REMOTE_NOTE in page.text
+        assert "BaoStock 限流诊断" not in page.text
         assert raw not in page.text
         assert str(path) not in page.text
 
 
+WIZARD_FRIENDLY_HINT = (
+    "30分钟线由 BaoStock 提供，在请求时可能受限额影响，建议保持默认以便快速演示；"
+    "后续可在系统设置中打开"
+)
+
+
 @pytest.mark.release_gate
-def test_wizard_step5_all_shsz_shows_local_usage_notice():
+def test_wizard_step5_shows_friendly_minute30_hint_and_comparison_link():
     from tests.e2e.web.test_init_wizard_flow import _advance_to_runtime_step
 
     with init_wizard_e2e_session() as session:
@@ -63,16 +81,16 @@ def test_wizard_step5_all_shsz_shows_local_usage_notice():
 
         entered = session.client.get("/init-wizard/step/5")
         assert entered.status_code == 200
+        assert WIZARD_FRIENDLY_HINT in entered.text
+        assert "数据源差异" in entered.text
+        assert "本地观测" not in entered.text
 
         switched = session.client.post(
             "/init-wizard/update-data-source",
             data={"_current_step": "5", "data_source": "baostock"},
         )
         assert switched.status_code == 200
-        assert "本地观测" in switched.text
-        assert "55" in switched.text
-        assert REMOTE_NOTE in switched.text
-        assert "远端剩余预算无法展示" in switched.text
+        assert WIZARD_FRIENDLY_HINT in switched.text
 
 
 @pytest.mark.release_gate
@@ -87,6 +105,5 @@ def test_wizard_step5_corrupt_budget_record_is_not_fatal():
 
         page = session.client.get("/init-wizard/step/5")
         assert page.status_code == 200
-        assert "无法读取" in page.text
-        assert REMOTE_NOTE in page.text
+        assert WIZARD_FRIENDLY_HINT in page.text
         assert str(path) not in page.text

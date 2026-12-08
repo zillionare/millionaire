@@ -166,14 +166,27 @@ def _read_parquet_suspensions(path: Path) -> list[pl.DataFrame]:
     ]
 
 
+def _read_minute_json_suspensions(path: Path) -> list[dict[str, Any]]:
+    from quantide.service.minute_gaps import read_minute_suspension_manifest
+
+    try:
+        manifest = read_minute_suspension_manifest(path, raise_on_corrupt=True)
+    except ValueError as exc:
+        raise LocalMarketIncomplete(str(exc)) from exc
+    return [
+        {"date": as_date(raw_day), "asset": asset}
+        for asset, dates in manifest.items()
+        for raw_day in dates
+    ]
+
+
 def read_store_suspensions(data_dir: Path) -> pl.DataFrame:
     """Read optional explicit suspension tables/manifests without swallowing corruption."""
     frames: list[pl.DataFrame] = []
     for name in ("suspensions.parquet", "suspend.parquet"):
         frames.extend(_read_parquet_suspensions(data_dir / name))
-    json_rows: list[dict[str, Any]] = []
-    for rel in ("bars/daily.suspensions.json", "bars/minute30.suspensions.json"):
-        json_rows.extend(_read_json_suspensions(data_dir / rel))
+    json_rows = _read_json_suspensions(data_dir / "bars/daily.suspensions.json")
+    json_rows.extend(_read_minute_json_suspensions(data_dir / "bars/minute30.suspensions.json"))
     if json_rows:
         frames.append(
             pl.DataFrame(json_rows).with_columns(

@@ -69,6 +69,7 @@ class SyncParams:
     include_minute: bool = True
     minute_frequency: str = "30"
     minute_assets: list[str] = field(default_factory=list)
+    minute_exchanges: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """转成可 JSON 序列化的字典。"""
@@ -79,6 +80,7 @@ class SyncParams:
             "include_minute": self.include_minute,
             "minute_frequency": self.minute_frequency,
             "minute_assets": list(self.minute_assets),
+            "minute_exchanges": list(self.minute_exchanges),
         }
 
     @staticmethod
@@ -93,6 +95,7 @@ class SyncParams:
             include_minute=bool(payload.get("include_minute")),
             minute_frequency=str(payload.get("minute_frequency") or "30"),
             minute_assets=list(payload.get("minute_assets") or []),
+            minute_exchanges=list(payload.get("minute_exchanges") or []),
         )
 
 
@@ -205,6 +208,12 @@ class DataSyncService:
         with self._lock:
             if self._running_task_id is not None:
                 logger.warning("已有同步任务在执行，跳过本次启动")
+                self._update_task(
+                    task_id,
+                    status=STATUS_FAILED,
+                    error="已有同步任务在执行",
+                    message="已有同步任务在执行",
+                )
                 return False
             self._running_task_id = task_id
             self._cancel.clear()
@@ -236,7 +245,9 @@ class DataSyncService:
                 try:
                     self._invoke_stage(stage, params, task_id)
                 except Exception as exc:
-                    logger.exception("同步阶段失败: {}", stage)
+                    # Log only the classification, never the provider text or the
+                    # chained exception: vendor messages can embed a raw token.
+                    logger.error("同步阶段失败: {}（{}）", stage, source_error_kind(exc).value)
                     self._update_task(
                         task_id,
                         status=STATUS_FAILED,
@@ -380,14 +391,25 @@ class DataSyncService:
                 return
             daily_bars.fetch(chunk_start, chunk_end)
 
-    def _sync_daily_basic(self, params: SyncParams, task_id: str | None = None) -> None:
-        """同步市值/换手（按月批量，受限时保留已下载部分）。"""
+    @staticmethod
+    def _dataset_available(dataset: str) -> bool:
+        """Query the unified multi-source aggregator for dataset support."""
         from quantide.config.settings import get_data_source
         from quantide.data.fetchers.capabilities import supports_dataset
+        from quantide.data.fetchers.registry import get_data_fetcher
+
+        fetcher = get_data_fetcher()
+        checker = getattr(fetcher, "supports_dataset", None)
+        if callable(checker):
+            return bool(checker(dataset))
+        return supports_dataset(get_data_source(), dataset)
+
+    def _sync_daily_basic(self, params: SyncParams, task_id: str | None = None) -> None:
+        """同步市值/换手（按月批量，受限时保留已下载部分）。"""
         from quantide.data.models.calendar import calendar
         from quantide.data.models.daily_basic import daily_basic
 
-        if not supports_dataset(get_data_source(), "daily_basic"):
+        if not self._dataset_available("daily_basic"):
             return
         daily_basic.load()
         available = _missing_or_existing_dates(daily_basic.data)
@@ -424,10 +446,7 @@ class DataSyncService:
 
     def _sync_index_bars(self, params: SyncParams) -> None:
         """同步指数日线。"""
-        from quantide.config.settings import get_data_source
-        from quantide.data.fetchers.capabilities import supports_dataset
-
-        if not params.index_codes or not supports_dataset(get_data_source(), "index_bars"):
+        if not params.index_codes or not self._dataset_available("index_bars"):
             return
         from quantide.data import get_index_bars_store
         from quantide.data.fetchers.registry import get_data_fetcher
@@ -450,10 +469,7 @@ class DataSyncService:
 
     def _sync_index_weight(self, params: SyncParams) -> None:
         """同步指数成分（逐期抓取，绕过 7000 行上限）。"""
-        from quantide.config.settings import get_data_source
-        from quantide.data.fetchers.capabilities import supports_dataset
-
-        if not params.index_codes or not supports_dataset(get_data_source(), "index_weights"):
+        if not params.index_codes or not self._dataset_available("index_weights"):
             return
         from quantide.data import get_index_weight_store
         from quantide.data.fetchers.registry import get_data_fetcher

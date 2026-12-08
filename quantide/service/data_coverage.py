@@ -413,3 +413,85 @@ def validate_minute_backtest_coverage(
     if report is None or report.ok:
         return report
     raise DataCoverageError(report.message(), None)
+
+
+def _coerce_bound_date(value: Any) -> datetime.date | None:
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    return None
+
+
+def _store_date_bounds(
+    store: Any, *, require_initialized: bool = True
+) -> tuple[datetime.date, datetime.date] | None:
+    if require_initialized and not getattr(store, "_initialized", False):
+        return None
+    start = _coerce_bound_date(getattr(store, "start", None))
+    end = _coerce_bound_date(getattr(store, "end", None))
+    if start is not None and end is not None and start <= end:
+        return start, end
+    return None
+
+
+def _minute_store_date_bounds() -> tuple[datetime.date, datetime.date] | None:
+    try:
+        from quantide.data import get_minute_bars_store
+
+        return _store_date_bounds(get_minute_bars_store(), require_initialized=False)
+    except Exception:
+        return None
+
+
+def default_backtest_date_window(
+    interval: str = "1d",
+) -> tuple[str, str, tuple[str, str] | None]:
+    """Return ``(start_iso, end_iso, local_range)`` aligned to locally synced bars."""
+    from quantide.data.models.daily_bars import daily_bars
+
+    bounds = _store_date_bounds(daily_bars, require_initialized=True)
+    if str(interval or "").strip().lower() == "30m":
+        minute_bounds = _minute_store_date_bounds()
+        if bounds is not None and minute_bounds is not None:
+            inter_start = max(bounds[0], minute_bounds[0])
+            inter_end = min(bounds[1], minute_bounds[1])
+            if inter_start <= inter_end:
+                start_iso, end_iso = inter_start.isoformat(), inter_end.isoformat()
+                return start_iso, end_iso, (start_iso, end_iso)
+        if bounds is not None:
+            return bounds[0].isoformat(), bounds[1].isoformat(), None
+    elif bounds is not None:
+        start_iso, end_iso = bounds[0].isoformat(), bounds[1].isoformat()
+        return start_iso, end_iso, (start_iso, end_iso)
+    today = datetime.date.today()
+    fallback_start = (today - datetime.timedelta(days=365)).isoformat()
+    return fallback_start, today.isoformat(), None
+
+
+def check_local_backtest_range(
+    start_date: datetime.date,
+    end_date: datetime.date,
+    interval: str = "1d",
+) -> tuple[tuple[str, str], tuple[str, str]] | None:
+    """Return ``(local_range, adjusted_range)`` when requested dates exceed local bars."""
+    _, _, local_range = default_backtest_date_window(interval)
+    if local_range is None:
+        return None
+    local_start = datetime.date.fromisoformat(local_range[0])
+    local_end = datetime.date.fromisoformat(local_range[1])
+    eff_start, eff_end = start_date, end_date
+    try:
+        from quantide.data.models.calendar import calendar as market_calendar
+
+        eff_start = market_calendar.ceiling(start_date, FrameType.DAY)
+        eff_end = market_calendar.floor(end_date, FrameType.DAY)
+    except Exception:
+        pass
+    if eff_start >= local_start and eff_end <= local_end:
+        return None
+    adj_start = max(start_date, local_start)
+    adj_end = min(end_date, local_end)
+    if adj_start > adj_end:
+        adj_start, adj_end = local_start, local_end
+    return local_range, (adj_start.isoformat(), adj_end.isoformat())

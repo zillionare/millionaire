@@ -210,7 +210,7 @@ def test_provider_registry_corruption_is_reported_on_the_source_step():
         )
         assert switched.status_code == 200
         _assert_registry_diagnostic(switched.text)
-        assert "BaoStock 免积分历史日线" in switched.text
+        assert "BaoStock" in switched.text
 
         assert registry.read_bytes() == before
         for body in (entered.text, nexted.text, switched.text):
@@ -339,7 +339,7 @@ def test_provider_registry_corruption_is_reported_by_a_real_server_process(tmp_p
             )
             assert switched.status_code == 200
             _assert_registry_diagnostic(switched.text)
-            assert "BaoStock 免积分历史日线" in switched.text
+            assert "BaoStock" in switched.text
 
             for body in (entered.text, switched.text):
                 assert raw not in body

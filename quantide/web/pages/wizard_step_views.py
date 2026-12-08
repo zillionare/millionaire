@@ -377,14 +377,14 @@ def _render_download_range_info(years: int) -> Any:
     download_start, download_end = _calculate_download_range(years)
     return P(
         (
-            "当前设置将下载从 "
+            "首次将下载从 "
             f"{download_start.strftime('%Y年%m月%d日')}"
             " 到 "
             f"{download_end.strftime('%Y年%m月%d日')}"
-            " 的数据。"
+            " 的日线历史数据。"
         ),
         style=FONT_STYLES["description"],
-        cls="mb-4 mt-4",
+        cls="mb-4 mt-2",
     )
 
 
@@ -423,15 +423,26 @@ def _data_source_description(source: Any) -> Any:
 
 _MINUTE30_OPTIONS = (
     ("example_pool", "仅示例标的（默认勾选，约 30 只沪深标的、最近 1 年）"),
-    ("all_shsz", "全部沪深标的（后台下载，可中断续传；北交所不在覆盖内）"),
-    ("none", "暂不下载（30 分钟策略页显示补齐入口）"),
+    ("all_shsz", "全部沪深标的（最近 1 年，后台下载，可中断续传；北交所不在覆盖内）"),
+    ("none", "暂不下载（后续可在系统设置中打开）"),
 )
+
+
+_MINUTE30_BAOSTOCK_HINT = (
+    "30分钟线由 BaoStock 提供，在请求时可能受限额影响，建议保持默认以便快速演示；"
+    "后续可在系统设置中打开"
+)
+
+
+def _tushare_has_verified_minute_permission(values: dict[str, Any]) -> bool:
+    from quantide.service.data_source_access import cached_tushare_minute_permission
+
+    token = str(values.get(DATA_INIT_FORM_FIELDS["tushare_token"]) or "").strip()
+    return bool(token) and cached_tushare_minute_permission(token) is True
 
 
 def _minute30_form_row(values: dict[str, Any]) -> Any:
     """Render the three documented 30-minute download choices."""
-    from quantide.web.components.baostock_usage import baostock_usage_notice
-
     current = str(values.get(DATA_INIT_FORM_FIELDS["minute30_mode"]) or "example_pool")
     row = FormRow(
         "30 分钟线",
@@ -446,11 +457,18 @@ def _minute30_form_row(values: dict[str, Any]) -> Any:
         ),
         required=False,
         tooltip=(
-            "30 分钟线是可选数据集：仅示例标的量小、可很快完成，足以展示 30 分钟策略；"
-            "全部沪深标的在后台执行，不阻塞向导完成；暂不下载时 30 分钟策略页会显示补齐入口。"
+            "30 分钟线默认拉取最近 1 年：仅示例标的量小、可很快完成，足以展示 30 分钟策略；"
+            "全部沪深标的在后台执行，不阻塞向导完成；暂不下载时后续可在系统设置中打开。"
         ),
     )
-    return Div(row, baostock_usage_notice(notice_id="baostock-usage-notice"), cls="w-full")
+    if _tushare_has_verified_minute_permission(values):
+        return Div(row, cls="w-full")
+    hint = Div(
+        P(_MINUTE30_BAOSTOCK_HINT, cls="text-xs leading-relaxed text-gray-600"),
+        id="baostock-usage-notice",
+        cls="mt-2 mb-4 rounded border border-gray-200 bg-gray-50 px-3 py-2",
+    )
+    return Div(row, hint, cls="w-full")
 
 
 def _provider_registry_notice() -> Any:
@@ -486,63 +504,93 @@ def _provider_registry_notice() -> Any:
     return None
 
 
-def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
-    """Configure and check the historical source, now displayed as step four."""
-    notice = _provider_registry_notice()
-    values = _data_init_form_state(state)
-    epoch = values[DATA_INIT_FORM_FIELDS["epoch"]]
-    data_source = _normalize_data_source(values[DATA_INIT_FORM_FIELDS["data_source"]])
-    years_raw = values[DATA_INIT_FORM_FIELDS["history_years"]]
-    try:
-        years = _parse_positive_int_input(years_raw, "首次下载时长", 1)
-    except ValueError:
-        years = 1
+def _tushare_source_section(values: dict[str, Any]) -> Any:
+    """Section 1: Optional Tushare Pro primary source configuration."""
+    from fasthtml.common import H4
 
-    children: list[Any] = [
-        *([notice] if notice is not None else []),
+    from quantide.web.components.data_source_comparison import (
+        data_source_comparison_trigger,
+        tushare_homepage_link,
+    )
+
+    token = str(values.get(DATA_INIT_FORM_FIELDS["tushare_token"]) or "")
+    return Div(
+        H4(
+            "1. 数据源配置（Tushare 选配，强烈推荐）",
+            cls="text-sm font-semibold text-gray-900 mb-2",
+        ),
+        P(
+            "建议配置 ",
+            tushare_homepage_link(),
+            " Token 作为主要数据源；若暂不配置（留空），系统会自动使用内置 BaoStock 提供基础数据，"
+            "但会缺少历史涨跌停等数据。查看 ",
+            data_source_comparison_trigger("/init-wizard/data-source-comparison"),
+            style=FONT_STYLES["description"],
+            cls="mb-3 leading-relaxed",
+        ),
+        Input(type="hidden", name=DATA_INIT_FORM_FIELDS["data_source"], value="auto"),
         FormRow(
-            "当前数据源",
-            PlainSelect(
-                *(
-                    Option(label, value=value, selected=data_source == value)
-                    for value, label in _DATA_SOURCE_OPTIONS
-                ),
-                name=DATA_INIT_FORM_FIELDS["data_source"],
-                id="data-source-select",
-                cls="uk-input w-full",
-                hx_post=_with_force_query("/init-wizard/update-data-source"),
-                hx_target="#wizard-main-container",
-                hx_swap="innerHTML",
-                hx_include="[name]",
+            "Tushare 访问密钥",
+            Input(
+                name=DATA_INIT_FORM_FIELDS["tushare_token"],
+                value=token,
+                placeholder="选填；填写后以 Tushare 为主源，留空自动使用 BaoStock",
+                type="password",
+                autocomplete="off",
+                cls="uk-input",
+            ),
+            required=False,
+            tooltip=(
+                "选配。填写后 Tushare 将作为主要数据源，并在下一步检测日线及 30 分钟权限；"
+                "留空则直接由内置 BaoStock 提供沪深日线与 30 分钟线。"
+            ),
+        ),
+        cls="mb-5 rounded-lg border border-gray-200 bg-white p-4",
+    )
+
+
+def _download_scope_section(values: dict[str, Any], years_raw: Any, years: int) -> Any:
+    """Section 2: First-download historical window & 30-minute scope."""
+    from fasthtml.common import H4
+
+    return Div(
+        H4("2. 首次下载范围", cls="text-sm font-semibold text-gray-900 mb-3"),
+        FormRow(
+            "首次下载时长（年）",
+            Input(
+                type="number",
+                name=DATA_INIT_FORM_FIELDS["history_years"],
+                min="1",
+                value=years_raw,
+                required=True,
+                cls="uk-input",
                 hx_trigger="change",
+                hx_post=_with_force_query("/init-wizard/update-download-range"),
+                hx_target="#download-range-info",
+                hx_include="[name='history_years']",
             ),
             required=True,
-            tooltip="Tushare 或 BaoStock 是可选的历史数据源；Tushare 需要访问密钥。",
+            tooltip=(
+                "默认为 1 年（日线与 30 分钟线均默认先拉取最近 1 年）；"
+                "后续还会由后台定时任务继续增量维护。"
+            ),
         ),
-        _data_source_description(data_source),
-    ]
+        Div(_render_download_range_info(years), id="download-range-info"),
+        _minute30_form_row(values),
+        cls="mb-5 rounded-lg border border-gray-200 bg-white p-4",
+    )
 
-    if data_source == "tushare":
-        children.append(
-            FormRow(
-                "Tushare 访问密钥",
-                Input(
-                    name=DATA_INIT_FORM_FIELDS["tushare_token"],
-                    value=values[DATA_INIT_FORM_FIELDS["tushare_token"]],
-                    placeholder="请输入 Tushare Token",
-                    type="password",
-                    autocomplete="off",
-                    cls="uk-input",
-                ),
-                required=True,
-                tooltip="仅 Tushare 数据源需要访问密钥。",
-            )
-        )
 
-    children.append(_minute30_form_row(values))
+def _advanced_epoch_section(epoch: str) -> Any:
+    """Collapsible system-level data epoch setting."""
+    from fasthtml.common import Details, Summary
 
-    children.extend(
-        [
+    return Details(
+        Summary(
+            "高级设置：系统数据起始日（默认 2005-01-01，一般无需修改）",
+            cls="cursor-pointer text-xs font-medium text-gray-600 hover:text-gray-900 select-none",
+        ),
+        Div(
             FormRow(
                 "数据起始日",
                 Input(
@@ -554,35 +602,36 @@ def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
                 ),
                 required=True,
                 tooltip=(
-                    "行情数据的起始日。为确保数据有效、一致，不建议配置太早；"
-                    "Tushare 的 ST/涨跌停历史数据可能从 2016 年起才完整。"
+                    "系统级历史数据边界（并非本次首次下载范围）。"
+                    "Tushare 的 ST/涨跌停历史数据通常从 2016 年起更完整。"
                 ),
             ),
-            FormRow(
-                "首次下载时长（年）",
-                Input(
-                    type="number",
-                    name=DATA_INIT_FORM_FIELDS["history_years"],
-                    min="1",
-                    value=years_raw,
-                    required=True,
-                    cls="uk-input",
-                    hx_trigger="change",
-                    hx_post=_with_force_query("/init-wizard/update-download-range"),
-                    hx_target="#download-range-info",
-                    hx_include="[name='history_years']",
-                ),
-                required=True,
-                tooltip=(
-                    "本次初始化会下载从今天起往前推若干年的数据，默认 1 年；"
-                    "后续还会由后台任务继续补齐。"
-                ),
-            ),
-            Div(_render_download_range_info(years), id="download-range-info"),
-            _access_report_view(data_source),
-        ]
+            cls="mt-3",
+        ),
+        cls="mb-4 rounded-lg border border-gray-200 bg-gray-50 px-4 py-3",
     )
 
+
+def Step5_DataSetup(state: dict[str, Any] | None = None) -> Any:
+    """Configure optional Tushare primary source and first-download scope."""
+    notice = _provider_registry_notice()
+    values = _data_init_form_state(state)
+    epoch = values[DATA_INIT_FORM_FIELDS["epoch"]]
+    token = str(values.get(DATA_INIT_FORM_FIELDS["tushare_token"]) or "").strip()
+    effective_source = "tushare" if token else "baostock"
+    years_raw = values[DATA_INIT_FORM_FIELDS["history_years"]]
+    try:
+        years = _parse_positive_int_input(years_raw, "首次下载时长", 1)
+    except ValueError:
+        years = 1
+
+    children: list[Any] = [
+        *([notice] if notice is not None else []),
+        _tushare_source_section(values),
+        _download_scope_section(values, years_raw, years),
+        _advanced_epoch_section(epoch),
+        _access_report_view(effective_source),
+    ]
     return Div(*children, cls="w-full")
 
 

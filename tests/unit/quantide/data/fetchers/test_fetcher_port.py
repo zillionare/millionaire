@@ -14,6 +14,7 @@ from quantide.core.ports.data_fetcher import (
     STANDARD_MINUTE_BAR_COLUMNS,
     STANDARD_STOCK_LIST_COLUMNS,
 )
+from quantide.data.fetchers.multi import MultiSourceDataFetcher
 from quantide.data.fetchers.registry import get_data_fetcher
 from quantide.data.fetchers.tencent import TencentDataFetcher
 from quantide.data.fetchers.tushare import TushareDataFetcher
@@ -76,13 +77,17 @@ def test_tushare_fetcher_implements_port():
 
 
 def test_tencent_fetcher_registered_and_switchable():
-    """注册表可按名称取到腾讯适配器；默认仍为 tushare。"""
+    """注册表可按名称取到具体适配器；默认入口返回统一多源聚合器。"""
     tencent = get_data_fetcher("tencent")
     assert isinstance(tencent, TencentDataFetcher)
     assert tencent.source_name == "tencent"
 
+    tushare = get_data_fetcher("tushare")
+    assert isinstance(tushare, TushareDataFetcher)
+
     default_fetcher = get_data_fetcher()
-    assert isinstance(default_fetcher, TushareDataFetcher)
+    assert isinstance(default_fetcher, MultiSourceDataFetcher)
+    assert isinstance(default_fetcher, HistoricalDataFetcherPort)
 
 
 def test_tencent_unsupported_methods_report_errors():

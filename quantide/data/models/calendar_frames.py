@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import arrow
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -339,3 +340,125 @@ class CalendarFrameOperations:
             return floor
         else:
             return self.shift(floor, 1, frame_type)
+
+
+def _as_calendar_date(value: Any) -> datetime.date | None:
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return None
+    if isinstance(value, pd.Timestamp):
+        return None if pd.isna(value) else value.date()
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    parsed = pd.to_datetime(value, errors="coerce")
+    return None if pd.isna(parsed) else parsed.date()
+
+
+def calendar_earliest_date(
+    table: pa.Table | None, day_frames: pa.Array[Any] | None
+) -> datetime.date | None:
+    """Return earliest date recorded in existing calendar table or trading-day array."""
+    dates: list[datetime.date] = []
+    if day_frames is not None and len(day_frames) > 0:
+        dates.extend(
+            day for raw in day_frames.to_pylist() if (day := _as_calendar_date(raw)) is not None
+        )
+    if table is not None and table.num_rows > 0 and "date" in table.column_names:
+        dates.extend(
+            day
+            for raw in table.column("date").to_pylist()
+            if (day := _as_calendar_date(raw)) is not None
+        )
+    return min(dates) if dates else None
+
+
+def _calendar_frame_with_date_column(frame: pd.DataFrame) -> pd.DataFrame:
+    """Return a calendar frame with an explicit normalized ``date`` column.
+
+    Tushare and BaoStock ``set_index("date")`` before returning, and a Parquet
+    roundtrip restores that layout through pandas metadata.  Moving the index
+    back into a column keeps prefix merging independent of provider layout.
+    """
+    if "date" in frame.columns:
+        result = frame.copy()
+    elif frame.index.name == "date":
+        result = frame.reset_index()
+    else:
+        return frame
+    result["date"] = [_as_calendar_date(value) for value in result["date"].tolist()]
+    return result
+
+
+def merge_preserved_calendar_prefix(
+    existing_table: pa.Table | None,
+    new_df: pd.DataFrame | None,
+    configured_start: datetime.date,
+) -> pd.DataFrame | None:
+    """Keep local calendar history older than the latest upstream window.
+
+    Providers return ``date`` as an index, and one may return only part of the
+    stored history (for example, the configured start is 2005 while upstream
+    now answers from 2003 and the local table starts in 2000).  Days older than
+    both ``configured_start`` and the first upstream date are therefore carried
+    over from the local table; anything at or after that cutoff must come from
+    upstream, so a gap inside the refreshed range is still rejected by
+    :func:`assert_calendar_history_preserved`.
+    """
+    if existing_table is None or existing_table.num_rows == 0 or new_df is None or new_df.empty:
+        return new_df
+    if "date" not in existing_table.column_names:
+        return new_df
+    combined_new = _calendar_frame_with_date_column(new_df)
+    if "date" not in combined_new.columns:
+        return new_df
+    new_dates = pd.Series(combined_new["date"].tolist(), index=combined_new.index)
+    valid_new = new_dates.dropna()
+    if valid_new.empty:
+        return new_df
+
+    old_df = _calendar_frame_with_date_column(existing_table.to_pandas())
+    if "date" not in old_df.columns:
+        return combined_new
+    old_dates = pd.Series(old_df["date"].tolist(), index=old_df.index)
+    cutoff = min(valid_new.min(), configured_start)
+    prefix = old_df[old_dates.notna() & (old_dates < cutoff)].copy()
+    if prefix.empty:
+        return combined_new
+    prefix["date"] = old_dates.loc[prefix.index]
+    combined_new["date"] = new_dates
+    if "is_open" in prefix.columns and "is_open" in combined_new.columns:
+        prefix["is_open"] = prefix["is_open"].astype(int)
+        combined_new["is_open"] = combined_new["is_open"].astype(int)
+    for col in combined_new.columns:
+        if col not in prefix.columns:
+            prefix[col] = None
+    merged = pd.concat([prefix[combined_new.columns], combined_new], ignore_index=True)
+    merged = merged.dropna(subset=["date"]).drop_duplicates(subset=["date"], keep="last")
+    return merged.sort_values("date").reset_index(drop=True)
+
+
+def assert_calendar_history_preserved(
+    existing_days: pa.Array[Any] | None,
+    day_frames: pa.Array[Any],
+    *,
+    today: datetime.date | None = None,
+) -> None:
+    """Reject calendar refreshes that drop already-elapsed historical trading days."""
+    if existing_days is None or len(existing_days) == 0:
+        return
+    cutoff = today or datetime.date.today()
+    old_history = {
+        day
+        for raw in existing_days.to_pylist()
+        if (day := _as_calendar_date(raw)) is not None and day <= cutoff
+    }
+    new_dates = {
+        day for raw in day_frames.to_pylist() if (day := _as_calendar_date(raw)) is not None
+    }
+    missing = sorted(old_history - new_dates)
+    if missing:
+        sample = ", ".join(day.isoformat() for day in missing[:3])
+        raise RuntimeError(
+            f"交易日历缺失 {len(missing)} 个已发生的历史交易日（如 {sample}），已保留原日历"
+        )

@@ -6,8 +6,9 @@ import pandas as pd
 
 
 class AccessClient:
-    def __init__(self, *, realtime=False, failures=None, empty=(), missing=None):
+    def __init__(self, *, realtime=False, minute=False, failures=None, empty=(), missing=None):
         self.realtime = realtime
+        self.minute = minute
         self.failures = failures or {}
         self.empty = set(empty)
         self.missing = missing or {}
@@ -19,6 +20,8 @@ class AccessClient:
             raise self.failures[endpoint]
         if endpoint in {"rt_k", "rt_min"} and not self.realtime:
             raise PermissionError("此实时接口需单独开通权限")
+        if endpoint == "stk_mins" and not self.minute:
+            raise PermissionError("此历史分钟接口需单独开通权限")
         columns = fields.split(",") if fields else []
         if endpoint in self.empty:
             return pd.DataFrame(columns=columns)

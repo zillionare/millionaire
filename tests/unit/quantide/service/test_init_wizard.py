@@ -322,16 +322,20 @@ def test_save_runtime_config_defaults_blank_home_and_expands_user(db, monkeypatc
     assert (blank_home / "data_manifest.json").is_file()
 
 
-def test_save_data_init_config_requires_tushare_token(db):
+def test_save_data_init_config_uses_baostock_when_tushare_token_blank(db):
     service = InitWizardService()
 
-    with pytest.raises(ValueError, match="Tushare Token"):
-        service.save_data_init_config(
-            epoch=datetime.date(2024, 1, 1),
-            data_source="tushare",
-            tushare_token="   ",
-            history_years=3,
-        )
+    service.save_data_init_config(
+        epoch=datetime.date(2024, 1, 1),
+        data_source="auto",
+        tushare_token="   ",
+        history_years=1,
+    )
+
+    state = service.get_state(force_refresh=True)
+    assert state.data_source == "baostock"
+    assert state.tushare_token == ""
+    assert state.history_years == 1
 
 
 def test_save_data_init_config_rejects_unknown_data_source(db):

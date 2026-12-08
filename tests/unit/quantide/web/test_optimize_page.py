@@ -383,9 +383,20 @@ def test_backtest_modal_prefills_params_and_dates(monkeypatch):
 
 
 def test_backtest_modal_ignores_invalid_prefill(monkeypatch):
-    """非法 prefill 不影响回测向导渲染。"""
+    """非法 prefill 不影响回测向导渲染，并回退到本地行情窗口。"""
+    import datetime as dt
+    from types import SimpleNamespace
+
     from quantide.web.pages import strategy as strategy_mod
 
+    monkeypatch.setattr(
+        "quantide.data.models.daily_bars.daily_bars",
+        SimpleNamespace(
+            _initialized=True,
+            start=dt.date(2025, 1, 2),
+            end=dt.date(2025, 12, 31),
+        ),
+    )
     req = MagicMock()
     req.query_params = {"prefill": "not-base64!!"}
     with patch.object(
@@ -395,7 +406,8 @@ def test_backtest_modal_ignores_invalid_prefill(monkeypatch):
     ):
         html = strategy_mod.to_xml(strategy_mod.backtest_modal("demo", req))
     assert 'name="param_top_k"' in html
-    assert "2024-01-01" in html
+    assert 'value="2025-01-02"' in html
+    assert 'value="2025-12-31"' in html
 
 
 def test_drawdown_objective_shows_percentage_and_direction():

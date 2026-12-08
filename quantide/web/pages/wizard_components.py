@@ -143,8 +143,11 @@ def _wizard_step_meta() -> dict[int, dict[str, str]]:
             ),
         },
         5: {
-            "title": "配置数据源",
-            "description": "选择历史数据源并配置所需范围：Tushare 或 BaoStock。",
+            "title": "配置历史数据",
+            "description": (
+                "可选配置 Tushare Pro 作为主要数据源（未配置时自动使用内置 BaoStock），"
+                "并设置首次下载的历史数据范围。"
+            ),
         },
         6: {
             "title": "配置实时行情数据源",

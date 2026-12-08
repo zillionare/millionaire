@@ -74,10 +74,19 @@ class _Store:
         raise RuntimeError(self._error)
 
 
+class _DailyBasicSupportedFetcher:
+    def supports_dataset(self, dataset: str) -> bool:
+        return dataset == "daily_basic"
+
+
 @pytest.fixture
 def patched_stage(monkeypatch):
     monkeypatch.setattr("quantide.config.settings.get_data_source", lambda: "tushare")
-    monkeypatch.setattr("quantide.data.fetchers.capabilities.supports_dataset", lambda *_: True)
+    monkeypatch.setattr("quantide.config.settings.get_tushare_token", lambda: "tok-test")
+    monkeypatch.setattr(
+        "quantide.data.fetchers.registry.get_data_fetcher",
+        lambda name=None: _DailyBasicSupportedFetcher(),
+    )
     monkeypatch.setattr(
         data_sync_module,
         "trading_sessions",
@@ -145,7 +154,11 @@ def test_stage_uses_structured_kind_without_parsing_translated_text(db, patched_
 
 def test_only_persisted_dates_are_skipped_on_the_next_run(db, monkeypatch) -> None:
     monkeypatch.setattr("quantide.config.settings.get_data_source", lambda: "tushare")
-    monkeypatch.setattr("quantide.data.fetchers.capabilities.supports_dataset", lambda *_: True)
+    monkeypatch.setattr("quantide.config.settings.get_tushare_token", lambda: "tok-test")
+    monkeypatch.setattr(
+        "quantide.data.fetchers.registry.get_data_fetcher",
+        lambda name=None: _DailyBasicSupportedFetcher(),
+    )
     monkeypatch.setattr(
         data_sync_module,
         "trading_sessions",

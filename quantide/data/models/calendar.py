@@ -25,7 +25,12 @@ from quantide.core.atomic_files import atomic_path
 from quantide.core.enums import FrameType
 from quantide.core.singleton import singleton
 from quantide.data.fetchers.registry import get_data_fetcher
-from quantide.data.models.calendar_frames import CalendarFrameOperations
+from quantide.data.models.calendar_frames import (
+    CalendarFrameOperations,
+    assert_calendar_history_preserved,
+    calendar_earliest_date,
+    merge_preserved_calendar_prefix,
+)
 
 #: 日历至少从该日期开始拉取，保证 ``day_shift`` 在配置 epoch 附近可用。
 _CALENDAR_FETCH_START = datetime.date(2005, 1, 1)
@@ -229,8 +234,11 @@ class Calendar(CalendarFrameOperations):
                 logger.warning("Calendar 读取日历数据失败，重新从服务器获取")
                 logger.exception(e)
                 df = get_data_fetcher().fetch_calendar(_calendar_fetch_start())
-                self._data = pa.Table.from_pandas(df)
+                table, frames = self._validate_calendar_frame(df)
                 self.save(df)
+                self._data = table
+                self.day_frames, self.week_frames, self.month_frames = frames
+                return self
 
         # 中文：基于 is_open==1 构建交易日、周、月帧（整数 YYYYMMDD）
         if self._data.num_rows:
@@ -242,16 +250,41 @@ class Calendar(CalendarFrameOperations):
             self.day_frames = self.week_frames = self.month_frames = empty
         return self
 
-    def update(self) -> None:
-        """更新日历数据并重建帧。
+    def _validate_calendar_frame(
+        self,
+        df: pd.DataFrame | None,
+        *,
+        existing_days: pa.Array[Any] | None = None,
+        today: datetime.date | None = None,
+    ) -> tuple[pa.Table, tuple[pa.Array[Any], pa.Array[Any], pa.Array[Any]]]:
+        if df is None or df.empty:
+            raise RuntimeError("交易日历返回空数据，已保留原日历")
+        table = pa.Table.from_pandas(df)
+        if not {"date", "is_open"}.issubset(table.column_names):
+            raise RuntimeError("交易日历缺少必需字段，已保留原日历")
+        frames = self._build_frames_arrow(table)
+        day_frames = frames[0]
+        if len(day_frames) == 0:
+            raise RuntimeError("交易日历未包含有效交易日，已保留原日历")
+        assert_calendar_history_preserved(existing_days, day_frames, today=today)
+        return table, frames
 
-        从固定/配置 epoch 的较早者拉取完整日历，不能从当前数据的第一天开始：
-        否则一次局部同步会把历史日历截断，回测起始日的前一交易日将不存在。
-        """
-        df = get_data_fetcher().fetch_calendar(_calendar_fetch_start())
-        self._data = pa.Table.from_pandas(df)
-        self.save(df)
-        self.day_frames, self.week_frames, self.month_frames = self._build_frames_arrow(self._data)
+    def update(self) -> None:
+        """更新日历数据并重建帧。"""
+        configured_start = _calendar_fetch_start()
+        earliest = calendar_earliest_date(self._data, self.day_frames)
+        fetch_start = min(configured_start, earliest) if earliest is not None else configured_start
+        df = get_data_fetcher().fetch_calendar(fetch_start)
+        merged = merge_preserved_calendar_prefix(self._data, df, configured_start)
+        existing = self.day_frames if self.day_frames is not None and len(self.day_frames) else None
+        table, frames = self._validate_calendar_frame(merged, existing_days=existing)
+        assert merged is not None
+        # Keep the established on-disk layout (``date`` as the index) instead of
+        # persisting the merge's synthetic integer index as a data column.
+        to_save = merged.set_index("date") if "date" in merged.columns else merged
+        self.save(to_save)
+        self._data = table
+        self.day_frames, self.week_frames, self.month_frames = frames
 
     def _build_frames_arrow(
         self, table: pa.Table

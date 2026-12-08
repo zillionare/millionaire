@@ -226,15 +226,26 @@ def InitWizardPage(step: int = 1, form_data: dict[str, Any] | None = None) -> FT
             Link(rel="stylesheet", href="/static/init-wizard.css?v=5"),
             Div(_render_wizard_main_content(step, state_dict), id="wizard-main-container"),
         ),
-        page_title=f"系统初始化 - {get_branding().product_name}",
-    )
+        page_title=f"{get_branding().product_name} - 匡醍量化",
+    ).render()
 
 
 def SyncProgressDialog() -> Any:
     """同步进度对话框"""
-    from quantide.service.baostock_usage import read_local_usage, usage_lines
+    from quantide.service.baostock_usage import (
+        active_sync_uses_baostock,
+        throttle_diagnostic_text,
+    )
+    from quantide.web.pages import wizard_state
 
-    headline, detail = usage_lines(read_local_usage())
+    state = init_wizard.get_state()
+    minute30_mode = str(wizard_state._sync_status.get("minute30_mode") or "").strip() or getattr(
+        state, "minute30_mode", None
+    )
+    usage_text = throttle_diagnostic_text() if active_sync_uses_baostock(minute30_mode) else ""
+    usage_cls = (
+        "text-xs text-amber-700 mb-4" if usage_text else "hidden text-xs text-amber-700 mb-4"
+    )
     return Div(
         # 遮罩层
         Div(
@@ -268,7 +279,7 @@ def SyncProgressDialog() -> Any:
                     cls="text-sm text-gray-500 mb-4",
                 ),
                 P("", id="sync-minute30", cls="text-sm text-sky-700 mb-2"),
-                P(f"{headline}；{detail}", id="sync-usage", cls="text-xs text-gray-500 mb-4"),
+                P(usage_text, id="sync-usage", cls=usage_cls),
                 Button(
                     "进入系统",
                     type="button",

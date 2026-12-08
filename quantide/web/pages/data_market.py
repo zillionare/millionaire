@@ -232,9 +232,25 @@ def _VerifyTab() -> Any:
     )
 
 
-def _UpdateTab() -> Any:
+def _valid_iso_date(raw: object) -> str | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.date.fromisoformat(text).isoformat()
+    except ValueError:
+        return None
+
+
+def _UpdateTab(req: Request | None = None) -> Any:
     """手动补全 Tab 内容"""
+    from quantide.service.data_coverage import default_backtest_date_window
+
+    default_start, _, _ = default_backtest_date_window("1d")
     today_str = datetime.date.today().strftime("%Y-%m-%d")
+    query = req.query_params if req is not None else {}
+    start_value = _valid_iso_date(query.get("start_date")) or default_start
+    end_value = _valid_iso_date(query.get("end_date")) or today_str
     return Div(
         H3("手动补全行情数据", cls="text-xl font-semibold mb-4"),
         P(
@@ -250,13 +266,13 @@ def _UpdateTab() -> Any:
                     Div(
                         _Label("开始日期", cls="block text-sm font-medium mb-1"),
                         Input(
-                            name="start_date", type="date", value="2024-01-01", cls="input w-full"
+                            name="start_date", type="date", value=start_value, cls="input w-full"
                         ),
                         cls="flex-1",
                     ),
                     Div(
                         _Label("结束日期", cls="block text-sm font-medium mb-1"),
-                        Input(name="end_date", type="date", value=today_str, cls="input w-full"),
+                        Input(name="end_date", type="date", value=end_value, cls="input w-full"),
                         cls="flex-1",
                     ),
                     Div(
@@ -387,7 +403,7 @@ async def index(req: Request) -> Any:
     if active_tab == "verify":
         content = _VerifyTab()
     elif active_tab == "update":
-        content = _UpdateTab()
+        content = _UpdateTab(req)
     elif active_tab == "browse":
         content = _BrowseTab(req)
     else:
@@ -455,6 +471,7 @@ async def _run_market_sync(
                 start_date=start_date,
                 end_date=end_date,
                 index_codes=list(index_codes or []),
+                include_minute=False,
             )
         )
         _sync_status["task_id"] = task.task_id

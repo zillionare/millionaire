@@ -2,6 +2,7 @@
 
 import asyncio
 import datetime
+import uuid
 from typing import TYPE_CHECKING, Any, cast
 
 from loguru import logger
@@ -11,7 +12,7 @@ from quantide.data.models.sync_task import DataSyncTask
 from quantide.service.background import run_blocking
 from quantide.service.data_sync import SyncParams, data_sync_service
 from quantide.service.init_wizard import init_wizard
-from quantide.service.maintenance import MAJOR_INDICES
+from quantide.service.maintenance import MAJOR_INDICES, published_history_end
 from quantide.service.sync_jobs import wait_for_sync
 from quantide.web.pages import wizard_state
 
@@ -20,8 +21,97 @@ if TYPE_CHECKING:
 from quantide.web.pages.wizard_state import _set_download_error, _update_sync_status
 
 _background_tasks: set[asyncio.Task[None]] = set()
+#: Active owner token for the single 30-minute background download slot.
+_minute30_owner_id: str | None = None
 #: The optional minute download must never hold the wizard open indefinitely.
 MINUTE30_SYNC_TIMEOUT_SECONDS = 120.0
+
+
+def _claim_minute30_owner(mode: str) -> str | None:
+    """Atomically reserve the 30-minute background slot before scheduling coroutines."""
+    global _minute30_owner_id
+    if _minute30_owner_id is not None or wizard_state._sync_status.get("minute30_running"):
+        return None
+    owner_id = uuid.uuid4().hex
+    _minute30_owner_id = owner_id
+    wizard_state._sync_status.update(
+        minute30_mode=mode,
+        minute30_running=True,
+        minute30_done=False,
+        minute30_progress=0,
+        minute30_error=None,
+    )
+    return owner_id
+
+
+def _release_minute30_owner(owner_id: str) -> None:
+    """Release the 30-minute running state only for the job that owns it."""
+    global _minute30_owner_id
+    if _minute30_owner_id == owner_id:
+        _minute30_owner_id = None
+        wizard_state._sync_status["minute30_running"] = False
+
+
+def reset_core_sync_status(*, stage: str = "正在初始化", message: str = "正在初始化...") -> None:
+    """Reset core sync progress without wiping an active detached minute30 owner."""
+    updates: dict[str, Any] = {
+        "is_running": True,
+        "current_task": "",
+        "progress": 0,
+        "stage": stage,
+        "message": message,
+        "completed": False,
+        "error": None,
+    }
+    if _minute30_owner_id is None:
+        updates.update(wizard_state.DEFAULT_MINUTE30_STATUS)
+    wizard_state._sync_status.update(updates)
+
+
+def start_minute30_background_sync(mode: str = "all_shsz") -> bool:
+    """Trigger an asynchronous 30-minute backfill job from System Settings.
+
+    Returns ``False`` when a 30-minute background download is already active.
+    """
+    owner_id = _claim_minute30_owner(mode)
+    if owner_id is None:
+        return False
+
+    async def _runner() -> None:
+        from quantide.data import init_data
+        from quantide.service.minute30_plan import minute30_request
+
+        try:
+            state = init_wizard.get_state(force_refresh=True)
+            init_data(state.app_home, init_db=True)
+            end = calendar.last_trade_date() or datetime.date.today()
+            req = minute30_request(mode, end=end)
+            start = req.start or (end - datetime.timedelta(days=365))
+            await _run_minute30_sync(
+                state, start, end, req, observe_timeout=None, owner_id=owner_id
+            )
+        except asyncio.CancelledError:
+            _release_minute30_owner(owner_id)
+            raise
+        except Exception:
+            logger.exception("启动 30 分钟线后台补齐失败")
+            if _minute30_owner_id == owner_id:
+                wizard_state._sync_status["minute30_error"] = (
+                    "30 分钟线未下载完成，可在数据任务中重试"
+                )
+            _release_minute30_owner(owner_id)
+
+    def _on_done(done_task: asyncio.Task[None]) -> None:
+        _background_tasks.discard(done_task)
+        _release_minute30_owner(owner_id)
+
+    task = asyncio.create_task(_runner())
+    if task is not None:
+        _background_tasks.add(task)
+        task.add_done_callback(_on_done)
+    else:
+        _release_minute30_owner(owner_id)
+    return True
 
 
 def start_wizard_sync(start_date: datetime.date | None) -> None:
@@ -34,11 +124,15 @@ def start_wizard_sync(start_date: datetime.date | None) -> None:
 
 async def stop_wizard_sync() -> None:
     """Cancel downloads and wait for their worker before closing storage."""
+    global _minute30_owner_id
     tasks = tuple(_background_tasks)
     for task in tasks:
         task.cancel()
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
+    if not _background_tasks and _minute30_owner_id is not None:
+        _minute30_owner_id = None
+        wizard_state._sync_status["minute30_running"] = False
 
 
 def _show_failure(error: object) -> None:
@@ -94,6 +188,18 @@ def _run_post_minute30_consistency() -> None:
         wizard_state._sync_status["consistency_report"] = report.as_dict()
 
 
+def _claim_minute30_for_request(request: object) -> str | None:
+    """Claim minute30 ownership and announce status only if ownership succeeded."""
+    if not getattr(request, "downloads", False):
+        return None
+    mode = str(getattr(request, "mode", "") or "none")
+    owner_id = _claim_minute30_owner(mode)
+    if owner_id is None:
+        return None
+    _announce_minute30(request)
+    return owner_id
+
+
 def _announce_minute30(request: object) -> None:
     """Publish the optional job state *before* the core run reports completion.
 
@@ -117,59 +223,104 @@ def _announce_minute30(request: object) -> None:
     )
 
 
+async def _drive_minute30_job(task_id: str, owner_id: str) -> None:
+    """Run one detached 30-minute backfill job to completion without page-timeout cancellation."""
+    status = wizard_state._sync_status
+
+    def _owned_progress(task: DataSyncTask | None) -> None:
+        if _minute30_owner_id == owner_id:
+            _minute30_progress(task)
+
+    try:
+        await wait_for_sync(task_id, _owned_progress, data_sync_service)
+        if _minute30_owner_id == owner_id:
+            status["minute30_done"] = True
+            status["minute30_message"] = "30 分钟线后台下载已完成"
+        _run_post_minute30_consistency()
+    except asyncio.CancelledError:
+        if _minute30_owner_id == owner_id:
+            status["minute30_error"] = "30 分钟线后台下载被中断，可在数据任务中重试"
+        raise
+    except Exception:
+        # Optional dataset: log it and keep the completed core initialization.
+        logger.exception("30 分钟线下载未完成；核心初始化不受影响")
+        if _minute30_owner_id == owner_id:
+            status["minute30_error"] = "30 分钟线未下载完成，可在数据任务中重试"
+    finally:
+        _release_minute30_owner(owner_id)
+
+
+def _build_minute30_params(
+    request: "Minute30Request", start: datetime.date, end: datetime.date
+) -> SyncParams:
+    from quantide.service.minute30_plan import minute30_request
+
+    mode = getattr(request, "mode", None)
+    scoped = (
+        minute30_request(str(mode), end=end) if mode in {"example_pool", "all_shsz"} else request
+    )
+    minute_start = max(start, scoped.start) if scoped.start is not None else start
+    minute_end = scoped.end if scoped.end is not None else end
+    exchanges = list(getattr(scoped, "exchanges", ()) or getattr(request, "exchanges", ()))
+    return SyncParams(
+        minute_start,
+        minute_end,
+        include_minute=True,
+        minute_assets=list(request.assets),
+        minute_exchanges=exchanges,
+    )
+
+
 async def _run_minute30_sync(
     state: object,
     start: datetime.date,
     end: datetime.date,
     request: "Minute30Request | None" = None,
+    *,
+    observe_timeout: float | None = MINUTE30_SYNC_TIMEOUT_SECONDS,
+    owner_id: str | None = None,
 ) -> None:
     """Download the optional 30-minute window *after* core initialization.
 
-    30-minute data is an optional dataset: a failure here must not undo a
-    completed core initialization, and it must not delay it either.  The
-    backfill resumes from existing coverage, so re-running is cheap.
+    The durable background job is decoupled from page observation: hitting
+    ``observe_timeout`` stops waiting for the wizard page without cancelling the
+    underlying backfill task, so ``all_shsz`` can keep running to completion.
     """
-    from quantide.service.minute30_plan import minute30_request
-
     request = request if request is not None else _minute30_request(state)
     if not request.downloads:
+        if owner_id is not None:
+            _release_minute30_owner(owner_id)
         return
+    if owner_id is None:
+        owner_id = _claim_minute30_for_request(request)
+        if owner_id is None:
+            return
+    elif _minute30_owner_id == owner_id:
+        _announce_minute30(request)
     status = wizard_state._sync_status
-    _announce_minute30(request)
     try:
-        mode = getattr(request, "mode", None)
-        scoped = (
-            minute30_request(str(mode), end=end)
-            if mode in {"example_pool", "all_shsz"}
-            else request
-        )
-        minute_start = max(start, scoped.start) if scoped.start is not None else start
-        minute_end = scoped.end if scoped.end is not None else end
-        params = SyncParams(
-            minute_start,
-            minute_end,
-            include_minute=True,
-            minute_assets=list(request.assets),
-        )
-        task = data_sync_service.create_task(params)
-        # A quiet progress callback: the optional job must not overwrite the
-        # "initialization complete" status the core pipeline just published.
-        await asyncio.wait_for(
-            wait_for_sync(task.task_id, _minute30_progress, data_sync_service),
-            timeout=MINUTE30_SYNC_TIMEOUT_SECONDS,
-        )
-        status["minute30_done"] = True
-        status["minute30_message"] = "30 分钟线后台下载已完成"
-        _run_post_minute30_consistency()
-    except asyncio.CancelledError:
-        status["minute30_error"] = "30 分钟线后台下载被中断，可在数据任务中重试"
-        raise
+        task = data_sync_service.create_task(_build_minute30_params(request, start, end))
     except Exception:
-        # Optional dataset: log it and keep the completed core initialization.
-        logger.exception("30 分钟线下载未完成；核心初始化不受影响")
-        status["minute30_error"] = "30 分钟线未下载完成，可在数据任务中重试"
-    finally:
-        status["minute30_running"] = False
+        logger.exception("创建 30 分钟线下载任务失败；核心初始化不受影响")
+        if _minute30_owner_id == owner_id:
+            status["minute30_error"] = "30 分钟线未下载完成，可在数据任务中重试"
+        _release_minute30_owner(owner_id)
+        return
+
+    def _on_job_done(done_task: asyncio.Task[None]) -> None:
+        _background_tasks.discard(done_task)
+        _release_minute30_owner(owner_id)
+
+    job = asyncio.create_task(_drive_minute30_job(task.task_id, owner_id))
+    _background_tasks.add(job)
+    job.add_done_callback(_on_job_done)
+    if observe_timeout is None:
+        await job
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(job), timeout=observe_timeout)
+    except TimeoutError:
+        logger.info("30 分钟线后台下载仍在继续运行（页面已停止阻塞等待）")
 
 
 def minute30_status_payload() -> dict[str, Any]:
@@ -179,13 +330,16 @@ def minute30_status_payload() -> dict[str, Any]:
     it still runs the payload says so explicitly, so a completed core
     initialization is never reported as a completed minute download.
     """
-    from quantide.service.baostock_usage import read_local_usage, usage_lines
+    from quantide.service.baostock_usage import (
+        active_minute_uses_baostock,
+        throttle_diagnostic_text,
+    )
 
     status = wizard_state._sync_status
     mode = str(status.get("minute30_mode") or "none")
     running = bool(status.get("minute30_running"))
     done = bool(status.get("minute30_done")) and not running
-    headline, detail = usage_lines(read_local_usage())
+    usage = throttle_diagnostic_text() if mode != "none" and active_minute_uses_baostock() else ""
     return {
         "mode": mode,
         "running": running,
@@ -194,7 +348,7 @@ def minute30_status_payload() -> dict[str, Any]:
         "progress": int(cast(int, status.get("minute30_progress") or 0)),
         "message": str(status.get("minute30_message") or ""),
         "error": status.get("minute30_error"),
-        "usage": f"{headline}；{detail}",
+        "usage": usage,
     }
 
 
@@ -214,17 +368,7 @@ def sync_should_finish() -> bool:
 
 async def _run_data_sync(start_date: datetime.date | None = None) -> None:
     """Use the same stages, failures and checkpoints as daily maintenance."""
-    wizard_state._sync_status.update(
-        is_running=True,
-        completed=False,
-        error=None,
-        minute30_mode="",
-        minute30_running=False,
-        minute30_done=False,
-        minute30_progress=0,
-        minute30_message="",
-        minute30_error=None,
-    )
+    reset_core_sync_status(stage="", message="")
     _set_download_error(None)
     try:
         from quantide.data import init_data
@@ -234,7 +378,8 @@ async def _run_data_sync(start_date: datetime.date | None = None) -> None:
         # Refresh before selecting the endpoint; the pipeline also owns calendar
         # validation for ordinary data-page and scheduled runs.
         await run_blocking(calendar.update)
-        end = calendar.last_trade_date()
+        raw_end = calendar.last_trade_date()
+        end = published_history_end(raw_end) or raw_end
         start = min(start_date or state.history_start_date or state.epoch, end)
         params = SyncParams(
             start,
@@ -247,12 +392,18 @@ async def _run_data_sync(start_date: datetime.date | None = None) -> None:
         await _wait_for_pipeline(task.task_id)
         init_wizard.complete_initialization()
         _set_download_error(None)
-        # Publish the optional job as *running* before announcing completion, so
-        # an SSE consumer reacting to "completed" can never think it is done.
+        # Claim the minute30 owner before announcing completion so an active
+        # external owner (e.g. System Settings) keeps its status untouched.
         minute_request = _minute30_request(state)
-        _announce_minute30(minute_request)
-        _update_sync_status(100, "初始化数据下载完成", "初始化数据下载完成", completed=True)
-        await _run_minute30_sync(state, start, end, minute_request)
+        minute_owner = _claim_minute30_for_request(minute_request)
+        try:
+            _update_sync_status(100, "初始化数据下载完成", "初始化数据下载完成", completed=True)
+            if minute_owner is not None:
+                await _run_minute30_sync(state, start, end, minute_request, owner_id=minute_owner)
+        except BaseException:
+            if minute_owner is not None:
+                _release_minute30_owner(minute_owner)
+            raise
     except asyncio.CancelledError:
         _show_failure("服务停止，初始化被中断；可从数据任务继续")
         raise

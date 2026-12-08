@@ -92,7 +92,9 @@ async def test_ds_index():
 
 @pytest.mark.asyncio
 async def test_ds_save_config_invalid_epoch_renders_error():
-    with patch.object(ds_mod, "_load_datasource_config", return_value={}), patch.object(
+    with patch("quantide.web.pages.system._auth.require_admin", return_value=None), patch.object(
+        ds_mod, "_load_datasource_config", return_value={}
+    ), patch.object(
         ds_mod, "init_wizard"
     ) as mock_iw, patch.object(ds_mod, "_render_page", return_value="rendered") as render:
         mock_iw.save_data_init_config = MagicMock(side_effect=ValueError("invalid date"))

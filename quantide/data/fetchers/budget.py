@@ -9,6 +9,7 @@ every failure is a quota exhaustion.
 from __future__ import annotations
 
 import datetime
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol, cast
@@ -122,14 +123,36 @@ class DataSourceBudget(Protocol):
         ...
 
 
+DAILY_TRIAL_KEYWORDS = (
+    "每天最多",
+    "每日最多",
+    "每天只能",
+    "每日只能",
+    "试用次数",
+    "试用",
+    "per day",
+    "daily limit",
+    "daily quota",
+    "daily trial",
+    "daily cap",
+)
 _QUOTA_WORDS = (
     "额度不足",
     "额度已用尽",
     "quota exceeded",
     "quota exhausted",
     "daily limit",
+    "daily quota",
+    "daily trial",
+    "daily cap",
+    "per day",
     "今日调用次数",
     "超过每日",
+    "每天最多",
+    "每日最多",
+    "每天只能",
+    "每日只能",
+    "试用次数",
     "次数已用完",
 )
 _RATE_WORDS = (
@@ -151,7 +174,19 @@ _AUTH_WORDS = (
     "token 过期",
     "invalid token",
     "unauthorized",
-    "401",
+)
+#: HTTP 401 is an auth signal only as a status token.  A bare substring match
+#: misreads stock codes such as ``600401.SH`` as authentication failures.
+_HTTP_401_RE = re.compile(r"(?<![\d.])401(?![\d.])")
+_HTTP_AUTH_CONTEXT = (
+    "http",
+    "status",
+    "code",
+    "error",
+    "unauthor",
+    "auth",
+    "forbidden",
+    "denied",
 )
 _PERMISSION_WORDS = (
     "权限",
@@ -177,27 +212,79 @@ _TRANSIENT_WORDS = (
 )
 _EMPTY_WORDS = ("无数据", "没有数据", "no data", "empty", "返回空")
 
+#: Structured HTTP statuses that are unambiguous without consulting provider text.
+_HTTP_STATUS_KINDS = {
+    401: DataSourceErrorKind.AUTH_ERROR,
+    403: DataSourceErrorKind.PERMISSION_DENIED,
+    429: DataSourceErrorKind.RATE_LIMITED,
+}
+#: Prose fallbacks in priority order; auth is handled separately and first.
+_WORD_RULES = (
+    (_QUOTA_WORDS, DataSourceErrorKind.QUOTA_EXHAUSTED),
+    (_RATE_WORDS, DataSourceErrorKind.RATE_LIMITED),
+    (_PERMISSION_WORDS, DataSourceErrorKind.PERMISSION_DENIED),
+    (_TRANSIENT_WORDS, DataSourceErrorKind.TRANSIENT),
+    (_EMPTY_WORDS, DataSourceErrorKind.EMPTY_DATA),
+    (("invalid", "参数", "字段"), DataSourceErrorKind.INVALID_REQUEST),
+)
+
+
+def _http_status(error: object) -> int | None:
+    """Read a structured HTTP status from a requests/httpx-style exception."""
+    response = getattr(error, "response", None)
+    for holder in (response, error):
+        code = getattr(holder, "status_code", None)
+        if code is None and holder is error:
+            code = getattr(holder, "status", None)
+        try:
+            if code is not None:
+                return int(code)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _has_http_auth_status(text: str) -> bool:
+    """Match an explicit HTTP 401/403 status token, never a stock code fragment."""
+    for match in _HTTP_401_RE.finditer(text):
+        window = text[max(0, match.start() - 24) : match.end() + 24]
+        if any(word in window for word in _HTTP_AUTH_CONTEXT):
+            return True
+    return False
+
+
+def _status_kind(status: int | None) -> DataSourceErrorKind | None:
+    """Map an HTTP status to a stable kind; unknown statuses fall back to text."""
+    if status is None:
+        return None
+    kind = _HTTP_STATUS_KINDS.get(status)
+    if kind is not None:
+        return kind
+    if 500 <= status <= 599:
+        return DataSourceErrorKind.TRANSIENT
+    return None
+
+
+def _text_kind(text: str) -> DataSourceErrorKind | None:
+    """Match provider prose in a fixed priority so auth outranks quota/trial."""
+    if any(word in text for word in _AUTH_WORDS) or _has_http_auth_status(text):
+        return DataSourceErrorKind.AUTH_ERROR
+    for words, kind in _WORD_RULES:
+        if any(word in text for word in words):
+            return kind
+    return None
+
 
 def classify_source_error(error: BaseException | str) -> DataSourceErrorKind:
     """Classify without turning unrelated failures into quota exhaustion."""
     if isinstance(error, (TimeoutError, ConnectionError)):
         return DataSourceErrorKind.TRANSIENT
+    if isinstance(error, BaseException):
+        kind = _status_kind(_http_status(error))
+        if kind is not None:
+            return kind
     text = str(error).casefold()
-    if any(word in text for word in _QUOTA_WORDS):
-        return DataSourceErrorKind.QUOTA_EXHAUSTED
-    if any(word in text for word in _RATE_WORDS):
-        return DataSourceErrorKind.RATE_LIMITED
-    if any(word in text for word in _AUTH_WORDS):
-        return DataSourceErrorKind.AUTH_ERROR
-    if any(word in text for word in _PERMISSION_WORDS):
-        return DataSourceErrorKind.PERMISSION_DENIED
-    if any(word in text for word in _TRANSIENT_WORDS):
-        return DataSourceErrorKind.TRANSIENT
-    if any(word in text for word in _EMPTY_WORDS):
-        return DataSourceErrorKind.EMPTY_DATA
-    if any(word in text for word in ("invalid", "参数", "字段")):
-        return DataSourceErrorKind.INVALID_REQUEST
-    return DataSourceErrorKind.UNKNOWN
+    return _text_kind(text) or DataSourceErrorKind.UNKNOWN
 
 
 def source_error_kind(error: object) -> DataSourceErrorKind:
@@ -234,6 +321,20 @@ def describe_source_error(label: str, error: BaseException | str) -> SourceError
     if kind is DataSourceErrorKind.UNKNOWN and isinstance(error, BaseException):
         detail = f"{detail}（{type(error).__name__}）"
     return SourceErrorMessage(f"{label}: {detail}", kind)
+
+
+def raise_if_auth_exception(label: str, exc: BaseException) -> None:
+    """Raise a redacted auth failure without chaining the provider exception.
+
+    ``from None`` suppresses the implicit context so a provider message that
+    embeds a token cannot resurface through a logged traceback.
+    """
+    if classify_source_error(exc) is DataSourceErrorKind.AUTH_ERROR:
+        message = describe_source_error(label, exc)
+        raise SourceSyncError(
+            f"停牌状态查询中止（账户鉴权失败）：{message}",
+            kind=DataSourceErrorKind.AUTH_ERROR,
+        ) from None
 
 
 def empty_source_message(label: str, identifier: object) -> SourceErrorMessage:
@@ -307,6 +408,7 @@ __all__ = [
     "empty_source_message",
     "fatal_for_batch",
     "primary_error_kind",
+    "raise_if_auth_exception",
     "retryable",
     "source_error_kind",
 ]

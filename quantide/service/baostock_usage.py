@@ -147,9 +147,52 @@ def usage_lines(usage: BaostockUsage) -> tuple[str, str]:
     elif usage.stale:
         headline = f"{OPEN_NOTE}：最近记录 {usage.day}，今日暂无请求"
     else:
-        headline = f"{OPEN_NOTE}：今日已用 {usage.used_today} 次"
+        headline = f"{OPEN_NOTE}：BaoStock 今日已用 {usage.used_today} 次"
 
     detail = f"仅本机计数，{LIMIT_SCOPE_NOTE}；{REMOTE_QUOTA_NOTE}。"
     if usage.blocked_until:
         detail += f"本地记录显示请求冻结至 {usage.blocked_until}。"
     return headline, detail
+
+
+def throttle_diagnostic_text(usage: BaostockUsage | None = None) -> str:
+    """Return a diagnostic line only when BaoStock throttling/freeze is active."""
+    current = usage if usage is not None else read_local_usage()
+    if not current.blocked_until:
+        return ""
+    used = f"（本机今日已请求 {current.used_today} 次）" if current.used_today is not None else ""
+    return (
+        f"BaoStock 已触发限流保护{used}，请求已冻结至 {current.blocked_until}，"
+        "到期后将自动恢复续传。"
+    )
+
+
+def active_minute_uses_baostock() -> bool:
+    """Return True unless Tushare is configured with confirmed ``stk_mins`` permission."""
+    from quantide.config.settings import get_data_source, get_tushare_token
+    from quantide.service.data_source_access import cached_tushare_minute_permission
+
+    try:
+        source = str(get_data_source() or "").strip().lower()
+        token = str(get_tushare_token() or "").strip()
+        if source != "baostock" and token and cached_tushare_minute_permission(token) is True:
+            return False
+    except Exception:
+        return True
+    return True
+
+
+def active_sync_uses_baostock(minute30_mode: str | None = None) -> bool:
+    """Return True when the active initialization/sync run actually touches BaoStock."""
+    from quantide.data.fetchers.registry import get_data_fetcher
+
+    try:
+        fetcher = get_data_fetcher()
+        daily_primary = getattr(fetcher, "primary_source_for", None)
+        if callable(daily_primary) and str(daily_primary("daily_bars") or "") == "baostock":
+            return True
+    except Exception:
+        return True
+    if str(minute30_mode or "").strip() == "none":
+        return False
+    return active_minute_uses_baostock()

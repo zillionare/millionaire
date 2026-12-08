@@ -433,28 +433,32 @@ async def test_handle_step_data_setup_uses_canonical_field_names(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_handle_step_data_setup_requires_tushare_token(monkeypatch):
+async def test_handle_step_data_setup_blank_token_uses_baostock(monkeypatch):
     fake_wizard = FakeInitWizard()
     monkeypatch.setattr(init_wizard_page, "init_wizard", fake_wizard)
 
-    response = await init_wizard_page.handle_step(
+    async def _ok_check(*, force: bool = False):
+        return None
+
+    monkeypatch.setattr(init_wizard_page, "_check_configured_data_source", _ok_check)
+
+    await init_wizard_page.handle_step(
         FakeRequest(
             {
                 "_current_step": "5",
                 "nav": "next",
                 "epoch": "2024-01-01",
-                "data_source": "tushare",
+                "data_source": "auto",
                 "tushare_token": "   ",
-                "history_years": "3",
+                "history_years": "1",
             }
         ),
         6,
     )
 
-    html = str(response)
-
-    assert "必须填写 Tushare Token" in html
-    assert fake_wizard.updated_step is None
+    assert fake_wizard.data_calls[-1]["data_source"] == "baostock"
+    assert fake_wizard.data_calls[-1]["tushare_token"] == ""
+    assert fake_wizard.updated_step == 6
 
 
 @pytest.mark.asyncio
@@ -682,42 +686,44 @@ def _mock_wizard_pipeline(monkeypatch, error=""):
     return fake_wizard, pipeline
 
 
-def test_step5_data_source_is_one_plain_mutually_exclusive_select():
+def test_step5_uses_optional_tushare_without_redundant_source_select():
     html = str(init_wizard_page.Step5_DataSetup({"data_source": "tushare"}))
 
     assert html.count('name="data_source"') == 1
     assert "<uk-select" not in html
     assert 'value="demo_bundle"' not in html
-    assert 'value="tushare"' in html
-    assert 'value="baostock"' in html
+    assert 'value="auto"' in html
     assert "内置离线体验数据包" not in html
+    assert "https://tushare.pro" in html
+    assert "数据源差异" in html
 
 
-def test_step5_tushare_shows_token_and_download_range_only():
+def test_step5_tushare_shows_optional_token_and_download_range():
     html = str(init_wizard_page.Step5_DataSetup({"data_source": "tushare"}))
 
     assert "Tushare 访问密钥" in html
-    assert "（选择 BaoStock 时可留空）" not in html
     assert "数据起始日" in html
     assert "首次下载时长（年）" in html
-    assert "下一步只检查所选历史窗口的接口权限" in html
-    assert "选择 BaoStock 时可留空" not in html
+    assert "数据源差异" in html
+    assert "高级设置" in html
 
 
-def test_step5_baostock_hides_token_but_keeps_download_range():
-    html = str(init_wizard_page.Step5_DataSetup({"data_source": "baostock"}))
+def test_step5_blank_token_keeps_optional_tushare_and_baostock_hint():
+    html = str(init_wizard_page.Step5_DataSetup({"data_source": "baostock", "tushare_token": ""}))
 
-    assert "Tushare 访问密钥" not in html
+    assert "Tushare 访问密钥" in html
     assert "数据起始日" in html
     assert "首次下载时长（年）" in html
-    assert "免积分、无需 Token" in html
-    assert "30 分钟历史由 BaoStock 提供" in html
+    assert (
+        "30分钟线由 BaoStock 提供，在请求时可能受限额影响，建议保持默认以便快速演示；后续可在系统设置中打开"
+        in html
+    )
 
 
-def test_step5_defaults_to_tushare_and_shows_token_date_range_and_probe():
+def test_step5_defaults_to_one_year_and_shows_token_date_range_and_probe():
     html = str(init_wizard_page.Step5_DataSetup({}))
 
-    assert '<option value="tushare" selected>' in html
+    assert 'value="1"' in html
     assert "Tushare 访问密钥" in html
     assert "数据起始日" in html
     assert "首次下载时长" in html
@@ -725,22 +731,23 @@ def test_step5_defaults_to_tushare_and_shows_token_date_range_and_probe():
     assert "内置体验包" not in html
 
 
-def test_step5_heading_does_not_call_sources_exclusive():
+def test_step5_heading_explains_optional_tushare_and_download_scope():
     description = wizard_layout._get_step_meta(5)["description"]
 
     assert "互斥" not in description
-    assert description == "选择历史数据源并配置所需范围：Tushare 或 BaoStock。"
+    assert "Tushare Pro" in description
+    assert "BaoStock" in description
 
 
 @pytest.mark.asyncio
-async def test_update_data_source_route_switches_fields_and_button_label():
+async def test_update_data_source_route_keeps_check_button_label():
     response = await init_wizard_page.handle_update_data_source(
-        FakeRequest({"data_source": "baostock"})
+        FakeRequest({"data_source": "baostock", "tushare_token": ""})
     )
     html = str(response)
 
-    assert "Tushare 访问密钥" not in html
-    assert "免积分、无需 Token" in html
+    assert "Tushare 访问密钥" in html
+    assert "数据源差异" in html
     assert "检测并继续" in html
     assert "启用体验包并继续" not in html
 

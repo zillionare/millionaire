@@ -28,6 +28,7 @@ SOURCE_CAPABILITIES = {
             "daily_basic",
             "index_bars",
             "index_weights",
+            "minute_5_15_30_60",
         ),
     ),
     "baostock": SourceCapability(

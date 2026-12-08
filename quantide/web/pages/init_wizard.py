@@ -524,17 +524,14 @@ async def _save_history_step(form_dict: Mapping[str, object], step: int) -> FT |
             current_step_value=5,
             error_message=str(e),
         )
-    data_source = str(state_dict[DATA_INIT_FORM_FIELDS["data_source"]]).strip().lower() or "tushare"
+    requested_source = str(state_dict[DATA_INIT_FORM_FIELDS["data_source"]]).strip().lower()
     token = str(state_dict[DATA_INIT_FORM_FIELDS["tushare_token"]]).strip()
-    if data_source == "tushare" and not token:
-        step_content = Step5_DataSetup(state_dict)
-        return _render_wizard_main_content(
-            5,
-            state_dict,
-            step_content=step_content,
-            current_step_value=5,
-            error_message="必须填写 Tushare Token",
-        )
+    if requested_source in {"", "auto", "multi"}:
+        data_source = "tushare" if token else "baostock"
+    elif requested_source == "tushare" and not token:
+        data_source = "baostock"
+    else:
+        data_source = requested_source
     try:
         init_wizard.save_data_init_config(
             epoch=epoch,
@@ -598,7 +595,8 @@ async def handle_step(request: Request, step: int) -> Any:
     nav = str(form_dict.get("nav", "next")).lower()
     current_step = int(str(form_dict.get("_current_step", step)).strip() or step)
 
-    if nav != "prev":
+    method = str(getattr(request, "method", "POST") or "POST").upper()
+    if method != "GET" and nav != "prev":
         handlers = {
             2: _save_runtime_step,
             3: _save_admin_step,
@@ -717,6 +715,15 @@ async def gateway_test(request: Request) -> Any:
     )
 
 
+@rt("/data-source-comparison")
+async def handle_data_source_comparison(request: Request) -> Any:
+    """Render the updatable Tushare vs BaoStock comparison modal."""
+    from quantide.web.components.data_source_comparison import data_source_comparison_modal
+
+    del request
+    return data_source_comparison_modal()
+
+
 @rt("/update-data-source")
 async def handle_update_data_source(request: Request) -> Any:
     """Re-render the source step so only the selected source's fields remain visible."""
@@ -750,6 +757,13 @@ async def handle_update_download_range(request: Request) -> Any:
     return _render_download_range_info(years)
 
 
+def _resolve_history_source(requested_source: str, token: str) -> str:
+    source = str(requested_source or "").strip().lower()
+    if source in {"", "auto", "multi"} or (source == "tushare" and not token):
+        return "tushare" if token else "baostock"
+    return source
+
+
 @rt("/download")
 async def handle_download(request: Request) -> Any:
     """开始下载初始化数据"""
@@ -760,19 +774,23 @@ async def handle_download(request: Request) -> Any:
         state.to_dict(), _extract_form_updates(form_dict, DATA_INIT_FIELD_ALIASES)
     )
     epoch_str = str(state_dict[DATA_INIT_FORM_FIELDS["epoch"]]).strip()
-    data_source = (
+    requested_source = (
         str(state_dict[DATA_INIT_FORM_FIELDS["data_source"]]).strip().lower() or state.data_source
     )
     token_str = str(state_dict[DATA_INIT_FORM_FIELDS["tushare_token"]]).strip()
     years_raw = str(state_dict[DATA_INIT_FORM_FIELDS["history_years"]]).strip()
-    if epoch_str or data_source or token_str or years_raw:
+    if epoch_str or requested_source or token_str or years_raw:
         try:
             epoch = _parse_epoch_input(epoch_str) if epoch_str else state.epoch
             years = _parse_positive_int_input(years_raw, "首次下载时长", state.history_years)
-            token = token_str or state.tushare_token
+            token = (
+                token_str
+                if DATA_INIT_FORM_FIELDS["tushare_token"] in form_dict
+                else (token_str or state.tushare_token)
+            )
             init_wizard.save_data_init_config(
                 epoch=epoch,
-                data_source=data_source,
+                data_source=_resolve_history_source(requested_source, token),
                 tushare_token=token,
                 history_years=years,
                 minute30_mode=_normalize_minute30_mode(state_dict),
@@ -797,18 +815,9 @@ async def handle_download(request: Request) -> Any:
     state = init_wizard.get_state(force_refresh=True)
     _set_download_error(None)
 
-    wizard_state._sync_status.clear()
-    wizard_state._sync_status.update(
-        {
-            "is_running": True,
-            "current_task": "",
-            "progress": 0,
-            "stage": "正在初始化",
-            "message": "正在初始化...",
-            "completed": False,
-            "error": None,
-        }
-    )
+    from quantide.web.pages.wizard_sync import reset_core_sync_status
+
+    reset_core_sync_status()
 
     start_wizard_sync(state.history_start_date)
     logger.info(f"开始下载历史数据，起始日期: {state.history_start_date}")
@@ -818,7 +827,11 @@ async def handle_download(request: Request) -> Any:
 
 @rt("/complete")
 async def handle_complete(request: Request) -> Any:
-    """完成初始化并跳转目标菜单"""
+    """完成初始化并跳转目标菜单
+
+    后台服务首次启动失败时不能报告成功跳转：保留可重试的完成页并显示
+    安全提示，下一次点击会重试未完成的启动步骤，不会重建已启动的组件。
+    """
     try:
         if not init_wizard.get_state().init_completed:
             return _render_wizard_main_content(
@@ -827,7 +840,22 @@ async def handle_complete(request: Request) -> Any:
                 error_message="请先完成历史数据下载，再进入系统。",
             )
         init_wizard.complete_initialization()
-        _bootstrap_runtime_for_initialized_app(request.app)
+        services_ready = _bootstrap_runtime_for_initialized_app(request.app)
+        if services_ready is False:
+            # Raw startup errors can embed provider responses or credentials;
+            # the operator-facing log keeps the detail, the page does not.
+            root_app = getattr(getattr(request.app, "state", None), "root_app", None)
+            runtime_error = getattr(
+                getattr(root_app, "state", None), "runtime_services_error", None
+            )
+            logger.warning("后台服务启动未完成，等待用户重试: {}", runtime_error)
+            return _render_wizard_main_content(
+                7,
+                init_wizard.get_state().to_dict(),
+                current_step_value=7,
+                error_message="后台服务尚未全部启动，请重试“进入系统”；"
+                "已完成初始化的部分不会重复执行。",
+            )
         target = init_wizard.get_completion_redirect()
         _set_reconfigure_mode(False)
         return Div(
