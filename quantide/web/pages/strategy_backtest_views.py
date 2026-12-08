@@ -284,6 +284,8 @@ def _build_strategy_rows(strategies: dict[str, Any]) -> list[Any]:
                 cls="q-btn q-btn--sm",
             )
         )
+        from quantide.web.pages.qualification_ui import qualification_cell
+
         rows.append(
             Tr(
                 Td(
@@ -300,6 +302,7 @@ def _build_strategy_rows(strategies: dict[str, Any]) -> list[Any]:
                 ),
                 Td(doc, cls="text-gray-600 max-w-md whitespace-normal break-words"),
                 Td(version, cls="text-gray-900 whitespace-nowrap"),
+                Td(qualification_cell(name, cls), cls="whitespace-nowrap"),
                 Td(f"{history_count}次", cls="text-gray-900 whitespace-nowrap"),
                 Td(latest_cell, cls="whitespace-nowrap"),
                 cls="border-b border-gray-200 hover:bg-gray-50",

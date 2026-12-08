@@ -192,6 +192,12 @@ def _add_strategy_parsers(
     check.add_argument("--start", metavar="YYYY-MM-DD")
     check.add_argument("--end", metavar="YYYY-MM-DD")
     check.add_argument("--json", action="store_true")
+    qualify = strategy_commands.add_parser(
+        "qualify", help="report one strategy implementation's qualification"
+    )
+    qualify.add_argument("strategy")
+    qualify.add_argument("--preset")
+    qualify.add_argument("--json", action="store_true")
 
 
 def _add_research_parsers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -540,6 +546,7 @@ _STRATEGY_COMMANDS = {
     ("strategy", "list"): "list_strategies",
     ("strategy", "init"): "init_strategy",
     ("strategy", "check"): "check_strategy",
+    ("strategy", "qualify"): "qualify_strategy",
 }
 
 _PROVIDER_COMMANDS = {

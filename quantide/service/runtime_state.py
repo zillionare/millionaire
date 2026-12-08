@@ -63,82 +63,27 @@ def _restore_paper_fees(account_kind: str, broker: Any, spec: dict[str, Any]) ->
             )
 
 
-def _parse_snapshot_cutoffs(raw: Any) -> tuple[datetime.date | datetime.datetime, ...]:
-    parsed: list[datetime.date | datetime.datetime] = []
-    for item in raw or ():
-        text = str(item or "").strip()
-        if not text:
-            continue
-        if "T" in text or " " in text or len(text) > 10:
-            parsed.append(datetime.datetime.fromisoformat(text))
-        else:
-            parsed.append(datetime.date.fromisoformat(text))
-    return tuple(parsed)
-
-
-def _parse_gate_snapshot_fields(
-    gate_snapshot: dict[str, Any],
-) -> tuple[
-    datetime.date,
-    datetime.date,
-    tuple[datetime.date | datetime.datetime, ...],
-    str,
-    str | None,
-]:
-    from quantide.service.strategy_wind_tunnel import SimulationGateError
-
-    start_text = str(gate_snapshot.get("start") or "")
-    end_text = str(gate_snapshot.get("end") or "")
-    data_hash = str(gate_snapshot.get("data_hash") or "")
-    if not start_text or not end_text or not data_hash:
-        raise SimulationGateError("门禁快照缺少起止日期或行情签名，请重新检验后再启动仿真")
-    try:
-        start = datetime.date.fromisoformat(start_text)
-        end = datetime.date.fromisoformat(end_text)
-        cutoffs = _parse_snapshot_cutoffs(gate_snapshot.get("cutoffs"))
-    except ValueError as exc:
-        raise SimulationGateError(f"门禁快照格式无效：{exc}") from exc
-    preset_raw = gate_snapshot.get("preset_id")
-    return start, end, cutoffs, data_hash, (str(preset_raw) if preset_raw else None)
-
-
 def _compute_live_gate_fingerprint(
     strategy_name: str,
     config: dict[str, Any],
-    gate_snapshot: dict[str, Any],
-) -> tuple[str, str, str | None, str, str]:
-    from quantide.service import strategy_gate as sg
-    from quantide.service import strategy_wind_tunnel as swt
+) -> tuple[str, str]:
+    """Return the current structural implementation identity for a restart.
 
-    snap = _parse_gate_snapshot_fields(gate_snapshot)
+    This is the qualification fingerprint (strategy implementation + external
+    custom factor sources only), not the run identity.  It is independent of the
+    chosen range, capital, fees, ordinary parameters and refreshed data, so a
+    deploy-time snapshot remains comparable across those legal changes.
+    """
+    from quantide.service import strategy_gate as sg
+    from quantide.service.strategy_qualification import qualification_for
+    from quantide.service.strategy_wind_tunnel import SimulationGateError
+
     try:
         strategy_cls = sg.resolve_strategy(strategy_name)
     except ValueError as exc:
-        raise swt.SimulationGateError(
-            f"找不到策略 {strategy_name}，无法核对仿真门禁：{exc}"
-        ) from exc
-    effective = sg.canonical_backtest_config(strategy_cls, config)
-    features = sg.selected_features(strategy_cls, effective)
-    intervals = sg.feature_intervals(features)
-    scope = swt.TunnelScope(
-        start=snap[0],
-        end=snap[1],
-        preset_id=snap[4],
-        data_hash=snap[3],
-        feature_ids=features,
-        feature_intervals=intervals,
-        feature_source_hashes=sg.feature_source_hashes(features),
-        label_spec=sg.label_spec_for(strategy_cls, effective),
-        alignment_rules=sg.alignment_rules_for(strategy_cls, snap[2], intervals),
-        execution_spec=sg.execution_spec_for(strategy_cls, effective),
-    )
-    return (
-        swt.scope_fingerprint(sg.declaration_for_config(strategy_cls, effective), scope),
-        str(getattr(strategy_cls, "STRATEGY_ID", "") or strategy_cls.__name__),
-        snap[4],
-        snap[3],
-        f"{snap[0].isoformat()}|{snap[1].isoformat()}",
-    )
+        raise SimulationGateError(f"找不到策略 {strategy_name}，无法核对实现资格：{exc}") from exc
+    verdict = qualification_for(strategy_cls, config=config)
+    return verdict.fingerprint, verdict.strategy_id
 
 
 def _verify_deployed_gate_fast(
@@ -148,36 +93,45 @@ def _verify_deployed_gate_fast(
     gate_fingerprint: str,
     gate_snapshot: dict[str, Any],
 ) -> None:
-    """Re-verify persisted gate fingerprint and PASS report without market replay (R-05)."""
-    from quantide.data.datasets.wind_tunnel import Status
-    from quantide.service.strategy_reports import load_report
+    """Re-verify qualification, persisted structural identity and execution legality.
+
+    Restart is gated by the implementation's qualification (never an exact-run
+    S1–S5 report), a structural-identity checksum that must agree with both the
+    saved ``gate_fingerprint`` and the persisted snapshot, and the *same*
+    execution-legality check the deploy path applies.  A missing, empty or
+    mismatched snapshot is not accepted; changing a legal range, capital, fees,
+    ordinary parameters or refreshing market data is still allowed.
+    """
+    from quantide.service import strategy_gate as sg
+    from quantide.service.strategy_qualification import qualification_for
     from quantide.service.strategy_wind_tunnel import SimulationGateError
 
-    live_fp, strategy_id, preset_id, data_hash, span = _compute_live_gate_fingerprint(
-        strategy_name, config, gate_snapshot
-    )
-    if live_fp != gate_fingerprint:
+    recorded = str(gate_fingerprint or "").strip()
+    snapshot = gate_snapshot if isinstance(gate_snapshot, dict) else {}
+    snapshot_fp = str(snapshot.get("fingerprint") or "").strip()
+    if not recorded or not snapshot_fp or snapshot_fp != recorded:
         raise SimulationGateError(
-            "策略源码、参数配置、外部因子或框架版本已变化，门禁指纹与部署时不一致；"
-            "请重新运行 millionaire strategy check 后再启动仿真"
+            "持久化门禁快照缺失或与门禁指纹不一致，不能作为恢复依据；请重新完成风洞检验后再启动仿真"
         )
-    start_text, end_text = span.split("|", 1)
-    report = load_report(
-        strategy_id,
-        preset_id=preset_id,
-        start=start_text,
-        end=end_text,
-        fingerprint=live_fp,
-    )
-    if (
-        report is None
-        or str(report.get("fingerprint") or "") != live_fp
-        or str(report.get("status") or "") != Status.PASS.value
-        or str(report.get("data_hash") or "") != data_hash
-    ):
+    try:
+        strategy_cls = sg.resolve_strategy(strategy_name)
+    except ValueError as exc:
+        raise SimulationGateError(f"找不到策略 {strategy_name}，无法核对实现资格：{exc}") from exc
+    if str(snapshot.get("strategy_id") or "").strip() != sg._strategy_id(strategy_cls):
+        raise SimulationGateError("持久化门禁快照的策略身份与解析到的策略不一致，拒绝恢复仿真")
+    verdict = qualification_for(strategy_cls, config=config)
+    if not verdict.qualified:
         raise SimulationGateError(
-            f"{strategy_id} 当前指纹缺少有效的 PASS 风洞报告，请重新完成风洞检验后再启动仿真"
+            f"{verdict.strategy_id} 的实现资格为 {verdict.status}，拒绝恢复仿真。{verdict.reason}"
         )
+    if verdict.fingerprint != recorded:
+        raise SimulationGateError(
+            "策略实现或外部自定义因子源码已变化，部署时的结构身份与当前不一致；"
+            "请重新完成风洞检验后再启动仿真"
+        )
+    gap = sg.paper_execution_gap(strategy_cls, config)
+    if gap is not None:
+        raise SimulationGateError(f"仿真成交模型不合法，拒绝恢复：{gap}")
 
 
 class RuntimeStatePersistence:
@@ -538,6 +492,12 @@ class RuntimeStatePersistence:
 
     @staticmethod
     def _gate_snapshot_from_verdict(verdict: Any, run: Any) -> dict[str, Any] | None:
+        """Persist the structural identity verified at deploy, for restart integrity.
+
+        The fingerprint is the implementation/qualification identity, not the run
+        identity, so a restart re-verifies the same structural contract without an
+        exact-run report.  The run's own range/preset are recorded as provenance.
+        """
         fp = str(getattr(verdict, "fingerprint", "") or "")
         if not fp:
             return None
@@ -547,8 +507,6 @@ class RuntimeStatePersistence:
             "preset_id": getattr(verdict, "preset_id", None) or (run.preset_id or None),
             "start": str(getattr(verdict, "start", "") or run.start_date),
             "end": str(getattr(verdict, "end", "") or run.end_date),
-            "data_hash": str(getattr(verdict, "data_hash", "") or ""),
-            "cutoffs": list(getattr(verdict, "cutoffs", ()) or ()),
         }
 
     def _start_from_spec(self, spec: dict[str, Any]) -> StrategyRuntime:

@@ -14,7 +14,7 @@ Millionaire 是社区版与专业版的合称。本页列出社区版（CE）的
 | 策略运行 | 回测、仿真、独立 HTTP 模拟柜台；统一策略/Broker 接口与固定策略周期。 |
 | 交易条件 | 资金、可用持仓、T+1、涨跌停等检查与模拟撮合；数据前提见[执行约定](execution.md)。 |
 | 风险扩展 | 默认风险程序注册表为空；显式启用的用户 `risk_extensions.py` 可注册通用回测叠加层与 Paper 风控策略，附单标的教学模板。见[用户风控扩展](risk-extensions.md)。 |
-| 研究工具与风洞 | 内置 `LightGBM1DStrategy`、`LightGBM30mStrategy`、`LightGBM1MStrategy` 及规则示例、因子检验（Rank/Pearson IC、分层、分年与持有期）、参数优化与样本内外结果；日线与 30 分钟支持预设选因子，日线提供单笔 SHAP 预测解释与预设消融；Web `/factors/studio` 提供因子、数据源 Provider 与策略 AI 工坊；[策略风洞](strategy-wind-tunnel.md)（S1–S5）作为进入仿真及服务重启核验的硬门禁，指纹签入用户侧代码与本地签名市场（保留停牌/次新/退市并签入 PIT 成分切片）。 |
+| 研究工具与风洞 | 内置 `LightGBM1DStrategy`、`LightGBM30mStrategy`、`LightGBM1MStrategy` 及规则示例、因子检验（Rank/Pearson IC、分层、分年与持有期）、参数优化与样本内外结果；日线与 30 分钟支持预设选因子，日线提供单笔 SHAP 预测解释与预设消融；Web `/factors/studio` 提供因子、数据源 Provider 与策略 AI 工坊；[策略风洞](strategy-wind-tunnel.md)（S1–S5）作为进入仿真及服务重启核验的硬门禁，指纹签入用户侧代码与本地签名市场（保留停牌/次新/退市并签入 PIT 成分切片）。实现资格（策略实现 + 外部自定义因子源码）与执行门禁分列：发布/CI 认证的官方内置策略且只用内置因子时显示为发布认证、无需本地重跑，叠加外部自定义因子或用户策略仍需当前 `PASS`。 |
 | 证据工具 | 源码提供离线策略/因子审计入口、风洞五态报告与账户事实收益归因；它们提供证据，不构成安全沙箱或收益保证。 |
 | 安装与服务 | macOS ARM64、Ubuntu x86_64、Windows x64 自包含安装器；macOS 菜单栏、Windows 系统托盘、Ubuntu 桌面控制器与原生后台服务。 |
 | 运行恢复 | 账户/订单/成交持久化、提交对账、数据任务进度、异常进程退出后的恢复路径。 |

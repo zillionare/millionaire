@@ -37,7 +37,6 @@ from quantide.service.strategy_gate import (
 )
 from quantide.service.strategy_reports import record_report
 from quantide.service.strategy_wind_tunnel import (
-    SimulationGateError,
     StrategyCheck,
     StrategyWindTunnelReport,
     TunnelInputs,
@@ -294,7 +293,8 @@ def test_the_materialised_market_refuses_bytes_that_moved(market, tmp_path):
         read_materialized_market(directory)
 
 
-def test_deploy_to_paper_is_blocked_without_a_current_pass(market):
+def test_deploy_to_paper_uses_structural_qualification_not_run_pass(market):
+    """Deploy is gated on qualification; legal capital/param changes need no re-check."""
     from quantide.service.runtime_models import BacktestRun
     from quantide.service.strategy_runtime import strategy_runtime_manager
 
@@ -309,15 +309,12 @@ def test_deploy_to_paper_is_blocked_without_a_current_pass(market):
         initial_cash=1_000_000.0,
         status="finished",
     )
-    with pytest.raises(SimulationGateError, match="PASS"):
-        require_backtest_paper_gate(run, run.config)
     assert strategy_runtime_manager is not None
-    assert _check(market).status is Status.PASS
+    # A release-qualified built-in deploys with no local S1–S5 report.
     verdict = require_backtest_paper_gate(run, run.config)
     assert verdict.badge is Status.PASS
-    # Changing initial capital/principal invalidates the PASS.
-    with pytest.raises(SimulationGateError, match="PASS"):
-        require_backtest_paper_gate(run, {**run.config, "initial_cash": 100_000.0})
+    # A legal capital change does not invalidate qualification.
+    assert require_backtest_paper_gate(run, {**run.config, "initial_cash": 100_000.0}).badge is Status.PASS
 
 
 def test_strategy_params_keeps_extra_decision_keys():
@@ -513,6 +510,10 @@ def test_run_backtest_check_uses_persisted_config_without_rereading_presets(mark
     from quantide.service.strategy_runtime import strategy_runtime_manager
     from quantide.strategies.example.dual_ma import DualMAStrategy
 
+    # Qualification is a separate gate that the deploy path also checks.  The
+    # persisted run is DualMAStrategy, a shipped built-in with only built-in
+    # factors, so it is release-qualified without a local run.
+
     custom_cfg = {
         "symbol": "600036.SH",
         "fast": 3,
@@ -549,22 +550,22 @@ def test_run_backtest_check_uses_persisted_config_without_rereading_presets(mark
     monkeypatch.setattr("quantide.service.strategy_gate.resolve_preset_selection", _broken_preset)
     assert resolve_preset_selection is not None
 
-    with pytest.raises(SimulationGateError):
-        require_backtest_paper_gate(run, run.config)
+    # DualMAStrategy is a release-qualified built-in: deploy does not require an
+    # exact-run local PASS report.
+    assert require_backtest_paper_gate(run, run.config).badge is Status.PASS
 
     report = run_backtest_check("bt-custom-1d", data_home=market)
     assert report.status is Status.PASS
     assert report.preset_id == "deleted-or-edited-preset"
     assert report.data_hash.startswith("local-daily:")
 
-    # Exact persisted identity passes deploy gate, while tampering fee/slippage/cash fails.
-    assert require_backtest_paper_gate(run, run.config).badge is Status.PASS
-    with pytest.raises(SimulationGateError):
-        require_backtest_paper_gate(run, {**run.config, "commission": 0.0005})
-    with pytest.raises(SimulationGateError):
-        require_backtest_paper_gate(run, {**run.config, "slippage": 0.005})
-    with pytest.raises(SimulationGateError):
-        require_backtest_paper_gate(run, {**run.config, "initial_cash": 250_000.0})
+    # Legal fee/slippage/capital changes keep the same structural qualification.
+    for mutation in (
+        {"commission": 0.0005},
+        {"slippage": 0.005},
+        {"initial_cash": 250_000.0},
+    ):
+        assert require_backtest_paper_gate(run, {**run.config, **mutation}).badge is Status.PASS
 
     # Verify DualMAStrategy check never ran with default 000001.SZ.
     verdict_default = _verdict(
@@ -1301,7 +1302,11 @@ def test_d40_gate_scope_matches_lightgbm_30m_features_and_plugin_edits(
         feature_source_hashes,
         selected_features,
     )
-    from quantide.service.strategy_wind_tunnel import TunnelScope, declaration_from_class, scope_fingerprint
+    from quantide.service.strategy_wind_tunnel import (
+        TunnelScope,
+        declaration_from_class,
+        scope_fingerprint,
+    )
     from quantide.strategies.example._ml_intraday import DEFAULT_DAILY_FEATURES
     from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
 

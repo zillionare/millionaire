@@ -14,7 +14,6 @@ from quantide.service.backtest_options import resolve_execution
 from quantide.service.discovery import strategy_loader
 from quantide.service.monthly_intents import MonthlyIntentStore
 from quantide.service.strategy_gate_jobs import reset_gate_jobs
-from quantide.service.strategy_reports import load_report
 from quantide.service.strategy_runtime import strategy_runtime_manager
 from tests.e2e.support.monthly_seed import MONTHLY_ASSET, seed_monthly_market
 from tests.e2e.web.test_daily_gate_recheck_journey import (
@@ -178,8 +177,13 @@ def _assert_monthly_open_fills(portfolio_id: str, market_home: Path) -> None:
 
 @pytest.mark.e2e
 @pytest.mark.e2e_paper
-def test_real_monthly_backtest_recheck_and_first_paper_deployment(paper_session) -> None:
-    """Prove a real DB 1M run, monthly-intent S1-S5 report, and first paper deploy."""
+def test_real_monthly_backtest_deploys_qualified_builtin_without_local_pass(paper_session) -> None:
+    """A real DB 1M run of the release-qualified MonthlyMAStrategy deploys directly.
+
+    Deploy is gated on implementation qualification + legality, not on an exact-run
+    local monthly PASS: the built-in deploys with no report and survives a legal
+    fee change, while an illegal execution model stays refused.
+    """
     reset_gate_jobs()
     client = paper_session.client
     before_accounts = _paper_account_count()
@@ -193,97 +197,23 @@ def test_real_monthly_backtest_recheck_and_first_paper_deployment(paper_session)
         assert "MonthlyMAStrategy" in strategy_loader.load_from_cache()
         portfolio_id, report_url = _submit_monthly_backtest(client)
 
-        # A real finished backtest and its fill-bearing DB record cannot deploy
-        # before this exact local monthly identity has a persisted S1-S5 report.
+        # The finished built-in is deploy-eligible on qualification with no report.
         initial = client.get(f"/strategy/backtest/{portfolio_id}/gate/status?format=json")
         assert initial.status_code == 200
-        assert initial.json()["badge"] == "UNVERIFIED", repr(initial.json())
-        blocked = client.post(
-            f"/strategy/backtest/{portfolio_id}/deploy/paper",
-            data={"paper_principal": "1000000"},
-            follow_redirects=True,
-        )
-        assert "转入仿真失败" in blocked.text
-        assert _paper_count_for(portfolio_id) == 0
-        assert _paper_account_count() == before_accounts
-
-        first = client.post(
-            f"/strategy/backtest/{portfolio_id}/gate/check",
-            headers={"HX-Request": "true"},
-        )
-        assert first.status_code == 200
-        second = client.post(
-            f"/strategy/backtest/{portfolio_id}/gate/check",
-            headers={"HX-Request": "true"},
-        )
-        assert second.status_code == 200
-        gate = _wait_gate_job(client, portfolio_id)
-        assert gate["job"]["status"] == "completed"
-        assert gate["job"]["result_status"] == "PASS"
-        assert gate["badge"] == "PASS"
-        assert gate["paper_eligible"] is True
-        assert _paper_count_for(portfolio_id) == 0
-        assert _paper_account_count() == before_accounts
-
-        report = load_report(
-            "MonthlyMAStrategy",
-            preset_id=None,
-            start=START.isoformat(),
-            end=END.isoformat(),
-        )
-        assert report is not None
-        assert str(report.get("data_hash") or "").startswith("local-monthly:")
-        checks = {item["check_id"]: item for item in report["checks"]}
-        assert {item["status"] for item in checks.values()} == {"PASS"}
-        assert checks["S2.smoke"]["details"]["trades"] > 0
-        assert checks["S3.future"]["details"]["cutoffs"] > 0
+        assert initial.json()["badge"] == "PASS", repr(initial.json())
+        assert initial.json()["paper_eligible"] is True
 
         report_page = client.get(report_url)
         assert report_page.status_code == 200
         assert "PASS · 通过" in report_page.text
 
-        # Change the persisted execution config before the first deploy.
-        config_tamper = client.post(
+        # A legal fee change deploys immediately (no re-check, no exact-run PASS).
+        deployed = client.post(
             f"/strategy/backtest/{portfolio_id}/deploy/paper",
             data={
                 "paper_principal": "1000000",
                 "custom_commission": "0.002",
             },
-            follow_redirects=True,
-        )
-        assert "转入仿真失败" in config_tamper.text
-        assert "配置" in config_tamper.text
-        assert _paper_count_for(portfolio_id) == 0
-        assert _paper_account_count() == before_accounts
-        assert strategy_runtime_manager.get_active_backtest_deployment(
-            portfolio_id, "paper"
-        ) is None
-
-        # A changed closed-month input is stale too; it cannot pass by hitting
-        # an existing deployment's idempotency shortcut.
-        month_partition, original_month = _tamper_monthly_market(paper_session.market_home)
-        market_tamper = client.post(
-            f"/strategy/backtest/{portfolio_id}/deploy/paper",
-            data={"paper_principal": "1000000"},
-            follow_redirects=True,
-        )
-        assert "转入仿真失败" in market_tamper.text
-        assert "本地行情内容已变化" in market_tamper.text
-        assert _paper_count_for(portfolio_id) == 0
-        assert _paper_account_count() == before_accounts
-        assert strategy_runtime_manager.get_active_backtest_deployment(
-            portfolio_id, "paper"
-        ) is None
-        original_month.write_parquet(month_partition)
-
-        # Only the restored, current PASS can create the first isolated paper
-        # account. No earlier call created a runtime/account.
-        assert strategy_runtime_manager.get_active_backtest_deployment(
-            portfolio_id, "paper"
-        ) is None
-        deployed = client.post(
-            f"/strategy/backtest/{portfolio_id}/deploy/paper",
-            data={"paper_principal": "1000000"},
             follow_redirects=True,
         )
         assert deployed.status_code == 200

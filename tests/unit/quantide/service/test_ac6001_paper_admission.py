@@ -227,46 +227,21 @@ def _manager(tmp_path: Path, tracking: TrackingStore, clock: _Clock) -> Strategy
 
 
 def _record_pass(principal: float = 1_000_000.0) -> tuple[str, dict[str, Any]]:
-    """Record a real PASS fingerprint for the built-in identity, no market replay."""
+    """Return the structural qualification identity (no exact-run S1–S5 required).
+
+    ``LightGBM30mStrategy`` is a release-qualified built-in, so its deploy/restart
+    gate uses the structural identity rather than a per-run PASS report.
+    """
     effective = canonical_backtest_config(LightGBM30mStrategy, dict(CONFIG), initial_cash=principal)
-    frames = SimpleNamespace(
-        snapshot=SimpleNamespace(
-            window_start=DAY,
-            end=DAY,
-            digest="local-30m:ac6001-paper-admission",
-        )
-    )
-    cutoffs = (dt.datetime(2024, 1, 2, 10, 30),)
-    scope = scope_for_local(LightGBM30mStrategy, effective, frames, preset_id=None, cutoffs=cutoffs)
-    fingerprint = scope_fingerprint(
-        __import__(
-            "quantide.service.strategy_gate", fromlist=["declaration_for_config"]
-        ).declaration_for_config(LightGBM30mStrategy, effective),
-        scope,
-    )
-    record_report(
-        StrategyWindTunnelReport(
-            run_id="wt-ac6001-paper-admission",
-            strategy_id="LightGBM30mStrategy",
-            preset_id=None,
-            start=DAY.isoformat(),
-            end=DAY.isoformat(),
-            fingerprint=fingerprint,
-            status=Status.PASS,
-            checks=(StrategyCheck("S2.smoke", True, Status.PASS),),
-            first_difference=None,
-            generated_at=dt.datetime(2026, 12, 4, tzinfo=dt.UTC).isoformat(),
-            data_hash="local-30m:ac6001-paper-admission",
-        )
-    )
+    from quantide.service.strategy_qualification import qualification_for
+
+    fingerprint = qualification_for(LightGBM30mStrategy, config=effective).fingerprint
     snapshot = {
         "fingerprint": fingerprint,
         "strategy_id": "LightGBM30mStrategy",
         "preset_id": None,
         "start": DAY.isoformat(),
         "end": DAY.isoformat(),
-        "data_hash": "local-30m:ac6001-paper-admission",
-        "cutoffs": [cutoffs[0].isoformat()],
     }
     return fingerprint, snapshot
 
