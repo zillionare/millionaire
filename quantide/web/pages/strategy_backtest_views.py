@@ -34,10 +34,6 @@ from quantide.config.features import (
 from quantide.core.enums import BrokerKind
 from quantide.core.strategy import Strategy
 from quantide.data.sqlite import db
-from quantide.service.backtest_params import (
-    default_backtest_params,
-    format_changed_params,
-)
 from quantide.service.discovery import strategy_loader
 from quantide.service.factor_presets import example_presets, list_presets
 from quantide.service.risk_programs import (
@@ -55,6 +51,7 @@ from quantide.web.pages.strategy_backtest_config import (
     default_features_outside_catalog,
 )
 from quantide.web.pages.strategy_format import (
+    _backtest_parameters_text,
     _extract_params_from_info,
     _foldable_cell,
     _format_date,
@@ -62,7 +59,6 @@ from quantide.web.pages.strategy_format import (
     _format_percent,
     _format_range,
     _get_strategy_default_params,
-    _params_to_text,
     _strategy_dialog_modal,
     _strategy_display_name,
     _strategy_interval_label,
@@ -77,21 +73,6 @@ from quantide.web.pages.strategy_routes import (
     BACKTEST_WIZARD_SCRIPT,
     rt,
 )
-
-
-def _backtest_parameters_text(
-    info_params: dict[str, Any] | None, strategy_cls: type[Strategy] | None
-) -> str:
-    """Backtest parameters text."""
-    if info_params:
-        # 只展示与默认不同的参数（用户改过的）
-        params_text = format_changed_params(info_params, default_backtest_params(strategy_cls))
-    elif strategy_cls:
-        # 老回测没有落库配置，只能回退到策略默认参数
-        params_text = _params_to_text(_get_strategy_default_params(strategy_cls))
-    else:
-        params_text = "默认"
-    return params_text
 
 
 def _build_backtest_name_cell(

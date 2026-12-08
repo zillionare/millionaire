@@ -19,11 +19,22 @@ from monsterui.all import (
     Td,
 )
 
+from quantide.core.strategy import Strategy
 from quantide.core.strategy_config import stored_strategy_config
+from quantide.service.backtest_params import default_backtest_params, format_changed_params
 from quantide.web.pages.strategy_routes import (
     _MODAL_MAX_HEIGHTS,
     STRATEGY_MODAL_CLOSE_JS,
 )
+
+
+def _backtest_parameters_text(
+    info_params: dict[str, Any] | None, strategy_cls: type[Strategy] | None
+) -> str:
+    """Describe saved parameter overrides, or strategy defaults for a legacy report."""
+    if info_params:
+        return format_changed_params(info_params, default_backtest_params(strategy_cls))
+    return _params_to_text(_get_strategy_default_params(strategy_cls)) if strategy_cls else "默认"
 
 
 def _coerce_parameter_text(v: str) -> str | bool | int | float:

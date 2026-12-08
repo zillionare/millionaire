@@ -589,15 +589,10 @@ def index(req: Request, session: SessionData) -> Any:
 importlib.import_module("quantide.web.pages.strategy_presets")
 
 
-def _detail_qualification_card(name: str, cls: Any) -> Any:
-    """Render the implementation qualification for one strategy detail page."""
-    from quantide.web.pages.qualification_ui import strategy_qualification_card
-
-    return strategy_qualification_card(name, cls, _get_strategy_default_params(cls))
-
-
 @rt("/{name}")
 def strategy_detail(req: Request, session: SessionData, name: str) -> Any:
+    from quantide.web.pages.qualification_ui import strategy_qualification_card
+
     strategies = strategy_loader.load_from_cache()
     display_title = _strategy_display_name(name, strategies.get(name))
     layout = MainLayout(title=f"策略详情 - {display_title}", user=session.get("auth"))
@@ -657,7 +652,7 @@ def strategy_detail(req: Request, session: SessionData, name: str) -> Any:
                     cls=("flex flex-col md:flex-row md:items-start md:justify-between gap-4 mb-6"),
                 ),
                 _build_strategy_consistency_badge(cls),
-                _detail_qualification_card(name, cls),
+                strategy_qualification_card(name, cls, params),
                 Card(
                     CardHeader(H3("默认参数")),
                     CardBody(Pre(str(params), cls="bg-gray-50 p-4 rounded text-sm")),
