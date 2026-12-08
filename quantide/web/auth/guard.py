@@ -44,10 +44,17 @@ class AuthGuard:
         if path in {"/api/health", "/favicon.ico", "/auth/login"} or path.startswith("/static/"):
             return True
         if path == "/init-wizard" or path.startswith("/init-wizard/"):
-            if not init_wizard.is_initialized():
+            try:
+                first_install = init_wizard.is_first_install()
+            except Exception:
+                # A missing/unreadable state table is not permission to provision the account.
+                return False
+            if first_install:
                 session["initializing"] = True
                 return True
-            return path in {"/init-wizard/complete", "/init-wizard/sync-progress"} and bool(
-                session.get("initializing")
+            return (
+                path in {"/init-wizard/complete", "/init-wizard/sync-progress"}
+                and bool(session.get("initializing"))
+                and init_wizard.is_initialized()
             )
         return False

@@ -192,6 +192,17 @@ class InitWizardService:
         state = self.get_state()
         return state.is_fully_initialized
 
+    def is_first_install(self) -> bool:
+        """Decide public wizard access from durable facts, not the current step or UI cache."""
+        self._ensure_db()
+        # Do not use get_state(): its display fallback treats I/O errors as a fresh profile.
+        rows = db["app_state"].rows_where("id = ?", (1,), limit=1)
+        row = next(iter(rows), None)
+        if row is None:
+            return True
+        state = AppState.from_dict(dict(row))
+        return not state.init_completed and state.init_completed_at is None
+
     def get_feature_status(self) -> dict[str, bool]:
         """获取各功能的可用状态
 
@@ -619,7 +630,11 @@ class InitWizardService:
 
     def reset_initialization(self) -> None:
         """重置初始化状态（用于重新初始化）"""
+        previous = self.get_state(force_refresh=True)
         state = self._build_default_state()
+        # Reset the workflow, never reopen anonymous provisioning for an installed profile.
+        if not self.is_first_install():
+            state.init_completed_at = previous.init_completed_at or datetime.datetime.now()
         self.save_state(state)
         logger.warning("初始化状态已重置")
 

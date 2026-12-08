@@ -56,7 +56,7 @@ class InitCheckMiddleware(BaseHTTPMiddleware):
                 {"error": "应用已初始化，如需重配请使用 force=true"}, status_code=403
             )
 
-        if any(path.startswith(allowed) for allowed in self.ALLOWED_PATHS):
+        if path == "/auth/login" or any(path.startswith(allowed) for allowed in self.ALLOWED_PATHS):
             response = await call_next(request)
             return response
 
