@@ -69,3 +69,45 @@ def test_release_qualified_uses_the_origin(strategy_class: type) -> None:
     verdict = qualification_for(strategy_class, config={})
     assert verdict.status == RELEASE_QUALIFIED
     assert verdict.origin == "builtin"
+
+
+def test_reloaded_shipped_module_refreshes_registry_identity() -> None:
+    """A loader reload keeps the shipped class canonical, without name tolerance.
+
+    Reload replaces the class objects inside the module.  The registry must
+    refresh to the *live* class so strict identity still recognises the loaded
+    built-in; a same-named user class remains a distinct object (still user).
+    """
+    import importlib
+
+    from quantide.service import factor_presets
+    from quantide.service.paper_admission import paper_execution_gap
+    from quantide.service.strategy_qualification import (
+        RELEASE_QUALIFIED,
+        qualification_for,
+    )
+    from quantide.strategies.example import monthly_ma
+
+    original = monthly_ma.MonthlyMAStrategy
+    try:
+        reloaded = importlib.reload(monthly_ma).MonthlyMAStrategy
+        assert reloaded is not original
+
+        live = factor_presets._builtin_strategies()["MonthlyMAStrategy"]
+        # Strict identity: the registry now points at the live (reloaded) class.
+        assert live is reloaded
+        assert classify_origin(reloaded).kind == "builtin"
+        assert qualification_for(reloaded, config={}).status == RELEASE_QUALIFIED
+        assert paper_execution_gap(reloaded, {"fill_mode": "next_open"}) is None
+
+        class UserMonthly(reloaded):
+            STRATEGY_ID = "UserMonthlyStrategy"
+
+        assert classify_origin(UserMonthly).kind == "user"
+        assert qualification_for(UserMonthly, config={}).status != RELEASE_QUALIFIED
+    finally:
+        importlib.reload(monthly_ma)
+        factor_presets._builtin_strategies()  # refresh to the restored live class
+        assert factor_presets._builtin_strategies()["MonthlyMAStrategy"] is (
+            monthly_ma.MonthlyMAStrategy
+        )

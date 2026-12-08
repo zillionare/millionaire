@@ -49,19 +49,15 @@ def _strategy_dir(args: Namespace) -> Path:
     return external_runtime_path(str(override) if override else get_strategy_dir())
 
 
-#: Built-in strategy classes the CLI can check and list.
-_BUILTIN_MODULES: dict[str, tuple[str, str]] = {
-    "LightGBM1DStrategy": ("quantide.strategies.example.lightgbm_1d", "LightGBM1DStrategy"),
-    "LightGBM30mStrategy": ("quantide.strategies.example.lightgbm_30m", "LightGBM30mStrategy"),
-    "LightGBM1MStrategy": ("quantide.strategies.example.lightgbm_1m", "LightGBM1MStrategy"),
-    "MonthlyMAStrategy": ("quantide.strategies.example.monthly_ma", "MonthlyMAStrategy"),
-    "DualMAStrategy": ("quantide.strategies.example.dual_ma", "DualMAStrategy"),
-    "Rule30mStrategy": ("quantide.strategies.templates.rule_30m", "Rule30mStrategy"),
-    "RuleRotationStrategy": (
-        "quantide.strategies.templates.rule_rotation",
-        "RuleRotationStrategy",
-    ),
-}
+def _builtin_modules() -> dict[str, tuple[str, str]]:
+    """Return the shared built-in registry map ``{name: (module, attribute)}``.
+
+    Single source of truth shared with the qualification gate, so a reloaded
+    shipped module stays consistent between the CLI and gate.
+    """
+    from quantide.service.factor_presets import BUILTIN_STRATEGY_MODULES
+
+    return BUILTIN_STRATEGY_MODULES
 
 
 def _load_classes() -> dict[str, type]:
@@ -69,7 +65,7 @@ def _load_classes() -> dict[str, type]:
     import importlib
 
     classes: dict[str, type] = {}
-    for name, (module_name, attribute) in _BUILTIN_MODULES.items():
+    for name, (module_name, attribute) in _builtin_modules().items():
         module = importlib.import_module(module_name)
         classes[name] = getattr(module, attribute)
     return classes
