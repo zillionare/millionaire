@@ -311,11 +311,11 @@ class PaperBroker(BarViewFacade, PaperMatching, PaperOrders, PaperHistory, Abstr
                 }
         return market_data_hub.get_quote(asset)
 
-    def _in_auction(self, price: float) -> bool:
+    def _in_auction(self, now: datetime.datetime | None = None) -> bool:
         """当前是否处于集合竞价撮合窗口。"""
         from quantide.service.execution_clock import execution_clock
 
-        now = self._now()
+        now = now if now is not None else self._now()
         if now is None:
             return False
         return execution_clock.in_auction(now)
