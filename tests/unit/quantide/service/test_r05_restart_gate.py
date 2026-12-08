@@ -1,11 +1,14 @@
-"""R-05: a paper runtime that deploys, starts or resumes must hold a valid PASS.
+"""R-05: a paper runtime that deploys, starts or resumes must be qualified.
 
 1. Empty ``source_backtest_portfolio_id`` is refused on deploy and restart/start.
-2. ``deploy_to_paper`` persists ``gate_fingerprint`` and ``gate_snapshot`` into the spec.
-3. Restart / manual ``start_strategy_runtime`` re-verifies fingerprint + PASS report
-   WITHOUT re-running full wind-tunnel market replay (``read_market_for``).
-4. Source file edits, config changes, ``quantide.__version__`` bumps, or missing PASS
-   reports refuse start and record a risk event.
+2. ``deploy_to_paper`` persists the structural ``gate_fingerprint`` and
+   ``gate_snapshot`` into the spec.
+3. Restart / manual ``start_strategy_runtime`` re-verifies implementation
+   qualification WITHOUT re-running a market replay or requiring an exact-run
+   S1–S5 PASS report.
+4. Editing the strategy source (or its external factors) refuses start and
+   records a risk event; legal range/capital/fee/parameter changes and market
+   refreshes do not.
 5. Legacy specs missing ``gate_fingerprint`` never crash on restart; they are left
    blocked with a risk event prompting re-verification.
 """
@@ -22,7 +25,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import quantide
 from quantide.config.paths import set_app_config_dir_override
 from quantide.core.enums import BrokerKind
 from quantide.core.strategy import BaseStrategy
@@ -194,10 +196,10 @@ def test_empty_source_backtest_refused_on_paper_deploy_and_restart(tmp_path) -> 
         db.close()
 
 
-def test_deploy_to_paper_persists_gate_fingerprint_and_snapshot(
+def test_deploy_to_paper_persists_structural_gate_and_deploys_without_run_pass(
     tmp_path, monkeypatch, isolated_config_dir
 ) -> None:
-    """R-05: deploy_to_paper saves gate_fingerprint and gate_snapshot into runtime spec."""
+    """Deploy persists the structural gate and does NOT require a local S1–S5 PASS."""
     strategy_file = tmp_path / "dyn_r05_deploy.py"
     mod_name = "test_dyn_r05_deploy_mod"
     strategy_cls = _load_temp_strategy(strategy_file, mod_name, _strategy_source())
@@ -218,23 +220,24 @@ def test_deploy_to_paper_persists_gate_fingerprint_and_snapshot(
         "quantide.service.strategy_runtime.register_port_backed_broker",
         lambda **kw: SimpleNamespace(),
     )
-
-    cfg = {"symbol": "000001.SZ", "fill_mode": "next_open", "initial_cash": 100_000.0}
-    fp = _record_pass_for(strategy_cls, cfg)
+    # Deploy must not read the local market or replay S1–S5.
     monkeypatch.setattr(
         "quantide.service.strategy_gate.read_market_for",
-        lambda *a, **k: SimpleNamespace(
-            snapshot=SimpleNamespace(
-                window_start=dt.date(2024, 1, 2),
-                end=dt.date(2024, 3, 29),
-                digest="local-daily:seed-1",
-            )
-        ),
+        lambda *a, **k: pytest.fail("deploy must not read the local market"),
     )
+    # The dynamic test class is resolved through the standard strategy resolver.
     monkeypatch.setattr(
-        "quantide.service.strategy_gate.local_cutoffs",
-        lambda *a, **k: (dt.date(2024, 2, 1), dt.date(2024, 3, 1)),
+        "quantide.service.strategy_gate.resolve_strategy",
+        lambda _name: strategy_cls,
     )
+
+    cfg = {"symbol": "000001.SZ", "fill_mode": "next_open", "initial_cash": 100_000.0}
+    from quantide.service.strategy_qualification import qualification_for
+
+    # A user strategy needs one matching structural S1–S5 PASS; recording it is
+    # what qualifies the implementation (no further check for legal changes).
+    _record_pass_for(strategy_cls, cfg)
+    fp = qualification_for(strategy_cls, config=cfg).fingerprint
 
     manager = _manager(tmp_path)
     run = _backtest_run(config={"symbol": "000001.SZ", "fill_mode": "next_open"})
@@ -250,14 +253,13 @@ def test_deploy_to_paper_persists_gate_fingerprint_and_snapshot(
     assert spec["gate_fingerprint"] == fp
     assert spec["gate_snapshot"]["fingerprint"] == fp
     assert spec["gate_snapshot"]["strategy_id"] == "DynamicR05Strategy"
-    assert spec["gate_snapshot"]["data_hash"] == "local-daily:seed-1"
     sys.modules.pop(mod_name, None)
 
 
-def test_restart_gate_verifies_fingerprint_without_full_wind_tunnel_replay(
+def test_restart_gate_checks_structural_qualification_without_replay(
     tmp_path, monkeypatch, isolated_config_dir
 ) -> None:
-    """R-05: restart re-verifies fingerprint + PASS report and skips read_market_for."""
+    """Reworked: restart checks structural qualification, not an exact-run PASS."""
     strategy_file = tmp_path / "dyn_r05_restart.py"
     mod_name = "test_dyn_r05_restart_mod"
     strategy_cls = _load_temp_strategy(strategy_file, mod_name, _strategy_source())
@@ -269,17 +271,23 @@ def test_restart_gate_verifies_fingerprint_without_full_wind_tunnel_replay(
     monkeypatch.setattr(
         "quantide.service.strategy_runtime.strategy_loader.load_from_cache", lambda: loaded
     )
+    monkeypatch.setattr(
+        "quantide.service.strategy_gate.resolve_strategy", lambda _name: strategy_cls
+    )
 
     cfg = {"symbol": "000001.SZ", "fill_mode": "next_open", "initial_cash": 100_000.0}
-    fp = _record_pass_for(strategy_cls, cfg)
+    from quantide.service.strategy_qualification import qualification_for
+
+    # One matching structural PASS qualifies the user strategy; restart then
+    # never requires a report or a replay.
+    _record_pass_for(strategy_cls, cfg)
+    fp = qualification_for(strategy_cls, config=cfg).fingerprint
     snapshot = {
         "fingerprint": fp,
         "strategy_id": "DynamicR05Strategy",
         "preset_id": None,
         "start": "2024-01-02",
         "end": "2024-03-29",
-        "data_hash": "local-daily:seed-1",
-        "cutoffs": ["2024-02-01", "2024-03-01"],
     }
 
     def _forbid(*_a, **_kw):
@@ -291,7 +299,7 @@ def test_restart_gate_verifies_fingerprint_without_full_wind_tunnel_replay(
     manager = _manager(tmp_path)
     manager._backtest_history["bt1"] = _backtest_run()
 
-    # Valid persisted fingerprint & report passes without market replay.
+    # 0. Structural qualification holds without any exact-run report.
     manager._require_restart_gate(
         "paper",
         "bt1",
@@ -302,35 +310,19 @@ def test_restart_gate_verifies_fingerprint_without_full_wind_tunnel_replay(
     )
     assert manager._risk_events == []
 
-    # 1. Config drift refuses & writes risk event.
-    drifted_cfg = {**cfg, "commission": 0.009}
-    with pytest.raises(SimulationGateError):
-        manager._require_restart_gate(
-            "paper",
-            "bt1",
-            drifted_cfg,
-            strategy_name="DynamicR05Strategy",
-            gate_fingerprint=fp,
-            gate_snapshot=snapshot,
-        )
-    assert any("门禁" in ev.get("title", "") for ev in manager._risk_events)
-
-    # 2. Framework version change refuses & writes risk event.
+    # 1. Legal run changes (range/capital/fees/params) do NOT require a re-check.
     manager._risk_events.clear()
-    with monkeypatch.context() as m:
-        m.setattr(quantide, "__version__", "99.9.9")
-        with pytest.raises(SimulationGateError):
-            manager._require_restart_gate(
-                "paper",
-                "bt1",
-                cfg,
-                strategy_name="DynamicR05Strategy",
-                gate_fingerprint=fp,
-                gate_snapshot=snapshot,
-            )
-    assert any("门禁" in ev.get("title", "") for ev in manager._risk_events)
+    manager._require_restart_gate(
+        "paper",
+        "bt1",
+        {**cfg, "commission": 0.009, "slippage": 0.003, "initial_cash": 250_000.0, "top_k": 9},
+        strategy_name="DynamicR05Strategy",
+        gate_fingerprint=fp,
+        gate_snapshot={**snapshot, "start": "2024-02-01", "end": "2024-02-28"},
+    )
+    assert manager._risk_events == []
 
-    # 3. Editing strategy source file on disk refuses & writes risk event.
+    # 2. Editing the strategy source refuses & writes a risk event.
     loaded["DynamicR05Strategy"] = _load_temp_strategy(
         strategy_file, mod_name, _strategy_source(factor_bias=99)
     )

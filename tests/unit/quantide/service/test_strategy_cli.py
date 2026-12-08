@@ -137,10 +137,11 @@ def test_check_runs_the_real_engine_and_reports_every_check(config_home, capsys)
     assert checks["S2.smoke"] == "PASS"
     assert code == 0
     assert payload["status"] == "PASS"
-    # Offline sample evidence is reported as such and never clears the gate.
+    # The replay evidence is reported as offline sample.
     assert payload["data"]["evidence"] == "offline_sample"
-    assert payload["data"]["paper_eligible"] is False
-    assert payload["data"]["paper_gate"]
+    # Deploy eligibility is the implementation's qualification (release-qualified
+    # built-in), which does not require this exact run's local-market evidence.
+    assert payload["data"]["paper_eligible"] is True
 
 
 def test_check_reports_engine_evidence_for_the_checked_range(config_home, capsys):
@@ -149,9 +150,10 @@ def test_check_reports_engine_evidence_for_the_checked_range(config_home, capsys
     assert data["start"] and data["end"]
     smoke = next(item for item in data["checks"] if item["check_id"] == "S2.smoke")
     assert smoke["details"]["trades"] > 0
+    assert payload["data"]["qualification_fingerprint"]
 
 
-def test_check_without_a_usable_market_is_not_pass(config_home, capsys, monkeypatch):
+def test_check_without_a_usable_market_still_reports_engine_gap(config_home, capsys, monkeypatch):
     from quantide.service import strategy_cli
 
     def unavailable(*args, **kwargs):
@@ -159,9 +161,11 @@ def test_check_without_a_usable_market_is_not_pass(config_home, capsys, monkeypa
 
     monkeypatch.setattr(strategy_cli, "real_engine_inputs", unavailable)
     payload, code = _run(capsys, ["strategy", "check", "LightGBM30mStrategy", "--json"])
+    # The replay is INCONCLUSIVE, but deploy eligibility comes from the
+    # implementation's qualification, not from that missing run evidence.
     assert code == 4
     assert payload["status"] == "INCONCLUSIVE"
-    assert payload["data"]["paper_eligible"] is False
+    assert payload["data"]["paper_eligible"] is True
 
 
 def test_check_unknown_strategy_is_contract_error(config_home, capsys):
@@ -264,7 +268,9 @@ def test_check_with_an_unavailable_local_market_is_inconclusive(config_home, cap
     assert code == 4
     assert payload["status"] == "INCONCLUSIVE"
     assert payload["data"]["evidence"] == "local_market"
-    assert payload["data"]["paper_eligible"] is False
+    # The replay is INCONCLUSIVE, but deploy eligibility is the built-in's
+    # implementation qualification, independent of this run's local evidence.
+    assert payload["data"]["paper_eligible"] is True
     assert [item["check_id"] for item in payload["data"]["checks"]] == ["S0.local_replay"]
 
 
@@ -326,7 +332,7 @@ def test_check_backtest_replays_persisted_run_and_returns_pass(config_home, caps
     )
     monkeypatch.setattr(
         strategy_cli,
-        "backtest_gate_badge",
+        "deploy_gate_verdict",
         lambda *a, **k: GateVerdict(
             strategy_id="DualMAStrategy",
             preset_id=None,
@@ -399,7 +405,7 @@ def test_check_backtest_routes_a_persisted_1m_run_through_local_recheck(
     )
     monkeypatch.setattr(
         strategy_cli,
-        "backtest_gate_badge",
+        "deploy_gate_verdict",
         lambda *a, **k: GateVerdict(
             strategy_id="MonthlyMAStrategy",
             preset_id=None,

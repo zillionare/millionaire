@@ -124,8 +124,8 @@ def test_require_implementation_qualified_blocks_fail(monkeypatch):
         require_implementation_qualified(RuleRotationStrategy, {})
 
 
-def test_paper_gate_requires_both_qualification_and_run_pass(monkeypatch):
-    """Qualification alone never clears deploy: the exact run verdict is separate."""
+def test_paper_gate_deploys_on_qualification_without_any_run_pass(monkeypatch):
+    """Qualification alone clears deploy; no exact-run local S1–S5 PASS is required."""
     from quantide.service import strategy_gate as sg
     from quantide.service.runtime_models import BacktestRun
 
@@ -133,7 +133,7 @@ def test_paper_gate_requires_both_qualification_and_run_pass(monkeypatch):
         runtime_id="backtest:bt-1",
         portfolio_id="bt-1",
         strategy_name="RuleRotationStrategy",
-        config={},
+        config={"pool": ["000001.SZ"], "fill_mode": "next_open"},
         interval="1d",
         start_date="2024-01-02",
         end_date="2024-03-29",
@@ -141,24 +141,28 @@ def test_paper_gate_requires_both_qualification_and_run_pass(monkeypatch):
         status="finished",
     )
     monkeypatch.setattr(sg, "resolve_strategy", lambda _name: RuleRotationStrategy)
-    monkeypatch.setattr(
-        sg,
-        "require_paper_gate",
-        lambda *_a, **_k: (_ for _ in ()).throw(SimulationGateError("执行门禁未通过")),
-    )
-    _record_pass_for_rule_rotation()
-    with pytest.raises(SimulationGateError, match="执行门禁"):
-        sg.require_backtest_paper_gate(run, run.config)
+    called = {"market_scan": False}
+
+    def _forbid(*_a, **_k):
+        called["market_scan"] = True
+        raise AssertionError("deploy must not read the local market or replay S1–S5")
+
+    monkeypatch.setattr("quantide.service.strategy_gate.read_market_for", _forbid)
+    monkeypatch.setattr("quantide.service.strategy_gate.current_verdict", _forbid)
+    # A release-qualified built-in needs no report at all.
+    verdict = sg.require_backtest_paper_gate(run, run.config)
+    assert verdict.badge is Status.PASS
+    assert called["market_scan"] is False
 
 
-def test_paper_gate_blocks_unqualified_implementation_before_run_verdict(monkeypatch):
+def test_paper_gate_blocks_unqualified_implementation(monkeypatch):
     from quantide.service import strategy_gate as sg
     from quantide.service.runtime_models import BacktestRun
 
     class _UserRule(RuleRotationStrategy):
-        """User-authored strategy: not the shipped class, so never release-qualified."""
+        """User-authored strategy with no matching structural PASS report."""
 
-        STRATEGY_ID = "UserRuleStrategy"
+        STRATEGY_ID = "UserRuleNoReport"
 
         @staticmethod
         def default_config() -> dict:
@@ -167,8 +171,8 @@ def test_paper_gate_blocks_unqualified_implementation_before_run_verdict(monkeyp
     run = BacktestRun(
         runtime_id="backtest:bt-2",
         portfolio_id="bt-2",
-        strategy_name="UserRuleStrategy",
-        config={},
+        strategy_name="UserRuleNoReport",
+        config={"pool": ["000001.SZ"], "fill_mode": "next_open"},
         interval="1d",
         start_date="2024-01-02",
         end_date="2024-03-29",
@@ -176,70 +180,61 @@ def test_paper_gate_blocks_unqualified_implementation_before_run_verdict(monkeyp
         status="finished",
     )
     monkeypatch.setattr(sg, "resolve_strategy", lambda _name: _UserRule)
-    called = {"run_gate": False}
-
-    def _gate(*_a, **_k):
-        called["run_gate"] = True
-        return SimpleNamespace(badge=Status.PASS)
-
-    monkeypatch.setattr(sg, "require_paper_gate", _gate)
-    # No qualification report at all -> implementation not qualified.
-    with pytest.raises(SimulationGateError, match="资格"):
+    # No structural qualification report at all -> implementation not qualified.
+    with pytest.raises(SimulationGateError, match="PASS"):
         sg.require_backtest_paper_gate(run, run.config)
-    assert called["run_gate"] is False
 
 
 # ------------------------------------------------------------------- restart
 
 
 def test_restart_gate_rechecks_qualification(monkeypatch):
-    """A source change blocks restart even when the persisted run pointer resolves."""
+    """A recorded FAIL qualification blocks restart even with a stored snapshot."""
     from quantide.service.runtime_state import _verify_deployed_gate_fast
 
-    def _fail(_name: str, _config: dict) -> None:
-        raise SimulationGateError("策略实现的资格已变化")
-
-    monkeypatch.setattr("quantide.service.runtime_state._verify_restart_qualification", _fail)
+    fingerprint = qualification_for(RuleRotationStrategy, config={}).fingerprint
+    record_report(
+        StrategyWindTunnelReport(
+            run_id="wt-restart-fail",
+            strategy_id="RuleRotationStrategy",
+            preset_id=None,
+            start="2024-01-02",
+            end="2024-03-29",
+            fingerprint="run-fp",
+            status=Status.FAIL,
+            checks=(StrategyCheck("S1.contract", True, Status.FAIL),),
+            first_difference=None,
+            generated_at="2026-12-09T00:00:00+00:00",
+            data_hash="local-daily:seed",
+            qualification_fingerprint=fingerprint,
+        )
+    )
     with pytest.raises(SimulationGateError, match="资格"):
         _verify_deployed_gate_fast(
             strategy_name="RuleRotationStrategy",
             config={},
-            gate_fingerprint="fp",
-            gate_snapshot={
-                "fingerprint": "fp",
-                "start": "2024-01-02",
-                "end": "2024-03-29",
-                "data_hash": "local-daily:seed",
-            },
+            gate_fingerprint=fingerprint,
+            gate_snapshot={"fingerprint": fingerprint, "start": "2024-01-02", "end": "2024-03-29"},
         )
 
 
-def test_restart_qualification_runs_before_run_report_lookup(monkeypatch):
+def test_restart_verifies_structural_identity_without_any_report(monkeypatch):
+    """No report is required: a matching structural fingerprint passes restart."""
     from quantide.service.runtime_state import _verify_deployed_gate_fast
 
-    order: list[str] = []
-    monkeypatch.setattr(
-        "quantide.service.runtime_state._verify_restart_qualification",
-        lambda *_a: order.append("qualification"),
-    )
+    fingerprint = qualification_for(RuleRotationStrategy, config={}).fingerprint
 
-    def _compute(*_a, **_k):
-        order.append("run_identity")
-        return ("live-fp", "RuleRotationStrategy", None, "local-daily:seed", "a|b")
+    def _forbid(*_a, **_k):
+        raise AssertionError("restart must not load an exact-run report or replay")
 
-    monkeypatch.setattr("quantide.service.runtime_state._compute_live_gate_fingerprint", _compute)
-    monkeypatch.setattr(
-        "quantide.service.strategy_reports.load_report",
-        lambda *_a, **_k: (_ for _ in ()).throw(SimulationGateError("缺少 PASS")),
+    monkeypatch.setattr("quantide.service.strategy_reports.load_report", _forbid)
+    monkeypatch.setattr("quantide.service.strategy_gate.read_market_for", _forbid)
+    _verify_deployed_gate_fast(
+        strategy_name="RuleRotationStrategy",
+        config={"top_k": 7, "commission": 0.003},
+        gate_fingerprint=fingerprint,
+        gate_snapshot={"fingerprint": fingerprint, "start": "2024-07-01", "end": "2024-08-30"},
     )
-    with pytest.raises(SimulationGateError):
-        _verify_deployed_gate_fast(
-            strategy_name="RuleRotationStrategy",
-            config={},
-            gate_fingerprint="live-fp",
-            gate_snapshot={"start": "2024-01-02", "end": "2024-03-29", "data_hash": "x"},
-        )
-    assert order == ["qualification", "run_identity"]
 
 
 # ------------------------------------------------------------------------ web
@@ -290,12 +285,12 @@ def test_backtest_report_renders_qualification_next_to_the_gate(monkeypatch):
     monkeypatch.setattr(strategy_report_views, "_current_gate_job", lambda _pid: None)
     monkeypatch.setattr("quantide.service.factor_presets.resolve_strategy", lambda _n: RuleRotationStrategy)
     monkeypatch.setattr(
-        "quantide.service.strategy_gate.backtest_gate_badge",
-        lambda *_a, **_k: SimpleNamespace(badge=WStatus.UNVERIFIED, reason="尚未通过风洞"),
+        "quantide.service.strategy_gate.deploy_gate_verdict",
+        lambda *_a, **_k: SimpleNamespace(badge=WStatus.INCONCLUSIVE, reason="成交模型未对齐"),
     )
     html = str(Div(strategy_report_views._report_strategy_gate("bt-qual")))
-    # The execution gate badge and the implementation qualification are both shown.
+    # The deploy-gate badge and the implementation qualification are both shown.
     assert "策略风洞（仿真门禁）" in html
-    assert "UNVERIFIED" in html
+    assert "INCONCLUSIVE" in html
     assert "实现资格" in html
     assert "RELEASE_QUALIFIED" in html

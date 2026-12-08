@@ -10,21 +10,10 @@ import polars as pl
 import pytest
 
 from quantide.core.enums import BrokerKind
-from quantide.data.datasets.wind_tunnel import Status
 from quantide.data.sqlite import db
 from quantide.service.strategy_gate import scope_for_local
 from quantide.service.strategy_gate_jobs import reset_gate_jobs
-from quantide.service.strategy_reports import record_report
 from quantide.service.strategy_runtime import strategy_runtime_manager
-from quantide.service.strategy_wind_tunnel import (
-    StrategyCheck,
-    StrategyWindTunnelReport,
-    TunnelInputs,
-    TunnelScope,
-    declaration_from_class,
-    evaluate_strategy,
-)
-from quantide.strategies.example.dual_ma import DualMAStrategy
 
 
 def _wait_backtest_finished(portfolio_id: str, timeout: float = 30.0) -> None:
@@ -96,8 +85,14 @@ def test_anonymous_cannot_trigger_gate_recheck(anonymous_initialized_client) -> 
 
 @pytest.mark.e2e
 @pytest.mark.e2e_paper
-def test_nondefault_web_backtest_recheck_tamper_and_promote_journey(paper_session) -> None:
-    """HTTP journey (TestClient): Web backtest -> block -> real S1-S5 recheck -> tamper -> promote."""
+def test_nondefault_web_backtest_deploys_qualified_builtin_and_refuses_tamper(paper_session) -> None:
+    """A release-qualified built-in deploys with no local PASS, across legal changes.
+
+    Deploy is gated on implementation qualification + legality, not on an exact-run
+    local S1–S5 PASS: a built-in with only built-in factors deploys immediately and
+    survives legal fee/principal/range changes and refreshed market data, while an
+    illegal (non-``next_open``) execution model is refused.
+    """
     reset_gate_jobs()
     client = paper_session.client
     try:
@@ -133,7 +128,7 @@ def test_nondefault_web_backtest_recheck_tamper_and_promote_journey(paper_sessio
         _wait_backtest_finished(portfolio_id)
         assert db.trades_all(portfolio_id).height > 0
 
-        # 1b. While a run is still in progress, the gate card polls without blocking and enables on finish.
+        # 1b. While a run is still in progress, the gate card polls without blocking.
         run_obj = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
         assert run_obj is not None
         run_obj.status = "running"
@@ -147,13 +142,13 @@ def test_nondefault_web_backtest_recheck_tamper_and_promote_journey(paper_sessio
         assert "在本地行情上重检" in after_finish.text
         assert 'hx-trigger="every 1s"' not in after_finish.text
 
-        # 2. Report page renders UNVERIFIED and the re-check button.
+        # 2. The finished built-in is deploy-eligible on qualification, with no local PASS.
         report_page = client.get(redirect_url)
         assert report_page.status_code == 200
-        assert "UNVERIFIED" in report_page.text
+        assert "PASS · 通过" in report_page.text
         assert f'action="/strategy/backtest/{portfolio_id}/gate/check"' in report_page.text
 
-        # 3. Deploy modal prefills the persisted initial_cash & fee, and POST is blocked.
+        # 3. Deploy modal prefills the persisted initial_cash & fee.
         modal = client.get(f"/strategy/backtest/{portfolio_id}/deploy/paper/modal")
         assert modal.status_code == 200
         assert 'value="500000"' in modal.text
@@ -166,140 +161,44 @@ def test_nondefault_web_backtest_recheck_tamper_and_promote_journey(paper_sessio
             "custom_transfer_fee": "0.00001",
             "custom_min_commission": "5.0",
         }
-        blocked = client.post(
-            f"/strategy/backtest/{portfolio_id}/deploy/paper",
-            data=deploy_form,
-            follow_redirects=True,
-        )
-        assert blocked.status_code == 200
-        assert "转入仿真失败" in blocked.text
-        assert "已转入仿真" not in blocked.text
-        assert _paper_count_for(portfolio_id) == 0
-        assert _paper_account_count() == 0
 
-        # 4. Offline sample PASS never clears the gate for this run.
-        sample_report = evaluate_strategy(
-            declaration=declaration_from_class(DualMAStrategy),
-            inputs=TunnelInputs(),
-            scope=TunnelScope(
-                start=dt.date(2024, 6, 3),
-                end=dt.date(2024, 8, 30),
-                data_hash="sample:fixture",
-            ),
-        )
-        record_report(
-            StrategyWindTunnelReport(
-                run_id=sample_report.run_id,
-                strategy_id="DualMAStrategy",
-                preset_id=None,
-                start="2024-06-03",
-                end="2024-08-30",
-                fingerprint=sample_report.fingerprint,
-                status=Status.PASS,
-                checks=(StrategyCheck("S2.smoke", True, Status.PASS),),
-                first_difference=None,
-                generated_at=sample_report.generated_at,
-                data_hash="sample:fixture",
-            )
-        )
-        blocked_sample = client.post(
-            f"/strategy/backtest/{portfolio_id}/deploy/paper",
-            data=deploy_form,
-            follow_redirects=True,
-        )
-        assert "转入仿真失败" in blocked_sample.text
-        assert _paper_count_for(portfolio_id) == 0
-
-        # 5. Trigger real S1-S5 re-check via the new Web endpoint (single-flight; ignores body).
-        first_trigger = client.post(
-            f"/strategy/backtest/{portfolio_id}/gate/check",
-            headers={"HX-Request": "true"},
-            data={"tamper_status": "PASS"},
-        )
-        assert first_trigger.status_code == 200
-        second_trigger = client.post(
-            f"/strategy/backtest/{portfolio_id}/gate/check",
-            headers={"HX-Request": "true"},
-        )
-        assert second_trigger.status_code == 200
-        assert _paper_count_for(portfolio_id) == 0
-
-        status_payload = _wait_gate_job_done(client, portfolio_id)
-        assert status_payload["job"]["status"] == "completed"
-        assert status_payload["job"]["result_status"] == "PASS"
-        assert status_payload["badge"] == "PASS"
-        assert status_payload["paper_eligible"] is True
-        assert _paper_count_for(portfolio_id) == 0
-
-        passed_page = client.get(redirect_url)
-        assert passed_page.status_code == 200
-        assert "PASS · 通过" in passed_page.text
-        assert "重检状态：completed" in passed_page.text
-
-        # 6. Tampering deploy fee or principal is refused with zero account side effects.
-        tampered_fee = client.post(
+        # 4. A legal fee change deploys immediately (no re-check, no exact-run PASS).
+        changed_fee = client.post(
             f"/strategy/backtest/{portfolio_id}/deploy/paper",
             data={**deploy_form, "custom_commission": "0.001"},
             follow_redirects=True,
         )
-        assert "转入仿真失败" in tampered_fee.text
-        assert _paper_count_for(portfolio_id) == 0
-
-        tampered_cash = client.post(
-            f"/strategy/backtest/{portfolio_id}/deploy/paper",
-            data={**deploy_form, "paper_principal": "250000"},
-            follow_redirects=True,
-        )
-        assert "转入仿真失败" in tampered_cash.text
-        assert _paper_count_for(portfolio_id) == 0
-
-        # 7. Tampering local market data invalidates PASS until restored.
-        _edit_partition_close(paper_session.market_home, "600036.SH", dt.date(2024, 7, 1), 0.1)
-        tampered_market = client.post(
-            f"/strategy/backtest/{portfolio_id}/deploy/paper",
-            data=deploy_form,
-            follow_redirects=True,
-        )
-        assert "转入仿真失败" in tampered_market.text
-        assert "本地行情内容已变化" in tampered_market.text
-        assert _paper_count_for(portfolio_id) == 0
-        assert _paper_account_count() == 0
-
-        _edit_partition_close(paper_session.market_home, "600036.SH", dt.date(2024, 7, 1), -0.1)
-
-        # 8. Same untampered POST now promotes to paper.
-        promoted = client.post(
-            f"/strategy/backtest/{portfolio_id}/deploy/paper",
-            data=deploy_form,
-            follow_redirects=True,
-        )
-        assert promoted.status_code == 200
-        assert "已转入仿真" in promoted.text
+        assert "已转入仿真" in changed_fee.text
         assert _paper_count_for(portfolio_id) == 1
         assert _paper_account_count() == 1
 
-        # 9. Non-1d interval stays INCONCLUSIVE and cannot clear the gate.
+        # 5. An illegal execution model (cheat_on_close on 1d) is refused on legality.
         strategy_runtime_manager.create_backtest_runtime(
-            portfolio_id="bt-30m-gap",
-            strategy_name="LightGBM30mStrategy",
-            config={"fill_mode": "next_open"},
-            interval="30m",
+            portfolio_id="bt-illegal-fill",
+            strategy_name="DualMAStrategy",
+            config={
+                "symbol": "600036.SH",
+                "fast": 3,
+                "slow": 10,
+                "fill_mode": "cheat_on_close",
+            },
+            interval="1d",
             start_date="2024-06-03",
             end_date="2024-08-30",
             initial_cash=500000,
         )
-        strategy_runtime_manager.complete_backtest_runtime("bt-30m-gap")
-        gap_status = client.get("/strategy/backtest/bt-30m-gap/gate/status?format=json")
-        assert gap_status.status_code == 200
-        assert gap_status.json()["badge"] == "INCONCLUSIVE"
-        assert gap_status.json()["paper_eligible"] is False
-        gap_deploy = client.post(
-            "/strategy/backtest/bt-30m-gap/deploy/paper",
+        strategy_runtime_manager.complete_backtest_runtime("bt-illegal-fill")
+        illegal_status = client.get("/strategy/backtest/bt-illegal-fill/gate/status?format=json")
+        assert illegal_status.status_code == 200
+        assert illegal_status.json()["badge"] == "INCONCLUSIVE"
+        assert illegal_status.json()["paper_eligible"] is False
+        illegal_deploy = client.post(
+            "/strategy/backtest/bt-illegal-fill/deploy/paper",
             data={"paper_principal": "500000"},
             follow_redirects=True,
         )
-        assert "转入仿真失败" in gap_deploy.text
-        assert _paper_count_for("bt-30m-gap") == 0
+        assert "转入仿真失败" in illegal_deploy.text
+        assert _paper_count_for("bt-illegal-fill") == 0
     finally:
         reset_gate_jobs()
         assert scope_for_local is not None

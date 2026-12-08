@@ -54,4 +54,4 @@
 
 保留报告 ID、策略源码版本、参数、实际区间、费用及数据版本。重新运行会产生新的实验，不要把两份不同配置的结果当作同一个策略版本。
 
-回测完成后，必须先在报告卡片点击「在本地行情上重检」（或命令行运行 `millionaire strategy check --backtest <portfolio_id>`）获得当前指纹的本地行情[策略风洞](strategy-wind-tunnel.md) `PASS`（且回测须采用显式 `fill_mode="next_open"`），再点击「转仿真运行」沿用同配置与一致的本金/费用/风控进入仿真。步骤见[仿真与持续运行](paper-trading.md)；执行语义见[成交时序](execution.md)。
+回测完成后即可点击「转仿真运行」（回测须采用显式 `fill_mode="next_open"` 等与仿真对齐的成交模型）。部署放行由**实现资格 + 合法性**决定：官方内置策略且只用内置因子时发布认证直接放行，用户策略或叠加外部自定义因子时需一次结构身份匹配的[策略风洞](strategy-wind-tunnel.md) `PASS`；此后更换合法区间、本金或费用无需重跑 `strategy check`。步骤见[仿真与持续运行](paper-trading.md)；执行语义见[成交时序](execution.md)。

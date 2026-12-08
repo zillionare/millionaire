@@ -37,7 +37,6 @@ from quantide.service.strategy_gate import (
 )
 from quantide.service.strategy_reports import record_report
 from quantide.service.strategy_wind_tunnel import (
-    SimulationGateError,
     StrategyCheck,
     StrategyWindTunnelReport,
     TunnelInputs,
@@ -294,34 +293,10 @@ def test_the_materialised_market_refuses_bytes_that_moved(market, tmp_path):
         read_materialized_market(directory)
 
 
-def test_deploy_to_paper_is_blocked_without_a_current_pass(market):
+def test_deploy_to_paper_uses_structural_qualification_not_run_pass(market):
+    """Deploy is gated on qualification; legal capital/param changes need no re-check."""
     from quantide.service.runtime_models import BacktestRun
-
-    # The deploy path also re-checks implementation qualification as its own
-    # gate; this test isolates the run-identity verdict, so record the current
-    # implementation qualification first.
-    from quantide.service.strategy_qualification import qualification_for
     from quantide.service.strategy_runtime import strategy_runtime_manager
-
-    qualification = qualification_for(
-        RuleRotationStrategy, config=config_for_run(engine_name(RuleRotationStrategy), RuleRotationStrategy)
-    )
-    record_report(
-        StrategyWindTunnelReport(
-            run_id="wt-qual-gate",
-            strategy_id=engine_name(RuleRotationStrategy),
-            preset_id=None,
-            start=START.isoformat(),
-            end=END.isoformat(),
-            fingerprint="qualification-only",
-            status=Status.PASS,
-            checks=(StrategyCheck("S1.contract", True, Status.PASS),),
-            first_difference=None,
-            generated_at=dt.datetime(2026, 12, 9, tzinfo=dt.UTC).isoformat(),
-            data_hash="local-daily:qualification",
-            qualification_fingerprint=qualification.fingerprint,
-        )
-    )
 
     run = BacktestRun(
         runtime_id="backtest:bt-gate",
@@ -334,15 +309,12 @@ def test_deploy_to_paper_is_blocked_without_a_current_pass(market):
         initial_cash=1_000_000.0,
         status="finished",
     )
-    with pytest.raises(SimulationGateError, match="PASS"):
-        require_backtest_paper_gate(run, run.config)
     assert strategy_runtime_manager is not None
-    assert _check(market).status is Status.PASS
+    # A release-qualified built-in deploys with no local S1–S5 report.
     verdict = require_backtest_paper_gate(run, run.config)
     assert verdict.badge is Status.PASS
-    # Changing initial capital/principal invalidates the PASS.
-    with pytest.raises(SimulationGateError, match="PASS"):
-        require_backtest_paper_gate(run, {**run.config, "initial_cash": 100_000.0})
+    # A legal capital change does not invalidate qualification.
+    assert require_backtest_paper_gate(run, {**run.config, "initial_cash": 100_000.0}).badge is Status.PASS
 
 
 def test_strategy_params_keeps_extra_decision_keys():
@@ -578,22 +550,22 @@ def test_run_backtest_check_uses_persisted_config_without_rereading_presets(mark
     monkeypatch.setattr("quantide.service.strategy_gate.resolve_preset_selection", _broken_preset)
     assert resolve_preset_selection is not None
 
-    with pytest.raises(SimulationGateError):
-        require_backtest_paper_gate(run, run.config)
+    # DualMAStrategy is a release-qualified built-in: deploy does not require an
+    # exact-run local PASS report.
+    assert require_backtest_paper_gate(run, run.config).badge is Status.PASS
 
     report = run_backtest_check("bt-custom-1d", data_home=market)
     assert report.status is Status.PASS
     assert report.preset_id == "deleted-or-edited-preset"
     assert report.data_hash.startswith("local-daily:")
 
-    # Exact persisted identity passes deploy gate, while tampering fee/slippage/cash fails.
-    assert require_backtest_paper_gate(run, run.config).badge is Status.PASS
-    with pytest.raises(SimulationGateError):
-        require_backtest_paper_gate(run, {**run.config, "commission": 0.0005})
-    with pytest.raises(SimulationGateError):
-        require_backtest_paper_gate(run, {**run.config, "slippage": 0.005})
-    with pytest.raises(SimulationGateError):
-        require_backtest_paper_gate(run, {**run.config, "initial_cash": 250_000.0})
+    # Legal fee/slippage/capital changes keep the same structural qualification.
+    for mutation in (
+        {"commission": 0.0005},
+        {"slippage": 0.005},
+        {"initial_cash": 250_000.0},
+    ):
+        assert require_backtest_paper_gate(run, {**run.config, **mutation}).badge is Status.PASS
 
     # Verify DualMAStrategy check never ran with default 000001.SZ.
     verdict_default = _verdict(

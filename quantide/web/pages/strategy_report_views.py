@@ -279,19 +279,19 @@ def _strategy_gate_verdict(portfolio_id: str) -> tuple[Any | None, Any, str]:
 
     from quantide.data.datasets.wind_tunnel import Status
     from quantide.service.factor_presets import resolve_strategy
-    from quantide.service.strategy_gate import backtest_gate_badge
+    from quantide.service.strategy_gate import deploy_gate_verdict
 
     run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
     if run is None:
         return None, Status.UNVERIFIED, "未找到回测记录"
     run_status = str(getattr(run, "status", "finished") or "finished")
     if run_status in _PENDING_BACKTEST_STATUSES:
-        return run, Status.UNVERIFIED, "回测运行中，完成后可核对风洞状态并发起本地重检。"
+        return run, Status.UNVERIFIED, "回测运行中，完成后可核对实现资格。"
     if run_status != "finished":
         err = str(getattr(run, "error", "") or "").strip()
         detail = f"：{err}" if err else ""
-        return run, Status.UNVERIFIED, f"回测状态为 {run_status}{detail}，不可发起风洞重检。"
-    verdict = backtest_gate_badge(
+        return run, Status.UNVERIFIED, f"回测状态为 {run_status}{detail}，不可转入仿真。"
+    verdict = deploy_gate_verdict(
         resolve_strategy(run.strategy_name),
         config=run.config,
         preset_id=run.preset_id or None,
@@ -385,7 +385,7 @@ def _report_strategy_gate(
             cls=f"text-base font-bold {tone} mb-1",
         ),
         P(
-            "这是策略本身的风洞判定，决定能否转入仿真；回测结果仍可查看。",
+            "部署放行由实现资格与合法性决定，不要求该次回测重新取得本地 PASS；回测结果仍可查看。",
             cls="text-xs text-gray-500 mb-1",
         ),
         P(reason, cls="text-xs text-gray-600"),

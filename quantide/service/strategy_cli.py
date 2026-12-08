@@ -18,9 +18,9 @@ from quantide.service.cli_exit import STATUS_EXIT
 from quantide.service.research_cli import envelope
 from quantide.service.strategy_gate import (
     TunnelToolError,
-    backtest_gate_badge,
     config_for_run,
     declaration_for_config,
+    deploy_gate_verdict,
     resolve_backtest_identity,
     run_backtest_check,
     run_class_check,
@@ -204,7 +204,7 @@ def _backtest_check(backtest_id: str) -> tuple[StrategyWindTunnelReport, Any]:
             gap_report.strategy_id, preset_id, gap_report, reason=str(exc)
         )
     try:
-        verdict = backtest_gate_badge(
+        verdict = deploy_gate_verdict(
             strategy_class,
             config=effective,
             preset_id=preset_id,
@@ -316,19 +316,19 @@ def _verdict_for(
     start: dt.date | None,
     end: dt.date | None,
 ) -> Any:
-    """Describe whether the current gate admits this identity.
+    """Describe whether the deploy gate admits this implementation.
 
-    A local check just replayed the live store, so recomputing the verdict reads
-    the same content; a sample check never clears the gate.
+    Deployment is gated on the implementation's qualification, not on this
+    exact-run replay result: a passing ``strategy check`` records the structural
+    identity a user strategy needs, while a release-qualified built-in needs no
+    run at all.  A FAIL report still records the implementation identity so the
+    gate can reject it.
     """
-    from quantide.service.local_market_snapshot import is_local_digest
-    from quantide.service.strategy_gate import current_verdict
+    from quantide.service.strategy_gate import deploy_gate_verdict
 
     del start, end
-    if not is_local_digest(report.data_hash):
-        return _sample_verdict(report.strategy_id, preset_id, report)
     try:
-        return current_verdict(
+        return deploy_gate_verdict(
             strategy_class,
             config=None,
             preset_id=preset_id,
@@ -356,11 +356,8 @@ def _sample_verdict(
         start=report.start,
         end=report.end,
         badge=Status.UNVERIFIED,
-        reason=reason
-        or (
-            "只有离线样本证据，不能授权实际行情；请在本地行情上用 --start/--end 重检后才能转入仿真"
-        ),
-        fingerprint=report.fingerprint,
+        reason=reason or "无法核对实现资格；请先运行 millionaire strategy qualify",
+        fingerprint=report.qualification_fingerprint or report.fingerprint,
         data_hash=report.data_hash,
     )
 

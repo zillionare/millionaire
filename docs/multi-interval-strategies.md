@@ -56,7 +56,7 @@ millionaire backtest run --strategy my_breakout --start 2024-01-01 --end 2024-12
 millionaire strategy check --backtest <portfolio_id> --json
 ```
 
-注意：`strategy check <策略名>` 当前面向内置策略类名；自定义用户策略请先跑完回测后用 `strategy check --backtest <portfolio_id>`，或在 Web 回测报告页点「在本地行情上重检」/ Web AI 策略工坊中校验。模板：`lightgbm_1d`、`lightgbm_30m`、`lightgbm_1m`、`monthly_ma`、`rule_30m`、`rule_rotation`。
+注意：`strategy check <策略名>` 当前面向内置策略类名；自定义用户策略请先跑完回测后用 `strategy check --backtest <portfolio_id>`，或在 Web 回测报告页点「在本地行情上重检」/ Web AI 策略工坊中校验。部署放行本身由实现资格与合法性决定，官方内置且只用内置因子无需本地重跑；用户策略只需一次结构身份匹配的 `PASS`，之后更换合法区间/本金/费用无需重跑。模板：`lightgbm_1d`、`lightgbm_30m`、`lightgbm_1m`、`monthly_ma`、`rule_30m`、`rule_rotation`。
 
 ## 当前实现状态
 

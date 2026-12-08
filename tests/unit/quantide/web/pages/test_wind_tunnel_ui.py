@@ -86,7 +86,7 @@ def test_backtest_report_shows_the_strategy_gate_without_blocking(monkeypatch) -
     )
     monkeypatch.setattr("quantide.service.factor_presets.resolve_strategy", lambda _name: object())
     monkeypatch.setattr(
-        "quantide.service.strategy_gate.backtest_gate_badge",
+        "quantide.service.strategy_gate.deploy_gate_verdict",
         lambda *_a, **_k: SimpleNamespace(
             badge=Status.UNVERIFIED, reason="该策略、预设与区间尚未在本地行情上通过风洞"
         ),
@@ -136,7 +136,7 @@ def test_backtest_report_gate_renders_recheck_button_and_job_states(monkeypatch)
     )
     monkeypatch.setattr("quantide.service.factor_presets.resolve_strategy", lambda _name: object())
     monkeypatch.setattr(
-        "quantide.service.strategy_gate.backtest_gate_badge",
+        "quantide.service.strategy_gate.deploy_gate_verdict",
         lambda *_a, **_k: SimpleNamespace(badge=Status.UNVERIFIED, reason="尚未通过风洞"),
     )
 
@@ -212,7 +212,7 @@ def test_backtest_report_gate_polls_while_running_without_scanning_and_stops_on_
         badge_calls += 1
         return SimpleNamespace(badge=Status.UNVERIFIED, reason="尚未在本地行情上通过风洞")
 
-    monkeypatch.setattr("quantide.service.strategy_gate.backtest_gate_badge", _fake_badge)
+    monkeypatch.setattr("quantide.service.strategy_gate.deploy_gate_verdict", _fake_badge)
 
     req = Request({"type": "http", "method": "GET", "path": "/gate/status", "query_string": b""})
 
@@ -228,7 +228,6 @@ def test_backtest_report_gate_polls_while_running_without_scanning_and_stops_on_
     run.status = "finished"
     finished_html = str(Div(strategy_report_views.backtest_gate_status(req, "bt-poll")))
     assert "在本地行情上重检" in finished_html
-    assert "disabled" not in finished_html
     assert "every 1s" not in finished_html
     assert badge_calls == 1
 
@@ -318,7 +317,7 @@ def test_gate_status_polling_skips_market_scan_when_job_is_running_or_completed(
         badge_calls += 1
         raise AssertionError("polling must not rescan whole market")
 
-    monkeypatch.setattr("quantide.service.strategy_gate.backtest_gate_badge", _forbidden_scan)
+    monkeypatch.setattr("quantide.service.strategy_gate.deploy_gate_verdict", _forbidden_scan)
 
     active_job = GateCheckJob(
         job_id="j-active",
