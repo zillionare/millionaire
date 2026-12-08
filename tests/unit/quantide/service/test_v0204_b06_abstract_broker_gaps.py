@@ -265,11 +265,13 @@ def test_validate_sell_shares_non_lot_multiple_raises(broker) -> None:
         broker._validate_sell_shares(pos, 150.0)
 
 
-def test_validate_sell_shares_zero_shares_returns_via_zero_lot_path(broker) -> None:
-    """AC-FR0700-236: shares=0 hits the zero-lot early-return branch (line 159-160) because 0 < 100."""
+def test_validate_sell_shares_zero_shares_is_rejected(broker) -> None:
+    """A zero (and negative) quantity is not a valid sell (BT5)."""
     pos = _make_position(shares=500.0, avail=500.0)
-    # shares=0 satisfies `shares < 100 and shares <= pos.avail`, so no exception.
-    broker._validate_sell_shares(pos, 0)
+    with pytest.raises(InsufficientPosition):
+        broker._validate_sell_shares(pos, 0)
+    with pytest.raises(InsufficientPosition):
+        broker._validate_sell_shares(pos, -100)
 
 
 # ---------------------------------------------------------------------------

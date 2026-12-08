@@ -91,3 +91,24 @@ def save_execution(
         _write_entity(connection, order)
         _replace_positions(connection, asset.portfolio_id, asset.dt, positions)
         _write_entity(connection, asset)
+
+
+def save_fill(
+    connection: sqlite3.Connection,
+    order: Order,
+    trade: Trade,
+    asset: Asset,
+    positions: Iterable[Position],
+) -> None:
+    """Commit a backtest fill and its resulting order/cash/position facts atomically.
+
+    The trade, the order's new status/filled count, the complete position
+    snapshot and the account snapshot are one transaction.  The asset row is
+    upserted on its primary key, so a failed snapshot never leaves a trade or
+    order behind without the matching account facts (BT8).
+    """
+    with connection:
+        _write_entity(connection, trade)
+        _write_entity(connection, order)
+        _replace_positions(connection, asset.portfolio_id, asset.dt, positions)
+        _write_entity(connection, asset)

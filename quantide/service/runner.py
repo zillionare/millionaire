@@ -46,9 +46,20 @@ class _BacktestNextOpenBrokerProxy:
 
     _ORDER_METHODS = BROKER_ORDER_METHODS
 
-    def __init__(self, broker: BacktestBroker, mark_next_open: bool = False) -> None:
+    def __init__(
+        self,
+        broker: BacktestBroker,
+        mark_next_open: bool = False,
+        *,
+        fill_at_open: bool | None = None,
+    ) -> None:
         self._broker = broker
+        #: Minute (30m) runs mark the order as a next-open fill.
         self._mark_next_open = mark_next_open
+        #: Daily next-open orders also fill at the open; unlike 30m, a missing
+        #: bar there is a hard error rather than a dropped bucket.  A directly
+        #: constructed proxy defaults to the legacy 30m-only behaviour.
+        self._fill_at_open = mark_next_open if fill_at_open is None else fill_at_open
         self.pending: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
 
     def __getattr__(self, item: str) -> Any:
@@ -82,10 +93,16 @@ class _BacktestNextOpenBrokerProxy:
         self.pending.clear()
         for method_name, args, kwargs in pending:
             call_kwargs = dict(kwargs)
+            # The queue owns the execution instant.  A public ``BaseStrategy``
+            # method forwards ``order_time=None`` as a keyword, so assigning
+            # unconditionally would raise "got multiple values for 'order_time'"
+            # and drop the order before matching.
             call_kwargs["order_time"] = order_time
-            # The minute feed uses this marker to distinguish a completed-bar
-            # signal fill (close) from the following bar's open fill.
-            if object.__getattribute__(self, "_mark_next_open"):
+            # A queued next-open order fills from the following bar's open, so
+            # the matcher must price it at ``open`` and mark the new holding at
+            # that open rather than the session's later close.  This applies to
+            # both the daily and 30m queues, not only the 30m test double.
+            if object.__getattribute__(self, "_fill_at_open"):
                 call_kwargs["fill_timing"] = "next_open"
             if match_time is not None and match_time != order_time:
                 call_kwargs["match_time"] = match_time
@@ -745,7 +762,11 @@ class BacktestRunner:
         plan = plan or resolve_execution(config, strategy_cls)
         enabled = frame_type in {FrameType.DAY, FrameType.MIN30} and plan.queued and plan.explicit
         proxy = (
-            _BacktestNextOpenBrokerProxy(broker, mark_next_open=frame_type == FrameType.MIN30)
+            _BacktestNextOpenBrokerProxy(
+                broker,
+                mark_next_open=frame_type == FrameType.MIN30,
+                fill_at_open=plan.mode == "next_open",
+            )
             if enabled
             else None
         )
