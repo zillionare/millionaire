@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import polars as pl
 
+from quantide.config.settings import get_timezone
 from quantide.core.bar_schema import bar_schema
 from quantide.core.enums import FrameType
 
@@ -105,8 +106,16 @@ def _end_instant(end_dt: datetime.date | datetime.datetime | None) -> datetime.d
 
 
 def _naive(moment: datetime.datetime) -> datetime.datetime:
-    """Drop tzinfo so aware clock instants compare with strategy wall-clock times."""
-    return moment.replace(tzinfo=None) if moment.tzinfo is not None else moment
+    """Convert an aware instant to exchange-local wall time, then drop tzinfo.
+
+    A plain ``replace(tzinfo=None)`` would read the same absolute instant
+    differently depending on the source zone (Shanghai 16:00 and the equivalent
+    UTC 08:00 would land on different days).  Aware values are first converted
+    to the exchange timezone, so equal instants collapse to the same wall time.
+    """
+    if moment.tzinfo is None:
+        return moment
+    return moment.astimezone(get_timezone()).replace(tzinfo=None)
 
 
 _MINUTE_FRAME_TYPES = frozenset(

@@ -190,9 +190,7 @@ def test_clock_and_aware_cutoff_compare_without_typeerror(tmp_path: Path) -> Non
     broker = BacktestBroker(DAY, dt.date(2024, 1, 12), "bt1-aware", daily_bars)
     broker.set_clock(make_dt(dt.date(2024, 1, 10), 16, 0))
     strategy = BaseStrategy(broker, {})
-    aware_end = dt.datetime(
-        2024, 1, 3, 15, 0, tzinfo=broker._bt_start.tzinfo
-    )
+    aware_end = dt.datetime(2024, 1, 3, 15, 0, tzinfo=broker._bt_start.tzinfo)
     frame = strategy.get_bars(ASSET, 1, end_dt=aware_end)
     assert frame["date"].to_list() == [dt.date(2024, 1, 3)]
 
@@ -206,6 +204,49 @@ def test_get_bars_range_date_end_is_not_widened_by_the_clock(tmp_path: Path) -> 
     assert frame["date"].max() == DAY
     single = broker.get_bars_range([ASSET], dt.date(2024, 1, 3))
     assert single["date"].to_list() == [dt.date(2024, 1, 3)]
+
+
+def test_get_bars_range_none_end_defaults_to_start_and_never_steals_future_bars(
+    tmp_path: Path,
+) -> None:
+    """``end=None`` means "through start", then narrowed by the clock (BT1).
+
+    A start on a future day, or on the current session before its close, must
+    not read that day's or a later bar; if the narrowed end falls before start
+    the range is empty.
+    """
+    _seed_daily_history(tmp_path)
+    broker = BacktestBroker(DAY, dt.date(2024, 1, 12), "bt1-range-none", daily_bars)
+    broker.set_clock(make_dt(DAY, 10, 0))
+
+    # start = the still-open current session: the clock caps the end to 12-29,
+    # which is before start, so nothing is returned.
+    assert broker.get_bars_range([ASSET], DAY).is_empty()
+    # start = a future session: same, empty rather than reading future bars.
+    assert broker.get_bars_range([ASSET], dt.date(2024, 1, 10)).is_empty()
+    # start already completed: the single start day is returned.
+    done = broker.get_bars_range([ASSET], dt.date(2023, 12, 29))
+    assert done["date"].to_list() == [dt.date(2023, 12, 29)]
+
+
+def test_aware_clock_and_cutoff_in_different_zones_compare_as_one_instant(
+    tmp_path: Path,
+) -> None:
+    """Shanghai 16:00 and the equivalent UTC 08:00 resolve to the same bound (BT1)."""
+    from zoneinfo import ZoneInfo
+
+    _seed_daily_history(tmp_path)
+    broker = BacktestBroker(DAY, dt.date(2024, 1, 12), "bt1-zones", daily_bars)
+    shanghai = ZoneInfo("Asia/Shanghai")
+    clock_local = dt.datetime(2024, 1, 10, 16, 0, tzinfo=shanghai)
+    broker.set_clock(clock_local)
+    utc_equiv = dt.datetime(2024, 1, 10, 8, 0, tzinfo=ZoneInfo("UTC"))
+    strategy = BaseStrategy(broker, {})
+
+    shanghai_frame = strategy.get_bars(ASSET, 1, end_dt=clock_local)
+    utc_frame = strategy.get_bars(ASSET, 1, end_dt=utc_equiv)
+    assert shanghai_frame["date"].to_list() == utc_frame["date"].to_list()
+    assert shanghai_frame["date"].to_list() == [dt.date(2024, 1, 10)]
 
 
 def test_get_bars_never_returns_a_bar_after_the_virtual_clock(tmp_path: Path) -> None:

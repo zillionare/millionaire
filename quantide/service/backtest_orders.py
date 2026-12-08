@@ -831,16 +831,25 @@ class BacktestOrders:
         """批量日期区间日线（回测：仅已完成日线）。
 
         区间读取同样受虚拟时钟约束：结束边界不能越过当前决策时点已经
-        闭合的最近会话，避免预取面板把未来日线带入特征计算。``end_dt`` 为
-        显式日期/时刻时只会被时钟收窄、不会被扩大；``end_dt`` 为 ``None`` 时
-        保留视图既有的「与 ``start_dt`` 同日」语义，不注入时钟。
+        闭合的最近会话，避免预取面板把未来日线带入特征计算。
+
+        ``end_dt`` 的默认终点视为 ``start_dt``（与视图「单日」语义一致），
+        再统一按虚拟时钟收窄。这样当 ``start`` 落在未来日或尚未收盘的当日
+        时，不会窃取当前/未来 bar；收窄后若 ``end < start``，返回空表而不是
+        把区间反向扩大。
         """
         clock = getattr(self, "_clock", None)
+        start_day = start_dt.date() if isinstance(start_dt, datetime.datetime) else start_dt
         effective_end: datetime.datetime | datetime.date | None = end_dt
-        if clock is not None and end_dt is not None:
-            bound = causal_history_bound(end_dt, clock, calendar, FrameType.DAY)
+        if clock is not None:
+            requested_end = end_dt if end_dt is not None else start_day
+            bound = causal_history_bound(requested_end, clock, calendar, FrameType.DAY)
             if bound is not None:
                 effective_end = bound.date()
+                if effective_end < start_day:
+                    return pl.DataFrame()
+        elif end_dt is None:
+            effective_end = start_dt
         return self._bar_view.get_bars_range(
             assets, start_dt, effective_end, adjust=adjust, include_forming_bar=include_forming_bar
         )
