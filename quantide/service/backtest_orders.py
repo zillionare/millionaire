@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import math
 import uuid
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -18,14 +19,15 @@ from quantide.core.errors import (
     LimitPrice,
     NoDataForMatch,
     NonMultipleOfLotSize,
-    PriceNotMeet,
     TradeError,
     TradingHaltedError,
 )
 from quantide.core.ports.broker import ExecutionResult
-from quantide.data.models import Order, Position, Trade
+from quantide.data.models import Asset, Order, Position, Trade
+from quantide.data.models.calendar import calendar
 from quantide.data.sqlite import db
 from quantide.service.backtest_fill_prices import ensure_bar_tradable, select_match_bars
+from quantide.service.bar_access import causal_history_bound
 
 if TYPE_CHECKING:
     from quantide.service.bar_views import HistBarView
@@ -213,11 +215,17 @@ class BacktestOrders:
         _match_level: Literal["day", "minute"]
         _risk_overlay_in_progress: bool
         _risk_overlay_sold_assets: set[str]
+        _active_fill_timing: str
         allow_same_bar_repurchase: bool
 
         def as_date(self, dt: datetime.date | datetime.datetime) -> datetime.date: ...
         def set_clock(self, dt: datetime.datetime) -> None: ...
         def _validate_sell_shares(self, pos: Position, shares: float) -> None: ...
+        def _validate_buy_shares(self, asset: str, shares: float) -> None: ...
+        def _match_bid_day(self, order: Order, bars: pl.DataFrame) -> Trade: ...
+        def _match_bid_minute(self, order: Order, bars: pl.DataFrame) -> Trade: ...
+        def _match_ask_day(self, order: Order, bars: pl.DataFrame) -> Trade: ...
+        def _match_ask_minute(self, order: Order, bars: pl.DataFrame) -> Trade: ...
         def is_auction_time(self, tm: datetime.datetime) -> bool: ...
         def _auction_bid_price(self, bars: pl.DataFrame, side: OrderSide) -> float: ...
         def _apply_slippage(self, price: float, side: OrderSide) -> float: ...
@@ -255,7 +263,8 @@ class BacktestOrders:
         assert order_time is not None, "order_time must be present in backtest mode"
         self.set_clock(order_time)
 
-        # 1. 份额必须是 100 的整数倍
+        # 1. 份额必须是正数且为 100 的整数倍；负数不能借模运算绕过校验。
+        self._validate_buy_shares(asset, shares)
         if int(shares) % 100 != 0:
             raise NonMultipleOfLotSize(asset, shares)
         shares = self.apply_buy_guards(asset, shares, price, order_time)  # type: ignore[attr-defined]
@@ -269,6 +278,7 @@ class BacktestOrders:
         db.insert_order(order)
 
         # 5. 执行撮合
+        self._active_fill_timing = str(kwargs.get("fill_timing", "")).lower()
         try:
             if self._match_level == "minute":
                 trade = self._match_bid_minute(order, bars)
@@ -289,6 +299,8 @@ class BacktestOrders:
                 error=str(e),
             )
             raise e
+        finally:
+            self._active_fill_timing = ""
 
     def _day_fill_prices(
         self, order: Order, row: dict[str, Any], side: OrderSide, limit: float
@@ -314,104 +326,6 @@ class BacktestOrders:
 
         return minute_fill_price(self, order, mean_price, side, up_limit, down_limit)
 
-    def _match_bid_day(self, order: Order, bars: pl.DataFrame) -> Trade:
-        """日线撮合逻辑：不考虑成交量，直接全额成交
-
-        Args:
-            order: 订单
-            bars: 日线行情数据
-
-        Raises:
-            InsufficientCash: 资金不足
-
-        """
-        row = bars.row(0, named=True)
-
-        up_limit = row.get("up_limit", 0.0)
-        bid_price = order.price
-
-        # 用以计算当天的市值
-        close = row["close"]
-
-        base_price, match_price = self._day_fill_prices(
-            order, row, OrderSide.BUY, float(up_limit or 0.0)
-        )
-
-        if bid_price > 0 and bid_price < base_price:
-            self._log(
-                "WARNING",
-                f"资产 {order.asset} 委托价 {bid_price} 低于撮合价 {base_price}，无法成交",
-                dt=order.tm,
-            )
-            raise PriceNotMeet(order.asset, bid_price, base_price)
-
-        fill_price = self._clamp_fill_to_limit(order, match_price, OrderSide.BUY)
-        # Reserve cash against the worst price this order may actually fill at.
-        cash_price = max(bid_price, fill_price)
-        estimated_amount = order.shares * cash_price
-        required_cash = estimated_amount + self._calc_fee(estimated_amount, OrderSide.BUY)
-        if required_cash > self._cash:
-            self._log(
-                "INFO",
-                (
-                    "委买失败："
-                    f"{order.asset}"
-                    ", 资金("
-                    f"{self._cash:.2f}"
-                    ")不足以按价格 "
-                    f"{cash_price:.2f}"
-                    " 购买 "
-                    f"{order.shares}"
-                    " 股。"
-                ),
-                dt=order.tm,
-            )
-            raise InsufficientCash(self._portfolio_name, required_cash, self._cash)
-
-        return self._execute_trade(order, fill_price, close=close)
-
-    def _match_bid_minute(self, order: Order, bars: pl.DataFrame) -> Trade:
-        """分钟线撮合逻辑：按成交量匹配，并计算出成交均价
-
-        Args:
-            order: 订单
-            bars: 分钟线行情数据
-
-        Returns:
-            成交数量、均价和完成时间
-        """
-        # feed 保证返回的 bars 一定有数据，否则返回 None
-        row = bars.row(0, named=True)
-        up_limit = row.get("up_limit", 0.0)
-        if up_limit <= 0:
-            self._log(
-                "WARNING",
-                f"资产 {order.asset} 缺少涨停价数据，拒绝成交",
-                dt=order.tm,
-            )
-            raise LimitPrice(order.asset, float(row.get("close", 0.0) or 0.0))
-
-        # 提取当天收盘价，计算市值时使用
-        close = bars.row(-1, named=True)["close"]
-
-        bars = self._remove_for_bid(bars, order.price, up_limit)
-
-        if bars.is_empty():
-            raise NoDataForMatch(order.asset, order.tm)
-
-        mean_price, filled, tm = self._match_shares(bars, order.shares)
-
-        if filled == 0:
-            raise NoDataForMatch(order.asset, order.tm)
-
-        return self._execute_trade(
-            order,
-            self._minute_fill_price(order, mean_price, OrderSide.BUY, up_limit, 0.0),
-            close=close,
-            tm=tm,
-            shares=filled,
-        )
-
     async def execute_exit(
         self,
         asset: str,
@@ -427,6 +341,7 @@ class BacktestOrders:
         """
         close, order = _prepare_risk_exit_order(self, order_time, asset, shares, price, reason)
         db.insert_order(order)
+        self._active_fill_timing = ""
         try:
             trade = self._execute_trade(
                 order,
@@ -459,6 +374,24 @@ class BacktestOrders:
         stamp = amount * self._stamp_duty if side == OrderSide.SELL else 0.0
         return commission + transfer + stamp
 
+    def _cap_minute_buy_shares(self, order: Order, cash_price: float, shares: float) -> float:
+        """Cap a minute buy to the shares the available cash can actually pay for.
+
+        The day path already rejects an unaffordable order; the minute path must
+        apply the same rule before any ledger write, otherwise it can overdraw
+        cash (BT4).  The order is reduced to the largest affordable lot and may
+        fill less, or raise ``InsufficientCash`` when not even one lot fits.
+        """
+        per_share = float(cash_price) * (1.0 + self._commission + self._transfer_fee)
+        affordable = math.floor(self._cash / per_share / 100.0) * 100 if per_share > 0 else 0
+        if affordable >= shares:
+            return shares
+        # Refuse the order rather than book an unrequested smaller fill; the
+        # caller can retry with a size the cash can actually cover (BT4).
+        lot = 100.0
+        required = lot * cash_price + self._calc_fee(lot * cash_price, OrderSide.BUY)
+        raise InsufficientCash(self._portfolio_name, required, self._cash)
+
     def _execute_trade(
         self,
         order: Order,
@@ -469,7 +402,10 @@ class BacktestOrders:
     ) -> Trade:
         """执行成交并更新状态
 
-        将根据 order 方法来计算 cash， 创建 Trade， 创建（更新） assets, positions 表格
+        将根据 order 方法来计算 cash， 创建 Trade， 创建（更新） assets, positions 表格。
+        成交事实、订单状态/成交量与账户快照在同一事务内提交；任何一步失败都会
+        回滚内存中的现金/持仓并抛错，不会留下半笔账（BT8）。
+
         Args:
             order: 订单
             price: 成交均价
@@ -482,11 +418,11 @@ class BacktestOrders:
         """
         shares = shares or order.shares
         tm = tm or order.tm
-
-        # 1. 创建成交记录
         amount = shares * price
-
         fee = self._calc_fee(amount, order.side)
+
+        # 1. 成交前统一校验：卖出不能透支持仓，买入不能透支现金（BT4/BT5）。
+        self._check_fill_balance(order, price, amount, fee, shares)
 
         trade = Trade(
             portfolio_id=self._portfolio_id,
@@ -502,16 +438,64 @@ class BacktestOrders:
             cid="",
             fee=fee,
         )
-        db.insert_trades(trade)
+        order.filled = float(order.filled or 0.0) + shares
+        order.status = (
+            OrderStatus.SUCCEEDED if order.filled >= order.shares else OrderStatus.PART_SUCC
+        )
 
-        # 2. 更新内存中的现金和持仓
+        # 2. 内存更新；失败时回滚现金与持仓。
+        cash_before, positions_before = self._cash, deepcopy(self._positions)
+        try:
+            self._apply_fill_to_memory(order, shares, amount, fee, close, tm)
+            positions = list(self._positions.values())
+            mv = float(np.sum([pos.mv for pos in positions]))
+            asset = Asset(
+                portfolio_id=self._portfolio_id,
+                dt=self.as_date(tm),
+                principal=self._principal,
+                cash=self._cash,
+                frozen_cash=0.0,
+                market_value=mv,
+                total=self._cash + mv,
+            )
+            db.save_backtest_fill(order, trade, asset, positions)
+        except BaseException:
+            self._cash, self._positions = cash_before, positions_before
+            raise
+        return trade
+
+    def _check_fill_balance(
+        self, order: Order, price: float, amount: float, fee: float, shares: float
+    ) -> None:
+        """Reject a fill that would overdraw cash or oversell before any write."""
+        if order.side == OrderSide.BUY:
+            if amount + fee > self._cash + 1e-9:
+                raise InsufficientCash(self._portfolio_name, amount + fee, self._cash)
+            return
+        pos = self._positions.get(order.asset)
+        if pos is None or shares > pos.avail + 1e-9 or shares <= 0:
+            raise InsufficientPosition(order.asset, shares)
+
+    def _apply_fill_to_memory(
+        self,
+        order: Order,
+        shares: float,
+        amount: float,
+        fee: float,
+        close: float,
+        tm: datetime.datetime,
+    ) -> None:
+        """Apply a validated fill to in-memory cash and positions."""
         if order.side == OrderSide.BUY:
             self._cash -= amount + fee
             pos = self._positions.get(order.asset)
             if pos:
                 total_shares = pos.shares + shares
                 # Position cost basis is the all-in acquisition cost, including
-                # the fee charged for this buy.
+                # the fee charged for this buy.  A next-open add marks the old
+                # stake at its own fill (``close`` equals the fill for that
+                # path), and the weighted average keeps it from absorbing future
+                # data while still reflecting what was paid plus the prior basis.
                 new_price = (pos.shares * pos.price + amount + fee) / total_shares
                 pos.shares = total_shares
                 pos.price = new_price
@@ -539,24 +523,6 @@ class BacktestOrders:
                 pos.mv = pos.shares * close  # 更新市值为当前收盘价 * 剩余持仓
                 if pos.shares <= 0:
                     del self._positions[order.asset]
-
-        # 更新持仓记录。按完整快照写入，清仓标的不能留在当天记录中。
-        db.replace_positions(self._portfolio_id, self.as_date(tm), list(self._positions.values()))
-
-        # 更新 asset 记录
-        mv = np.sum([pos.mv for pos in self._positions.values()])
-        total = self._cash + mv
-        # 更新资产记录
-        db.update_asset(
-            dt=self.as_date(tm),
-            portfolio_id=self._portfolio_id,
-            cash=self._cash,
-            total=total,
-            market_value=mv,
-            principal=self._principal,
-        )
-
-        return trade
 
     def market_value(self) -> float:
         """Return cached position market value; this snapshot is approximate."""
@@ -640,6 +606,10 @@ class BacktestOrders:
         assert order_time is not None, "order_time must be present in backtest mode"
         self.set_clock(order_time)
 
+        # 0. 数量必须先为正：负数卖单既非清仓也非零股，不能反向加仓或绕过 T+1。
+        if shares <= 0:
+            raise InsufficientPosition(asset, shares)
+
         # 1. 获取撮合所需的行情数据
         bars = select_match_bars(self, asset, order_time, kwargs)
         order = _prepare_backtest_sell_order(self, bars, asset, order_time, price, shares, kwargs)
@@ -647,6 +617,7 @@ class BacktestOrders:
         db.insert_order(order)
 
         # 5. 执行撮合
+        self._active_fill_timing = str(kwargs.get("fill_timing", "")).lower()
         try:
             if self._match_level == "minute":
                 trade = self._match_ask_minute(order, bars)
@@ -668,135 +639,8 @@ class BacktestOrders:
                 error=str(e),
             )
             raise e
-
-    def _match_ask_day(self, order: Order, bars: pl.DataFrame) -> Trade:
-        """日线卖出撮合逻辑"""
-        row = bars.row(0, named=True)
-
-        down_limit = row.get("down_limit", 0.0)
-        ask_price = order.price or down_limit
-
-        # 用以计算当天的市值
-        close = row["close"]
-
-        base_price, match_price = self._day_fill_prices(
-            order, row, OrderSide.SELL, float(down_limit or 0.0)
-        )
-
-        if ask_price > 0 and ask_price > base_price:
-            self._log(
-                "WARNING",
-                f"资产 {order.asset} 委托价 {ask_price} 高于撮合价 {match_price}，无法成交",
-                dt=order.tm,
-            )
-            raise PriceNotMeet(order.asset, ask_price, base_price)
-
-        fill_price = self._clamp_fill_to_limit(order, match_price, OrderSide.SELL)
-        return self._execute_trade(order, fill_price, close=close)
-
-    def _match_ask_minute(self, order: Order, bars: pl.DataFrame) -> Trade:
-        """分钟线撮合逻辑：按成交量匹配"""
-        # feed 保证返回的 bars 一定有数据，否则返回 None
-        row = bars.row(0, named=True)
-        down_limit = row.get("down_limit", 0.0)
-        if down_limit <= 0:
-            self._log(
-                "WARNING",
-                f"资产 {order.asset} 缺少跌停价数据，拒绝成交",
-                dt=order.tm,
-            )
-            raise LimitPrice(order.asset, float(row.get("close", 0.0) or 0.0))
-
-        # 提取当天收盘价，计算市值时使用
-        close = bars.row(-1, named=True)["close"]
-
-        bars = self._remove_for_ask(bars, order.price, down_limit)
-        if bars.is_empty():
-            raise NoDataForMatch(order.asset, order.tm)
-
-        mean_price, filled, tm = self._match_shares(bars, order.shares)
-
-        if filled == 0:
-            raise NoDataForMatch(order.asset, order.tm)
-
-        return self._execute_trade(
-            order,
-            self._minute_fill_price(order, mean_price, OrderSide.SELL, 0.0, down_limit),
-            close=close,
-            tm=tm,
-            shares=filled,
-        )
-
-    def _match_shares(
-        self, bars: pl.DataFrame, shares: float
-    ) -> tuple[float, float, datetime.datetime]:
-        """对分钟线匹配成交量，返回均价，filled 及最后匹配的时间
-
-        Args:
-            bars (pl.DataFrame): 已移除掉无法匹配的分钟线的数据
-            shares (float): 要匹配的股数
-
-        Returns:
-            均价，filled 及最后成交时间
-        """
-        # 来自 zillionare-backtesting
-        c = bars["price"].to_numpy()
-
-        # volume 是手数，转换成股数，以便与 shares 比较
-        v = bars["volume"].to_numpy() * 100
-        times = bars["tm"].to_list()
-
-        cum_v = np.cumsum(v)
-
-        # until i the order can be filled
-        where_total_filled = np.argwhere(cum_v >= shares)
-        if len(where_total_filled) == 0:
-            i = len(v) - 1
-        else:
-            i = int(np.min(where_total_filled))
-
-        # 也许到当天结束，都没有足够的股票
-        filled = min(cum_v[i], shares)
-
-        # 最后一周期，只需要成交剩余的部分
-        vol = v[: i + 1].copy()
-        vol[-1] = filled - np.sum(vol[:-1])
-
-        money = sum(c[: i + 1] * vol)
-        mean_price = money / filled
-
-        return mean_price, filled, times[i]
-
-    def _remove_for_bid(
-        self, bars: pl.DataFrame, bid_price: float, up_limit: float
-    ) -> pl.DataFrame:
-        """分钟线买入：只要 bar 未“完全封死”在涨停，就允许成交。
-
-        - ``low < up_limit`` 表示该 bar 内曾出现低于涨停价的价格；
-        - 成交价仍使用 bar 价格（若收在涨停，即按涨停价成交）；
-        - 全天/整段完全封死（``low >= up_limit``）的 bar 不参与撮合。
-        """
-        return bars.filter(
-            (pl.col("low") < up_limit)
-            & (pl.col("close") <= bid_price)
-            & (pl.col("volume").is_not_null())
-            & (pl.col("volume") > 0)
-        )
-
-    def _remove_for_ask(
-        self, bars: pl.DataFrame, ask_price: float, down_limit: float
-    ) -> pl.DataFrame:
-        """分钟线卖出：只要 bar 未“完全封死”在跌停，就允许成交。
-
-        - ``high > down_limit`` 表示该 bar 内曾出现高于跌停价的价格；
-        - 成交价仍使用 bar 价格（若收在跌停，即按跌停价成交）。
-        """
-        return bars.filter(
-            (pl.col("high") > down_limit)
-            & (pl.col("close") >= ask_price)
-            & (pl.col("volume").is_not_null())
-            & (pl.col("volume") > 0)
-        )
+        finally:
+            self._active_fill_timing = ""
 
     async def sell_percent(
         self,
@@ -919,26 +763,30 @@ class BacktestOrders:
     ) -> pl.DataFrame:
         """获取回测历史行情。
 
-        日线回测默认在开盘时生成信号，因此当 ``end_dt`` 落在开盘时刻或更早时，
-        当前交易日尚未完成，历史窗口只能看到上一交易日的数据，避免前视偏差。
+        回测的可见边界由虚拟时钟决定：即使策略显式传入更晚的 ``end_dt``，
+        也只能读到当前决策时点之前已经闭合的 bar。日线按交易日截到最近
+        已收盘会话；分钟线截到最近闭合的桶。``include_forming_bar`` 在回测
+        中不适用（无实时 tick 注入），保留参数以与 sim/gateway broker 接口
+        一致。
 
         Args:
             asset: 资产代码。
             count: 历史 bar 数量。
-            end_dt: 截止时间，包含边界。
-            frame_type: 周期类型，目前仅支持 ``1d``。
+            end_dt: 截止时间；会与虚拟时钟取较早者。
+            frame_type: 周期类型。
             skip_suspended: 预留参数，当前未使用。
             fill_value: 预留参数，当前未使用。
-            include_forming_bar: 回测模式下不适用（无实时 tick 注入），保留参数以
-                与 sim/gateway broker 接口一致。
+            include_forming_bar: 回测模式下不适用，保留参数以兼容接口。
 
         Returns:
-            历史日线数据。
+            历史行情数据。
         """
         _ = skip_suspended
         _ = fill_value
         _ = include_forming_bar
-        return self._bar_view.get_history(asset, count, end_dt, frame_type)
+        clock = getattr(self, "_clock", None)
+        bound = causal_history_bound(end_dt, clock, calendar, frame_type)
+        return self._bar_view.get_history(asset, count, bound, frame_type)
 
     def get_bars_range(
         self,
@@ -948,9 +796,24 @@ class BacktestOrders:
         adjust: str | None = None,
         include_forming_bar: bool = False,
     ) -> pl.DataFrame:
-        """批量日期区间日线（回测：仅已完成日线）。"""
+        """批量日期区间日线（回测：仅已完成日线）。
+
+        区间读取同样受虚拟时钟约束：结束边界不能越过当前决策时点已经
+        闭合的最近会话，避免预取面板把未来日线带入特征计算。
+        """
+        clock = getattr(self, "_clock", None)
+        effective_end: datetime.datetime | datetime.date | None = end_dt
+        if clock is not None:
+            bound = causal_history_bound(
+                end_dt if isinstance(end_dt, datetime.datetime) else None,
+                clock,
+                calendar,
+                FrameType.DAY,
+            )
+            if bound is not None:
+                effective_end = bound.date()
         return self._bar_view.get_bars_range(
-            assets, start_dt, end_dt, adjust=adjust, include_forming_bar=include_forming_bar
+            assets, start_dt, effective_end, adjust=adjust, include_forming_bar=include_forming_bar
         )
 
     def _get_close_adjust_factors(

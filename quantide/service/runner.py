@@ -82,6 +82,10 @@ class _BacktestNextOpenBrokerProxy:
         self.pending.clear()
         for method_name, args, kwargs in pending:
             call_kwargs = dict(kwargs)
+            # The queue owns the execution instant.  A public ``BaseStrategy``
+            # method forwards ``order_time=None`` as a keyword, so assigning
+            # unconditionally would raise "got multiple values for 'order_time'"
+            # and drop the order before matching.
             call_kwargs["order_time"] = order_time
             # The minute feed uses this marker to distinguish a completed-bar
             # signal fill (close) from the following bar's open fill.

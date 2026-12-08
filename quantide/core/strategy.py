@@ -156,7 +156,7 @@ class BaseStrategy(Strategy):
     async def buy(
         self, asset: str, shares: int, price: float = 0, order_time: datetime.datetime | None = None
     ) -> ExecutionResult:
-        return await self.broker.buy(asset, shares, price, order_time)
+        return await self.broker.buy(asset, shares, price, order_time=order_time)
 
     async def buy_percent(
         self,
@@ -165,7 +165,7 @@ class BaseStrategy(Strategy):
         price: float = 0,
         order_time: datetime.datetime | None = None,
     ) -> ExecutionResult:
-        return await self.broker.buy_percent(asset, percent, price, order_time)
+        return await self.broker.buy_percent(asset, percent, price, order_time=order_time)
 
     async def buy_amount(
         self,
@@ -174,12 +174,12 @@ class BaseStrategy(Strategy):
         price: float = 0,
         order_time: datetime.datetime | None = None,
     ) -> ExecutionResult:
-        return await self.broker.buy_amount(asset, amount, price, order_time)
+        return await self.broker.buy_amount(asset, amount, price, order_time=order_time)
 
     async def sell(
         self, asset: str, shares: int, price: float = 0, order_time: datetime.datetime | None = None
     ) -> ExecutionResult:
-        return await self.broker.sell(asset, shares, price, order_time)
+        return await self.broker.sell(asset, shares, price, order_time=order_time)
 
     async def sell_percent(
         self,
@@ -188,7 +188,7 @@ class BaseStrategy(Strategy):
         price: float = 0,
         order_time: datetime.datetime | None = None,
     ) -> ExecutionResult:
-        return await self.broker.sell_percent(asset, percent, price, order_time)
+        return await self.broker.sell_percent(asset, percent, price, order_time=order_time)
 
     async def sell_amount(
         self,
@@ -197,7 +197,7 @@ class BaseStrategy(Strategy):
         price: float = 0,
         order_time: datetime.datetime | None = None,
     ) -> ExecutionResult:
-        return await self.broker.sell_amount(asset, amount, price, order_time)
+        return await self.broker.sell_amount(asset, amount, price, order_time=order_time)
 
     async def cancel_order(self, qt_oid: str) -> None:
         await self.broker.cancel_order(qt_oid)
@@ -214,7 +214,7 @@ class BaseStrategy(Strategy):
         price: float = 0,
         order_time: datetime.datetime | None = None,
     ) -> ExecutionResult:
-        return await self.broker.trade_target_pct(asset, target_pct, price, order_time)
+        return await self.broker.trade_target_pct(asset, target_pct, price, order_time=order_time)
 
 
 class RiskStrategy(Strategy):

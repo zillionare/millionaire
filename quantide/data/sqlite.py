@@ -312,28 +312,21 @@ class SQLiteDB:
         return getattr(self.db, name)
 
     def upsert_positions(self, positions: Iterable[Position] | Position) -> None:
-        """保存(更新)持仓信息
-
-        Args:
-            positions: 持仓信息或持仓信息列表
-        """
+        """保存(更新)持仓信息。"""
         if isinstance(positions, Position):
             self["positions"].upsert(positions.to_dict(), pk=Position.__pk__)
         else:
             self["positions"].upsert_all([p.to_dict() for p in positions], pk=Position.__pk__)
 
     def replace_positions(
-        self,
-        portfolio_id: str,
-        dt: datetime.date,
-        positions: Iterable[Position],
+        self, portfolio_id: str, dt: datetime.date, positions: Iterable[Position]
     ) -> None:
         """Replace the complete position snapshot for one portfolio/date.
 
-        ``upsert_positions`` only inserts or updates rows.  A position that is
-        sold to zero during the day would otherwise remain in the table and be
-        picked up by the next history-fill run as a ghost holding.  Every date
-        must therefore be written as a complete end-of-day snapshot.
+        ``upsert_positions`` only inserts or updates rows.  A position sold to
+        zero during the day would otherwise remain in the table and be picked
+        up by the next history-fill run as a ghost holding, so every date is
+        written as a complete end-of-day snapshot.
         """
         portfolio_ledger.replace_positions(self.db.conn, portfolio_id, dt, positions)
 
@@ -346,6 +339,12 @@ class SQLiteDB:
     ) -> None:
         """Commit execution and account facts atomically."""
         portfolio_ledger.save_execution(self.db.conn, order, trade, asset, positions)
+
+    def save_backtest_fill(
+        self, order: Order, trade: Trade, asset: Asset, positions: Iterable[Position]
+    ) -> None:
+        """Commit a backtest fill, order status and account snapshot atomically."""
+        portfolio_ledger.save_fill(self.db.conn, order, trade, asset, positions)
 
     def get_positions(
         self, dt: datetime.date | None = None, portfolio_id: str | None = None

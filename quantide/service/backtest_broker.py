@@ -17,6 +17,7 @@ from quantide.data.models import Asset, Portfolio, Position
 from quantide.data.models.calendar import calendar
 from quantide.data.sqlite import db
 from quantide.service.abstract_broker import AbstractBroker
+from quantide.service.backtest_matching import BacktestMatching
 from quantide.service.backtest_options import BacktestOptions
 from quantide.service.backtest_orders import BacktestOrders
 from quantide.service.backtest_snapshots import BacktestSnapshots
@@ -51,7 +52,7 @@ def _adjust_held_position_factors(
         pos.price = old_shares * old_cost / new_shares
 
 
-class BacktestBroker(BacktestSnapshots, BacktestOrders, AbstractBroker):
+class BacktestBroker(BacktestSnapshots, BacktestOrders, BacktestMatching, AbstractBroker):
     interval: str
 
     def __init__(
@@ -105,6 +106,10 @@ class BacktestBroker(BacktestSnapshots, BacktestOrders, AbstractBroker):
         self.allow_same_bar_repurchase = bool(options.allow_same_bar_repurchase)
         self._risk_overlay_in_progress = False
         self._risk_overlay_sold_assets: set[str] = set()
+        self._active_fill_timing: str = ""
+        #: Shares already consumed from each (asset, bar) minute-liquidity
+        #: budget; a second order in the same bar sees only the remainder (BT6).
+        self._bar_liquidity_used: dict[tuple[str, datetime.datetime], float] = {}
         self._auction_epsilon = max(0.0, float(options.auction_epsilon))
         #: Proportional execution cost applied to both fill modes.
         self._slippage = max(0.0, float(options.slippage))
@@ -346,6 +351,11 @@ class BacktestBroker(BacktestSnapshots, BacktestOrders, AbstractBroker):
         next-open fill; it defaults to ``tm``.  ``trade_time`` overrides the
         timestamp recorded on the trade (the executable instant), so a queued
         order is not booked at the bucket's closing label.
+
+        A next-open fill may use the target bucket's ``open`` before that bucket
+        closes, so the read is not capped at the virtual clock; it is capped at
+        the bar the order is allowed to execute in.  A close fill, by contrast,
+        is only visible once its bucket has closed and never reads a later bar.
         """
         if self._match_level != "minute" or self._minute_bars is None:
             # Preserve the original feed contract for callers that provide
@@ -356,13 +366,8 @@ class BacktestBroker(BacktestSnapshots, BacktestOrders, AbstractBroker):
         label = match_time or tm
         if label.tzinfo is not None:
             label = label.replace(tzinfo=None)
-        try:
-            frame = self._minute_bars.get_bars_in_range(
-                label.date(), label.date(), assets=[asset], adjust=None, eager_mode=True
-            )
-        except Exception:
-            return None
-        if frame is None or frame.is_empty():
+        frame = self._visible_match_frame(asset, label, fill_timing)
+        if frame is None:
             return None
         row = self._select_match_row(frame, label, fill_timing)
         if row is None:
@@ -375,6 +380,41 @@ class BacktestBroker(BacktestSnapshots, BacktestOrders, AbstractBroker):
             pl.col(fill_col).alias("price"),
             stamp,
         )
+
+    def _visible_match_frame(
+        self, asset: str, label: datetime.datetime, fill_timing: str
+    ) -> pl.DataFrame | None:
+        """Read the session frame and drop buckets a close fill may not see."""
+        frame = self._minute_match_frame(asset, label.date())
+        if frame is None or frame.is_empty():
+            return None
+        if fill_timing == "next_open":
+            # A queued order executes at the target bucket's open, which is
+            # visible before the bucket closes and is not capped by the clock.
+            return frame
+        clock = self._naive_clock()
+        if clock is None:
+            return frame
+        visible = frame.filter(pl.col("date") <= clock)
+        return None if visible.is_empty() else visible
+
+    def _minute_match_frame(self, asset: str, day: datetime.date) -> pl.DataFrame | None:
+        """Read one session's minute bars for matching, isolating read errors."""
+        assert self._minute_bars is not None
+        try:
+            frame = self._minute_bars.get_bars_in_range(
+                day, day, assets=[asset], adjust=None, eager_mode=True
+            )
+        except Exception:
+            return None
+        return cast(pl.DataFrame | None, frame)
+
+    def _naive_clock(self) -> datetime.datetime | None:
+        """Return the virtual clock as a naive exchange-local instant."""
+        clock = getattr(self, "_clock", None)
+        if not isinstance(clock, datetime.datetime):
+            return None
+        return clock.replace(tzinfo=None) if clock.tzinfo is not None else clock
 
     async def run_risk_overlay(self, tm: datetime.datetime) -> None:
         """Check open gaps/time exits before the host's ``on_bar``."""

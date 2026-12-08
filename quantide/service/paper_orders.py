@@ -130,6 +130,7 @@ class PaperOrders:
         def _reject_at_limit(self, asset: str, side: OrderSide) -> None: ...
         def _is_halted(self, asset: str) -> bool: ...
         def _validate_sell_shares(self, pos: Position, shares: float) -> None: ...
+        def _validate_buy_shares(self, asset: str, shares: float) -> None: ...
         def _account_snapshot(self) -> Asset: ...
         async def wait(
             self, event_id: Any, timeout: float
@@ -181,6 +182,10 @@ class PaperOrders:
                 }
             )
             return ExecutionResult(qt_oid="dry-run", trades=[])
+
+        # A negative quantity is not a lot multiple to be floored; it must be
+        # rejected before it can move cash (shared guard with the backtest path).
+        self._validate_buy_shares(asset, shares)
 
         if shares % 100 != 0:
             floored = self._floor_lot_size(shares)
