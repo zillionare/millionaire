@@ -16,20 +16,17 @@ from __future__ import annotations
 
 import asyncio
 import datetime
-import math
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import polars as pl
 import pytest
 
 from quantide.config.settings import DEFAULT_TIMEZONE
-from quantide.core.enums import OrderSide
 from quantide.core.errors import (
     DupPortfolio,
     NoDataForMatch,
 )
-from quantide.data.models import Order
 from quantide.data.sqlite import db
 from quantide.service.backtest_broker import BacktestBroker
 
@@ -178,7 +175,7 @@ def test_match_bid_minute_raises_when_filled_zero(minute_broker, data_feed):
     })
     dt = make_dt(datetime.date(2024, 1, 2), 9, 30)
     with patch.object(
-        minute_broker, "_match_shares", return_value=(10.0, 0, dt)
+        minute_broker, "_match_shares", return_value=(10.0, 0, dt, [])
     ):
         with pytest.raises(NoDataForMatch):
             asyncio.run(minute_broker.buy("000001.SZ", 100, 0, dt))
@@ -302,7 +299,7 @@ def test_match_ask_minute_raises_when_filled_zero(minute_broker, data_feed):
     })
     dt2 = make_dt(datetime.date(2024, 1, 3), 9, 30)
     with patch.object(
-        minute_broker, "_match_shares", return_value=(10.0, 0, dt2)
+        minute_broker, "_match_shares", return_value=(10.0, 0, dt2, [])
     ):
         with pytest.raises(NoDataForMatch):
             asyncio.run(minute_broker.sell("000001.SZ", 100, 0, dt2))
@@ -323,7 +320,7 @@ def test_match_shares_returns_partial_when_volume_insufficient(minute_broker, da
         ],
     })
     # Request 1000 shares but only 300 available -> partial fill.
-    mean_price, filled, tm = minute_broker._match_shares(bars, 1000)
+    mean_price, filled, tm, _planned = minute_broker._match_shares(bars, 1000)
     assert filled == 300
     assert mean_price > 0
     assert tm == make_dt(datetime.date(2024, 1, 2), 9, 32)

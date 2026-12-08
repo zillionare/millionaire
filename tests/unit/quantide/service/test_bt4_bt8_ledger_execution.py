@@ -161,6 +161,36 @@ def test_two_orders_share_one_bars_liquidity() -> None:
     assert float(trades["shares"].sum()) == 100.0
 
 
+def test_rejected_minute_fill_does_not_consume_the_bar_budget() -> None:
+    """BT6/BT8: a fill rejected after matching must not leak bar liquidity.
+
+    A slippage/limit rejection happens *after* `_match_shares` has planned the
+    fill. If the budget were consumed before the fill committed, a retry in the
+    same bar would see less (or no) volume. The rejected attempt must leave the
+    budget intact so the same-bar retry can still use the full volume.  The
+    post-match refusal is injected on the real broker's fill-price step.
+    """
+    from quantide.core.errors import LimitPrice
+
+    broker = _broker("bt6-retry", _minute_frame(volume=1.0))
+    with patch.object(broker, "_minute_fill_price", side_effect=LimitPrice(ASSET, 10.0)):
+        with pytest.raises(LimitPrice):
+            _buy(broker, 100)
+    result = _buy(broker, 100)
+    assert result.trades[0].shares == 100
+
+
+def test_injected_sqlite_failure_does_not_consume_the_bar_budget() -> None:
+    """BT6/BT8: a failed ledger write rolls back the planned liquidity too."""
+    broker = _broker("bt6-write", _minute_frame(volume=1.0))
+    with patch.object(db, "save_backtest_fill", side_effect=OSError("controlled")):
+        with pytest.raises(OSError):
+            _buy(broker, 100)
+    # Same bar, real write: the whole lot is still available.
+    result = _buy(broker, 100)
+    assert result.trades[0].shares == 100
+
+
 # --- BT7: order status and filled quantity match the fill facts -----------
 
 

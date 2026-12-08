@@ -520,8 +520,11 @@ class RecordingBacktestBroker(BacktestBroker):
         close: float,
         tm: dt.datetime | None = None,
         shares: float | None = None,
+        liquidity: list[tuple[dt.datetime, float]] | None = None,
     ) -> Trade:
-        trade = super()._execute_trade(order, price, close, tm=tm, shares=shares)
+        trade = super()._execute_trade(
+            order, price, close, tm=tm, shares=shares, liquidity=liquidity
+        )
         self.fill_log.append(
             {
                 "tm": str(trade.tm),

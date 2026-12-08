@@ -125,3 +125,59 @@ async def test_missing_target_open_bucket_does_not_fill_from_the_previous_bucket
             db.close()
             if old:
                 db.init(old)
+
+
+@pytest.mark.asyncio
+async def test_real_daily_next_open_marks_the_fill_at_the_open(tmp_path: Path) -> None:
+    """The real daily runner fills and values a queued order at the open.
+
+    Unlike the 30m path this must work through the daily proxy/kwarg path, not a
+    broker call that passes ``fill_timing`` itself.  The pinned daily bar has a
+    large open/close divergence so a close-based mark would be visible.
+    """
+
+    class DailySignal(BaseStrategy):
+        BAR_INTERVAL = "1d"
+
+        async def on_bar(self, tm):
+            if tm.replace(tzinfo=None).date() == fixture.DAY:
+                await self.buy(fixture.ASSET_A, 100)
+
+    scratch = tmp_path / "market"
+    scratch.mkdir()
+    daily, minutes, calendar_path, stocks = fixture._frozen_market(scratch)
+    target, day2 = fixture.ASSET_A, fixture.DAY2
+
+    def pin(column: str, value: float) -> pl.Expr:
+        return (
+            pl.when((pl.col("asset") == target) & (pl.col("date") == day2))
+            .then(pl.lit(value))
+            .otherwise(pl.col(column))
+            .alias(column)
+        )
+
+    daily = daily.with_columns(pin("open", 10.0)).with_columns(pin("close", 10.4))
+    portfolio = "daily-next-open-open-mark"
+    path = tmp_path / "daily.db"
+    old = db.db_path
+    with offline_market(daily, minutes, calendar_path, stocks, scratch):
+        db.init(path)
+        try:
+            await BacktestRunner().run(
+                DailySignal,
+                {"fill_mode": "next_open", "slippage": 0.0},
+                start_date=fixture.DAY,
+                end_date=fixture.DAY2,
+                frame_type=FrameType.DAY,
+                initial_cash=100_000,
+                portfolio_id=portfolio,
+                db_path=str(path),
+            )
+            trades = db.trades_all(portfolio)
+            buys = trades.filter(pl.col("side") == 1).sort("tm")
+            assert buys.height >= 1
+            assert float(buys["price"][0]) == pytest.approx(10.0)
+        finally:
+            db.close()
+            if old:
+                db.init(old)

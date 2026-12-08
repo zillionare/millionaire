@@ -64,6 +64,7 @@ class BacktestMatching:
             close: float,
             tm: datetime.datetime | None = None,
             shares: float | None = None,
+            liquidity: list[tuple[datetime.datetime, float]] | None = None,
         ) -> Trade: ...
 
     def _fill_price_for(
@@ -238,7 +239,7 @@ class BacktestMatching:
             visible if order.bid_type == BidType.MARKET else max(float(order.price), visible)
         )
         wanted = self._cap_minute_buy_shares(order, reference, order.shares)
-        mean_price, filled, tm = self._match_shares(bars, wanted, order.asset)
+        mean_price, filled, tm, planned = self._match_shares(bars, wanted, order.asset)
 
         if filled == 0:
             raise NoDataForMatch(order.asset, order.tm)
@@ -252,6 +253,7 @@ class BacktestMatching:
             ),
             tm=tm,
             shares=filled,
+            liquidity=planned,
         )
 
     def _match_ask_day(self, order: Order, bars: pl.DataFrame) -> Trade:
@@ -299,7 +301,7 @@ class BacktestMatching:
         if bars.is_empty():
             raise NoDataForMatch(order.asset, order.tm)
 
-        mean_price, filled, tm = self._match_shares(bars, order.shares, order.asset)
+        mean_price, filled, tm, planned = self._match_shares(bars, order.shares, order.asset)
 
         if filled == 0:
             raise NoDataForMatch(order.asset, order.tm)
@@ -313,6 +315,7 @@ class BacktestMatching:
             ),
             tm=tm,
             shares=filled,
+            liquidity=planned,
         )
 
     def _available_liquidity(
@@ -345,14 +348,19 @@ class BacktestMatching:
 
     def _match_shares(
         self, bars: pl.DataFrame, shares: float, asset: str | None = None
-    ) -> tuple[float, float, datetime.datetime]:
-        """对分钟线匹配成交量，返回均价，filled 及最后匹配的时间
+    ) -> tuple[float, float, datetime.datetime, list[tuple[datetime.datetime, float]]]:
+        """对分钟线匹配成交量，返回均价，filled、最后匹配时间及待记预算。
 
         The volume on a bar is a per-account budget, not a fresh pool for each
         order: shares already taken by an earlier order on the same
         ``(asset, bar)`` are subtracted before this order may use the rest
-        (BT6).  ``asset=None`` keeps the historical single-order behaviour for
-        direct callers that do not own a budget.
+        (BT6).  This method only *plans* the consumption: it returns the
+        per-bar shares this fill would take so the caller can commit them after
+        the trade and ledger write succeed.  A fill that is later refused by a
+        limit/slippage/cash check or an injected write failure therefore never
+        leaks budget, and a retry in the same bar sees the full volume again
+        (BT6/BT8).  ``asset=None`` keeps the historical single-order behaviour
+        for direct callers that do not own a budget.
 
         Args:
             bars (pl.DataFrame): 已移除掉无法匹配的分钟线的数据
@@ -360,31 +368,43 @@ class BacktestMatching:
             asset: 标的代码，用于共享同一 bar 的流动性预算
 
         Returns:
-            均价，filled 及最后成交时间
+            均价、filled、最后成交时间、以及 (bar 时间, 消耗股数) 列表
         """
         # 来自 zillionare-backtesting
-        c = bars["price"].to_numpy()
+        prices = bars["price"].to_numpy()
         # volume 是手数，转换成股数，以便与 shares 比较
-        v = bars["volume"].to_numpy() * 100
+        volumes = bars["volume"].to_numpy() * 100
         times = bars["tm"].to_list()
 
-        available = self._available_liquidity(v, times, asset)
+        available = self._available_liquidity(volumes, times, asset)
         if available.sum() <= 0:
-            return 0.0, 0.0, times[-1]
+            return 0.0, 0.0, times[-1], []
 
+        last_index, filled, consumed = self._fill_slice(available, shares)
+        money = sum(prices[: last_index + 1] * consumed)
+        mean_price = money / filled if filled else 0.0
+        planned = (
+            []
+            if asset is None
+            else [
+                (tm, float(vol)) for tm, vol in zip(times[: last_index + 1], consumed, strict=True)
+            ]
+        )
+        return mean_price, filled, times[last_index], planned
+
+    @staticmethod
+    def _fill_slice(available: np.ndarray, shares: float) -> tuple[int, float, np.ndarray]:
+        """Return the last bar index, filled shares and per-bar consumed shares."""
         cum_v = np.cumsum(available)
         where_total_filled = np.argwhere(cum_v >= shares)
-        i = len(available) - 1 if len(where_total_filled) == 0 else int(np.min(where_total_filled))
-
+        last_index = (
+            len(available) - 1 if len(where_total_filled) == 0 else int(np.min(where_total_filled))
+        )
         # 也许到当天结束，都没有足够的股票；最后一周期只成交剩余部分。
-        filled = min(float(cum_v[i]), shares)
-        consumed = available[: i + 1].copy()
+        filled = min(float(cum_v[last_index]), shares)
+        consumed = available[: last_index + 1].copy()
         consumed[-1] = filled - float(np.sum(consumed[:-1]))
-        self._consume_liquidity(consumed, times, asset, i)
-
-        money = sum(c[: i + 1] * consumed)
-        mean_price = money / filled if filled else 0.0
-        return mean_price, filled, times[i]
+        return last_index, filled, consumed
 
     def _remove_for_bid(
         self, bars: pl.DataFrame, bid_price: float, up_limit: float

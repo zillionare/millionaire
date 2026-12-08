@@ -216,6 +216,7 @@ class BacktestOrders:
         _risk_overlay_in_progress: bool
         _risk_overlay_sold_assets: set[str]
         _active_fill_timing: str
+        _bar_liquidity_used: dict[tuple[str, datetime.datetime], float]
         allow_same_bar_repurchase: bool
 
         def as_date(self, dt: datetime.date | datetime.datetime) -> datetime.date: ...
@@ -399,12 +400,14 @@ class BacktestOrders:
         close: float,
         tm: datetime.datetime | None = None,
         shares: float | None = None,
+        liquidity: list[tuple[datetime.datetime, float]] | None = None,
     ) -> Trade:
         """执行成交并更新状态
 
         将根据 order 方法来计算 cash， 创建 Trade， 创建（更新） assets, positions 表格。
         成交事实、订单状态/成交量与账户快照在同一事务内提交；任何一步失败都会
-        回滚内存中的现金/持仓并抛错，不会留下半笔账（BT8）。
+        回滚内存中的现金/持仓并抛错，不会留下半笔账（BT8）。同一 bar 的分钟流动性
+        只在成交成功落账后才记账，失败时不会泄漏预算（BT6/BT8）。
 
         Args:
             order: 订单
@@ -412,6 +415,7 @@ class BacktestOrders:
             close: 当日收盘价
             tm: 成交时间
             shares: 成交数量
+            liquidity: 待记账的 (bar 时间, 消耗股数) 列表；成交成功后才扣减
 
         Returns:
             成交结果
@@ -424,7 +428,39 @@ class BacktestOrders:
         # 1. 成交前统一校验：卖出不能透支持仓，买入不能透支现金（BT4/BT5）。
         self._check_fill_balance(order, price, amount, fee, shares)
 
-        trade = Trade(
+        trade = self._make_trade(order, price, amount, fee, shares, tm)
+        filled_before, status_before = order.filled, order.status
+        order.filled = float(order.filled or 0.0) + shares
+        order.status = (
+            OrderStatus.SUCCEEDED if order.filled >= order.shares else OrderStatus.PART_SUCC
+        )
+
+        # 2. 内存更新；失败时回滚现金、持仓与订单状态。
+        cash_before, positions_before = self._cash, deepcopy(self._positions)
+        try:
+            self._apply_fill_to_memory(order, shares, amount, fee, close, tm)
+            db.save_backtest_fill(
+                order, trade, self._account_asset(tm), list(self._positions.values())
+            )
+        except BaseException:
+            self._cash, self._positions = cash_before, positions_before
+            order.filled, order.status = filled_before, status_before
+            raise
+        # 3. 落账成功后才扣减共享流动性预算（BT6），失败路径不会留下用量。
+        self._consume_bar_liquidity(order.asset, liquidity)
+        return trade
+
+    def _make_trade(
+        self,
+        order: Order,
+        price: float,
+        amount: float,
+        fee: float,
+        shares: float,
+        tm: datetime.datetime,
+    ) -> Trade:
+        """Build the trade fact for one fill."""
+        return Trade(
             portfolio_id=self._portfolio_id,
             tid=uuid.uuid4().hex,
             qtoid=order.qtoid,
@@ -438,31 +474,27 @@ class BacktestOrders:
             cid="",
             fee=fee,
         )
-        order.filled = float(order.filled or 0.0) + shares
-        order.status = (
-            OrderStatus.SUCCEEDED if order.filled >= order.shares else OrderStatus.PART_SUCC
+
+    def _account_asset(self, tm: datetime.datetime) -> Asset:
+        """Snapshot cash plus the current position market value for the ledger."""
+        mv = float(np.sum([pos.mv for pos in self._positions.values()]))
+        return Asset(
+            portfolio_id=self._portfolio_id,
+            dt=self.as_date(tm),
+            principal=self._principal,
+            cash=self._cash,
+            frozen_cash=0.0,
+            market_value=mv,
+            total=self._cash + mv,
         )
 
-        # 2. 内存更新；失败时回滚现金与持仓。
-        cash_before, positions_before = self._cash, deepcopy(self._positions)
-        try:
-            self._apply_fill_to_memory(order, shares, amount, fee, close, tm)
-            positions = list(self._positions.values())
-            mv = float(np.sum([pos.mv for pos in positions]))
-            asset = Asset(
-                portfolio_id=self._portfolio_id,
-                dt=self.as_date(tm),
-                principal=self._principal,
-                cash=self._cash,
-                frozen_cash=0.0,
-                market_value=mv,
-                total=self._cash + mv,
-            )
-            db.save_backtest_fill(order, trade, asset, positions)
-        except BaseException:
-            self._cash, self._positions = cash_before, positions_before
-            raise
-        return trade
+    def _consume_bar_liquidity(
+        self, asset: str, liquidity: list[tuple[datetime.datetime, float]] | None
+    ) -> None:
+        """Commit the planned per-bar liquidity after a successful fill (BT6)."""
+        for bar_time, used in liquidity or []:
+            key = (asset, bar_time)
+            self._bar_liquidity_used[key] = self._bar_liquidity_used.get(key, 0.0) + used
 
     def _check_fill_balance(
         self, order: Order, price: float, amount: float, fee: float, shares: float
