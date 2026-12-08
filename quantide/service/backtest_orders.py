@@ -831,17 +831,14 @@ class BacktestOrders:
         """批量日期区间日线（回测：仅已完成日线）。
 
         区间读取同样受虚拟时钟约束：结束边界不能越过当前决策时点已经
-        闭合的最近会话，避免预取面板把未来日线带入特征计算。
+        闭合的最近会话，避免预取面板把未来日线带入特征计算。``end_dt`` 为
+        显式日期/时刻时只会被时钟收窄、不会被扩大；``end_dt`` 为 ``None`` 时
+        保留视图既有的「与 ``start_dt`` 同日」语义，不注入时钟。
         """
         clock = getattr(self, "_clock", None)
         effective_end: datetime.datetime | datetime.date | None = end_dt
-        if clock is not None:
-            bound = causal_history_bound(
-                end_dt if isinstance(end_dt, datetime.datetime) else None,
-                clock,
-                calendar,
-                FrameType.DAY,
-            )
+        if clock is not None and end_dt is not None:
+            bound = causal_history_bound(end_dt, clock, calendar, FrameType.DAY)
             if bound is not None:
                 effective_end = bound.date()
         return self._bar_view.get_bars_range(

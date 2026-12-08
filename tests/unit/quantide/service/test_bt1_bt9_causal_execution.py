@@ -146,10 +146,66 @@ def _seed_daily_history(root: Path) -> None:
             (dt.date(2023, 12, 29), 9.0),
             (DAY, 10.0),
             (dt.date(2024, 1, 3), 11.0),
+            (dt.date(2024, 1, 10), 12.0),
             (dt.date(2024, 12, 31), 99.0),
         )
     ]
     daily_bars.append_data(pl.DataFrame(rows))
+
+
+def test_date_cutoff_is_not_widened_by_the_clock(tmp_path: Path) -> None:
+    """A caller's explicit ``date`` cutoff survives even when the clock is later.
+
+    The audit regression: requesting through 2024-01-02 while the virtual clock
+    is 2024-01-10 must not return the 01-10 bar.  The clock may narrow a cutoff
+    but never expand it.
+    """
+    _seed_daily_history(tmp_path)
+    broker = BacktestBroker(DAY, dt.date(2024, 1, 12), "bt1-date", daily_bars)
+    broker.set_clock(make_dt(dt.date(2024, 1, 10), 16, 0))
+    strategy = BaseStrategy(broker, {})
+    strategy._current_time = make_dt(dt.date(2024, 1, 10), 16, 0)
+
+    frame = strategy.get_bars(ASSET, 1, end_dt=dt.date(2024, 1, 2))
+    assert frame["date"].to_list() == [DAY]
+    assert frame["close"].to_list() == [10.0]
+    # A still-narrower date cutoff stays at its own session.
+    narrower = strategy.get_bars(ASSET, 1, end_dt=dt.date(2024, 1, 3))
+    assert narrower["date"].to_list() == [dt.date(2024, 1, 3)]
+
+
+def test_end_none_keeps_default_window_and_clock_ceiling(tmp_path: Path) -> None:
+    """``end=None`` keeps the default window but is still capped by the clock."""
+    _seed_daily_history(tmp_path)
+    broker = BacktestBroker(DAY, dt.date(2024, 1, 12), "bt1-none", daily_bars)
+    broker.set_clock(make_dt(DAY, 10, 0))
+    frame = BaseStrategy(broker, {}).get_bars(ASSET, 1)
+    # 10:00 on 01-02: the session's bar is not complete, so the clock caps at 12-29.
+    assert frame["date"].to_list() == [dt.date(2023, 12, 29)]
+
+
+def test_clock_and_aware_cutoff_compare_without_typeerror(tmp_path: Path) -> None:
+    """An aware clock and an aware end_dt compare as real instants."""
+    _seed_daily_history(tmp_path)
+    broker = BacktestBroker(DAY, dt.date(2024, 1, 12), "bt1-aware", daily_bars)
+    broker.set_clock(make_dt(dt.date(2024, 1, 10), 16, 0))
+    strategy = BaseStrategy(broker, {})
+    aware_end = dt.datetime(
+        2024, 1, 3, 15, 0, tzinfo=broker._bt_start.tzinfo
+    )
+    frame = strategy.get_bars(ASSET, 1, end_dt=aware_end)
+    assert frame["date"].to_list() == [dt.date(2024, 1, 3)]
+
+
+def test_get_bars_range_date_end_is_not_widened_by_the_clock(tmp_path: Path) -> None:
+    """get_bars_range keeps a ``date`` end and a ``None`` end unchanged (BT1)."""
+    _seed_daily_history(tmp_path)
+    broker = BacktestBroker(DAY, dt.date(2024, 1, 12), "bt1-range", daily_bars)
+    broker.set_clock(make_dt(dt.date(2024, 1, 10), 16, 0))
+    frame = broker.get_bars_range([ASSET], dt.date(2024, 1, 2), dt.date(2024, 1, 2))
+    assert frame["date"].max() == DAY
+    single = broker.get_bars_range([ASSET], dt.date(2024, 1, 3))
+    assert single["date"].to_list() == [dt.date(2024, 1, 3)]
 
 
 def test_get_bars_never_returns_a_bar_after_the_virtual_clock(tmp_path: Path) -> None:

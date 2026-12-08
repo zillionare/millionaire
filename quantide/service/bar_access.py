@@ -63,26 +63,45 @@ def causal_history_bound(
 
     The virtual clock is the hard ceiling: a caller can narrow the window with
     ``end_dt`` but can never read past the instant the strategy is executing
-    at.  For daily bars a bar becomes visible only after its session close, so
-    an intraday decision may see at most the previous session's completed bar.
-    Minute bars are visible once their bucket has closed, so the boundary is
-    the most recent closed bucket at or before the effective instant.
+    at.  A ``datetime`` ``end_dt`` is a wall-clock instant; a ``date`` ``end_dt``
+    means "through the end of that session" and is still capped by the clock, so
+    it never expands the caller's explicitly requested window.  When both are
+    absent the caller keeps the existing default-window semantics (``None``).
+    For daily bars a bar becomes visible only after its session close, so an
+    intraday decision may see at most the previous session's completed bar.
+    Minute bars are visible once their bucket has closed, so the boundary is the
+    most recent closed bucket at or before the effective instant.
     """
-    effective = end_dt if isinstance(end_dt, datetime.datetime) else None
-    if clock is not None:
-        effective = clock if effective is None else min(_naive(clock), _naive(effective))
+    end_instant = _end_instant(end_dt)
+    clock_instant = _naive(clock) if isinstance(clock, datetime.datetime) else None
+    effective: datetime.datetime | None
+    if clock_instant is not None:
+        effective = clock_instant if end_instant is None else min(end_instant, clock_instant)
+    else:
+        effective = end_instant
     if effective is None:
-        if end_dt is None:
-            return None
-        day = end_dt if isinstance(end_dt, datetime.date) else end_dt.date()
-        effective = datetime.datetime.combine(day, datetime.time(23, 59, 59))
-    effective = _naive(effective)
+        return None
     resolved = frame_type if isinstance(frame_type, FrameType) else _coerce_frame_type(frame_type)
     if resolved is FrameType.DAY:
         return _completed_daily_bound(effective, calendar)
     if resolved in _MINUTE_FRAME_TYPES:
         return _completed_minute_bound(effective, calendar, resolved)
     return effective
+
+
+def _end_instant(end_dt: datetime.date | datetime.datetime | None) -> datetime.datetime | None:
+    """Normalize a caller cutoff to a comparable exchange-local instant.
+
+    Both sides of the clock comparison are reduced to naive exchange-local wall
+    time, matching :meth:`BacktestBroker._exchange_clock` and the matcher's
+    ``label.replace(tzinfo=None)`` convention, so an aware clock and a naive or
+    aware ``end_dt`` compare without a tz-aware/naive ``TypeError``.
+    """
+    if isinstance(end_dt, datetime.datetime):
+        return _naive(end_dt)
+    if isinstance(end_dt, datetime.date):
+        return datetime.datetime.combine(end_dt, datetime.time(23, 59, 59))
+    return None
 
 
 def _naive(moment: datetime.datetime) -> datetime.datetime:
