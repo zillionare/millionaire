@@ -16,10 +16,8 @@ Conventions:
 from __future__ import annotations
 
 import datetime
-import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -29,8 +27,6 @@ from quantide.service.strategy_runtime import (
     StrategyRuntime,
     strategy_runtime_manager,
 )
-from quantide.config.features import FeatureUnavailableError
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -131,7 +127,8 @@ def test_complete_backtest_runtime_for_missing_run_is_noop():
 
 def test_get_backtest_run_or_resolve_falls_back_when_in_memory_missing(monkeypatch, db):
     """When in-memory has no entry, falls back to _resolve_backtest_run path
-    which loads from db. We register no portfolio, so the helper returns None."""
+    which loads from db. We register no portfolio, so the helper returns None.
+    """
     result = strategy_runtime_manager.get_backtest_run_or_resolve("missing-portfolio")
     assert result is None
 
@@ -474,7 +471,8 @@ def test_unblock_strategy_restores_runtime_to_stopped():
 
 def test_unblock_account_resets_blocked_strategy_runtime_status():
     """unblock_account should restore blocked runtimes that were blocked
-    by account block, but leave strategy-blocked runtimes alone."""
+    by account block, but leave strategy-blocked runtimes alone.
+    """
     rt = _make_runtime("blocked")
     rt.runtime_id = "paper:rt-acct-reset"
     rt.mode = "paper"
@@ -505,7 +503,8 @@ def test_unblock_account_no_block_record_is_noop():
 
 def test_deploy_to_paper_returns_existing_when_active():
     """When an active paper deployment already exists for the backtest,
-    deploy_to_paper returns the existing runtime without creating a new one."""
+    deploy_to_paper returns the existing runtime without creating a new one.
+    """
     rt = _make_runtime("running")
     rt.runtime_id = "paper:existing-paper"
     rt.mode = "paper"
@@ -564,7 +563,8 @@ def test_deploy_to_live_raises_when_no_gateway_broker(
 def test_deploy_to_paper_full_flow_with_mocked_dependencies(monkeypatch):
     """Exercise deploy_to_paper with PaperBroker.create and
     register_port_backed_broker stubbed to skip real broker port wiring.
-    Covers L283-L295, L305 (post-early-return main flow)."""
+    Covers L283-L295, L305 (post-early-return main flow).
+    """
     import threading as _threading
 
     import quantide.service.strategy_gate as strategy_gate
@@ -589,6 +589,13 @@ def test_deploy_to_paper_full_flow_with_mocked_dependencies(monkeypatch):
     monkeypatch.setattr(
         "quantide.service.strategy_runtime.register_port_backed_broker",
         lambda **kw: fake_handle,
+    )
+
+    # The real deploy now also re-checks implementation qualification as its
+    # own gate; this test isolates broker wiring, so stub it with the run gate.
+    monkeypatch.setattr(
+        "quantide.service.strategy_gate.require_implementation_qualified",
+        lambda *a, **k: None,
     )
 
     # Set up runtime context for deploy_to_paper
@@ -676,7 +683,8 @@ def test_deploy_to_paper_passes_fee_config(monkeypatch):
 
 def test_deploy_to_paper_raises_when_runtime_not_initialized(monkeypatch):
     """When self._runtime is None, deploy_to_paper raises RuntimeError.
-    Covers L291-L293."""
+    Covers L291-L293.
+    """
     strategy_runtime_manager._runtime = None
     strategy_runtime_manager._backtest_history["bt-no-rt"] = _make_backtest("bt-no-rt")
     with pytest.raises(RuntimeError):
@@ -695,7 +703,8 @@ def test_deploy_to_paper_raises_when_runtime_not_initialized(monkeypatch):
 
 def test_start_strategy_runtime_direct_account_block_raises(monkeypatch):
     """Direct call to _start_strategy_runtime must raise when account is
-    blocked. This covers lines L730-L740."""
+    blocked. This covers lines L730-L740.
+    """
     strategy_runtime_manager._blocked_accounts["paper:p-blocked"] = {
         "reason": "drawdown",
     }
@@ -746,7 +755,8 @@ def test_start_strategy_runtime_direct_strategy_block_raises(monkeypatch):
 def test_start_strategy_runtime_direct_success_path(monkeypatch):
     """When no block record, _start_strategy_runtime creates a runtime
     with a thread. We mock threading.Thread so the test doesn't actually
-    start one. Covers L752-L794 (success path)."""
+    start one. Covers L752-L794 (success path).
+    """
     import threading as _threading
 
     started = []
@@ -793,7 +803,8 @@ def test_start_strategy_runtime_direct_auto_generates_ids(
     monkeypatch, private_edition_feature_override
 ):
     """Without passing runtime_id or strategy_id, both should be auto-generated
-    based on uuid.uuid4().hex[:8]."""
+    based on uuid.uuid4().hex[:8].
+    """
     import threading as _threading
 
     class _NoStartThread:
@@ -919,7 +930,8 @@ def test_bootstrap_from_runtime_seeds_account_runtimes():
 
 def test_runtime_to_row_returns_well_formed_dict_for_missing_db_state(monkeypatch):
     """When db functions raise or return empty, _runtime_to_row should
-    still return a row dict with zero-valued numeric fields."""
+    still return a row dict with zero-valued numeric fields.
+    """
     import quantide.service.strategy_runtime as sr_mod
 
     fake_db = SimpleNamespace(

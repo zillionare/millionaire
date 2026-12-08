@@ -8,7 +8,7 @@
 
 - 日线（`1d`）、月线（`1M`）与 30 分钟（`30m`）策略路径（含 `LightGBM1DStrategy`、`LightGBM30mStrategy`、`LightGBM1MStrategy` 与 `MonthlyMAStrategy`），以及回测、Paper 和独立 HTTP 模拟柜台。因子研究以日线为主（同时支持 30 分钟插件因子与 30m 预设选用 1d/30m 因子）；30 分钟行情供策略执行与影子对照使用。
 - 6 核心 + 2 可选规范数据集、隔离子进程执行的自定义 Dataset Provider、`L1/L2/L3` 数据风洞（含 AST 模块白名单静态扫描与非阻塞 30m/日线一致性检查），以及按 `(market × trading_day)` 统计的 `REQUIRED_DATASETS` 就绪门禁与断点回补编排。
-- 策略风洞（S1–S5）与仿真硬门禁（本地签名市场保留停牌/次新/退市并签入 PIT `index_weight` 切片；重启快速核验持久化 `gate_fingerprint` 并在版本升级或指纹变化后降级 `blocked`）、因子研究、参数优化、日线 SHAP 预测解释与账户事实收益归因。
+- 策略风洞（S1–S5）与仿真硬门禁（本地签名市场保留停牌/次新/退市并签入 PIT `index_weight` 切片；重启快速核验持久化 `gate_fingerprint` 并在版本升级或指纹变化后降级 `blocked`）、实现资格（策略实现 + 外部自定义因子源码，官方内置且仅用内置因子时按发布认证展示）、因子研究、参数优化、日线 SHAP 预测解释与账户事实收益归因。
 - Web AI 工坊（因子 / 数据源 Provider / 策略）、源码级离线审计与 27 项核心变异，以及三平台原生安装、服务控制器与重启/升级验收。
 
 这些能力的具体边界见[本版能力与版本状态](scope.md)；v0.5 验收入口 `python -m scripts.run_v05_acceptance`（内部调用 `python -m quantide.audit.acceptance --scope v05 --results <JUnit>`）覆盖 `AC-50/52/53` 共 **81 项**（其中 **79 项有效且全部覆盖**：`v0.5-001` AC-5001～5028 共 26 项，不含已移除的离线体验包 AC-5009/5010；`v0.5-002` AC-5201～5228 共 27 项有效 + 1 项编号跳空撤销 `AC-5224`；`v0.5-003` AC-5301～5327 共 26 项有效 + 1 项延后 `AC-5325`），合成 e2e 夹具实时生成且要求 0 skip。

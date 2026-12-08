@@ -130,6 +130,9 @@ def _record_pass_for(
         strategy_cls, effective, frames, preset_id=None, cutoffs=cutoffs  # type: ignore[arg-type]
     )
     fp = scope_fingerprint(declaration_for_config(strategy_cls, effective), scope)
+    from quantide.service.strategy_qualification import qualification_for
+
+    qualification = qualification_for(strategy_cls, config=effective)
     record_report(
         StrategyWindTunnelReport(
             run_id="wt-r05-1",
@@ -143,6 +146,7 @@ def _record_pass_for(
             first_difference=None,
             generated_at=dt.datetime(2026, 11, 27, tzinfo=dt.UTC).isoformat(),
             data_hash=data_hash,
+            qualification_fingerprint=qualification.fingerprint,
         )
     )
     return fp

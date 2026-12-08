@@ -897,7 +897,14 @@ def require_paper_gate(
 
 
 def require_backtest_paper_gate(run: BacktestRun, config: dict[str, Any] | None) -> GateVerdict:
-    """Gate the paper deployment of one persisted backtest on its own identity."""
+    """Gate the paper deployment of one persisted backtest on its own identity.
+
+    Two independent gates must both hold: the *implementation qualification*
+    (this strategy implementation and its external custom factor sources are
+    trusted) and the *execution identity* verdict (this exact run's parameters,
+    dates, capital, fees and market content hold a current PASS).  Qualification
+    never replaces a missing or stale run verdict.
+    """
     if str(getattr(run, "status", "") or "") != "finished":
         raise SimulationGateError(
             f"回测状态为 {run.status}，只有已完成的回测并取得当前指纹 PASS 后才能转入仿真。"
@@ -909,6 +916,7 @@ def require_backtest_paper_gate(run: BacktestRun, config: dict[str, Any] | None)
             f"找不到策略 {run.strategy_name}，无法核对风洞状态：{exc}"
         ) from exc
     effective = config if config is not None else run.config
+    require_implementation_qualified(strategy_cls, effective)
     cash = _resolved_initial_cash(dict(effective or {}), run.initial_cash)
     return require_paper_gate(
         strategy_cls,
@@ -918,6 +926,19 @@ def require_backtest_paper_gate(run: BacktestRun, config: dict[str, Any] | None)
         end=dt.date.fromisoformat(str(run.end_date)),
         initial_cash=cash,
     )
+
+
+def require_implementation_qualified(
+    strategy_cls: Any, config: dict[str, Any] | None = None
+) -> None:
+    """Fail closed unless this implementation's qualification is current.
+
+    Identity-only: it never reads the local market and never substitutes for the
+    execution identity gate that still requires an exact run PASS.
+    """
+    from quantide.service.strategy_qualification import qualification_for, require_qualified
+
+    require_qualified(_strategy_id(strategy_cls), qualification_for(strategy_cls, config=config))
 
 
 def backtest_gate_badge(

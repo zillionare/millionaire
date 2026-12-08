@@ -296,7 +296,32 @@ def test_the_materialised_market_refuses_bytes_that_moved(market, tmp_path):
 
 def test_deploy_to_paper_is_blocked_without_a_current_pass(market):
     from quantide.service.runtime_models import BacktestRun
+
+    # The deploy path also re-checks implementation qualification as its own
+    # gate; this test isolates the run-identity verdict, so record the current
+    # implementation qualification first.
+    from quantide.service.strategy_qualification import qualification_for
     from quantide.service.strategy_runtime import strategy_runtime_manager
+
+    qualification = qualification_for(
+        RuleRotationStrategy, config=config_for_run(engine_name(RuleRotationStrategy), RuleRotationStrategy)
+    )
+    record_report(
+        StrategyWindTunnelReport(
+            run_id="wt-qual-gate",
+            strategy_id=engine_name(RuleRotationStrategy),
+            preset_id=None,
+            start=START.isoformat(),
+            end=END.isoformat(),
+            fingerprint="qualification-only",
+            status=Status.PASS,
+            checks=(StrategyCheck("S1.contract", True, Status.PASS),),
+            first_difference=None,
+            generated_at=dt.datetime(2026, 12, 9, tzinfo=dt.UTC).isoformat(),
+            data_hash="local-daily:qualification",
+            qualification_fingerprint=qualification.fingerprint,
+        )
+    )
 
     run = BacktestRun(
         runtime_id="backtest:bt-gate",
@@ -512,6 +537,10 @@ def test_run_backtest_check_uses_persisted_config_without_rereading_presets(mark
     from quantide.service.strategy_gate import run_backtest_check
     from quantide.service.strategy_runtime import strategy_runtime_manager
     from quantide.strategies.example.dual_ma import DualMAStrategy
+
+    # Qualification is a separate gate that the deploy path also checks.  The
+    # persisted run is DualMAStrategy, a shipped built-in with only built-in
+    # factors, so it is release-qualified without a local run.
 
     custom_cfg = {
         "symbol": "600036.SH",
@@ -1301,7 +1330,11 @@ def test_d40_gate_scope_matches_lightgbm_30m_features_and_plugin_edits(
         feature_source_hashes,
         selected_features,
     )
-    from quantide.service.strategy_wind_tunnel import TunnelScope, declaration_from_class, scope_fingerprint
+    from quantide.service.strategy_wind_tunnel import (
+        TunnelScope,
+        declaration_from_class,
+        scope_fingerprint,
+    )
     from quantide.strategies.example._ml_intraday import DEFAULT_DAILY_FEATURES
     from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
 

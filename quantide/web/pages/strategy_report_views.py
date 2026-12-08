@@ -389,6 +389,7 @@ def _report_strategy_gate(
             cls="text-xs text-gray-500 mb-1",
         ),
         P(reason, cls="text-xs text-gray-600"),
+        _report_strategy_qualification(portfolio_id),
         _gate_job_status_line(job, error),
         _gate_action_control(portfolio_id, run_status, job) if run is not None else None,
     ]
@@ -396,6 +397,23 @@ def _report_strategy_gate(
         *[item for item in items if item is not None],
         **_gate_card_attrs(portfolio_id, polling),
     )
+
+
+def _report_strategy_qualification(portfolio_id: str) -> Any:
+    """Show the implementation qualification next to (never instead of) the gate."""
+    from quantide.service.factor_presets import resolve_strategy
+    from quantide.service.strategy_qualification import qualification_for
+    from quantide.web.pages.qualification_ui import qualification_card
+
+    try:
+        run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
+        if run is None:
+            return None
+        strategy_class = resolve_strategy(run.strategy_name)
+        verdict = qualification_for(strategy_class, config=dict(run.config or {}))
+    except Exception as exc:
+        return qualification_card(None, error=f"无法核对实现资格：{type(exc).__name__}: {exc}")
+    return qualification_card(verdict, target_id=portfolio_id)
 
 
 def _report_factor_evidence(portfolio_id: str) -> Any:

@@ -360,6 +360,33 @@ def latest_report(strategy_id: str, *, path: Path | None = None) -> dict[str, An
     return max(scoped, key=lambda entry: str(entry.get("generated_at") or ""))
 
 
+def reports_for_strategy(strategy_id: str, *, path: Path | None = None) -> list[dict[str, Any]]:
+    """Return every stored verdict for a strategy, including by-fingerprint ones.
+
+    The scope map keeps only the newest verdict per (strategy, preset, range),
+    so a later re-check of the same scope can hide an earlier verdict for a
+    different implementation identity.  ``by_fingerprint`` retains each distinct
+    run identity, so both are scanned and de-duplicated by their fingerprint.
+    """
+    payload = _load(path)
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for key, entry in payload["reports"].items():
+        if key.split("|", 1)[0] != strategy_id or not isinstance(entry, dict):
+            continue
+        entries.append(dict(entry))
+        run_fp = str(entry.get("fingerprint") or "")
+        if run_fp:
+            seen.add(run_fp)
+    for run_fp, entry in payload["by_fingerprint"].items():
+        if run_fp in seen or not isinstance(entry, dict):
+            continue
+        if str(entry.get("strategy_id") or "") != strategy_id:
+            continue
+        entries.append(dict(entry))
+    return entries
+
+
 def report_from_dict(payload: dict[str, Any]) -> StrategyWindTunnelReport:
     """Rebuild one stored verdict as the immutable report the badge reads."""
     from quantide.service.strategy_wind_tunnel import StrategyCheck
@@ -388,6 +415,7 @@ def report_from_dict(payload: dict[str, Any]) -> StrategyWindTunnelReport:
         first_difference=payload.get("first_difference"),
         generated_at=payload.get("generated_at"),
         data_hash=str(payload.get("data_hash") or ""),
+        qualification_fingerprint=str(payload.get("qualification_fingerprint") or ""),
     )
 
 

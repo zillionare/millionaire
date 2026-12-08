@@ -162,6 +162,7 @@ def _check_payload(
         "data_hash": report.data_hash,
         "paper_eligible": verdict.paper_eligible,
         "paper_gate": verdict.reason,
+        "qualification_fingerprint": report.qualification_fingerprint,
     }
     if backtest_id is not None:
         data["backtest_id"] = backtest_id
@@ -273,7 +274,18 @@ def _gap_report(
         first_difference=None,
         generated_at=None,
         data_hash=f"unavailable:{reason}",
+        qualification_fingerprint=_qualification_identity(strategy_class, resolved),
     )
+
+
+def _qualification_identity(strategy_class: type, config: dict[str, Any]) -> str:
+    """Best-effort implementation identity for a gap report; empty when unknown."""
+    try:
+        from quantide.service.strategy_qualification import qualification_for
+
+        return qualification_for(strategy_class, config=config).fingerprint
+    except Exception:
+        return ""
 
 
 def _sample_check(
@@ -377,13 +389,16 @@ def _engine_inputs(
 
 
 def list_strategies(args: Namespace) -> tuple[dict[str, Any], int]:
-    """List every built-in strategy with its current badge and gate state."""
+    """List every built-in strategy with its qualification and gate state."""
+    from quantide.service.strategy_qualification import qualification_for
+
     classes = _load_classes()
     entries = []
     for name in sorted(classes):
         declaration = declaration_from_class(classes[name])
         report = unverified_report(declaration.strategy_id)
         badge = badge_for(report, current_fingerprint="")
+        qualification = qualification_for(classes[name])
         entries.append(
             {
                 "strategy_id": declaration.strategy_id,
@@ -391,12 +406,55 @@ def list_strategies(args: Namespace) -> tuple[dict[str, Any], int]:
                 "bar_interval": declaration.bar_interval,
                 "badge": badge.value,
                 "paper_eligible": may_enter_paper(badge),
+                "qualification": qualification.status,
+                "qualified": qualification.qualified,
+                "qualification_source": qualification.source,
+                "qualification_reason": qualification.reason,
             }
         )
     payload = envelope(
         "strategy.list", ok=True, status="OK", exit_code=0, data={"strategies": entries}
     )
     return payload, 0
+
+
+def qualify_strategy(args: Namespace) -> tuple[dict[str, Any], int]:
+    """Report one strategy implementation's qualification without running a replay.
+
+    This is identity-only: it signs the strategy implementation and any external
+    custom factor sources.  It never reads the local market and never replaces an
+    execution (paper) gate verdict.
+    """
+    from quantide.service.strategy_qualification import qualification_for
+
+    name = str(getattr(args, "strategy", None) or "").strip()
+    if not name:
+        raise ValueError("请提供策略名")
+    classes = _load_classes()
+    strategy_class = classes.get(name)
+    if strategy_class is None:
+        raise ValueError(f"找不到策略：{name}")
+    preset_id = str(getattr(args, "preset", None) or "") or None
+    config = None
+    if preset_id:
+        from quantide.service.factor_presets import resolve_preset_selection
+
+        try:
+            preset = resolve_preset_selection(preset_id)
+            config = config_for_run(name, strategy_class, preset)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
+    verdict = qualification_for(strategy_class, config=config)
+    exit_code = STATUS_EXIT[Status.PASS if verdict.qualified else Status.UNVERIFIED]
+    payload = envelope(
+        "strategy.qualify",
+        ok=verdict.qualified,
+        status=verdict.status,
+        exit_code=exit_code,
+        fingerprints={"qualification_fingerprint": verdict.fingerprint},
+        data=verdict.as_dict(),
+    )
+    return payload, exit_code
 
 
 def _diagnostics(report: StrategyWindTunnelReport) -> list[dict[str, Any]]:

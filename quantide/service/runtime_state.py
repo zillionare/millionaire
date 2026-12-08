@@ -148,11 +148,18 @@ def _verify_deployed_gate_fast(
     gate_fingerprint: str,
     gate_snapshot: dict[str, Any],
 ) -> None:
-    """Re-verify persisted gate fingerprint and PASS report without market replay (R-05)."""
+    """Re-verify persisted gate fingerprint and PASS report without market replay (R-05).
+
+    The implementation qualification is re-checked first as its own gate: a
+    source/version/external-factor change blocks the restart even if the old run
+    pointer still resolves.  The exact run identity then still has to hold its
+    own current PASS report; qualification never stands in for that.
+    """
     from quantide.data.datasets.wind_tunnel import Status
     from quantide.service.strategy_reports import load_report
     from quantide.service.strategy_wind_tunnel import SimulationGateError
 
+    _verify_restart_qualification(strategy_name, config)
     live_fp, strategy_id, preset_id, data_hash, span = _compute_live_gate_fingerprint(
         strategy_name, config, gate_snapshot
     )
@@ -178,6 +185,14 @@ def _verify_deployed_gate_fast(
         raise SimulationGateError(
             f"{strategy_id} 当前指纹缺少有效的 PASS 风洞报告，请重新完成风洞检验后再启动仿真"
         )
+
+
+def _verify_restart_qualification(strategy_name: str, config: dict[str, Any]) -> None:
+    """Re-check implementation qualification on restart; separate from the run PASS."""
+    from quantide.service import strategy_gate as sg
+
+    strategy_cls = sg.resolve_strategy(strategy_name)
+    sg.require_implementation_qualified(strategy_cls, config)
 
 
 class RuntimeStatePersistence:
@@ -549,6 +564,11 @@ class RuntimeStatePersistence:
             "end": str(getattr(verdict, "end", "") or run.end_date),
             "data_hash": str(getattr(verdict, "data_hash", "") or ""),
             "cutoffs": list(getattr(verdict, "cutoffs", ()) or ()),
+            # Qualification identity is recorded as evidence but never replaces
+            # the run fingerprint that the exact deploy identity still requires.
+            "qualification_fingerprint": str(
+                getattr(verdict, "qualification_fingerprint", "") or ""
+            ),
         }
 
     def _start_from_spec(self, spec: dict[str, Any]) -> StrategyRuntime:

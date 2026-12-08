@@ -98,6 +98,10 @@ class StrategyWindTunnelReport:
     #: The market signature the verdict was produced from; ``sample:`` evidence
     #: can never authorise a production market.
     data_hash: str = ""
+    #: Implementation qualification identity (strategy implementation + external
+    #: custom factor sources) this verdict was produced for.  Kept apart from the
+    #: run ``fingerprint`` so ordinary run parameters do not move qualification.
+    qualification_fingerprint: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -112,6 +116,7 @@ class StrategyWindTunnelReport:
             "first_difference": self.first_difference,
             "generated_at": self.generated_at,
             "data_hash": self.data_hash,
+            "qualification_fingerprint": self.qualification_fingerprint,
         }
 
 
@@ -378,7 +383,29 @@ def evaluate_strategy(
         ),
         generated_at=(now or dt.datetime.now(dt.UTC)).isoformat(),
         data_hash=scope.data_hash,
+        qualification_fingerprint=qualification_fingerprint_for(declaration, scope.feature_ids),
     )
+
+
+def qualification_fingerprint_for(
+    declaration: StrategyDeclaration, feature_ids: Iterable[str]
+) -> str:
+    """Return the implementation qualification identity for one checked run.
+
+    A verdict records both its run fingerprint and this narrower identity, so a
+    later parameter, date, capital or data change does not invalidate the
+    implementation's qualification.  An unreadable or unresolved factor source
+    yields an empty identity, which qualification treats as ``UNRESOLVED``.
+    """
+    from quantide.service.strategy_qualification import (
+        external_factor_identity,
+        qualification_fingerprint,
+    )
+
+    external, unresolved = external_factor_identity(feature_ids)
+    if unresolved:
+        return ""
+    return qualification_fingerprint(declaration, external_factors=external)
 
 
 def unverified_report(
