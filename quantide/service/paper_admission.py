@@ -65,12 +65,20 @@ def paper_execution_gap(strategy_cls: Any, config: dict[str, Any] | None) -> str
 
 
 def _monthly_intent_strategy(strategy_cls: Any) -> bool:
-    """Only admit 1M strategies whose paper and backtest paths share intents."""
-    from quantide.strategies.example.lightgbm_1m import LightGBM1MStrategy
-    from quantide.strategies.example.monthly_ma import MonthlyMAStrategy
+    """Only admit the shipped 1M strategies whose paper and backtest share intents.
 
+    Compares against the live built-in registry (which refreshes after a module
+    reload), so a reloaded shipped class is still recognised by identity while a
+    user subclass or same-named class is not.
+    """
+    from quantide.service.factor_presets import _builtin_strategies
+
+    builtins = _builtin_strategies()
+    shipped = tuple(
+        builtins[name] for name in ("MonthlyMAStrategy", "LightGBM1MStrategy") if name in builtins
+    )
     try:
-        return issubclass(strategy_cls, (MonthlyMAStrategy, LightGBM1MStrategy))
+        return any(strategy_cls is candidate for candidate in shipped)
     except TypeError:
         return False
 

@@ -67,40 +67,71 @@ def _strategy_class(strategy_id: str) -> Any:
     raise ValueError(f"未知策略: {strategy_id}")
 
 
+_BUILTIN_STRATEGIES: dict[str, Any] | None = None
+
+#: Canonical map of a built-in strategy class name to ``(module, attribute)``.
+#: The registry resolves each entry at read time so a reloaded shipped module is
+#: reflected by identity.  This is the single source of truth other modules
+#: import instead of re-listing the built-ins.
+BUILTIN_STRATEGY_MODULES: dict[str, tuple[str, str]] = {
+    "LightGBM1DStrategy": ("quantide.strategies.example.lightgbm_1d", "LightGBM1DStrategy"),
+    "LightGBM30mStrategy": ("quantide.strategies.example.lightgbm_30m", "LightGBM30mStrategy"),
+    "LightGBM1MStrategy": ("quantide.strategies.example.lightgbm_1m", "LightGBM1MStrategy"),
+    "MonthlyMAStrategy": ("quantide.strategies.example.monthly_ma", "MonthlyMAStrategy"),
+    "DualMAStrategy": ("quantide.strategies.example.dual_ma", "DualMAStrategy"),
+    "Rule30mStrategy": ("quantide.strategies.templates.rule_30m", "Rule30mStrategy"),
+    "RuleRotationStrategy": (
+        "quantide.strategies.templates.rule_rotation",
+        "RuleRotationStrategy",
+    ),
+}
+
+
+def _resolve_builtin_sources() -> dict[str, Any]:
+    """Import each built-in module and read its current class object."""
+    import importlib
+
+    return {
+        name: getattr(importlib.import_module(module_name), attribute)
+        for name, (module_name, attribute) in BUILTIN_STRATEGY_MODULES.items()
+    }
+
+
 def _builtin_strategy_map() -> dict[str, Any]:
     """Return the built-in classes the CLI can check and list, by class name.
 
     Resolution used to special-case ``LightGBM1DStrategy`` only, so a backtest
     of any other built-in strategy could not be gated by its own identity.
     """
-    from quantide.strategies.example.dual_ma import DualMAStrategy
-    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
-    from quantide.strategies.example.lightgbm_1m import LightGBM1MStrategy
-    from quantide.strategies.example.lightgbm_30m import LightGBM30mStrategy
-    from quantide.strategies.example.monthly_ma import MonthlyMAStrategy
-    from quantide.strategies.templates.rule_30m import Rule30mStrategy
-    from quantide.strategies.templates.rule_rotation import RuleRotationStrategy
-
-    classes = (
-        LightGBM1DStrategy,
-        LightGBM30mStrategy,
-        LightGBM1MStrategy,
-        MonthlyMAStrategy,
-        DualMAStrategy,
-        Rule30mStrategy,
-        RuleRotationStrategy,
-    )
-    return {cls.__name__: cls for cls in classes}
-
-
-_BUILTIN_STRATEGIES: dict[str, Any] | None = None
+    return _resolve_builtin_sources()
 
 
 def _builtin_strategies() -> dict[str, Any]:
-    """Import the built-in classes once; lazily, to keep import order free."""
+    """Return the built-in classes, refreshed if a shipped module was reloaded.
+
+    ``StrategyLoader`` may ``importlib.reload`` a shipped module.  Reload keeps
+    the module object but replaces the class objects it holds, so the cached
+    registry would otherwise point at stale classes and a freshly loaded
+    legitimate built-in would fail the ``is``/``issubclass`` identity checks the
+    deploy and qualification gates rely on.  Whenever a source's live attribute
+    no longer matches the cache, the registry is rebuilt from the live modules.
+    Identity stays strict (a reloaded built-in becomes the registry's object
+    again; a same-named user class is still a different object).
+    """
     global _BUILTIN_STRATEGIES
+    import importlib
+
     if _BUILTIN_STRATEGIES is None:
-        _BUILTIN_STRATEGIES = _builtin_strategy_map()
+        _BUILTIN_STRATEGIES = _resolve_builtin_sources()
+        return _BUILTIN_STRATEGIES
+    stale = False
+    for name, (module_name, attribute) in BUILTIN_STRATEGY_MODULES.items():
+        module = importlib.import_module(module_name)
+        if getattr(module, attribute) is not _BUILTIN_STRATEGIES.get(name):
+            stale = True
+            break
+    if stale:
+        _BUILTIN_STRATEGIES = _resolve_builtin_sources()
     return _BUILTIN_STRATEGIES
 
 
