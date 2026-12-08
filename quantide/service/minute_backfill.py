@@ -152,11 +152,19 @@ def _inactive_session_evidence(
     end: datetime.date,
     period: str,
 ) -> set[datetime.date]:
-    """Resolve missing sessions only from explicit source suspension status."""
+    """Resolve missing sessions only from explicit source suspension status.
+
+    Only a missing session explicitly reported suspended counts.  A status row
+    for a day that actually has bars, for a day outside the requested range, or
+    for a different security (already filtered by the fetcher) is contradictory
+    evidence and is ignored, so an anomalous response can never persist a day as
+    "no need to refetch".
+    """
     from quantide.data.models.calendar import calendar
     from quantide.service.minute_coverage import missing_minute_sessions
 
-    if not missing_minute_sessions(frame, start, end, period, calendar):
+    missing = set(missing_minute_sessions(frame, start, end, period, calendar))
+    if not missing:
         return set()
     fetch_status = getattr(adapter, "fetch_trading_status", None)
     if fetch_status is None:
@@ -164,7 +172,16 @@ def _inactive_session_evidence(
     status = fetch_status(asset, start, end)
     if status is None or status.empty:
         return set()
-    return {row["date"] for row in status.to_dict("records") if str(row["tradestatus"]) == "0"}
+    suspended: set[datetime.date] = set()
+    for row in status.to_dict("records"):
+        day = row.get("date")
+        if isinstance(day, datetime.datetime):
+            day = day.date()
+        if not isinstance(day, datetime.date):
+            continue
+        if str(row.get("tradestatus")) == "0" and day in missing:
+            suspended.add(day)
+    return suspended
 
 
 def _raise_if_auth_error(errors: Iterable[Any]) -> None:

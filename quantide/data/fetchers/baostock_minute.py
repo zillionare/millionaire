@@ -223,7 +223,14 @@ class BaostockMinuteFetcher:
     def fetch_trading_status(
         self, asset: str, start: datetime.date, end: datetime.date
     ) -> pd.DataFrame:
-        """Read explicit suspended-session flags to distinguish absence from source gaps."""
+        """Read explicit suspended-session flags to distinguish absence from source gaps.
+
+        The response names the queried security in a ``code`` column; a row for a
+        different code is contradictory evidence and is dropped so it can never
+        be persisted as "this asset was suspended".  Unknown/blank
+        ``tradestatus`` values are kept out of the ``0`` set by the caller's
+        string comparison.
+        """
         code = self._to_baostock_code(asset)
         self._budget.path.parent.mkdir(parents=True, exist_ok=True)
         with self._session():
@@ -244,8 +251,16 @@ class BaostockMinuteFetcher:
             while result.next():
                 rows.append(result.get_row_data())
             frame = pd.DataFrame(rows, columns=result.fields)
+            if frame.empty:
+                return pd.DataFrame(columns=["date", "tradestatus"])
+            if "code" in frame.columns:
+                own = frame["code"].fillna("").astype(str).str.strip().str.lower() == code
+                frame = frame[own]
+            if frame.empty:
+                return pd.DataFrame(columns=["date", "tradestatus"])
+            frame = frame.copy()
             frame["date"] = pd.to_datetime(frame["date"], errors="raise").dt.date
-            return frame
+            return frame[["date", "tradestatus"]]
 
     def fetch_many(
         self,

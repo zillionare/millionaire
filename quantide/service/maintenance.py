@@ -119,23 +119,50 @@ def maintain_data() -> str:
 
 
 def _current_dataset_dates() -> dict[str, set[datetime.date]]:
+    """Return locally stored sessions per dataset the active source can serve.
+
+    A dataset the effective source cannot provide (e.g. ``daily_basic`` or
+    ``index_bars`` under BaoStock-only) is never reported missing: planning it
+    would consume every window slot with work the executor silently skips and
+    starve older, genuinely repairable daily gaps.
+    """
     from quantide.data import get_index_bars_store
     from quantide.data.models.daily_bars import daily_bars
     from quantide.data.models.daily_basic import daily_basic
 
-    daily_basic.load()
-    basic_dates = (
-        set(daily_basic.data["date"].to_list()) if not daily_basic.data.is_empty() else set()
-    )
-    candidates = {
+    basic_dates: set[datetime.date] = set()
+    candidates: dict[str, set[datetime.date]] = {
         "daily_bars": set(daily_bars.available_dates),
-        "daily_basic": basic_dates,
     }
-    try:
-        candidates["index_bars"] = set(get_index_bars_store().available_dates)
-    except Exception:
-        pass
+    if _dataset_planned("daily_basic"):
+        daily_basic.load()
+        basic_dates = (
+            set(daily_basic.data["date"].to_list()) if not daily_basic.data.is_empty() else set()
+        )
+        candidates["daily_basic"] = basic_dates
+    if _dataset_planned("index_bars"):
+        try:
+            candidates["index_bars"] = set(get_index_bars_store().available_dates)
+        except Exception:
+            pass
     return candidates
+
+
+def _dataset_planned(dataset: str) -> bool:
+    """Report whether the active source can serve ``dataset`` for planning."""
+    from quantide.data.fetchers.registry import get_data_fetcher
+
+    try:
+        fetcher = get_data_fetcher()
+    except Exception:
+        return False
+    checker = getattr(fetcher, "supports_dataset", None)
+    if callable(checker):
+        return bool(checker(dataset))
+    from quantide.config.settings import get_data_source
+    from quantide.data.fetchers.capabilities import supports_dataset
+
+    return supports_dataset(get_data_source(), dataset)
 
 
 def _missing_by_dataset(
@@ -166,13 +193,212 @@ def _backfill_windows(
     from quantide.service.data_gaps import DataGapStore
 
     sessions = set(trading_sessions(calendar, epoch, end))
-    datasets = _missing_by_dataset(epoch, end, sessions, _current_dataset_dates(), DataGapStore())
-    return plan_backfill(
+    candidates = _current_dataset_dates()
+    gap_store = DataGapStore()
+    datasets = _missing_by_dataset(epoch, end, sessions, candidates, gap_store)
+    upgrade = _field_upgrade_windows(
+        epoch, end, sessions, candidates.get("daily_bars", set()), gap_store
+    )
+    windows = plan_backfill(
         epoch,
         end,
         datasets,
         available_end=getattr(daily_bars, "end", None),
     )
+    minute = _minute_stage_windows(epoch, end)
+    # Tail first, then verified field upgrades, then historical gaps newest
+    # first, with the independent minute backlog ordered after the daily work.
+    tail = tuple(window for window in windows if window.phase == "tail")
+    historical = tuple(window for window in windows if window.phase != "tail")
+    return tail + upgrade + historical + minute
+
+
+def _minute_stage_windows(
+    epoch: datetime.date,
+    end: datetime.date,
+) -> tuple[BackfillWindow, ...]:
+    """Return the missing minute backlog as its own independent work item.
+
+    The minute stage is not a function of daily/daily_basic/index coverage, so
+    an interrupted minute download must keep producing a window even when every
+    daily dataset is complete; otherwise the next run reports "data complete"
+    and never retries the remaining minute slots.  The scan range is the saved
+    mode's resolved window (recent one year clipped to the floor), *not* the
+    whole history, so planning and execution cover the same sessions.  A scan
+    failure is raised, not swallowed, so the run reports the failure instead of
+    claiming completeness.
+    """
+    from quantide.service.minute30_plan import saved_minute_sync_fields
+    from quantide.service.minute_gaps import missing_minute_windows
+
+    fields = saved_minute_sync_fields()
+    if not fields.include_minute:
+        return ()
+    saved_start = getattr(fields, "start", None)
+    saved_end = getattr(fields, "end", None)
+    start = max(epoch, saved_start) if saved_start else epoch
+    stop = min(end, saved_end) if saved_end else end
+    if start > stop:
+        return ()
+    windows = missing_minute_windows(
+        start,
+        stop,
+        assets=list(fields.minute_assets) or None,
+        exchanges=list(fields.minute_exchanges) or None,
+        calendar_obj=calendar,
+    )
+    return tuple(
+        BackfillWindow(window.start, window.end, "minute", ("minute_bars",)) for window in windows
+    )
+
+
+def _field_upgrade_windows(
+    epoch: datetime.date,
+    end: datetime.date,
+    sessions: set[datetime.date],
+    daily_available: set[datetime.date],
+    gap_store: Any | None = None,
+) -> tuple[BackfillWindow, ...]:
+    """Plan a bounded refetch of existing sessions whose limit fields are NULL.
+
+    A source upgrade (BaoStock-only to Tushare) must backfill ``up_limit`` /
+    ``down_limit`` on rows that already exist.  The daily store skips stored
+    dates, so those days need an explicit refetch.  Only dates the newly active
+    source actually supports are planned, and the plan is bounded to
+    ``MAX_BACKFILL_WINDOWS_PER_RUN`` month windows so it cannot crowd out older
+    genuine daily gaps.  Missing rows are *not* treated as suspensions here;
+    the refetch either fills the fields or the day stays a reported gap.  A
+    session already recorded as a non-retryable limit-field gap (a source that
+    genuinely has no band for it) is not planned again, so it never loops.
+    """
+    if not _dataset_planned("limit_price"):
+        return ()
+    stored = sessions & daily_available
+    if not stored:
+        return ()
+    missing_fields = _days_missing_limit_fields(sorted(stored))
+    # A date whose stored rows lack an entire market the active source now
+    # supports (e.g. BJ after a BaoStock-to-Tushare switch) is also incomplete,
+    # even when its SH/SZ rows carry limit fields.  ``daily_bars`` dedupes by
+    # (date, asset), so a refetch adds the new market without dropping others.
+    missing_fields |= _days_missing_supported_market(sorted(stored))
+    missing_fields = _exclude_settled_limit_gaps(missing_fields, end, gap_store)
+    if not missing_fields:
+        return ()
+    from quantide.service.data_backfill import plan_backfill
+
+    windows = plan_backfill(
+        epoch,
+        end,
+        {"daily_bars": missing_fields},
+        available_end=end,
+    )
+    return tuple(
+        BackfillWindow(window.start, window.end, "upgrade", window.datasets) for window in windows
+    )[:MAX_BACKFILL_WINDOWS_PER_RUN]
+
+
+def _exclude_settled_limit_gaps(
+    days: set[datetime.date], end: datetime.date, gap_store: Any | None
+) -> set[datetime.date]:
+    """Drop days already recorded as an unfillable limit-field gap."""
+    if not days:
+        return days
+    from quantide.service.data_gaps import DataGapStore
+
+    store = gap_store or DataGapStore()
+    settled: set[datetime.date] = set()
+    for record in store.blocking("daily_bars", min(days), end):
+        if record.reason_code != "limit_fields_unavailable":
+            continue
+        settled.update(day for day in days if record.start <= day <= record.end)
+    return days - settled
+
+
+def _days_missing_supported_market(days: list[datetime.date]) -> set[datetime.date]:
+    """Return stored sessions missing an entire market the active source now serves.
+
+    ``daily_bars.available_dates`` is date-granular, so a date holding only the
+    old source's SH/SZ rows still looks present.  A date where none of the
+    active source's supported markets appear is planned for a full refetch; the
+    store upserts by ``(date, asset)`` so existing markets are preserved.
+    """
+    supported = _source_supported_markets()
+    if len(supported) <= 1 or not days:
+        return set()
+    present = _stored_markets_by_day(days)
+    return {day for day, markets in present.items() if not set(markets) & supported}
+
+
+def _source_supported_markets() -> set[str]:
+    """Return the markets the active daily source advertises."""
+    from quantide.data.fetchers.capabilities import SOURCE_CAPABILITIES
+    from quantide.data.fetchers.registry import get_data_fetcher
+
+    try:
+        fetcher = get_data_fetcher()
+        source = fetcher.minute_source_name() if hasattr(fetcher, "minute_source_name") else ""
+        primary = (
+            fetcher.primary_source_for("daily_bars")
+            if hasattr(fetcher, "primary_source_for")
+            else None
+        )
+    except Exception:
+        return set()
+    capability = SOURCE_CAPABILITIES.get(primary or source or "")
+    return set(capability.exchanges) if capability else set()
+
+
+def _stored_markets_by_day(days: list[datetime.date]) -> dict[datetime.date, set[str]]:
+    """Return the distinct markets each stored session currently has."""
+    from quantide.data.models.daily_bars import daily_bars
+
+    frame = daily_bars.get(start=days[0], end=days[-1], eager_mode=True, cols=["date", "asset"])
+    if frame is None or frame.is_empty():
+        return {}
+    import polars as pl
+
+    present = (
+        frame.with_columns(
+            pl.col("date").cast(pl.Date),
+            pl.col("asset").str.split(".").list.last().alias("market"),
+        )
+        .group_by("date")
+        .agg(pl.col("market").unique().alias("markets"))
+    )
+    wanted = set(days)
+    return {day: set(markets) for day, markets in present.iter_rows() if day in wanted}
+
+
+def _days_missing_limit_fields(days: list[datetime.date]) -> set[datetime.date]:
+    """Return stored sessions whose ``up_limit`` or ``down_limit`` is NULL for any asset.
+
+    Both fields are checked: a day that has ``up_limit`` but a NULL ``down_limit``
+    is still an incomplete row a source upgrade must repair.
+    """
+    from quantide.data.models.daily_bars import daily_bars
+
+    if not days:
+        return set()
+    start, end = days[0], days[-1]
+    frame = daily_bars.get(start=start, end=end, eager_mode=True)
+    if frame is None or frame.is_empty():
+        return set()
+    import polars as pl
+
+    checks = [
+        pl.col(name).is_null() for name in ("up_limit", "down_limit") if name in frame.columns
+    ]
+    if not checks:
+        return set()
+    missing = (
+        frame.with_columns(pl.col("date").cast(pl.Date))
+        .filter(pl.any_horizontal(checks))
+        .select("date")
+        .unique()
+    )
+    candidates = {day for day in missing["date"].to_list() if isinstance(day, datetime.date)}
+    return candidates & set(days)
 
 
 def _source_budget() -> "DataSourceBudget":
@@ -186,7 +412,37 @@ def _source_budget() -> "DataSourceBudget":
 
 
 def _build_backfill_sync_params(window: BackfillWindow) -> SyncParams:
-    """Build ``SyncParams`` for one maintenance window respecting saved ``minute30_mode``."""
+    """Build ``SyncParams`` for one maintenance window respecting saved ``minute30_mode``.
+
+    A ``minute`` window runs the minute stage only: a historical minute download
+    must not depend on today's ``daily_basic`` publication or permission.  An
+    ``upgrade`` window refetches its stored dates' auxiliary fields explicitly.
+    The tail window keeps the daily pipeline plus the saved minute scope.
+    """
+    if window.phase == "minute":
+        from quantide.service.minute30_plan import saved_minute_sync_fields
+
+        fields = saved_minute_sync_fields()
+        return SyncParams(
+            window.start,
+            window.end,
+            include_minute=fields.include_minute,
+            minute_assets=list(fields.minute_assets),
+            minute_exchanges=list(fields.minute_exchanges),
+            stages=["minute_bars"],
+        )
+    if window.phase == "upgrade":
+        from quantide.data.models.calendar import calendar
+
+        refetch = list(trading_sessions(calendar, window.start, window.end))
+        return SyncParams(
+            window.start,
+            window.end,
+            index_codes=MAJOR_INDICES,
+            include_minute=False,
+            stages=["daily_bars"],
+            daily_refetch_dates=refetch,
+        )
     if window.phase != "tail":
         return SyncParams(
             window.start,
@@ -209,7 +465,7 @@ def _build_backfill_sync_params(window: BackfillWindow) -> SyncParams:
 
 def _run_backfill_window(window: BackfillWindow) -> str:
     from quantide.data.fetchers.budget import BudgetDecision, DataSourceErrorKind, retryable
-    from quantide.service.data_gaps import record_data_gap, resolve_data_gap
+    from quantide.service.data_gaps import record_data_gap
 
     budget = _source_budget()
     decision = budget.acquire()
@@ -219,9 +475,7 @@ def _run_backfill_window(window: BackfillWindow) -> str:
         return "rate_limited"
     task = data_sync_service.create_task(_build_backfill_sync_params(window))
     if data_sync_service.run(task.task_id):
-        for dataset in window.datasets:
-            resolve_data_gap(dataset=dataset, start=window.start, end=window.end)
-        return "ok"
+        return _confirm_upgrade(window)
     result = data_sync_service.get_task(task.task_id)
     error = str(result.error or result.message) if result else "数据维护失败"
     kind = budget.classify(error)
@@ -240,6 +494,43 @@ def _run_backfill_window(window: BackfillWindow) -> str:
     if retryable(kind):
         return f"{kind.value}: {error}"
     return "skip"
+
+
+def _confirm_upgrade(window: BackfillWindow) -> str:
+    """Report an upgrade window from the stored rows, not just the task success.
+
+    A ``None`` return means nothing to verify (the task's own success stands).
+    Otherwise the still-NULL limit rows are re-read from disk: if any remain the
+    ``daily_bars`` field gap is recorded as a non-retryable, visible limitation
+    (so natural no-band days are not re-grabbed forever) and the window reports
+    the shortfall rather than "ok".  A genuine repair resolves the gap.
+    """
+    if window.phase != "upgrade":
+        for dataset in window.datasets:
+            _resolve_gap(dataset, window)
+        return "ok"
+    sessions = sorted(trading_sessions(calendar, window.start, window.end))
+    remaining = _days_missing_limit_fields(sessions)
+    if remaining:
+        from quantide.service.data_gaps import record_data_gap
+
+        record_data_gap(
+            dataset="daily_bars",
+            start=window.start,
+            end=window.end,
+            reason_code="limit_fields_unavailable",
+            source=get_settings().data_source,
+            retryable=False,
+        )
+        return f"limit_fields_unavailable: {len(remaining)} 个交易日涨跌停字段仍为空"
+    _resolve_gap("daily_bars", window)
+    return "ok"
+
+
+def _resolve_gap(dataset: str, window: BackfillWindow) -> None:
+    from quantide.service.data_gaps import resolve_data_gap
+
+    resolve_data_gap(dataset=dataset, start=window.start, end=window.end)
 
 
 def _trigger_factor_refresh() -> None:

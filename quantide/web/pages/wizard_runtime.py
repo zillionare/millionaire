@@ -5,7 +5,7 @@ from __future__ import annotations
 from starlette.applications import Starlette
 
 
-def bootstrap_runtime_for_initialized_app(app: Starlette) -> bool:
+def bootstrap_runtime_for_initialized_app(app: Starlette, *, catch_up: bool = True) -> bool:
     """Bootstrap the effective runtime into the current app after init completes.
 
     Two independent decisions stay separate: whether this app still needs a
@@ -33,7 +33,7 @@ def bootstrap_runtime_for_initialized_app(app: Starlette) -> bool:
         root_app.state.runtime = runtime
         root_app.state.strategy_runtime_manager = strategy_runtime_manager
         _attach_runtime_to_app_states(runtime)
-    return start_runtime_services(root_app)
+    return start_runtime_services(root_app, catch_up=catch_up)
 
 
 __all__ = ["bootstrap_runtime_for_initialized_app"]

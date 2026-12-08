@@ -63,7 +63,7 @@ async def test_shutdown_waits_for_sync_worker(monkeypatch):
         return False
 
     service.run.side_effect = run
-    service.cancel.side_effect = stopped.set
+    service.cancel.side_effect = lambda *args, **kwargs: stopped.set()
     monkeypatch.setattr(wizard_sync, "data_sync_service", service)
     task = asyncio.create_task(wizard_sync._wait_for_pipeline("owned"))
     assert await asyncio.to_thread(entered.wait, 5)

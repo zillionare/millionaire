@@ -320,6 +320,32 @@ def fetch_tushare_minute_bars(
 
 
 _REQUIRED_SUSPEND_COLUMNS = {"ts_code", "trade_date", "suspend_type", "suspend_timing"}
+_EMPTY_TRADING_STATUS = ("date", "tradestatus")
+
+
+def _empty_trading_status() -> pd.DataFrame:
+    return pd.DataFrame(columns=list(_EMPTY_TRADING_STATUS))
+
+
+def _full_day_suspensions(frame: pd.DataFrame, asset: str) -> set[datetime.date]:
+    """Validate a ``suspend_d`` response before trusting any row as a full-day stop.
+
+    Only rows for the *requested* security whose ``suspend_type`` is ``S`` and
+    whose ``suspend_timing`` is empty describe a whole-day suspension.  A
+    missing timing column, a different security or a resume (``R``) row is
+    contradictory evidence: rather than persisting it as "no need to refetch",
+    the caller gets no suspension days and the missing sessions stay pending.
+    """
+    target_code = str(asset).strip().upper()
+    matched = frame[
+        (frame["ts_code"].fillna("").astype(str).str.strip().str.upper() == target_code)
+        & (frame["suspend_type"].fillna("").astype(str).str.strip().str.upper() == "S")
+        & (frame["suspend_timing"].fillna("").astype(str).str.strip() == "")
+    ]
+    if matched.empty:
+        return set()
+    parsed = pd.to_datetime(matched["trade_date"], format="%Y%m%d", errors="coerce").dropna()
+    return set(parsed.dt.date)
 
 
 def fetch_tushare_trading_status(
@@ -329,7 +355,12 @@ def fetch_tushare_trading_status(
     *,
     pro: Any | None = None,
 ) -> pd.DataFrame:
-    """Return explicit full-day suspension rows (``date``, ``tradestatus``) from ``suspend_d``."""
+    """Return explicit full-day suspension rows (``date``, ``tradestatus``) from ``suspend_d``.
+
+    Evidence is positive only: a response that lacks the timing column, names a
+    different security, or carries a resume/partial row yields an empty frame so
+    the missing sessions are retried instead of being persisted as suspended.
+    """
     client = _resolve_pro_client(pro)
     try:
         frame = call_with_rate_limit_retry(
@@ -346,22 +377,15 @@ def fetch_tushare_trading_status(
         )
     except Exception as exc:
         raise_if_auth_exception("suspend_d", exc)
-        return pd.DataFrame(columns=["date", "tradestatus"])
+        return _empty_trading_status()
 
     if frame is None or frame.empty or not _REQUIRED_SUSPEND_COLUMNS.issubset(frame.columns):
-        return pd.DataFrame(columns=["date", "tradestatus"])
-    target_code = str(asset).strip().upper()
-    matched = frame[
-        (frame["ts_code"].fillna("").astype(str).str.strip().str.upper() == target_code)
-        & (frame["suspend_type"].fillna("").astype(str).str.strip().str.upper() == "S")
-        & (frame["suspend_timing"].fillna("").astype(str).str.strip() == "")
-    ]
-    if matched.empty:
-        return pd.DataFrame(columns=["date", "tradestatus"])
-    parsed = pd.to_datetime(matched["trade_date"], format="%Y%m%d", errors="coerce").dropna()
-    dates = sorted({day for day in parsed.dt.date if start_date <= day <= end_date})
+        return _empty_trading_status()
+    dates = sorted(
+        day for day in _full_day_suspensions(frame, asset) if start_date <= day <= end_date
+    )
     rows = [{"date": day, "tradestatus": "0"} for day in dates]
-    return pd.DataFrame(rows, columns=["date", "tradestatus"])
+    return pd.DataFrame(rows, columns=list(_EMPTY_TRADING_STATUS))
 
 
 __all__ = [

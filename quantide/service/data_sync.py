@@ -70,6 +70,13 @@ class SyncParams:
     minute_frequency: str = "30"
     minute_assets: list[str] = field(default_factory=list)
     minute_exchanges: list[str] = field(default_factory=list)
+    #: Run only these stages (``SYNC_STAGES`` order); empty means the full pipeline.
+    #: A minute-only job must not depend on daily/daily_basic publication.
+    stages: list[str] = field(default_factory=list)
+    #: Existing sessions whose auxiliary daily fields must be re-fetched.  The
+    #: daily store skips stored dates, so a source upgrade would otherwise never
+    #: fill ``up_limit``/``down_limit`` on rows that already exist.
+    daily_refetch_dates: list[datetime.date] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """转成可 JSON 序列化的字典。"""
@@ -81,6 +88,8 @@ class SyncParams:
             "minute_frequency": self.minute_frequency,
             "minute_assets": list(self.minute_assets),
             "minute_exchanges": list(self.minute_exchanges),
+            "stages": list(self.stages),
+            "daily_refetch_dates": [day.isoformat() for day in self.daily_refetch_dates],
         }
 
     @staticmethod
@@ -88,6 +97,11 @@ class SyncParams:
         """从字典还原。"""
         start = payload.get("start_date")
         end = payload.get("end_date")
+        stages = [str(stage) for stage in payload.get("stages") or []]
+        refetch = [
+            datetime.date.fromisoformat(str(day))
+            for day in payload.get("daily_refetch_dates") or []
+        ]
         return SyncParams(
             start_date=datetime.date.fromisoformat(str(start)),
             end_date=datetime.date.fromisoformat(str(end)),
@@ -96,7 +110,19 @@ class SyncParams:
             minute_frequency=str(payload.get("minute_frequency") or "30"),
             minute_assets=list(payload.get("minute_assets") or []),
             minute_exchanges=list(payload.get("minute_exchanges") or []),
+            stages=stages,
+            daily_refetch_dates=refetch,
         )
+
+    def selected_stages(self) -> tuple[str, ...]:
+        """Return the stages this task owns, in canonical execution order."""
+        if not self.stages:
+            return SYNC_STAGES
+        unknown = sorted(set(self.stages) - set(SYNC_STAGES))
+        if unknown:
+            raise ValueError(f"未知同步阶段: {', '.join(unknown)}")
+        wanted = set(self.stages)
+        return tuple(stage for stage in SYNC_STAGES if stage in wanted)
 
 
 def _publish(payload: dict[str, Any]) -> None:
@@ -182,10 +208,17 @@ class DataSyncService:
         with self._lock:
             return self._running_task_id is not None
 
-    def cancel(self) -> bool:
-        """请求取消当前任务。"""
+    def cancel(self, task_id: str | None = None) -> bool:
+        """请求取消当前任务。
+
+        A shared service may hold a queued task that belongs to another entry
+        point.  Passing ``task_id`` only cancels when that task is the one
+        actually running, so one request cannot tear down another's job.
+        """
         with self._lock:
             if self._running_task_id is None:
+                return False
+            if task_id is not None and task_id != self._running_task_id:
                 return False
         self._cancel.set()
         return True
@@ -204,6 +237,11 @@ class DataSyncService:
             return False
         params = SyncParams.from_dict(task.to_params())
         done_stages = task.stage_list()
+        try:
+            plan = params.selected_stages()
+        except ValueError as exc:
+            self._update_task(task_id, status=STATUS_FAILED, error=str(exc), message="任务阶段无效")
+            return False
 
         with self._lock:
             if self._running_task_id is not None:
@@ -226,13 +264,13 @@ class DataSyncService:
             message="开始同步",
         )
         try:
-            for index, stage in enumerate(SYNC_STAGES):
+            for index, stage in enumerate(plan):
                 if self._cancel.is_set():
                     self._update_task(task_id, status=STATUS_CANCELLED, message="已取消")
                     return False
                 if stage in done_stages:
                     continue
-                percent = int(index * 100 / len(SYNC_STAGES))
+                percent = int(index * 100 / len(plan))
                 self._update_task(task_id, progress=percent, message=f"正在同步 {stage}...")
                 _publish(
                     {
@@ -269,7 +307,7 @@ class DataSyncService:
                     return False
                 done_stages.append(stage)
                 self._update_task(
-                    task_id, stages=done_stages, progress=int((index + 1) * 100 / len(SYNC_STAGES))
+                    task_id, stages=done_stages, progress=int((index + 1) * 100 / len(plan))
                 )
 
             self._update_task(
@@ -383,13 +421,53 @@ class DataSyncService:
         stock_list.save(frame)
 
     def _sync_daily_bars(self, params: SyncParams) -> None:
-        """同步个股日线（按月批量）。"""
+        """同步个股日线（按月批量）。
+
+        ``daily_refetch_dates`` names existing sessions whose auxiliary fields a
+        newly enabled source should now provide.  ``daily_bars.fetch`` skips
+        dates already stored, so those days are requested explicitly; the store
+        upserts the returned rows, replacing the old auxiliary columns.  Such a
+        window fetches only its explicit dates.
+        """
         from quantide.data.models.daily_bars import daily_bars
 
+        refetch = sorted(set(params.daily_refetch_dates))
+        if refetch and params.selected_stages() == ("daily_bars",):
+            # A field-upgrade window only refetches its stored dates explicitly;
+            # it never runs the normal missing-date batch fetch.
+            self._refetch_daily_dates(daily_bars, refetch)
+            return
         for chunk_start, chunk_end in self._month_ranges(params.start_date, params.end_date):
             if self._cancel.is_set():
                 return
             daily_bars.fetch(chunk_start, chunk_end)
+        if not refetch or self._cancel.is_set():
+            return
+        self._refetch_daily_dates(daily_bars, refetch)
+
+    @staticmethod
+    def _refetch_daily_dates(daily_bars: Any, refetch: list[datetime.date]) -> None:
+        """Fetch existing dates explicitly and upsert the returned fields.
+
+        A source that still returns NULL ``up_limit``/``down_limit`` for stored
+        sessions has not repaired them: the task fails with the verified count
+        instead of recording a success over rows that remain incomplete.
+        """
+        from quantide.data.coverage import require_date_coverage
+        from quantide.data.fetchers.registry import get_data_fetcher
+
+        if not refetch:
+            return
+        frame, errors = get_data_fetcher().fetch_bars_ext(refetch)
+        if errors:
+            raise RuntimeError(f"日线字段补齐失败: {errors}")
+        require_date_coverage(frame, refetch, "daily_bars")
+        still_null = _null_limit_rows(frame)
+        daily_bars.append_data(frame)
+        if still_null:
+            raise RuntimeError(
+                f"日线字段补齐未修复：{still_null} 行涨跌停价仍为空（请求 {len(refetch)} 个交易日）"
+            )
 
     @staticmethod
     def _dataset_available(dataset: str) -> bool:
@@ -492,6 +570,22 @@ def _missing_or_existing_dates(data: Any) -> set[datetime.date]:
     if data.is_empty():
         return set()
     return set(data["date"].to_list())
+
+
+def _null_limit_rows(frame: Any) -> int:
+    """Count returned rows whose up_limit or down_limit is still NULL."""
+    if frame is None or len(frame) == 0:
+        return 0
+    columns = set(frame.columns) if hasattr(frame, "columns") else set()
+    checked = [name for name in ("up_limit", "down_limit") if name in columns]
+    if not checked:
+        return 0
+    import pandas as pd
+
+    missing = pd.Series(False, index=range(len(frame)))
+    for name in checked:
+        missing = missing | pd.isna(frame[name].to_numpy())
+    return int(missing.sum())
 
 
 def _update_daily_basic_month(store: Any, dates: list[datetime.date]) -> BaseException | None:

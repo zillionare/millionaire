@@ -343,8 +343,15 @@ def _register_predefined_job(job_id: str) -> None:
     )
 
 
-def _init_scheduler_jobs() -> None:
-    """初始化调度器任务"""
+def _init_scheduler_jobs(*, catch_up: bool = True) -> None:
+    """初始化调度器任务.
+
+    ``catch_up`` schedules the one-shot startup maintenance pass that fills any
+    gaps left by downtime.  A first-install completion calls this with
+    ``catch_up=False``: it has just run the full pipeline, so an immediate extra
+    pass would only duplicate work, and it must still register the same recurring
+    schedule a normal boot does.
+    """
     _init_job_history_table()
     _job_enabled_state.update(_load_persisted_job_enabled_state())
 
@@ -367,7 +374,7 @@ def _init_scheduler_jobs() -> None:
         elif enabled:
             _register_predefined_job(job_id)
 
-    if _job_enabled_state.get("daily_bars_sync", True):
+    if catch_up and _job_enabled_state.get("daily_bars_sync", True):
         scheduler.add_job(
             _run_daily_bars_sync,
             "date",
