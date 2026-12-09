@@ -89,6 +89,10 @@ class BacktestSnapshots:
 
         A holding with no quote for ``day`` (suspension or missing evidence) is
         left at its previous mark rather than assigned an invented price.
+
+        The call is idempotent for one session: after it has settled ``day``,
+        repeating it with no intervening trade or mark leaves the persisted
+        snapshot untouched instead of rewriting identical facts.
         """
         day = self.as_date(day)
         held = {asset: pos for asset, pos in self._positions.items() if float(pos.shares or 0) > 0}
@@ -112,8 +116,23 @@ class BacktestSnapshots:
             market_value=market_value,
             total=self._cash + market_value,
         )
+        if self._is_persisted_snapshot(snapshot):
+            return
         db.save_portfolio_snapshot(snapshot, list(self._positions.values()))
         self._last_snapshot_day = day
+
+    def _is_persisted_snapshot(self, snapshot: Asset) -> bool:
+        """Whether this exact session snapshot is already the one on disk."""
+        if self._last_snapshot_day != snapshot.dt:
+            return False
+        stored = db.get_asset(portfolio_id=self._portfolio_id, dt=snapshot.dt)
+        if stored is None:
+            return False
+        return (
+            abs(float(stored.cash) - float(snapshot.cash)) < 1e-9
+            and abs(float(stored.market_value) - float(snapshot.market_value)) < 1e-6
+            and abs(float(stored.total) - float(snapshot.total)) < 1e-6
+        )
 
     def _session_close_prices(self, assets: list[str], day: datetime.date) -> dict[str, float]:
         """Return each asset's raw close for ``day`` where a quote exists."""

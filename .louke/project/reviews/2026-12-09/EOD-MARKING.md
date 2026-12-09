@@ -44,6 +44,29 @@ only the EOD mark moved to the close. Fill-time/next-open causality, fees and
 T+1 are untouched (verified by the fill ledgers staying identical and by the
 committed BT1-BT9/AC-6001 suites).
 
+## Follow-up (commit 6525024)
+
+- **Real close callback sees the settled mark.** The day switch and the final
+  session now call `mark_session_close` *before* `on_day_close`, so the 15:30
+  callback reads the raw-close mark instead of the fill-time mark. The call is
+  idempotent per session, so the subsequent clock crossing re-settles without
+  rewriting unchanged facts; the next session's 09:30 `on_day_open`/`on_bar`
+  only see the settled prior close, never a future one.
+- **Market-fixture leak fixed.** `offline_market` leaves
+  `daily_bars._store_path` pointing at a deleted temporary parquet (it only
+  clears `_initialized`), so a later same-process test read a missing store.
+  The EOD runner tests now snapshot/restore every `daily_bars`/`daily_basic`
+  singleton attribute on both normal and exception exit, pinned by a unit test.
+- **Tests.** `test_backtest_eod_snapshot.py` grows to 9 (adds close callback
+  sees the close mark, open does not leak, final close settles exactly once);
+  `test_backtest_eod_runner.py` grows to 3 (adds the restore guard). The close
+  and final-close callback tests fail on the pre-follow-up code.
+- **Regression.** 99 tests across the backtest suite pass in one process;
+  the EOD-runner + `test_dual_ma_accuracy` same-process combination passes with
+  coverage on. Frozen RC1 parity is unchanged (99/166/37/37 days exact, fills
+  identical; LightGBM30m 10 sessions exact). `check_quality`, `mypy quantide`
+  and `--check-layout` all pass.
+
 ## Automated tests added
 
 - `tests/unit/quantide/service/test_backtest_eod_snapshot.py` — 6 isolated

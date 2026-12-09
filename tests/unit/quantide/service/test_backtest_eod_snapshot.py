@@ -17,9 +17,11 @@ from pathlib import Path
 import polars as pl
 import pytest
 
+from quantide.core.strategy import BaseStrategy
 from quantide.data.models.calendar import calendar
 from quantide.data.sqlite import db
 from quantide.service.backtest_broker import BacktestBroker
+from quantide.service.runner import BacktestRunner
 from tests.unit.quantide.service.test_backtest_broker import MockDataFeed, make_dt
 
 ASSET_A = "000001.SZ"
@@ -247,3 +249,92 @@ def test_settlement_preserves_fees_and_cost_basis() -> None:
     assert settled.cash == pytest.approx(expected_cash)
     assert broker.positions[ASSET_A].price == pytest.approx(cost_basis)
     assert broker.positions[ASSET_A].mv == pytest.approx(1_000 * 10.4)
+
+
+class _RecordingStrategy(BaseStrategy):
+    """Record the in-memory mark the real callback can read at each hook."""
+
+    def __init__(self, broker: BacktestBroker) -> None:
+        super().__init__(broker, {})
+        self.closes: list[tuple[dt.datetime, float | None]] = []
+        self.opens: list[tuple[dt.datetime, float | None]] = []
+
+    def _mark(self) -> float | None:
+        position = self.broker.positions.get(ASSET_A)
+        return None if position is None else float(position.mv)
+
+    async def on_day_close(self, tm: dt.datetime) -> None:
+        self.closes.append((tm, self._mark()))
+
+    async def on_day_open(self, tm: dt.datetime) -> None:
+        self.opens.append((tm, self._mark()))
+
+
+def _settled_runner_broker(portfolio: str) -> BacktestBroker:
+    feed = _feed(open_price=10.0, close_price=10.4)
+    feed.close_factor_data = _closes(
+        [(DAY1, ASSET_A, 10.4), (DAY2, ASSET_A, 11.0), (DAY3, ASSET_A, 11.2)]
+    )
+    return _broker(portfolio, feed)
+
+
+def test_day_close_callback_reads_the_settled_close_mark() -> None:
+    """The real 15:30 close callback must see the session's close mark, not the fill."""
+    broker = _settled_runner_broker("eod-callback-close")
+    _buy_next_open(broker, ASSET_A, 1_000)
+    strategy = _RecordingStrategy(broker)
+    runner = BacktestRunner()
+
+    asyncio.run(runner._handle_day_switch(strategy, broker, DAY2, DAY1))
+
+    close_tm, mark = strategy.closes[0]
+    assert close_tm.date() == DAY1
+    assert mark == pytest.approx(1_000 * 10.4)
+    # The next day's open callback already carries the settled DAY1 mark forward,
+    # and never the future DAY2 close (11.0).
+    open_tm, open_mark = strategy.opens[0]
+    assert open_tm.date() == DAY2
+    assert open_mark == pytest.approx(1_000 * 10.4)
+
+
+def test_open_callback_does_not_leak_the_previous_sessions_pending_close() -> None:
+    """Entering the final session, an un-settled buy is still at its own fill (open)."""
+    feed = _feed(open_price=10.0, close_price=10.4)
+    feed.close_factor_data = _closes(
+        [(DAY1, ASSET_A, 10.4), (DAY2, ASSET_A, 11.0), (DAY3, ASSET_A, 11.2)]
+    )
+    broker = _broker("eod-callback-open", feed)
+    _buy_next_open(broker, ASSET_A, 1_000)
+    strategy = _RecordingStrategy(broker)
+    runner = BacktestRunner()
+
+    asyncio.run(runner._handle_day_switch(strategy, broker, DAY2, DAY1))
+
+    # DAY1 is settled for the close callback; the DAY2 open must not invent the
+    # DAY2 close (11.0) — it can only see what the DAY1 settlement left (10.4).
+    assert strategy.opens[0][1] == pytest.approx(1_000 * 10.4)
+
+
+def test_close_last_day_settles_before_the_final_callback_without_a_duplicate_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The final session is settled exactly once, before its close callback."""
+    feed = _feed(open_price=10.0, close_price=10.4)
+    feed.close_factor_data = _closes([(DAY1, ASSET_A, 10.4)])
+    broker = _broker("eod-callback-final", feed, end=DAY1)
+    _buy_next_open(broker, ASSET_A, 1_000)
+    strategy = _RecordingStrategy(broker)
+    runner = BacktestRunner()
+    writes: list[dt.date] = []
+    original = db.save_portfolio_snapshot
+
+    def _counting_snapshot(asset, positions):
+        writes.append(asset.dt)
+        return original(asset, positions)
+
+    monkeypatch.setattr(db, "save_portfolio_snapshot", _counting_snapshot)
+
+    asyncio.run(runner._close_last_day(strategy, broker, DAY1))
+
+    assert strategy.closes[0][1] == pytest.approx(1_000 * 10.4)
+    assert writes == [DAY1]  # settled once; the callback itself writes nothing
