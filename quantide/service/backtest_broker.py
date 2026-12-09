@@ -272,20 +272,9 @@ class BacktestBroker(BacktestSnapshots, BacktestOrders, BacktestMatching, Abstra
                     )
 
             # 3. 标记停止并更新数据库状态
-            # 计算剩余持仓（冻结部分）的市值
-            remaining_mv = self.market_value()
-
-            dt = self.as_date(self._clock)
-            asset_info = Asset(
-                portfolio_id=self._portfolio_id,
-                dt=dt,
-                principal=self._principal,
-                cash=self._cash,
-                frozen_cash=0,
-                market_value=remaining_mv,
-                total=self._cash + remaining_mv,
-            )
-            db.upsert_asset(asset_info)
+            # 最终会话没有“下一交易日”来触发结算，必须在清仓后按末日 raw
+            # 收盘价重估剩余持仓（例如 T+1 冻结、停牌或无法成交的部分）。
+            self.mark_session_close(self.as_date(self._clock))
         finally:
             self._bt_stopped = True
             db.update_portfolio(self._portfolio_id, status=False)
@@ -480,19 +469,38 @@ class BacktestBroker(BacktestSnapshots, BacktestOrders, BacktestMatching, Abstra
         old_dt = self.as_date(self._clock)
 
         if new_dt > old_dt:
-            # 1. 执行展仓逻辑，填补从 clock 到 new_dt 前一天的缺失数据
+            # 1. 结算离开的会话：在真实收盘价已知后，将全部持仓按当日 raw
+            #    收盘价重估并重写该日日终快照。必须在跳空补仓和除权调整之前，
+            #    否则旧交易日会用到新交易日的复权股数/成本。
             prev_dt = calendar.day_shift(new_dt, -1)
+            self._settle_session_close(old_dt)
+            # 2. 执行展仓逻辑，填补从 clock 到 new_dt 前一天的缺失数据
             self._fill_history_gaps(prev_dt)
-            # 2. 把 new_dt 当日的除权比例落到内存持仓，保证当日 raw 价格与
+            # 3. 把 new_dt 当日的除权比例落到内存持仓，保证当日 raw 价格与
             #    成本处于同一价格空间（不能等到 new_dt+1 展仓才调整）。
             self._apply_day_adjustment(new_dt, prev_dt)
 
-            # 3. 内存状态迁移到新日期 (T+1 规则：所有持仓变为可用)
+            # 4. 内存状态迁移到新日期 (T+1 规则：所有持仓变为可用)
             for pos in self._positions.values():
                 pos.avail = pos.shares
                 pos.dt = new_dt
 
         self._clock = dt
+
+    def _settle_session_close(self, day: datetime.date) -> None:
+        """Mark the session that just ended at its raw close.
+
+        A next-open fill only sees the opening price when it is booked, so the
+        fill-day snapshot is provisional.  Once the clock moves past that
+        session the raw close exists and every holding — freshly bought or
+        untouched — must be revalued at it.  Days before the run start or with
+        no holding have nothing to settle; the ordinary history fill owns them.
+        """
+        if day < self.as_date(self._bt_start):
+            return
+        if not any(float(pos.shares or 0) > 0 for pos in self._positions.values()):
+            return
+        self.mark_session_close(day)
 
     def _apply_day_adjustment(self, new_dt: datetime.date, prev_dt: datetime.date) -> None:
         """把当日除权比例应用到内存持仓（FR-185）.

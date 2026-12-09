@@ -1,6 +1,7 @@
 """Backtest portfolio history and snapshot maintenance."""
 
 import datetime
+import math
 from typing import TYPE_CHECKING
 
 import polars as pl
@@ -64,11 +65,67 @@ class BacktestSnapshots:
 
     if TYPE_CHECKING:
         _portfolio_id: str
+        _principal: float
+        _cash: float
         _positions: dict[str, Position]
+        _last_snapshot_day: datetime.date | None
 
         def _get_close_adjust_factors(
             self, assets: list[str], start: datetime.date, end: datetime.date
         ) -> pl.DataFrame: ...
+        def as_date(self, dt: datetime.date | datetime.datetime) -> datetime.date: ...
+
+    def mark_session_close(self, day: datetime.date) -> None:
+        """Settle every holding at ``day``'s raw close and persist the EOD facts.
+
+        A next-open fill only knows the session's opening price when it is
+        booked, so the fill path may not yet value the new (or any untouched)
+        holding at the close.  Once the session has actually finished, the raw
+        close is known and must replace those provisional marks: every held
+        asset is valued at that session's raw close, cash is left untouched and
+        the complete asset/position snapshot for ``day`` is rewritten in one
+        transaction.  Cost basis, T+1 availability and corporate-action share
+        counts are preserved.
+
+        A holding with no quote for ``day`` (suspension or missing evidence) is
+        left at its previous mark rather than assigned an invented price.
+        """
+        day = self.as_date(day)
+        held = {asset: pos for asset, pos in self._positions.items() if float(pos.shares or 0) > 0}
+        if held:
+            closes = self._session_close_prices(list(held), day)
+            for asset, pos in held.items():
+                close = closes.get(asset)
+                if close is None or not math.isfinite(close) or close <= 0:
+                    continue
+                pos.mv = float(pos.shares) * close
+                pos.profit = (close - float(pos.price)) * float(pos.shares)
+        for pos in self._positions.values():
+            pos.dt = day
+        market_value = float(sum(float(pos.mv or 0.0) for pos in self._positions.values()))
+        snapshot = Asset(
+            portfolio_id=self._portfolio_id,
+            dt=day,
+            principal=self._principal,
+            cash=self._cash,
+            frozen_cash=0.0,
+            market_value=market_value,
+            total=self._cash + market_value,
+        )
+        db.save_portfolio_snapshot(snapshot, list(self._positions.values()))
+        self._last_snapshot_day = day
+
+    def _session_close_prices(self, assets: list[str], day: datetime.date) -> dict[str, float]:
+        """Return each asset's raw close for ``day`` where a quote exists."""
+        frame = self._get_close_adjust_factors(assets, day, day)
+        if frame.is_empty() or "close" not in frame.columns:
+            return {}
+        prices: dict[str, float] = {}
+        for row in frame.filter(pl.col("date") == day).iter_rows(named=True):
+            close = row.get("close")
+            if close is not None:
+                prices[str(row["asset"])] = float(close)
+        return prices
 
     def _fill_history_gaps(self, end_fill: datetime.date) -> None:
         """填补历史数据缺失，确保资产记录和持仓记录完整
