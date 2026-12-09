@@ -500,12 +500,14 @@ async def test_handle_download_clears_stale_header_error_before_retry(monkeypatc
     fake_wizard.state.history_start_date = datetime.date(2021, 1, 1)
     monkeypatch.setattr(init_wizard_page, "init_wizard", fake_wizard)
 
-    def fake_create_task(coro):
-        coro.close()
-        return None
+    # This view test doesn't run a worker. Stub the scheduling boundary rather
+    # than closing a coroutine after the real scheduler has claimed its slot.
+    def start_download(*_args):
+        wizard_sync.reset_core_sync_status()
+        return True
 
     init_wizard_page._set_download_error("下载失败：old error")
-    monkeypatch.setattr(init_wizard_page.asyncio, "create_task", fake_create_task)
+    monkeypatch.setattr(init_wizard_page, "start_wizard_sync", start_download)
 
     response = await init_wizard_page.handle_download(
         FakeRequest(
