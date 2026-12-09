@@ -1,0 +1,62 @@
+"""Build a deterministic, offline CE input snapshot. Usage: python -I -B build.py REPO OUT."""
+import ast, datetime as dt, hashlib, json, math, sys, zipfile
+from pathlib import Path
+from io import BytesIO
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+repo,out=map(lambda x:Path(x).resolve(),sys.argv[1:]); assert not out.is_relative_to(repo)
+assets=repo/'tests/assets'; out.mkdir(exist_ok=True,parents=True); contents={}; tables={}; inputs={}
+def sha(b):return hashlib.sha256(b).hexdigest()
+def source(rel):
+    f=repo/rel; inputs[rel]=sha(f.read_bytes()); return f
+def put(path,df,origin,index=False):
+    buf=BytesIO();pq.write_table(pa.Table.from_pandas(df,preserve_index=index),buf,compression='zstd',compression_level=9,version='2.6');b=buf.getvalue();contents[path]=b;tables[path]=dict(rows=len(df),sha256=sha(b),origin=origin)
+def partition(prefix,name,df,origin,month=True):
+    times=pd.to_datetime(df.date);keys=[times.dt.year,times.dt.month] if month else [times.dt.year];
+    for key,g in df.groupby(keys,sort=True):
+        if not isinstance(key,tuple):key=(key,)
+        sub=f'partition_key_year={key[0]}'+(f'/partition_key_month={key[1]:02d}' if month else '');put(f'{prefix}/data/{name}/{sub}/part-0.parquet',g.sort_values(['date','asset'] if 'asset' in g else ['date','con_code']).reset_index(drop=True),origin)
+cal=pd.read_parquet(source('tests/assets/baseline_calendar.parquet')); cal.index=pd.Index(pd.to_datetime(cal.index).date,name='date'); cal=cal.loc[dt.date(2020,12,1):dt.date(2024,12,31)];days=[d for d in cal.index if d.year>=2021 and cal.at[d,'is_open']==1]; slots=('10:00','10:30','11:00','11:30','13:30','14:00','14:30','15:00')
+pool=list(ast.literal_eval(next(n.value for n in ast.parse(source('quantide/data/datasets/example_pool.py').read_text()).body if isinstance(n,ast.AnnAssign) and n.target.id=='EXAMPLE_POOL_30M')))
+current=pd.read_parquet(source('tests/assets/2024_bars_ext_cols.parquet'));short=pd.read_parquet(source('tests/assets/bars_2021_2024.small.parquet')); stock=pd.read_parquet(source('tests/assets/market_data/stock_list.parquet')); codes=sorted(set(pool)|set(short.asset));current=current[current.asset.isin(codes)].copy();short=short[short.date.dt.year<2024].copy();daily=pd.concat([short,current],ignore_index=True).sort_values(['date','asset']);daily['is_st']=daily.is_st.astype('boolean');daily['date']=pd.to_datetime(daily.date).dt.date
+observed='observed';controlled='controlled';hist='Repository historical fixture; prior to 2024 auxiliary fields are unknown/null. No price imputation.'
+partition(observed,'bars/daily',daily,hist); observed_stock=stock[stock.asset.isin(codes)].copy();assert set(observed_stock.asset)==set(codes);put(observed+'/data/stock_list.parquet',observed_stock.sort_values('asset'),'Repository security master; current names are descriptive, not historical PIT names.');put(observed+'/data/calendar.parquet',cal,'Repository trading calendar, SH/SZ',True);partition(observed,'limit_price',daily[daily.date.ge(dt.date(2024,1,1))][['date','asset','up_limit','down_limit']],'Repository 2024 limits');
+raw=pd.read_parquet(source('quantide/assets/samples/v2/bars_30m.parquet')); raw=raw[raw.asset.isin(codes)].copy();raw['date']=raw.date.dt.tz_convert('Asia/Shanghai').dt.tz_localize(None).astype('datetime64[ms]');raw=raw[['date','asset','open','high','low','close','volume','amount']]; partition(observed,'bars/minute30',raw,'Actual packaged BaoStock observations only; not extended. Volume/amount across sources are not assumed identical.',False)
+# Separate controlled profile: reference symbols, real session dates, synthetic prices and auxiliary data.
+# Integer prices in cents, volume in hands. Amount = sum(slot hands * price CNY / 10) in thousand CNY.
+put(controlled+'/data/calendar.parquet',cal,'Repository trading calendar, SH/SZ',True);put(controlled+'/data/stock_list.parquet',stock[stock.asset.isin(pool)].sort_values('asset'),'Repository security master; all selected stocks listed before the scenario.')
+D=[];M=[];B=[];W=[];minute_days=set(days[-120:]);weights_days=set(pd.Series(days).groupby([d.strftime('%Y-%m') for d in days]).first()); times=[dt.time.fromisoformat(s) for s in slots];
+for i,asset in enumerate(pool):
+    prev=1250+19*i
+    for j,day in enumerate(days):
+        # Phase-diverse cyclic paths generate both rises and declines, rebalancing and crossings.
+        mid=1700+19*i+0.16*j+130*math.sin(j/38+i*.24)+65*math.sin(j/9+i*.5); target=round(mid); band=.20 if asset.startswith('300') else .10
+        up=int(math.floor(prev*(1+band)+.5000001));down=int(math.floor(prev*(1-band)+.5000001));clamp=lambda k:min(up,max(down,round(k)))
+        o=clamp(prev+4*math.sin(j*.43+i)); close=clamp(target); start=o; highs=[];lows=[];volume=0;money=0
+        for k in range(8):
+            c=clamp(o+(close-o)*(k+1)/8+5*math.sin((k+1)*math.pi/8)*math.sin(j*.4+i+k));h=clamp(max(start,c)+2+(i+k+j)%6);l=clamp(min(start,c)-2-(i+2*k+j)%5);v=6000+((i*1249+j*983+k*1931)%23000);price=round((start+h+l+c)/4);a=v*price;highs.append(h);lows.append(l);volume+=v;money+=a
+            if day in minute_days:M.append((dt.datetime.combine(day,times[k]),asset,start/100,h/100,l/100,c/100,float(v),a/1000))
+            start=c
+        D.append((day,asset,o/100,max(highs)/100,min(lows)/100,close/100,float(volume),money/1000,1.,False,up/100,down/100));B.append((day,asset,close*(100000+i*2300)/100,close*(80000+i*1700)/100));prev=close
+        if day in weights_days:
+            # Synthetic membership known on the snapshot date, no future prices used. Two rotating 15-name sets.
+            key=(day.year*12+day.month)%30
+            if (i-key)%30<15: W.append((day,'000300.SH',asset,100./15))
+cols=['date','asset','open','high','low','close','volume','amount'];d=pd.DataFrame(D,columns=cols+['adjust','is_st','up_limit','down_limit']);m=pd.DataFrame(M,columns=cols);m.date=m.date.astype('datetime64[ms]');sim='Synthetic deterministic regression scenario, not real prices or market history.';partition(controlled,'bars/daily',d,sim);partition(controlled,'bars/minute30',m,sim,False);partition(controlled,'limit_price',d[['date','asset','up_limit','down_limit']],sim);put(controlled+'/data/daily_basic.parquet',pd.DataFrame(B,columns=['date','asset','total_mv','circ_mv']).sort_values(['date','asset']),sim+' Market caps in 10k CNY.');partition(controlled,'index_weight',pd.DataFrame(W,columns=['date','index_code','con_code','weight']),sim+' Synthetic PIT basket only; NOT actual CSI 300 constituents.')
+assert len(pool)==30 and len(d)==len(pool)*len(days) and len(m)==30*8*120 and len(days)>900
+for tab in (daily,raw,d,m):
+ assert not tab.duplicated(['date','asset']).any(); assert (tab.high>=tab[['open','close','low']].max(axis=1)).all() and (tab.low<=tab[['open','close']].min(axis=1)).all();assert(tab[['volume','amount']]>=0).all().all()
+g=m.assign(day=m.date.dt.date).sort_values('date').groupby(['day','asset']);re=g.agg({'open':'first','close':'last','high':'max','low':'min','volume':'sum','amount':'sum'});assert (g.size()==8).all() and g.date.apply(lambda x:tuple(x.dt.strftime('%H:%M'))==slots).all();np.testing.assert_allclose(re,d.set_index(['date','asset']).loc[re.index,re.columns],rtol=0,atol=1e-7); assert (d.low>=d.down_limit).all() and (d.high<=d.up_limit).all();assert abs(pd.DataFrame(W).groupby(0)[3].sum()-100).max()<1e-9
+man={'id':'ce-strategy-input-v1-rc1','purpose':'Offline regression inputs; not certified returns. Select one profile as data home; do not combine profiles.','reference_commit':'106663d','inputs_sha256':inputs,'timezone':'Asia/Shanghai','interval':'30m close labels','slots':slots,'units':{'price':'CNY','volume':'hands (100 shares)','amount':'1000 CNY'},'observed':{'symbols':codes,'days':[str(days[0]),str(days[-1])],'daily_rows':len(daily),'minute_rows':len(raw),'minutes_assets':sorted(raw.asset.unique()),'minute_sessions':int(raw.date.dt.date.nunique()),'coverage_note':'2024 wide daily for sample pool and long-history symbols, earlier raw OHLCVA for 9 only. Missing rows are not treated as suspensions. No inferred minutes, PIT weights, caps, or historical adjustment. Corporate name metadata is not decision evidence.'},'controlled':{'pool':pool,'daily_rows':len(d),'sessions':len(days),'minute_rows':len(m),'minute_sessions':len(minute_days),'minute_days':[str(min(minute_days)),str(max(minute_days))],'recommended_replay':['2024-11-11','2024-12-30'],'warmup_before_replay':{'daily_sessions':sum(x<dt.date(2024,11,11) for x in days),'minute_sessions':sum(x<dt.date(2024,11,11) for x in minute_days)},'assumptions':'Deterministic modeled OHLCVA, fixed adjustment=1, no ST, dividends or halts. Market caps and index membership simulated. Not suitable for judging investment performance. No index return benchmark; use benchmark=none. Snapshot does not include model/ledger/expected returns.'},'distribution':'Local candidate only; no upstream redistribution rights asserted.','tables':tables,'builder':{'sha256':sha(Path(__file__).read_bytes()),'pandas':pd.__version__,'pyarrow':pa.__version__,'numpy':np.__version__}}
+contents['manifest.json']=(json.dumps(man,indent=2,sort_keys=True,ensure_ascii=False)+'\n').encode(); dest=out/'ce-strategy-input-v1-rc1.zip';
+with zipfile.ZipFile(dest,'x') as z:
+ for path,b in sorted(contents.items()):
+    zi=zipfile.ZipInfo(path,(2024,12,31,0,0,0));zi.create_system=3;zi.external_attr=0o100644<<16;z.writestr(zi,b,compress_type=zipfile.ZIP_DEFLATED,compresslevel=6)
+with zipfile.ZipFile(dest) as z:
+ assert z.testzip() is None
+ for path,t in tables.items():
+    b=z.read(path);assert sha(b)==t['sha256'] and pq.read_table(BytesIO(b)).num_rows==t['rows']
+print(dest,dest.stat().st_size,sha(dest.read_bytes()),'tables',len(tables),'counts',len(daily),len(raw),len(d),len(m),len(W),len(days),'warmup',man['controlled']['warmup_before_replay']);(out/'SHA256SUMS').write_text(sha(dest.read_bytes())+'  '+dest.name+'\n');(out/'manifest.json').write_bytes(contents['manifest.json'])

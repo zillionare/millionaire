@@ -3,4 +3,5 @@ quantide/assets/demo_bundle/*.parquet binary
 quantide/assets/demo_bundle/manifest.json text eol=lf
 tests/assets/upgrade/**/*.db binary
 tests/assets/upgrade/**/*.pkl binary
+tests/assets/strategy_certification/ce-strategy-input-v1-rc1.zip binary -filter
 tests/assets/upgrade/**/*.parquet binary
