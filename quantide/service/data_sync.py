@@ -447,11 +447,16 @@ class DataSyncService:
 
     @staticmethod
     def _refetch_daily_dates(daily_bars: Any, refetch: list[datetime.date]) -> None:
-        """Fetch existing dates explicitly and upsert the returned fields.
+        """Fetch existing dates explicitly and upsert only the repaired values.
 
-        A source that still returns NULL ``up_limit``/``down_limit`` for stored
-        sessions has not repaired them: the task fails with the verified count
-        instead of recording a success over rows that remain incomplete.
+        A source that still returns NULL ``up_limit``/``down_limit`` has not
+        repaired that row.  Rather than writing the NULL over a stored value, the
+        write is sanitized first: out-of-request dates are dropped, and a limit
+        column that is NULL in the response keeps the existing stored value.
+        Rows left incomplete are then re-read and recorded by
+        :func:`quantide.service.maintenance._confirm_upgrade`; the task itself
+        completes so the verification (not a raised exception) decides what is
+        resolved versus a visible gap.
         """
         from quantide.data.coverage import require_date_coverage
         from quantide.data.fetchers.registry import get_data_fetcher
@@ -462,12 +467,9 @@ class DataSyncService:
         if errors:
             raise RuntimeError(f"日线字段补齐失败: {errors}")
         require_date_coverage(frame, refetch, "daily_bars")
-        still_null = _null_limit_rows(frame)
-        daily_bars.append_data(frame)
-        if still_null:
-            raise RuntimeError(
-                f"日线字段补齐未修复：{still_null} 行涨跌停价仍为空（请求 {len(refetch)} 个交易日）"
-            )
+        repaired = _sanitize_refetch_frame(daily_bars, frame, set(refetch))
+        if repaired is not None and len(repaired):
+            daily_bars.append_data(repaired)
 
     @staticmethod
     def _dataset_available(dataset: str) -> bool:
@@ -572,12 +574,56 @@ def _missing_or_existing_dates(data: Any) -> set[datetime.date]:
     return set(data["date"].to_list())
 
 
+_LIMIT_FIELD_COLUMNS = ("up_limit", "down_limit")
+
+
+def _sanitize_refetch_frame(daily_bars: Any, frame: Any, allowed: set[datetime.date]) -> Any:
+    """Constrain a refetch frame to the request and preserve existing values.
+
+    * dates outside ``allowed`` are dropped (a source returning a wider range
+      must not write sessions the planner never asked for);
+    * a NULL ``up_limit``/``down_limit`` in the response keeps the stored value,
+      so a transient miss cannot overwrite a previously valid limit.
+    A fully-filled response is returned unchanged.
+    """
+    import pandas as pd
+
+    if frame is None or len(frame) == 0:
+        return frame
+    present = [name for name in _LIMIT_FIELD_COLUMNS if name in frame.columns]
+    if not present:
+        return frame
+    result = frame.copy()
+    result["_day"] = pd.to_datetime(result["date"]).dt.date
+    result = result[result["_day"].isin(allowed)].drop(columns="_day").reset_index(drop=True)
+    if len(result) == 0 or not _null_limit_rows(result):
+        return result
+    existing = daily_bars.get(
+        start=min(allowed), end=max(allowed), eager_mode=True, cols=["date", "asset", *present]
+    )
+    if existing is None or existing.is_empty():
+        return result
+    stored = existing.to_pandas()
+    # Normalise both ``date`` columns to plain dates so a datetime precision
+    # difference (ms vs ns) can't make the merge fail or miss a match.
+    result = result.assign(date=pd.to_datetime(result["date"]).dt.date)
+    stored = stored.assign(date=pd.to_datetime(stored["date"]).dt.date)
+    merged = result.merge(stored, on=["date", "asset"], how="left", suffixes=("", "_stored"))
+    for name in present:
+        stored_column = f"{name}_stored"
+        if stored_column not in merged.columns:
+            continue
+        merged[name] = merged[name].where(merged[name].notna(), merged[stored_column])
+        merged = merged.drop(columns=stored_column)
+    return merged
+
+
 def _null_limit_rows(frame: Any) -> int:
     """Count returned rows whose up_limit or down_limit is still NULL."""
     if frame is None or len(frame) == 0:
         return 0
     columns = set(frame.columns) if hasattr(frame, "columns") else set()
-    checked = [name for name in ("up_limit", "down_limit") if name in columns]
+    checked = [name for name in _LIMIT_FIELD_COLUMNS if name in columns]
     if not checked:
         return 0
     import pandas as pd

@@ -26,6 +26,10 @@ DEFAULT_DAILY_SYNC_CRON = "35 17,18 * * 1-5"
 DEFAULT_DAILY_READY_TIME = datetime.time(17, 35)
 
 MAX_BACKFILL_WINDOWS_PER_RUN = 12
+#: Attempts before an unrepaired limit-field gap is treated as a source with no
+#: natural band and sealed as a visible, non-retryable limitation.  A transient
+#: miss is retried at least this many times before it is ever sealed.
+MAX_LIMIT_UPGRADE_ATTEMPTS = 3
 
 
 def _parse_earliest_cron_time(cron_expr: str) -> datetime.time:
@@ -316,18 +320,55 @@ def _exclude_settled_limit_gaps(
 
 
 def _days_missing_supported_market(days: list[datetime.date]) -> set[datetime.date]:
-    """Return stored sessions missing an entire market the active source now serves.
+    """Return stored sessions missing a market that had *listed* securities that day.
 
     ``daily_bars.available_dates`` is date-granular, so a date holding only the
-    old source's SH/SZ rows still looks present.  A date where none of the
-    active source's supported markets appear is planned for a full refetch; the
-    store upserts by ``(date, asset)`` so existing markets are preserved.
+    old source's SH/SZ rows still looks present.  A date where some market the
+    active source serves has listed securities (per each security's listing
+    lifespan) but **no** stored row for that market is planned for a refetch;
+    ``daily_bars`` upserts by ``(date, asset)`` so existing markets are kept.
+
+    A market is only required once it had a listed security on that day: before
+    the Beijing exchange opened, BJ is never expected, so a BaoStock-to-Tushare
+    switch does not re-grab pre-listing history forever.
     """
     supported = _source_supported_markets()
-    if len(supported) <= 1 or not days:
+    if not supported or not days:
         return set()
     present = _stored_markets_by_day(days)
-    return {day for day, markets in present.items() if not set(markets) & supported}
+    expected = _listed_markets_by_day(days, supported)
+    return {
+        day
+        for day in days
+        if (expected.get(day, set()) - supported.intersection(present.get(day, set())))
+    }
+
+
+def _listed_markets_by_day(
+    days: list[datetime.date], supported: set[str]
+) -> dict[datetime.date, set[str]]:
+    """Return, per day, the markets with at least one listed security that day."""
+    from quantide.data.models.stocks import stock_list
+
+    if stock_list.size == 0:
+        return {}
+    expected: dict[datetime.date, set[str]] = {}
+    for row in stock_list.data.to_dicts():
+        market = str(row.get("asset") or "").rsplit(".", 1)[-1].upper()
+        if market not in supported:
+            continue
+        listed = _as_date(row.get("list_date")) or datetime.date.min
+        delisted = _as_date(row.get("delist_date")) or datetime.date.max
+        for day in days:
+            if listed <= day <= delisted:
+                expected.setdefault(day, set()).add(market)
+    return expected
+
+
+def _as_date(value: Any) -> datetime.date | None:
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    return value if isinstance(value, datetime.date) else None
 
 
 def _source_supported_markets() -> set[str]:
@@ -432,9 +473,9 @@ def _build_backfill_sync_params(window: BackfillWindow) -> SyncParams:
             stages=["minute_bars"],
         )
     if window.phase == "upgrade":
-        from quantide.data.models.calendar import calendar
-
-        refetch = list(trading_sessions(calendar, window.start, window.end))
+        # Refetch only the stored sessions the upgrade flagged, never the whole
+        # window: absent neighbouring days must not be written.
+        refetch = sorted(_upgrade_target_dates(window))
         return SyncParams(
             window.start,
             window.end,
@@ -474,8 +515,17 @@ def _run_backfill_window(window: BackfillWindow) -> str:
     if decision is BudgetDecision.DELAY:
         return "rate_limited"
     task = data_sync_service.create_task(_build_backfill_sync_params(window))
-    if data_sync_service.run(task.task_id):
+    ran = data_sync_service.run(task.task_id)
+    # An upgrade window always re-reads stored rows for verification, whether the
+    # task reported success (a source that returned NULL limits) or failure (a
+    # transient stop that may have written only part).  Other phases only care
+    # about the task result.
+    if window.phase == "upgrade":
         return _confirm_upgrade(window)
+    if ran:
+        for dataset in window.datasets:
+            _resolve_gap(dataset, window)
+        return "ok"
     result = data_sync_service.get_task(task.task_id)
     error = str(result.error or result.message) if result else "数据维护失败"
     kind = budget.classify(error)
@@ -497,23 +547,26 @@ def _run_backfill_window(window: BackfillWindow) -> str:
 
 
 def _confirm_upgrade(window: BackfillWindow) -> str:
-    """Report an upgrade window from the stored rows, not just the task success.
+    """Verify an upgrade window from stored rows, on success *and* failure.
 
-    A ``None`` return means nothing to verify (the task's own success stands).
-    Otherwise the still-NULL limit rows are re-read from disk: if any remain the
-    ``daily_bars`` field gap is recorded as a non-retryable, visible limitation
-    (so natural no-band days are not re-grabbed forever) and the window reports
-    the shortfall rather than "ok".  A genuine repair resolves the gap.
+    The check reads the still-incomplete sessions in the window (NULL ``up_limit``
+    or ``down_limit``, or a listed market with no stored row):
+    * repaired -> resolve the field gap and report "ok";
+    * the source is confirmed unable to serve this data (permission/empty/auth),
+      or the window has already been retried ``MAX_LIMIT_UPGRADE_ATTEMPTS``
+      times without repair -> a visible, non-retryable ``limit_fields_unavailable``
+      gap is recorded so the limitation is surfaced and not refetched in a loop;
+    * otherwise a transient/rate/unknown miss -> the gap stays retryable, so a
+      temporary miss is never sealed as permanent on its first occurrence.
     """
-    if window.phase != "upgrade":
-        for dataset in window.datasets:
-            _resolve_gap(dataset, window)
-        return "ok"
     sessions = sorted(trading_sessions(calendar, window.start, window.end))
-    remaining = _days_missing_limit_fields(sessions)
-    if remaining:
-        from quantide.service.data_gaps import record_data_gap
+    remaining = _days_missing_limit_fields(sessions) | _days_missing_supported_market(sessions)
+    if not remaining:
+        _resolve_gap("daily_bars", window)
+        return "ok"
+    from quantide.service.data_gaps import record_data_gap
 
+    if _upgrade_source_unavailable(window) or _upgrade_attempts_exhausted(window):
         record_data_gap(
             dataset="daily_bars",
             start=window.start,
@@ -522,9 +575,61 @@ def _confirm_upgrade(window: BackfillWindow) -> str:
             source=get_settings().data_source,
             retryable=False,
         )
-        return f"limit_fields_unavailable: {len(remaining)} 个交易日涨跌停字段仍为空"
-    _resolve_gap("daily_bars", window)
-    return "ok"
+        return f"limit_fields_unavailable: {len(remaining)} 个交易日仍不完整"
+    record_data_gap(
+        dataset="daily_bars",
+        start=window.start,
+        end=window.end,
+        reason_code="limit_fields_pending",
+        source=get_settings().data_source,
+        retryable=True,
+    )
+    return f"limit_fields_pending: {len(remaining)} 个交易日待补齐"
+
+
+def _upgrade_attempts_exhausted(window: BackfillWindow) -> bool:
+    """Report whether this window has been retried the allowed number of times."""
+    from quantide.service.data_gaps import DataGapStore
+
+    for record in DataGapStore().active():
+        if record.dataset != "daily_bars" or record.reason_code != "limit_fields_pending":
+            continue
+        if record.start == window.start and record.end == window.end:
+            return record.attempts >= MAX_LIMIT_UPGRADE_ATTEMPTS
+    return False
+
+
+def _upgrade_source_unavailable(window: BackfillWindow) -> bool:
+    """Report whether the last window attempt failed with a permanent source limit."""
+    task = _latest_window_task(window)
+    if task is None or task.status == "done":
+        return False
+    from quantide.data.fetchers.budget import BATCH_FATAL_KINDS, source_error_kind
+
+    kind = source_error_kind(task.error or task.message or "")
+    return kind in BATCH_FATAL_KINDS or kind.value == "empty_data"
+
+
+def _latest_window_task(window: BackfillWindow) -> Any:
+    """Return the most recent persisted task whose params match this window."""
+    try:
+        for task in data_sync_service.list_tasks(limit=10):
+            params = task.to_params()
+            if (
+                params.get("start_date") == window.start.isoformat()
+                and params.get("end_date") == window.end.isoformat()
+                and params.get("daily_refetch_dates")
+            ):
+                return task
+    except Exception:
+        return None
+    return None
+
+
+def _upgrade_target_dates(window: BackfillWindow) -> set[datetime.date]:
+    """Return the stored sessions in ``window`` that the upgrade must refetch."""
+    sessions = sorted(trading_sessions(calendar, window.start, window.end))
+    return _days_missing_limit_fields(sessions) | _days_missing_supported_market(sessions)
 
 
 def _resolve_gap(dataset: str, window: BackfillWindow) -> None:
