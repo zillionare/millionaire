@@ -87,7 +87,12 @@ def _buy_next_open(broker: BacktestBroker, shares: int, price: float = 0.0):
 
 
 @pytest.fixture(autouse=True)
-def _fresh_ledger(tmp_path: Path, asset_dir: Path):
+def _fresh_ledger(tmp_path: Path, asset_dir: Path, monkeypatch):
+    # connect() replaces the live singleton's store, calendar and cached dates.
+    # Keep those bindings local to this test instead of leaking the tiny fixture
+    # into the next real-runner accuracy test in the same interpreter.
+    for singleton in (daily_bars, calendar):
+        monkeypatch.setattr(singleton, "__dict__", vars(singleton).copy())
     calendar.load(asset_dir / "baseline_calendar.parquet", fetch_missing=False)
     db.init(tmp_path / "ledger.db")
     yield
