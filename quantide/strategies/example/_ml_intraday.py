@@ -757,6 +757,19 @@ def standardize_panel(
     return standardize_features(panel, list(raw_columns))
 
 
+def window_dates(rows: pl.DataFrame, train_window_bars: int) -> list[dt.datetime]:
+    """Return the last ``train_window_bars`` distinct timestamps of ``rows``.
+
+    The training window is counted in **decision bars**, not panel rows: each
+    distinct ``date`` is one 30m timestamp at which every eligible asset is a
+    candidate.  Counting rows instead would shrink a 480-bar, ~60-session
+    window to the last two sessions for a 30-asset pool.
+    """
+    limit = max(1, train_window_bars)
+    dates = rows["date"].unique().sort()
+    return dates.tail(limit).to_list()
+
+
 def training_rows(
     standardized: pl.DataFrame,
     decision_time: dt.datetime,
@@ -767,11 +780,14 @@ def training_rows(
 ) -> pl.DataFrame:
     """Return the labelled rows a model may train on at ``decision_time``.
 
-    Purge runs before the window is cut, so a label whose exit bar closes after
-    the decision instant can never enter training even if it is the most recent
-    row in the frame.  Cross-interval rows with null/NaN values are excluded
-    (D-39); callers that already know the bound cross-interval columns should
-    pass them explicitly instead of relying on an ``_d1`` suffix guess.
+    Order is fixed and causal: purge labels whose exit bar has not closed by the
+    decision instant, drop cross-interval rows with null/NaN/non-finite values
+    (D-39), then keep **every asset's rows at the last ``train_window_bars``
+    distinct matured timestamps** — a per-timestamp window, never the last N
+    rows.  Purge and validity run before the window so an invalid row cannot
+    occupy a slot that a valid bar at the same timestamp would fill.  Callers
+    that already know the bound cross-interval columns should pass them
+    explicitly instead of relying on an ``_d1`` suffix guess.
     """
     if standardized.is_empty() or "label" not in standardized.columns:
         return standardized.head(0)
@@ -784,7 +800,11 @@ def training_rows(
         matured = _filter_valid_cross_interval(matured, feature_ids)
     if matured.is_empty():
         return matured
-    return matured.sort("date").tail(max(1, train_window_bars))
+    keep = window_dates(matured, train_window_bars)
+    window = pl.Series("_window", keep, dtype=matured.schema["date"])
+    selected = matured.filter(pl.col("date").is_in(window.implode()))
+    # Deterministic tie ordering: timestamp then asset, regardless of input order.
+    return selected.sort(["date", "asset"])
 
 
 def rank_cross_section(cross: pl.DataFrame, scores: Sequence[float]) -> list[dict[str, Any]]:
@@ -839,4 +859,5 @@ __all__ = [
     "resolve_feature_bindings",
     "standardize_panel",
     "training_rows",
+    "window_dates",
 ]
