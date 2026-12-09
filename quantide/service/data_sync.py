@@ -624,6 +624,8 @@ def _fill_absent_limit_columns(result: Any, stored: Any) -> Any:
             .merge(stored[["date", "asset", name]], on=["date", "asset"], how="left")[name]
             .to_numpy()
         )
+        if result[name].isna().any():
+            raise ValueError(f"字段补齐响应缺少 {name} 且部分标的/交易日无现存值")
     return result
 
 

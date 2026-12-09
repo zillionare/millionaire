@@ -359,6 +359,9 @@ def test_d1_sanitize_rejects_incomplete_schema_and_stray_dates(tmp_path):
 
     # An in-window day with no limit columns inherits the stored values.
     in_window = _week_frame(limit_null=False).query("date == @WEEK[0]")
+    new_asset = in_window.assign(asset="830799.BJ").drop(columns=["down_limit"])
+    with pytest.raises(ValueError, match="down_limit"):
+        _sanitize_refetch_frame(daily_bars, new_asset, {WEEK[0]})
     clean_in = _sanitize_refetch_frame(
         daily_bars, in_window.drop(columns=["up_limit", "down_limit"]), {WEEK[0]}
     )
