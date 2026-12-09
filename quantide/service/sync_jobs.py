@@ -21,6 +21,6 @@ async def wait_for_sync(
         if not success or result is None or result.status != "done":
             raise RuntimeError(result.error or result.message if result else "数据同步未完成")
     except asyncio.CancelledError:
-        service.cancel()
+        service.cancel(task_id)
         await asyncio.shield(worker)
         raise

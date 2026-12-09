@@ -815,11 +815,12 @@ async def handle_download(request: Request) -> Any:
     state = init_wizard.get_state(force_refresh=True)
     _set_download_error(None)
 
-    from quantide.web.pages.wizard_sync import reset_core_sync_status
-
-    reset_core_sync_status()
-
-    start_wizard_sync(state.history_start_date)
+    # The reservation also resets the core status, so no prior reset is needed;
+    # doing it first would publish is_running and make the claim refuse itself.
+    if not start_wizard_sync(state.history_start_date, getattr(request, "app", None)):
+        # A core pipeline is already running; report it instead of starting a
+        # second run whose completion would clear the first run's status.
+        return _download_progress_view(state)
     logger.info(f"开始下载历史数据，起始日期: {state.history_start_date}")
 
     return _download_progress_view(state)

@@ -89,7 +89,7 @@ def shutdown_components(app: Starlette) -> None:
     modes._quote_publisher = None
 
 
-def start_runtime_services(app: Starlette) -> bool:
+def start_runtime_services(app: Starlette, *, catch_up: bool = True) -> bool:
     """Start long-lived workers only for an app whose lifespan is active.
 
     Creating an app must not leave scheduler or factor-run threads polling a
@@ -99,7 +99,9 @@ def start_runtime_services(app: Starlette) -> bool:
     transient failure only repeats the step that failed; ``app.state.
     runtime_services_error`` keeps that failure available to the caller instead
     of reporting success after a warning log. Returns True when every runtime
-    service is running.
+    service is running.  ``catch_up`` is False for a first-install handoff,
+    which has just run the pipeline itself and must not schedule an immediate
+    duplicate maintenance pass.
     """
     runtime = getattr(app.state, "runtime", None)
     if runtime is None or getattr(app.state, "startup_error", None):
@@ -121,7 +123,13 @@ def start_runtime_services(app: Starlette) -> bool:
         if not getattr(app.state, "scheduler_jobs_started", False):
             from quantide.web.pages.system.jobs import _init_scheduler_jobs
 
-            _init_scheduler_jobs()
+            # Keep the default call shape for embedders/tests that patch the
+            # registrar with a zero-argument callable; only the first-install
+            # handoff opts out of the one-shot catch-up pass.
+            if catch_up:
+                _init_scheduler_jobs()
+            else:
+                _init_scheduler_jobs(catch_up=False)
             app.state.scheduler_jobs_started = True
         recover = bool(getattr(app.state, "enforce_single_instance", False))
         factor_tracking_service.start(recover=recover)
