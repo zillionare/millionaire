@@ -452,6 +452,10 @@ class BacktestRunner:
             # Close previous day if exists
             if last_trade_day is not None:
                 close_tm = calendar.replace_time(last_trade_day, 15, 30)
+                # Settle the finished session at its raw close before the real
+                # close callback reads positions; the following clock move
+                # re-settles idempotently rather than duplicating the write.
+                broker.mark_session_close(last_trade_day)
                 self._clock.set_now(close_tm)
                 broker.set_clock(close_tm)
                 strategy._current_time = close_tm
@@ -850,6 +854,9 @@ class BacktestRunner:
     ) -> None:
         if last_trade_day is None:
             return
+        # The final session has no following clock switch, so settle it at its
+        # raw close before the close callback and final liquidation.
+        broker.mark_session_close(last_trade_day)
         close_tm = calendar.replace_time(last_trade_day, 15, 30)
         self._set_strategy_time(strategy, broker, close_tm)
         await strategy.on_day_close(close_tm)
