@@ -231,29 +231,81 @@ def test_d1_down_limit_only_null_is_detected(tmp_path):
     assert windows, "a NULL down_limit must still produce an upgrade window"
 
 
-def test_d1_unfilled_refetch_is_rejected_not_reported_ok(tmp_path, monkeypatch):
-    """If the source still returns NULL limits, the refetch fails and is reported."""
-    stored = _week_frame(limit_null=True)
-    _connected_daily_bars(tmp_path, stored)
+def test_d1_unfilled_refetch_does_not_persist_nulls_or_overwrite(tmp_path, monkeypatch):
+    """A source still returning NULL limits must not overwrite stored valid values."""
+    # 01-02 is stored NULL (needs repair); 01-03 is stored valid and must survive.
+    null_part = _week_frame(limit_null=True).query("date == @WEEK[0]")
+    valid_part = _week_frame(limit_null=False).query("date == @WEEK[1]")
+    stored = pd.concat([null_part, valid_part], ignore_index=True)
+    daily_bars = _connected_daily_bars(tmp_path, stored)
+    valid_before = daily_bars.get(
+        start=WEEK[1], end=WEEK[1], eager_mode=True, cols=["date", "asset", "up_limit"]
+    ).to_pandas()
+
     window = BackfillWindow(WEEK[0], WEEK[1], "upgrade", ("daily_bars",))
     params = maintenance._build_backfill_sync_params(window)
+    assert set(params.daily_refetch_dates) == {WEEK[0]}
 
-    # Replay source that still returns NULL limit fields.
+    # The source returns a NULL limit for 01-02 and nothing outside the window.
     fetcher = _ReplayFetcher(_week_frame(limit_null=True))
     monkeypatch.setattr("quantide.data.fetchers.registry.get_data_fetcher", lambda *a, **k: fetcher)
     config_dir = tmp_path / "config"
     config_dir.mkdir(parents=True)
     previous = set_app_config_dir_override(config_dir)
-    gaps_path = tmp_path / "gaps.json"
     try:
         db.init(tmp_path / "audit.db")
         service = DataSyncService()
         task = service.create_task(params)
-        assert service.run(task.task_id) is False
-        assert "仍为空" in service.get_task(task.task_id).error
+        assert service.run(task.task_id) is True
     finally:
         set_app_config_dir_override(previous)
-    del gaps_path
+
+    # The valid 01-03 row is untouched; the NULL 01-02 row stays NULL (not lost
+    # work), and nothing outside the window was written.
+    valid_after = daily_bars.get(
+        start=WEEK[1], end=WEEK[1], eager_mode=True, cols=["date", "asset", "up_limit"]
+    ).to_pandas()
+    pd.testing.assert_frame_equal(valid_before, valid_after)
+    assert daily_bars.get(start=WEEK[0], end=WEEK[0], eager_mode=True)["up_limit"].null_count() > 0
+    written = daily_bars.get(start=WEEK[0], end=WEEK[1], eager_mode=True)
+    assert set(written["date"].to_list()) <= set(_dates(stored))
+
+
+def test_d1_sanitize_refetch_drops_out_of_window_and_preserves_values(tmp_path, monkeypatch):
+    """The refetch sanitizer never writes dates outside the request or loses a value."""
+    from quantide.service.data_sync import _sanitize_refetch_frame
+
+    stored = _week_frame(limit_null=False)
+    daily_bars = _connected_daily_bars(tmp_path, stored)
+    valid_before = daily_bars.get(
+        start=WEEK[0],
+        end=WEEK[1],
+        eager_mode=True,
+        cols=["date", "asset", "up_limit", "down_limit"],
+    ).to_pandas()
+
+    # Source returns an out-of-window date and NULL limits for an in-window date.
+    response = pd.concat(
+        [
+            _week_frame(limit_null=True).query("date == @WEEK[0]"),
+            _week_frame(limit_null=False)
+            .query("date == @WEEK[1]")
+            .assign(date=WEEK[1] + datetime.timedelta(days=40)),
+        ],
+        ignore_index=True,
+    )
+    clean = _sanitize_refetch_frame(daily_bars, response, {WEEK[0]})
+    days = {day.date() for day in pd.to_datetime(clean["date"])}
+    assert days == {WEEK[0]}, "out-of-window dates must be dropped"
+    # The NULL limit for the in-window date is filled from the stored valid value.
+    assert clean["up_limit"].notna().all()
+    valid_after = daily_bars.get(
+        start=WEEK[0],
+        end=WEEK[1],
+        eager_mode=True,
+        cols=["date", "asset", "up_limit", "down_limit"],
+    ).to_pandas()
+    pd.testing.assert_frame_equal(valid_before, valid_after)
 
 
 def test_d1_settled_limit_gap_is_not_replanned(tmp_path):
@@ -284,6 +336,33 @@ def test_d1_settled_limit_gap_is_not_replanned(tmp_path):
     assert windows == (), "a settled no-band gap must not be re-planned forever"
 
 
+def test_d1_pending_gap_is_replanned_not_sealed(tmp_path):
+    """A retryable pending gap is planned again; only a permanent gap is excluded."""
+    from quantide.service.data_gaps import DataGapRecord, DataGapStore
+
+    stored = _week_frame(limit_null=True)
+    _connected_daily_bars(tmp_path, stored)
+    gaps = DataGapStore(tmp_path / "gaps.json")
+    gaps.record(
+        DataGapRecord(
+            dataset="daily_bars",
+            start=WEEK[0],
+            end=WEEK[1],
+            reason_code="limit_fields_pending",
+            retryable=True,
+        )
+    )
+    original = maintenance._dataset_planned
+    maintenance._dataset_planned = lambda dataset: dataset == "limit_price"
+    try:
+        windows = maintenance._field_upgrade_windows(
+            WEEK[0], WEEK[1], set(_calendar_days()), set(_dates(stored)), gaps
+        )
+    finally:
+        maintenance._dataset_planned = original
+    assert windows, "a temporary miss must remain repairable"
+
+
 def test_d1_executor_refetches_stored_dates_and_fills_fields(tmp_path, monkeypatch):
     stored = _week_frame(limit_null=True)
     daily_bars = _connected_daily_bars(tmp_path, stored)
@@ -312,6 +391,157 @@ def test_d1_executor_refetches_stored_dates_and_fills_fields(tmp_path, monkeypat
     assert filled.filter(pl.col("up_limit") > 0).height == filled.height
     for call in fetcher.calls:
         assert all(WEEK[0] <= day <= WEEK[1] for day in call)
+
+
+def test_d1_new_market_detection_respects_listing_scope(tmp_path, monkeypatch):
+    """A newly supported market is required only once it had a listed security.
+
+    SH/SZ rows with complete limits plus a *pre-listing* BJ date must not plan a
+    refetch; the same date once BJ is listed must.  Pre-open BJ history is never
+    re-grabbed forever.
+    """
+    stored = _week_frame(limit_null=False)
+    _connected_daily_bars(tmp_path, stored)
+    monkeypatch.setattr(maintenance, "_source_supported_markets", lambda: {"SH", "SZ", "BJ"})
+
+    listed_from = WEEK[0]
+    monkeypatch.setattr(
+        "quantide.data.models.stocks.stock_list",
+        SimpleNamespace(
+            size=3,
+            data=pl.DataFrame(
+                {
+                    "asset": ["601598.SH", "300628.SZ", "830799.BJ"],
+                    "list_date": [None, None, listed_from],
+                    "delist_date": [None, None, None],
+                }
+            ),
+        ),
+    )
+    # With BJ listed on the window's first day, the missing BJ market is required.
+    required = maintenance._days_missing_supported_market(sorted(_dates(stored)))
+    assert required, "a listed market with no stored rows must be planned"
+
+    # Move BJ's listing date after the window: nothing is required for it.
+    monkeypatch.setattr(
+        "quantide.data.models.stocks.stock_list",
+        SimpleNamespace(
+            size=3,
+            data=pl.DataFrame(
+                {
+                    "asset": ["601598.SH", "300628.SZ", "830799.BJ"],
+                    "list_date": [None, None, WEEK[1] + datetime.timedelta(days=30)],
+                    "delist_date": [None, None, None],
+                }
+            ),
+        ),
+    )
+    assert maintenance._days_missing_supported_market(sorted(_dates(stored))) == set()
+
+
+def test_d1_confirm_upgrade_positive_and_negative_outcomes(tmp_path, monkeypatch):
+    """_confirm_upgrade resolves a repaired window and surfaces an unfillable one.
+
+    Both outcomes are reached through ``_run_backfill_window`` so the planner,
+    executor, sanitized write and post-run verification are exercised together.
+    """
+    from quantide.service.data_gaps import DataGapStore
+
+    null_frame = _week_frame(limit_null=True)
+    _connected_daily_bars(tmp_path, null_frame)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(parents=True)
+    previous = set_app_config_dir_override(config_dir)
+    try:
+        db.init(tmp_path / "audit.db")
+        service = DataSyncService()
+        monkeypatch.setattr(maintenance, "data_sync_service", service)
+        monkeypatch.setattr(maintenance, "_source_budget", lambda: _AllowBudget())
+        monkeypatch.setattr(maintenance, "_dataset_planned", lambda dataset: True)
+        gaps = DataGapStore(tmp_path / "gaps.json")
+        monkeypatch.setattr("quantide.service.data_gaps.DataGapStore", lambda *a, **k: gaps)
+        window = BackfillWindow(WEEK[0], WEEK[1], "upgrade", ("daily_bars",))
+
+        # Positive: a repaired source fills both limits -> ok, gap resolved.
+        monkeypatch.setattr(
+            "quantide.data.fetchers.registry.get_data_fetcher",
+            lambda *a, **k: _ReplayFetcher(_week_frame(limit_null=False)),
+        )
+        assert maintenance._run_backfill_window(window) == "ok"
+        assert gaps.active() == []
+
+        # Negative (permanent): source returns NULL limits and reports empty.
+        # Re-seed the same connected store with NULL rows for a fresh window.
+        from quantide.data.models.daily_bars import daily_bars
+
+        daily_bars.append_data(null_frame.assign(up_limit=float("nan"), down_limit=float("nan")))
+        monkeypatch.setattr(
+            "quantide.data.fetchers.registry.get_data_fetcher",
+            lambda *a, **k: _ReplayFetcher(_week_frame(limit_null=True)),
+        )
+        # Emulate a permanent source limit on the last task.
+        real_run = service.run
+        monkeypatch.setattr(
+            service,
+            "run",
+            lambda task_id: (real_run(task_id), _mark_empty(service, task_id))[0],
+        )
+        outcome = maintenance._run_backfill_window(window)
+        assert outcome.startswith("limit_fields_unavailable")
+        blocking = gaps.blocking("daily_bars", WEEK[0], WEEK[1])
+        assert blocking and all(not record.retryable for record in blocking)
+    finally:
+        set_app_config_dir_override(previous)
+
+
+def _mark_empty(service: DataSyncService, task_id: str) -> None:
+    service._update_task(task_id, status="failed", error="suspend_d: 返回空数据")
+
+
+def test_d1_transient_miss_stays_retryable_until_attempt_bound(tmp_path, monkeypatch):
+    """A still-NULL refetch with no permanent signal stays retryable, then seals.
+
+    The first miss is not sealed (a temporary gap is never made permanent); after
+    MAX_LIMIT_UPGRADE_ATTEMPTS it becomes a visible non-retryable limitation so a
+    source with no natural band is not re-grabbed forever.
+    """
+    from quantide.service.data_gaps import DataGapStore
+
+    null_frame = _week_frame(limit_null=True)
+    _connected_daily_bars(tmp_path, null_frame)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir(parents=True)
+    previous = set_app_config_dir_override(config_dir)
+    try:
+        db.init(tmp_path / "audit.db")
+        service = DataSyncService()
+        monkeypatch.setattr(maintenance, "data_sync_service", service)
+        monkeypatch.setattr(maintenance, "_source_budget", lambda: _AllowBudget())
+        monkeypatch.setattr(maintenance, "_dataset_planned", lambda dataset: True)
+        monkeypatch.setattr(maintenance, "_upgrade_source_unavailable", lambda window: False)
+        gaps = DataGapStore(tmp_path / "gaps.json")
+        monkeypatch.setattr("quantide.service.data_gaps.DataGapStore", lambda *a, **k: gaps)
+        monkeypatch.setattr(
+            "quantide.data.fetchers.registry.get_data_fetcher",
+            lambda *a, **k: _ReplayFetcher(_week_frame(limit_null=True)),
+        )
+        from quantide.data.models.daily_bars import daily_bars
+
+        window = BackfillWindow(WEEK[0], WEEK[1], "upgrade", ("daily_bars",))
+
+        outcomes = []
+        for _ in range(maintenance.MAX_LIMIT_UPGRADE_ATTEMPTS + 1):
+            daily_bars.append_data(
+                null_frame.assign(up_limit=float("nan"), down_limit=float("nan"))
+            )
+            outcomes.append(maintenance._run_backfill_window(window))
+
+        assert outcomes[0].startswith("limit_fields_pending")
+        assert outcomes[-1].startswith("limit_fields_unavailable")
+        blocking = gaps.blocking("daily_bars", WEEK[0], WEEK[1])
+        assert blocking and all(not record.retryable for record in blocking)
+    finally:
+        set_app_config_dir_override(previous)
 
 
 # ---------------------------------------------------------------------------
