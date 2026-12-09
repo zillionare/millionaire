@@ -598,34 +598,54 @@ def session_bars_since(last: datetime.datetime | None, current: datetime.datetim
     return days * 8 + same_day
 
 
+def slot_index(moment: datetime.datetime) -> int:
+    """Return the decision-slot ordinal (0–7) a 30m instant belongs to.
+
+    Slots skip the lunch break, so a *natural* half-hour delta is wrong:
+    ``11:30`` and ``13:30`` are one decision bar apart, not four.  A close-minus-n
+    decision (``14:57``) maps to the closing ``15:00`` slot, i.e. the same slot as
+    a final-close decision, so both surfaces advance the bar clock identically.
+    """
+    from quantide.service.local_minute_snapshot import MINUTE_SLOT_TIMES
+
+    wall = _naive(moment).time()
+    for index, slot in enumerate(MINUTE_SLOT_TIMES):
+        if wall <= slot:
+            return index
+    return len(MINUTE_SLOT_TIMES) - 1
+
+
 def decision_bars_since(
     last: datetime.datetime | None,
     current: datetime.datetime,
     calendar: Any = None,
 ) -> int:
-    """Count 30m decision bars between two instants by **trading** sessions.
+    """Count 30m decision bars between two instants.
 
-    ``retrain_bars`` is a count of decision bars, so a weekend or holiday between
-    two slots must not manufacture retrain bars.  The exchange calendar supplies
-    the session delta (8 slots per session); when it is unavailable the count
-    falls back to the naive calendar-day rule rather than silently treating a
-    multi-day gap as zero.
+    A decision bar is an actual session slot, counted across **trading** sessions
+    and **slot ordinals**, not wall-clock time: the lunch break adds no bar
+    (``11:30 → 13:30`` is 1), and a weekend/holiday adds no bar either
+    (``Fri 15:00 → Mon 10:00`` is 1).  The exchange calendar supplies the session
+    delta; when it is unavailable the count falls back to calendar days rather
+    than silently treating a multi-day gap as zero.
     """
     if last is None:
         return 1 << 30
+    last_wall = _naive(last)
+    current_wall = _naive(current)
+    last_slot = slot_index(last_wall)
+    current_slot = slot_index(current_wall)
     if calendar is None:
-        return session_bars_since(last, current)
+        day_gap = max(0, (current_wall.date() - last_wall.date()).days)
+        return max(0, day_gap * SLOTS_PER_SESSION + (current_slot - last_slot))
     try:
-        sessions = calendar.day_shift(current.date(), 0)
-        prior = calendar.day_shift(last.date(), 0)
-        day_gap = calendar.count_trading_days(prior, sessions) - 1
+        prior_session = calendar.day_shift(last_wall.date(), 0)
+        current_session = calendar.day_shift(current_wall.date(), 0)
+        session_gap = calendar.count_trading_days(prior_session, current_session) - 1
     except Exception:
-        return session_bars_since(last, current)
-    day_gap = max(0, int(day_gap))
-    same_day = 0
-    if day_gap == 0 and current > last:
-        same_day = int((current - last).total_seconds() // 1800)
-    return day_gap * 8 + same_day
+        session_gap = max(0, (current_wall.date() - last_wall.date()).days)
+    session_gap = max(0, int(session_gap))
+    return max(0, session_gap * SLOTS_PER_SESSION + (current_slot - last_slot))
 
 
 def _naive(tm: datetime.datetime) -> datetime.datetime:
@@ -658,4 +678,5 @@ __all__ = [
     "REQUIRED_DATASETS_30M",
     "decision_bars_since",
     "session_bars_since",
+    "slot_index",
 ]

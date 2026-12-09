@@ -27,6 +27,7 @@ from quantide.strategies.example.lightgbm_30m import (
     LightGBM30mStrategy,
     decision_bars_since,
     session_bars_since,
+    slot_index,
 )
 
 SLOTS = [
@@ -529,33 +530,103 @@ def test_daily_fetch_reaches_past_the_window_for_factor_warmup():
     assert start <= dt.date(2023, 11, 1) - dt.timedelta(days=25)
 
 
-def test_retrain_cadence_counts_trading_sessions_not_calendar_days():
-    """40 decision bars == 5 trading sessions; a weekend adds no retrain bars."""
+class _WeekdayCalendar:
+    """Minimal exchange calendar for cadence tests: Mon–Fri are sessions."""
 
-    class _Calendar:
+    def day_shift(self, day, offset):
+        step = 1 if offset >= 0 else -1
+        remaining = abs(offset)
+        while remaining:
+            day += dt.timedelta(days=step)
+            if day.weekday() < 5:
+                remaining -= 1
+        while day.weekday() >= 5:
+            day += dt.timedelta(days=step)
+        return day
+
+    def count_trading_days(self, start, end):
+        total = 0
+        day = start
+        while day <= end:
+            if day.weekday() < 5:
+                total += 1
+            day += dt.timedelta(days=1)
+        return total
+
+
+def test_slot_index_skips_lunch_and_maps_close_minus_n_to_the_closing_slot():
+    """Slots are ordinals, not wall-clock halves; 14:57 is the 15:00 slot."""
+    assert slot_index(dt.datetime(2024, 1, 2, 10, 0)) == 0
+    assert slot_index(dt.datetime(2024, 1, 2, 11, 30)) == 3
+    # Lunch is not a decision bar: 11:30 -> 13:30 are adjacent slots.
+    assert slot_index(dt.datetime(2024, 1, 2, 13, 30)) == 4
+    assert slot_index(dt.datetime(2024, 1, 2, 15, 0)) == 7
+    # A close-minus-n forming decision (14:57) belongs to the 15:00 slot, so a
+    # final-close replay and a forming decision advance the clock identically.
+    assert slot_index(dt.datetime(2024, 1, 2, 14, 57)) == slot_index(dt.datetime(2024, 1, 2, 15, 0))
+
+
+def test_decision_bars_since_counts_lunch_asone_and_weekends_as_sessions():
+    """The retrain clock counts real slots across sessions, not wall-clock time."""
+    cal = _WeekdayCalendar()
+    # Across the lunch break: one decision bar, not four natural half-hours.
+    assert decision_bars_since(dt.datetime(2024, 1, 2, 11, 30), dt.datetime(2024, 1, 2, 13, 30), cal) == 1
+    # Overnight: Fri 15:00 -> Mon 10:00 is one bar, not 24 calendar-day half-hours.
+    assert decision_bars_since(dt.datetime(2024, 1, 5, 15, 0), dt.datetime(2024, 1, 8, 10, 0), cal) == 1
+    # Same slot on consecutive sessions is eight bars.
+    assert decision_bars_since(dt.datetime(2024, 1, 8, 10, 0), dt.datetime(2024, 1, 9, 10, 0), cal) == 8
+    # A forming 14:57 decision and a final-close 15:00 decision are the same slot.
+    assert decision_bars_since(dt.datetime(2024, 1, 8, 14, 30), dt.datetime(2024, 1, 8, 14, 57), cal) == 1
+    assert decision_bars_since(dt.datetime(2024, 1, 8, 14, 57), dt.datetime(2024, 1, 8, 15, 0), cal) == 0
+
+
+def test_decision_bars_since_handles_a_long_holiday_weekend():
+    """A multi-day market closure adds sessions, never raw calendar days."""
+    cal = _WeekdayCalendar()
+
+    class _HolidayCalendar(_WeekdayCalendar):
+        # Treat 2024-02-12..2024-02-16 (Spring Festival week) as closed.
+        closed = {dt.date(2024, 2, 12), dt.date(2024, 2, 13), dt.date(2024, 2, 14),
+                  dt.date(2024, 2, 15), dt.date(2024, 2, 16)}
+
         def day_shift(self, day, offset):
-            while day.weekday() >= 5:
-                day += dt.timedelta(days=offset)
+            step = 1 if offset >= 0 else -1
+            remaining = abs(offset)
+            while remaining:
+                day += dt.timedelta(days=step)
+                if day.weekday() < 5 and day not in self.closed:
+                    remaining -= 1
+            while day.weekday() >= 5 or day in self.closed:
+                day += dt.timedelta(days=step)
             return day
 
         def count_trading_days(self, start, end):
             total = 0
             day = start
             while day <= end:
-                if day.weekday() < 5:
+                if day.weekday() < 5 and day not in self.closed:
                     total += 1
                 day += dt.timedelta(days=1)
             return total
 
-    friday = dt.datetime(2024, 1, 5, 15, 0)
-    monday = dt.datetime(2024, 1, 8, 10, 0)
-    # Calendar-day counting reads Fri->Mon as 3 days (24 bars); trading sessions read 1.
-    assert session_bars_since(friday, monday) == 24
-    assert decision_bars_since(friday, monday, _Calendar()) == 8
-    # Mon 10:00 -> Fri 10:00 is four trading-session hops (Tue, Wed, Thu, Fri) = 32 bars.
-    next_friday = dt.datetime(2024, 1, 12, 10, 0)
-    assert decision_bars_since(monday, next_friday, _Calendar()) == 32
-    # One more session (Mon 01-15) reaches the configured 40-bar / 5-session retrain.
-    following_monday = dt.datetime(2024, 1, 15, 10, 0)
-    assert decision_bars_since(monday, following_monday, _Calendar()) == 40
-    assert decision_bars_since(monday, following_monday, _Calendar()) >= 40
+    holiday = _HolidayCalendar()
+    # Fri 2024-02-09 15:00 -> Mon 2024-02-19 10:00: 02-12..02-16 are closed, so
+    # 02-19 is the next session and this is one bar. (From Thursday's close it
+    # would be 9, because Friday 02-09 is a full session in between.)
+    assert decision_bars_since(dt.datetime(2024, 2, 9, 15, 0), dt.datetime(2024, 2, 19, 10, 0), holiday) == 1
+    # The naive weekday calendar would overcount the same span; sessions do not.
+    assert decision_bars_since(dt.datetime(2024, 2, 9, 15, 0), dt.datetime(2024, 2, 19, 10, 0), cal) > 1
+
+
+def test_retrain_due_fires_at_the_40_bar_boundary_only():
+    """The 40-decision-bar threshold is inclusive at 40 and false at 39."""
+    cal = _WeekdayCalendar()
+    # From Mon 2024-01-08 10:00, 40 bars = five sessions: Mon 2024-01-15 10:00.
+    start = dt.datetime(2024, 1, 8, 10, 0)
+    assert decision_bars_since(start, dt.datetime(2024, 1, 12, 15, 0), cal) == 39
+    assert decision_bars_since(start, dt.datetime(2024, 1, 15, 10, 0), cal) == 40
+    assert decision_bars_since(start, dt.datetime(2024, 1, 15, 10, 0), cal) >= 40
+    # One slot earlier is still below the threshold.
+    assert decision_bars_since(start, dt.datetime(2024, 1, 12, 15, 0), cal) < 40
+    # The shipped old rule (calendar days * 8) is wrong across the weekend.
+    assert session_bars_since(start, dt.datetime(2024, 1, 15, 10, 0)) == 56
