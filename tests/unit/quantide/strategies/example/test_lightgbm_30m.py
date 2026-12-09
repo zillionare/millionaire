@@ -17,6 +17,7 @@ from quantide.strategies.example._ml_intraday import (
     MINUTE_FACTOR_IDS,
     build_minute_panel,
     feature_columns,
+    training_rows,
 )
 from quantide.strategies.example._ml_intraday_labels import compute_minute_labels
 from quantide.strategies.example.lightgbm_30m import (
@@ -24,6 +25,7 @@ from quantide.strategies.example.lightgbm_30m import (
     POOL_MIN,
     REQUIRED_DATASETS_30M,
     LightGBM30mStrategy,
+    decision_bars_since,
     session_bars_since,
 )
 
@@ -455,3 +457,105 @@ def test_d39_training_excludes_rows_with_null_or_nan_cross_interval_factors():
     insufficient = corrupted.head(MIN_TRAINING_ROWS + 14)
     with pytest.raises(InsufficientMinuteTrainingData):
         MinuteRankModel().fit(insufficient)
+
+
+def _timestamped_rows(count: int, per_timestamp: int = 3) -> pl.DataFrame:
+    """``count`` distinct 30m timestamps, ``per_timestamp`` assets each, all matured."""
+    rows = []
+    start = dt.datetime(2024, 1, 2, 10, 0)
+    for index in range(count):
+        stamp = start + dt.timedelta(minutes=30 * index)
+        for asset_index in range(per_timestamp):
+            rows.append(
+                {
+                    "date": stamp,
+                    "asset": f"{asset_index:06d}.SZ",
+                    "exit_date": stamp + dt.timedelta(days=1),
+                    "label": 0.01 * asset_index + 0.001 * index,
+                    "f1": float(index),
+                }
+            )
+    return pl.DataFrame(rows).with_columns(pl.col("date").cast(pl.Datetime("ms")))
+
+
+def test_training_window_counts_distinct_timestamps_not_rows():
+    """The window is the last N decision timestamps, each with its whole cross-section."""
+    panel = _timestamped_rows(count=6, per_timestamp=3)
+    decision_time = dt.datetime(2024, 1, 9, 10, 0)
+    window = training_rows(panel, decision_time, train_window_bars=2)
+    assert window["date"].n_unique() == 2
+    assert window.height == 6  # every asset at both timestamps, not the last 2 rows
+    assert sorted(window["date"].unique().to_list()) == [
+        dt.datetime(2024, 1, 2, 12, 0),
+        dt.datetime(2024, 1, 2, 12, 30),
+    ]
+    # Deterministic tie ordering: timestamp then asset, whatever the input order.
+    shuffled = panel.sample(fraction=1.0, shuffle=True, seed=7)
+    reordered = training_rows(shuffled, decision_time, train_window_bars=2)
+    assert reordered.equals(window)
+
+
+def test_training_window_purges_unmatured_labels_before_counting():
+    """A label whose exit has not closed is excluded before the timestamp window is cut."""
+    panel = _timestamped_rows(count=4, per_timestamp=2).with_columns(
+        pl.lit(dt.datetime(2024, 1, 2, 15, 0), dtype=pl.Datetime("ms")).alias("exit_date")
+    )
+    # The newest timestamp's exit is days away; the other three mature at 15:00.
+    panel = panel.with_columns(
+        pl.when(pl.col("date") == dt.datetime(2024, 1, 2, 11, 30))
+        .then(pl.lit(dt.datetime(2024, 1, 8, 10, 0), dtype=pl.Datetime("ms")))
+        .otherwise(pl.col("exit_date"))
+        .alias("exit_date")
+    )
+    decision_time = dt.datetime(2024, 1, 2, 15, 0)
+    window = training_rows(panel, decision_time, train_window_bars=2)
+    # Only 10:30 and 11:00 are both matured and within the last two timestamps.
+    assert window["date"].n_unique() == 2
+    assert dt.datetime(2024, 1, 2, 11, 30) not in window["date"].unique().to_list()
+    assert window.height == 4
+
+
+def test_daily_fetch_reaches_past_the_window_for_factor_warmup():
+    """The daily fetch must cover ma20_slope's warm-up before the window's first bar."""
+    assets = _assets()
+    strategy, _ = _strategy(_pool_bars(assets), _daily_bars(assets), assets)
+    # Anchor on the earliest fetched minute bar, which can be older than a
+    # calendar-day estimate of the bar-count window.
+    strategy._earliest_bar = dt.datetime(2023, 11, 1, 10, 0)
+    warmup_days = strategy._daily_warmup_days()
+    # 25-session warm-up doubled for calendar days plus a holiday margin.
+    assert warmup_days >= 2 * 25
+    start = strategy._earliest_bar.date() - dt.timedelta(days=warmup_days)
+    assert start <= dt.date(2023, 11, 1) - dt.timedelta(days=25)
+
+
+def test_retrain_cadence_counts_trading_sessions_not_calendar_days():
+    """40 decision bars == 5 trading sessions; a weekend adds no retrain bars."""
+
+    class _Calendar:
+        def day_shift(self, day, offset):
+            while day.weekday() >= 5:
+                day += dt.timedelta(days=offset)
+            return day
+
+        def count_trading_days(self, start, end):
+            total = 0
+            day = start
+            while day <= end:
+                if day.weekday() < 5:
+                    total += 1
+                day += dt.timedelta(days=1)
+            return total
+
+    friday = dt.datetime(2024, 1, 5, 15, 0)
+    monday = dt.datetime(2024, 1, 8, 10, 0)
+    # Calendar-day counting reads Fri->Mon as 3 days (24 bars); trading sessions read 1.
+    assert session_bars_since(friday, monday) == 24
+    assert decision_bars_since(friday, monday, _Calendar()) == 8
+    # Mon 10:00 -> Fri 10:00 is four trading-session hops (Tue, Wed, Thu, Fri) = 32 bars.
+    next_friday = dt.datetime(2024, 1, 12, 10, 0)
+    assert decision_bars_since(monday, next_friday, _Calendar()) == 32
+    # One more session (Mon 01-15) reaches the configured 40-bar / 5-session retrain.
+    following_monday = dt.datetime(2024, 1, 15, 10, 0)
+    assert decision_bars_since(monday, following_monday, _Calendar()) == 40
+    assert decision_bars_since(monday, following_monday, _Calendar()) >= 40
