@@ -580,42 +580,75 @@ _LIMIT_FIELD_COLUMNS = ("up_limit", "down_limit")
 def _sanitize_refetch_frame(daily_bars: Any, frame: Any, allowed: set[datetime.date]) -> Any:
     """Constrain a refetch frame to the request and preserve existing values.
 
-    * dates outside ``allowed`` are dropped (a source returning a wider range
-      must not write sessions the planner never asked for);
-    * a NULL ``up_limit``/``down_limit`` in the response keeps the stored value,
-      so a transient miss cannot overwrite a previously valid limit.
-    A fully-filled response is returned unchanged.
+    * ``date`` and ``asset`` are required identity columns; without them the
+      write cannot be scoped, so an incomplete schema is rejected (nothing is
+      persisted);
+    * dates outside ``allowed`` are always dropped, even when a limit column is
+      absent from the response — a wider response must never write sessions the
+      planner did not ask for;
+    * a missing or NULL ``up_limit``/``down_limit`` keeps the stored value, so a
+      transient/partial response neither overwrites a valid limit nor invents a
+      column out of nothing.
     """
     import pandas as pd
 
     if frame is None or len(frame) == 0:
         return frame
-    present = [name for name in _LIMIT_FIELD_COLUMNS if name in frame.columns]
-    if not present:
-        return frame
+    missing_identity = [name for name in ("date", "asset") if name not in frame.columns]
+    if missing_identity:
+        raise ValueError(f"字段补齐响应缺少标识列: {', '.join(missing_identity)}")
     result = frame.copy()
-    result["_day"] = pd.to_datetime(result["date"]).dt.date
+    date_dtype = result["date"].dtype
+    result["_day"] = pd.to_datetime(result["date"], errors="coerce").dt.date
     result = result[result["_day"].isin(allowed)].drop(columns="_day").reset_index(drop=True)
-    if len(result) == 0 or not _null_limit_rows(result):
+    if len(result) == 0:
         return result
-    existing = daily_bars.get(
-        start=min(allowed), end=max(allowed), eager_mode=True, cols=["date", "asset", *present]
-    )
-    if existing is None or existing.is_empty():
-        return result
-    stored = existing.to_pandas()
-    # Normalise both ``date`` columns to plain dates so a datetime precision
-    # difference (ms vs ns) can't make the merge fail or miss a match.
     result = result.assign(date=pd.to_datetime(result["date"]).dt.date)
-    stored = stored.assign(date=pd.to_datetime(stored["date"]).dt.date)
-    merged = result.merge(stored, on=["date", "asset"], how="left", suffixes=("", "_stored"))
-    for name in present:
+    stored = _stored_limit_frame(daily_bars, allowed)
+    result = _fill_absent_limit_columns(result, stored)
+    if stored is not None and _null_limit_rows(result):
+        result = _backfill_null_limits(result, stored)
+    return result.assign(date=result["date"].astype(date_dtype))
+
+
+def _fill_absent_limit_columns(result: Any, stored: Any) -> Any:
+    """Add any missing limit column from stored values, or reject the response."""
+    absent = [name for name in _LIMIT_FIELD_COLUMNS if name not in result.columns]
+    if not absent:
+        return result
+    if stored is None or not set(absent).issubset(stored.columns):
+        raise ValueError(f"字段补齐响应缺少必需列且无现存值: {', '.join(absent)}")
+    for name in absent:
+        result[name] = (
+            result[["date", "asset"]]
+            .merge(stored[["date", "asset", name]], on=["date", "asset"], how="left")[name]
+            .to_numpy()
+        )
+    return result
+
+
+def _backfill_null_limits(result: Any, stored: Any) -> Any:
+    """Replace NULL limit values with the stored value for the same (date, asset)."""
+    fill = stored[["date", "asset", *_LIMIT_FIELD_COLUMNS]]
+    merged = result.merge(fill, on=["date", "asset"], how="left", suffixes=("", "_stored"))
+    for name in _LIMIT_FIELD_COLUMNS:
         stored_column = f"{name}_stored"
         if stored_column not in merged.columns:
             continue
         merged[name] = merged[name].where(merged[name].notna(), merged[stored_column])
         merged = merged.drop(columns=stored_column)
     return merged
+
+
+def _stored_limit_frame(daily_bars: Any, allowed: set[datetime.date]) -> Any:
+    """Return the stored rows for the requested window, or None when empty."""
+    import pandas as pd
+
+    existing = daily_bars.get(start=min(allowed), end=max(allowed), eager_mode=True)
+    if existing is None or existing.is_empty():
+        return None
+    stored = existing.to_pandas()
+    return stored.assign(date=pd.to_datetime(stored["date"]).dt.date)
 
 
 def _null_limit_rows(frame: Any) -> int:

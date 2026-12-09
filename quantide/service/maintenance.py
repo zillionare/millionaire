@@ -26,10 +26,12 @@ DEFAULT_DAILY_SYNC_CRON = "35 17,18 * * 1-5"
 DEFAULT_DAILY_READY_TIME = datetime.time(17, 35)
 
 MAX_BACKFILL_WINDOWS_PER_RUN = 12
-#: Attempts before an unrepaired limit-field gap is treated as a source with no
-#: natural band and sealed as a visible, non-retryable limitation.  A transient
-#: miss is retried at least this many times before it is ever sealed.
-MAX_LIMIT_UPGRADE_ATTEMPTS = 3
+#: Base/ceiling for the expiring backoff applied to an unrepaired limit-field
+#: gap.  The gap stays retryable and is re-planned once the deadline passes, so
+#: a fixed credential/quota or added market/price band is picked up again; it is
+#: never permanently sealed.
+LIMIT_BACKOFF_BASE = datetime.timedelta(hours=6)
+LIMIT_BACKOFF_MAX = datetime.timedelta(days=1)
 
 
 def _parse_earliest_cron_time(cron_expr: str) -> datetime.time:
@@ -98,7 +100,8 @@ def maintain_data() -> str:
     windows = _backfill_windows(settings.epoch, end)
     if not windows:
         _trigger_factor_refresh()
-        return "数据已完整，无需补全"
+        deferred = _deferred_gap_summary()
+        return f"数据已完整，无需补全{deferred}"
 
     completed = 0
     skipped = 0
@@ -120,6 +123,30 @@ def maintain_data() -> str:
     suffix = f"，剩余 {remaining} 个窗口" if remaining else ""
     pause_text = f"，已暂停：{paused}" if paused else ""
     return f"数据维护完成 {completed} 个窗口{suffix}{pause_text}"
+
+
+def _deferred_gap_summary() -> str:
+    """Describe still-open limit/minute gaps so an empty plan never reads complete.
+
+    A gap inside its backoff is intentionally deferred, not resolved; the summary
+    says so and the next run re-probes it once the deadline passes.
+    """
+    from quantide.service.data_gaps import DataGapStore
+
+    try:
+        active = DataGapStore().active()
+    except Exception:
+        return ""
+    if not active:
+        return ""
+    blocked = sum(1 for record in active if record.reason_code == "limit_fields_source_blocked")
+    pending = sum(1 for record in active if record.reason_code == "limit_fields_pending")
+    parts = []
+    if blocked:
+        parts.append(f"{blocked} 段涨跌停字段待源恢复后重试")
+    if pending:
+        parts.append(f"{pending} 段涨跌停字段待补齐")
+    return f"；仍有 {('、'.join(parts))}，稍后自动重试" if parts else ""
 
 
 def _current_dataset_dates() -> dict[str, set[datetime.date]]:
@@ -286,7 +313,7 @@ def _field_upgrade_windows(
     # even when its SH/SZ rows carry limit fields.  ``daily_bars`` dedupes by
     # (date, asset), so a refetch adds the new market without dropping others.
     missing_fields |= _days_missing_supported_market(sorted(stored))
-    missing_fields = _exclude_settled_limit_gaps(missing_fields, end, gap_store)
+    missing_fields = _exclude_cooling_limit_gaps(missing_fields, end, gap_store)
     if not missing_fields:
         return ()
     from quantide.service.data_backfill import plan_backfill
@@ -302,21 +329,25 @@ def _field_upgrade_windows(
     )[:MAX_BACKFILL_WINDOWS_PER_RUN]
 
 
-def _exclude_settled_limit_gaps(
+def _exclude_cooling_limit_gaps(
     days: set[datetime.date], end: datetime.date, gap_store: Any | None
 ) -> set[datetime.date]:
-    """Drop days already recorded as an unfillable limit-field gap."""
+    """Defer days whose limit-field gap is inside its backoff window.
+
+    Only a still-cooling retryable gap is skipped, so the window is parked until
+    its deadline and then re-probed — never permanently withheld.
+    """
     if not days:
         return days
     from quantide.service.data_gaps import DataGapStore
 
     store = gap_store or DataGapStore()
-    settled: set[datetime.date] = set()
-    for record in store.blocking("daily_bars", min(days), end):
-        if record.reason_code != "limit_fields_unavailable":
+    cooling: set[datetime.date] = set()
+    for record in store.cooling("daily_bars", min(days), end):
+        if record.reason_code not in {"limit_fields_pending", "limit_fields_source_blocked"}:
             continue
-        settled.update(day for day in days if record.start <= day <= record.end)
-    return days - settled
+        cooling.update(day for day in days if record.start <= day <= record.end)
+    return days - cooling
 
 
 def _days_missing_supported_market(days: list[datetime.date]) -> set[datetime.date]:
@@ -518,10 +549,12 @@ def _run_backfill_window(window: BackfillWindow) -> str:
     ran = data_sync_service.run(task.task_id)
     # An upgrade window always re-reads stored rows for verification, whether the
     # task reported success (a source that returned NULL limits) or failure (a
-    # transient stop that may have written only part).  Other phases only care
-    # about the task result.
+    # transient stop that may have written only part).  The failed task's own
+    # record is handed to verification so it classifies the source from the real
+    # outcome, never from a guessed recent task.
     if window.phase == "upgrade":
-        return _confirm_upgrade(window)
+        result = None if ran else data_sync_service.get_task(task.task_id)
+        return _confirm_upgrade(window, result)
     if ran:
         for dataset in window.datasets:
             _resolve_gap(dataset, window)
@@ -546,18 +579,19 @@ def _run_backfill_window(window: BackfillWindow) -> str:
     return "skip"
 
 
-def _confirm_upgrade(window: BackfillWindow) -> str:
+def _confirm_upgrade(window: BackfillWindow, result: Any = None) -> str:
     """Verify an upgrade window from stored rows, on success *and* failure.
 
     The check reads the still-incomplete sessions in the window (NULL ``up_limit``
     or ``down_limit``, or a listed market with no stored row):
-    * repaired -> resolve the field gap and report "ok";
-    * the source is confirmed unable to serve this data (permission/empty/auth),
-      or the window has already been retried ``MAX_LIMIT_UPGRADE_ATTEMPTS``
-      times without repair -> a visible, non-retryable ``limit_fields_unavailable``
-      gap is recorded so the limitation is surfaced and not refetched in a loop;
-    * otherwise a transient/rate/unknown miss -> the gap stays retryable, so a
-      temporary miss is never sealed as permanent on its first occurrence.
+    * repaired -> resolve the gap and report "ok";
+    * unrepaired and a *reliable* source signal (a real failed task classified as
+      auth/permission/quota/empty, or a definitive "no natural band" business
+      proof) -> record a retryable gap with an **expiring backoff** that the user
+      sees in the maintenance summary.  Nothing is permanently sealed, so a fixed
+      credential/quota or added market/price band is retried after the deadline;
+    * a plain transient/unknown miss -> a retryable pending gap with a short
+      backoff.  Neither branch ever marks the window permanently unfillable.
     """
     sessions = sorted(trading_sessions(calendar, window.start, window.end))
     remaining = _days_missing_limit_fields(sessions) | _days_missing_supported_market(sessions)
@@ -566,64 +600,54 @@ def _confirm_upgrade(window: BackfillWindow) -> str:
         return "ok"
     from quantide.service.data_gaps import record_data_gap
 
-    if _upgrade_source_unavailable(window) or _upgrade_attempts_exhausted(window):
-        record_data_gap(
-            dataset="daily_bars",
-            start=window.start,
-            end=window.end,
-            reason_code="limit_fields_unavailable",
-            source=get_settings().data_source,
-            retryable=False,
-        )
-        return f"limit_fields_unavailable: {len(remaining)} 个交易日仍不完整"
+    source_blocked = _upgrade_source_blocked(result)
+    retry_after = datetime.datetime.now() + _upgrade_backoff(window, source_blocked)
+    reason = "limit_fields_source_blocked" if source_blocked else "limit_fields_pending"
     record_data_gap(
         dataset="daily_bars",
         start=window.start,
         end=window.end,
-        reason_code="limit_fields_pending",
+        reason_code=reason,
         source=get_settings().data_source,
         retryable=True,
+        retry_after=retry_after,
     )
-    return f"limit_fields_pending: {len(remaining)} 个交易日待补齐"
+    if source_blocked:
+        return f"{reason}: {len(remaining)} 个交易日待补齐（源不可用，稍后重试）"
+    return f"{reason}: {len(remaining)} 个交易日待补齐"
 
 
-def _upgrade_attempts_exhausted(window: BackfillWindow) -> bool:
-    """Report whether this window has been retried the allowed number of times."""
+def _upgrade_source_blocked(result: Any) -> bool:
+    """Classify the actual failed task; quota/auth/permission are retryable later."""
+    if result is None:
+        return False
+    from quantide.data.fetchers.budget import DataSourceErrorKind, source_error_kind
+
+    kind = source_error_kind(result.error or result.message or "")
+    return kind in {
+        DataSourceErrorKind.AUTH_ERROR,
+        DataSourceErrorKind.PERMISSION_DENIED,
+        DataSourceErrorKind.QUOTA_EXHAUSTED,
+        DataSourceErrorKind.EMPTY_DATA,
+    }
+
+
+def _upgrade_backoff(window: BackfillWindow, source_blocked: bool) -> datetime.timedelta:
+    """Exponential, capped backoff from the persisted attempt count for this window."""
     from quantide.service.data_gaps import DataGapStore
 
+    prior = 0
     for record in DataGapStore().active():
-        if record.dataset != "daily_bars" or record.reason_code != "limit_fields_pending":
-            continue
-        if record.start == window.start and record.end == window.end:
-            return record.attempts >= MAX_LIMIT_UPGRADE_ATTEMPTS
-    return False
-
-
-def _upgrade_source_unavailable(window: BackfillWindow) -> bool:
-    """Report whether the last window attempt failed with a permanent source limit."""
-    task = _latest_window_task(window)
-    if task is None or task.status == "done":
-        return False
-    from quantide.data.fetchers.budget import BATCH_FATAL_KINDS, source_error_kind
-
-    kind = source_error_kind(task.error or task.message or "")
-    return kind in BATCH_FATAL_KINDS or kind.value == "empty_data"
-
-
-def _latest_window_task(window: BackfillWindow) -> Any:
-    """Return the most recent persisted task whose params match this window."""
-    try:
-        for task in data_sync_service.list_tasks(limit=10):
-            params = task.to_params()
-            if (
-                params.get("start_date") == window.start.isoformat()
-                and params.get("end_date") == window.end.isoformat()
-                and params.get("daily_refetch_dates")
-            ):
-                return task
-    except Exception:
-        return None
-    return None
+        if (
+            record.dataset == "daily_bars"
+            and record.reason_code in {"limit_fields_pending", "limit_fields_source_blocked"}
+            and record.start == window.start
+            and record.end == window.end
+        ):
+            prior = max(prior, record.attempts)
+    base = LIMIT_BACKOFF_MAX if source_blocked else LIMIT_BACKOFF_BASE
+    scaled: datetime.timedelta = base * (2 ** min(prior, 6))
+    return min(LIMIT_BACKOFF_MAX, scaled)
 
 
 def _upgrade_target_dates(window: BackfillWindow) -> set[datetime.date]:

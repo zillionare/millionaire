@@ -27,9 +27,22 @@ class DataGapRecord:
     first_seen: datetime.datetime | None = None
     last_attempt: datetime.datetime | None = None
     resolved_at: datetime.datetime | None = None
+    #: A retryable gap may carry a backoff deadline; while it is in the future the
+    #: planner defers it, but it is never permanently sealed and becomes eligible
+    #: again once the deadline passes (or a re-auth/fix resolves it).
+    retry_after: datetime.datetime | None = None
 
     def overlaps(self, start: datetime.date, end: datetime.date) -> bool:
         return self.start <= end and start <= self.end
+
+    def is_cooling(self, now: datetime.datetime | None = None) -> bool:
+        """Whether a backoff deadline still defers this retryable gap."""
+        return (
+            self.retryable
+            and self.resolved_at is None
+            and self.retry_after is not None
+            and self.retry_after > (now or datetime.datetime.now())
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -43,6 +56,7 @@ class DataGapRecord:
             "first_seen": self.first_seen.isoformat() if self.first_seen else None,
             "last_attempt": self.last_attempt.isoformat() if self.last_attempt else None,
             "resolved_at": self.resolved_at.isoformat() if self.resolved_at else None,
+            "retry_after": self.retry_after.isoformat() if self.retry_after else None,
         }
 
     @staticmethod
@@ -64,6 +78,7 @@ class DataGapRecord:
             first_seen=_datetime(payload.get("first_seen")),
             last_attempt=_datetime(payload.get("last_attempt")),
             resolved_at=_datetime(payload.get("resolved_at")),
+            retry_after=_datetime(payload.get("retry_after")),
         )
 
 
@@ -99,6 +114,24 @@ class DataGapStore:
         with self._lock:
             return [record for record in self._load() if record.resolved_at is None]
 
+    def cooling(
+        self,
+        dataset: str,
+        start: datetime.date,
+        end: datetime.date,
+        now: datetime.datetime | None = None,
+    ) -> list[DataGapRecord]:
+        """Return retryable gaps still within their backoff deadline."""
+        moment = now or datetime.datetime.now()
+        with self._lock:
+            return [
+                record
+                for record in self._load()
+                if record.dataset == dataset
+                and record.overlaps(start, end)
+                and record.is_cooling(moment)
+            ]
+
     def blocking(
         self,
         dataset: str,
@@ -133,6 +166,7 @@ class DataGapStore:
                         attempts=existing.attempts + 1,
                         last_attempt=datetime.datetime.now(),
                         resolved_at=None,
+                        retry_after=record.retry_after,
                     )
                     records[index] = updated
                     self._save(records)
@@ -176,6 +210,7 @@ def record_data_gap(
     reason_code: str,
     source: str = "",
     retryable: bool = False,
+    retry_after: datetime.datetime | None = None,
     store: DataGapStore | None = None,
 ) -> DataGapRecord:
     """Persist a gap and mirror unfillable gaps into the risk event center."""
@@ -187,6 +222,7 @@ def record_data_gap(
             reason_code=reason_code,
             source=source,
             retryable=retryable,
+            retry_after=retry_after,
         )
     )
     if record.retryable:
