@@ -85,3 +85,30 @@ def test_strategy_rejects_model_with_invalid_dates(tmp_path, monkeypatch):
     reloaded = LightGBM1DStrategy(_Broker(), {"retrain_days": 5})
     assert reloaded._load_model_from_store(datetime.date(2026, 10, 27)) is False
     assert reloaded._model is None
+
+def test_load_rejects_prior_ridge_artifact_when_lightgbm_is_required(tmp_path, monkeypatch):
+    """The fixed LightGBM strategy never scores a stored Prior-Ridge model (R6)."""
+    monkeypatch.setattr(model_store_module.model_store, "root", tmp_path)
+    saver = LightGBM1DStrategy(_Broker(), {"retrain_days": 5})
+    training = pl.DataFrame(
+        {"date": [datetime.date(2026, 10, 24)], "asset": ["000001.SZ"]}
+    )
+    saver._save_model_artifact(
+        {"engine": "ridge"},
+        "Prior-Ridge",
+        training,
+        effective_from=datetime.date(2026, 10, 27),
+    )
+
+    reloaded = LightGBM1DStrategy(_Broker(), {"retrain_days": 5})
+    assert reloaded._load_model_from_store(datetime.date(2026, 10, 27)) is False
+    assert reloaded._model is None
+    assert reloaded._model_pending is True
+    assert reloaded._model_engine != "Prior-Ridge"
+
+    # An offline comparison that explicitly opts out may still reload it.
+    offline = LightGBM1DStrategy(_Broker(), {"retrain_days": 5})
+    offline.use_lightgbm = False
+    assert offline._load_model_from_store(datetime.date(2026, 10, 27)) is True
+    assert offline._model == {"engine": "ridge"}
+    assert offline._model_engine == "Prior-Ridge"

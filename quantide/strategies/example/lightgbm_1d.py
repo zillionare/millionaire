@@ -6,6 +6,7 @@ import datetime
 import hashlib
 import importlib
 import pickle
+from collections.abc import Mapping
 from typing import Any, cast
 
 import polars as pl
@@ -28,8 +29,15 @@ from quantide.factors.universe import UniverseFilterConfig
 from quantide.service.backtest_options import resolve_execution as _resolve_execution
 from quantide.service.backtest_options import resolve_fill_mode as _resolve_fill_mode
 from quantide.service.model_store import ModelArtifact, model_key, model_store
-from quantide.strategies.example import _ml_support
+from quantide.strategies.example import _ml_panel, _ml_support
 from quantide.strategies.example._ml_explanation import MLExplanation
+from quantide.strategies.example._ml_observability import (
+    clear_last_provenance,
+    extract_saved_provenance,
+    resolve_decision_full_ranking,
+    strategy_provenance,
+    take_last_provenance,
+)
 from quantide.strategies.example._ml_rank import MLRank
 from quantide.strategies.example._ml_rebalance import MLRebalance
 from quantide.strategies.example._ml_selection import SelectionOptions
@@ -41,9 +49,9 @@ from quantide.strategies.example._ml_support import (  # noqa: F401
     _LABEL_CACHE,
     _LABEL_CACHE_MAX,
     _PANEL_CACHE,
-    _PANEL_CACHE_MAX,
     LABEL_KINDS,
     UNIVERSE_MODES,
+    InsufficientTrainingDataError,
     _attach_historical_eligibility,
     _bars_fingerprint,
     _cap_universe,
@@ -54,6 +62,7 @@ from quantide.strategies.example._ml_support import (  # noqa: F401
     _ensure_data_connected,
     _filter_liquid_universe,
     _fit_ml_model,
+    _fit_ml_model_with_provenance,
     _format_candidate_rows,
     _future_return_horizon,
     _index_pit_universe,
@@ -82,7 +91,6 @@ def _cache_backtest_feature_panel(
     self: LightGBM1DStrategy,
     raw_panel: pl.DataFrame,
     signal_date: datetime.date,
-    fetch_end: datetime.date,
     panel_key: tuple[Any, ...],
 ) -> None:
     """Compute and cache the normalized feature panel for the backtest window."""
@@ -90,20 +98,17 @@ def _cache_backtest_feature_panel(
     feat_panel = compute_feature_panel(
         raw_panel, self.selected_features, stock_meta=stock_meta, interval=self.bar_interval
     )
-    self._cached_norm_panel = _attach_historical_eligibility(
+    panel = _attach_historical_eligibility(
         self,
         standardize_features(
             feat_panel, self.selected_features or all_factor_ids(self.bar_interval)
         ),
     )
     self._panel_identity_token = _ml_support._panel_identity(self)
-    self._panel_start = signal_date
-    self._panel_end = fetch_end
+    _ml_panel.remember_panel(self, panel, signal_date, self._universe_assets)
     is_live = getattr(self.broker, "_bt_start", None) is None
     if not is_live:
-        if len(_PANEL_CACHE) >= _PANEL_CACHE_MAX:
-            _PANEL_CACHE.pop(next(iter(_PANEL_CACHE)))
-        _PANEL_CACHE[panel_key] = self._cached_norm_panel
+        _ml_panel.store_panel_entry(self, panel, panel_key, signal_date)
 
 
 PIPELINE_VERSION = _pipeline_version(__file__)
@@ -273,7 +278,15 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         self._panel_start: datetime.date | None = None
         self._panel_end: datetime.date | None = None
         self._panel_identity_token: tuple[Any, ...] | None = None
+        #: 选股池按 universe_rebalance_days 复用；窗口内每日刷新的是特征面板。
+        self._universe_start: datetime.date | None = None
+        self._universe_end: datetime.date | None = None
+        self._universe_assets: list[str] | None = None
         self._universe_diagnostics: dict[str, Any] = {}
+        #: Which matured samples the current model was actually fitted on.
+        self._model_provenance: dict[str, Any] = {}
+        #: Whole scored cross-section of the last ranking call (not just top-K).
+        self._last_full_ranking: list[dict[str, Any]] = []
 
     async def init(self) -> None:
         """Initialize strategy state and log configuration."""
@@ -301,39 +314,51 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
     def _is_live_mode(self) -> bool:
         return getattr(self.broker, "_bt_start", None) is None
 
+    def _model_usable(
+        self, meta: ModelArtifact, day: datetime.date | None
+    ) -> tuple[datetime.date, datetime.date] | None:
+        """Return ``(effective_from, train_end)`` for a loadable artifact, else ``None``.
+
+        An artifact is rejected when its key/pipeline version no longer matches,
+        when the fixed-LightGBM strategy would adopt a stored Prior-Ridge model
+        (R6), when a date is malformed, or when it is not yet effective on ``day``.
+        """
+        if meta.model_key != self._model_key:
+            return None
+        if meta.pipeline_version and meta.pipeline_version != PIPELINE_VERSION:
+            return None
+        if self.use_lightgbm and str(meta.engine or "") == "Prior-Ridge":
+            self.log(
+                "拒绝加载 Prior-Ridge 旧模型：策略固定使用 LightGBM，等待后台重训",
+                level="WARNING",
+            )
+            return None
+        try:
+            effective = datetime.date.fromisoformat(str(meta.effective_from))
+            train_end = datetime.date.fromisoformat(str(meta.train_end))
+        except Exception:
+            return None
+        if day is not None and effective > day:
+            return None
+        return effective, train_end
+
     def _load_model_from_store(
         self, day: datetime.date | None = None, model_ref: str | None = None
     ) -> bool:
         """加载最新或指定不可变模型；只接受 effective_from <= day 的版本。"""
         ref = model_ref or str(self.config.get("_model_ref") or "") or None
         model, meta = model_store.load_ref(ref) if ref else model_store.load(self._model_key)
-        if model is None or meta is None:
+        usable = self._model_usable(meta, day) if model is not None and meta is not None else None
+        if model is None or meta is None or usable is None:
             self._model_pending = True
             return False
-        if meta.model_key != self._model_key:
-            self._model_pending = True
-            return False
-        if meta.pipeline_version and meta.pipeline_version != PIPELINE_VERSION:
-            self._model_pending = True
-            return False
-        try:
-            effective = datetime.date.fromisoformat(str(meta.effective_from))
-        except Exception:
-            self._model_pending = True
-            return False
-        if day is not None and effective > day:
-            self._model_pending = True
-            return False
-        try:
-            train_end = datetime.date.fromisoformat(str(meta.train_end))
-        except Exception:
-            self._model_pending = True
-            return False
+        effective, train_end = usable
         self._model = model
         self._model_ref = str((meta.extra or {}).get("model_ref") or "")
         self._model_engine = meta.engine or self._model_engine
         self._model_train_end = train_end
         self._model_effective_from = effective
+        self._model_provenance = extract_saved_provenance(meta.extra)
         self._model_pending = False
         return True
 
@@ -346,6 +371,10 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
             return False
         return elapsed >= self.retrain_days
 
+    def provenance(self) -> dict[str, Any]:
+        """Report the model identity and the matured samples it was fitted on."""
+        return strategy_provenance(self)
+
     def _save_model_artifact(
         self,
         model: object | None,
@@ -353,6 +382,7 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         training_frame: pl.DataFrame,
         *,
         effective_from: datetime.date,
+        provenance: Mapping[str, Any] | None = None,
     ) -> None:
         if model is None or training_frame is None or training_frame.is_empty():
             return
@@ -381,6 +411,7 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
                     "label_kind": self.label_kind,
                     "train_window": self.train_window,
                     "seed": self.seed,
+                    **dict(provenance if provenance is not None else self._model_provenance),
                 },
             )
             is_research = getattr(self.broker, "_bt_start", None) is not None
@@ -392,6 +423,9 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
             self._model_ref = str((saved.extra or {}).get("model_ref") or "")
             self._model_train_end = train_end
             self._model_effective_from = effective_from
+            self._model_provenance = dict(
+                provenance if provenance is not None else self._model_provenance
+            )
         except Exception as exc:  # pragma: no cover - 持久化失败不应中断策略
             self.log(f"模型落盘失败: {exc}", level="WARNING")
 
@@ -412,16 +446,23 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         if train_df.is_empty():
             self._model_pending = True
             return False
-        model, engine = _fit_ml_model(
-            train_df,
-            train_window=self.train_window,
-            horizon=self.future_return_horizon,
-            use_lightgbm=self.use_lightgbm,
-            feature_cols=self.selected_features or all_factor_ids(self.bar_interval),
-            label_cache_key=self._panel_cache_key(day),
-            label_kind=self.label_kind,
-            seed=self.seed,
-        )
+        clear_last_provenance()
+        try:
+            model, engine = _fit_ml_model(
+                train_df,
+                train_window=self.train_window,
+                horizon=self.future_return_horizon,
+                use_lightgbm=self.use_lightgbm,
+                feature_cols=self.selected_features or all_factor_ids(self.bar_interval),
+                label_cache_key=self._panel_cache_key(day),
+                label_kind=self.label_kind,
+                seed=self.seed,
+            )
+        except InsufficientTrainingDataError as exc:
+            self.log(f"模型训练数据不足: {exc}", level="WARNING")
+            self._model_pending = self._model is None
+            return False
+        self._model_provenance = take_last_provenance()
         if model is None:
             self._model_pending = True
             return False
@@ -430,9 +471,7 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         self._save_model_artifact(model, engine, train_df, effective_from=day)
         self._model_pending = False
         # 启动阶段构建的面板只用于训练；收盘前 n 分钟的决策必须用最新 forming bar 重建。
-        self._cached_norm_panel = None
-        self._panel_start = None
-        self._panel_end = None
+        self._invalidate_panel()
         self.log(f"模型已就绪: train_end={self._model_train_end} effective={day} engine={engine}")
         return True
 
@@ -451,24 +490,28 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         train_df = panel.filter(pl.col("date") <= as_of)
         if train_df.is_empty():
             return False
-        model, engine = _fit_ml_model(
-            train_df,
-            train_window=self.train_window,
-            horizon=self.future_return_horizon,
-            use_lightgbm=self.use_lightgbm,
-            feature_cols=self.selected_features or all_factor_ids(self.bar_interval),
-            label_cache_key=self._panel_cache_key(next_day),
-            label_kind=self.label_kind,
-            seed=self.seed,
-        )
+        clear_last_provenance()
+        try:
+            model, engine = _fit_ml_model(
+                train_df,
+                train_window=self.train_window,
+                horizon=self.future_return_horizon,
+                use_lightgbm=self.use_lightgbm,
+                feature_cols=self.selected_features or all_factor_ids(self.bar_interval),
+                label_cache_key=self._panel_cache_key(next_day),
+                label_kind=self.label_kind,
+                seed=self.seed,
+            )
+        except InsufficientTrainingDataError as exc:
+            self.log(f"模型训练数据不足: {exc}", level="WARNING")
+            return False
+        self._model_provenance = take_last_provenance()
         if model is None:
             return False
         self._model = model
         self._model_engine = engine
         self._save_model_artifact(model, engine, train_df, effective_from=next_day)
-        self._cached_norm_panel = None
-        self._panel_start = None
-        self._panel_end = None
+        self._invalidate_panel()
         self.log(f"模型已重训: train_end={as_of} effective={next_day} engine={engine}")
         return True
 
@@ -648,6 +691,16 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         rebalance_end = calendar.shift(signal_date, self.universe_rebalance_days, FrameType.DAY)
         return max(signal_date, min(rebalance_end, bt_end_date))
 
+    def _universe_window_end(self, signal_date: datetime.date) -> datetime.date:
+        """选股池窗口的结束信号日（与回测结束日无关）。
+
+        实盘没有 ``_bt_end``，若沿用面板窗口的截断，选股池会退化成每日重选；
+        这里固定按 ``universe_rebalance_days`` 个交易日推进，使实盘与回测的
+        换池节奏一致，同时预取仍会被行情视图因果截断。
+        """
+        rebalance_end = calendar.shift(signal_date, self.universe_rebalance_days, FrameType.DAY)
+        return max(signal_date, rebalance_end)
+
     def _load_bars(
         self,
         start: datetime.date,
@@ -678,6 +731,56 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
                 return cast(pl.DataFrame, broker.get_bars_range(assets, start, end, adjust=None))
         return daily_bars.get_bars_in_range(start, end, assets=assets, adjust=None, eager_mode=True)
 
+    def _invalidate_panel(self) -> None:
+        """Drop the in-memory feature panel; the universe window stays reusable."""
+        self._cached_norm_panel = None
+        self._panel_start = None
+        self._panel_end = None
+
+    def _panel_identity_matches(self) -> bool:
+        """Whether the cached panel was built from the current factor versions."""
+        return self._panel_identity_token == _ml_support._panel_identity(self)
+
+    def _instance_panel_covers(self, signal_date: datetime.date) -> bool:
+        """Whether the in-memory panel really reaches ``signal_date``.
+
+        ``_panel_start <= signal_date <= _panel_end`` alone is not enough: a
+        backtest prefetch is causally truncated at the running session, so the
+        interval check must be paired with the panel's own last bar date.
+        """
+        return (
+            self._cached_norm_panel is not None
+            and self._panel_identity_matches()
+            and _ml_panel.panel_covers(self._cached_norm_panel, signal_date)
+        )
+
+    def _restore_cached_panel(self, signal_date: datetime.date, panel_key: tuple[Any, ...]) -> bool:
+        """Adopt a module-level cached panel when it reaches ``signal_date``."""
+        entry = _PANEL_CACHE.get(panel_key)
+        if entry is None or not _ml_panel.panel_covers(entry.panel, signal_date):
+            return False
+        self._panel_identity_token = _ml_support._panel_identity(self)
+        _ml_panel.restore_panel_entry(self, entry, signal_date)
+        return True
+
+    def _rebuild_panel(self, signal_date: datetime.date, panel_key: tuple[Any, ...]) -> None:
+        """Fetch, normalize and cache the panel for one signal date."""
+        lookback = max(self.train_window + 35, 80)
+        fetch_start = calendar.shift(signal_date, -lookback, FrameType.DAY)
+        # The right edge is only a prefetch request: the backtest bar view cuts
+        # it back to the signal instant, and live views append today's forming
+        # bar.  ``_panel_end`` is set from the bars that actually arrive.
+        fetch_end = self._panel_end_for(signal_date)
+        universe_assets = _ml_panel.select_universe(self, signal_date)
+        if universe_assets is None:
+            self._cached_norm_panel = pl.DataFrame()
+            return
+        raw_panel = self._load_bars(fetch_start, fetch_end, assets=universe_assets)
+        if not isinstance(raw_panel, pl.DataFrame) or raw_panel.is_empty():
+            self._cached_norm_panel = pl.DataFrame()
+            return
+        _cache_backtest_feature_panel(self, raw_panel, signal_date, panel_key)
+
     def _ensure_backtest_panel(self, signal_date: datetime.date) -> None:
         """Pre-fetch and compute causal feature panel covering the backtest window.
 
@@ -687,80 +790,17 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         实盘时，LiveBarView 会把今日 forming bar 拼到面板末尾；训练/标签只用
         完成 bar（date < signal_date），forming bar 仅参与当日截面打分，避免
         用盘中价污染前瞻标签。
+
+        选股池按 ``universe_rebalance_days`` 周期复用，特征面板则必须覆盖每个
+        新的信号日：回测里预取窗口会被因果截断到当日，只有面板自身的最大日期
+        能证明它不是过期数据。
         """
-        if (
-            self._cached_norm_panel is not None
-            and self._panel_start is not None
-            and self._panel_end is not None
-            and self._panel_start <= signal_date <= self._panel_end
-            and self._panel_identity_token == _ml_support._panel_identity(self)
-        ):
+        if self._instance_panel_covers(signal_date):
             return
-
         panel_key = self._panel_cache_key(signal_date)
-        cached_panel = _PANEL_CACHE.get(panel_key)
-        if cached_panel is not None:
-            self._cached_norm_panel = cached_panel
-            self._panel_identity_token = _ml_support._panel_identity(self)
-            self._panel_start = signal_date
-            self._panel_end = self._panel_end_for(signal_date)
+        if self._restore_cached_panel(signal_date, panel_key):
             return
-
-        lookback = max(self.train_window + 35, 80)
-        fetch_start = calendar.shift(signal_date, -lookback, FrameType.DAY)
-        fetch_end = self._panel_end_for(signal_date)
-
-        if self.custom_assets:
-            universe_assets: list[str] | None = self.custom_assets
-        else:
-            # Select liquid universe strictly using history up to signal_date
-            # 实盘：用今日 forming bar 的价格/成交量/ST 参与选池；
-            # 市值用最近已结算的 PIT 值向前填充（今日市值尚未结算）。
-            init_bars = self._load_bars(
-                calendar.shift(signal_date, -25, FrameType.DAY),
-                signal_date,
-            )
-            assert isinstance(init_bars, pl.DataFrame)
-            if init_bars.is_empty():
-                self._cached_norm_panel = pl.DataFrame()
-                return
-            init_bars = init_bars.with_columns(pl.col("date").cast(pl.Date))
-            latest_init_dt: datetime.date = init_bars["date"].max()  # type: ignore[assignment]
-            init_bars = daily_basic.attach(init_bars)
-            if "total_mv" in init_bars.columns:
-                fill_cols = [col for col in ("total_mv", "circ_mv") if col in init_bars.columns]
-                init_bars = init_bars.sort(["asset", "date"]).with_columns(
-                    [pl.col(col).forward_fill().over("asset") for col in fill_cols]
-                )
-            universe_assets = _filter_universe(
-                init_bars,
-                latest_init_dt,
-                self.universe_size,
-                mode=self.universe_mode,
-                trim_pct=self.market_cap_trim_pct,
-                holdings=self._held_assets(latest_init_dt),
-                index_codes=self.index_pool_codes,
-                universe_filter=self.universe_filter,
-                fill_timing=self.fill_timing,
-                diagnostics=self._universe_diagnostics,
-                seed=self.universe_seed,
-            )
-            self._live_universe_assets = set(universe_assets)
-            self.log(
-                f"Universe selected on {latest_init_dt}: "
-                f"{len(universe_assets)} assets, mode={self.universe_mode}"
-            )
-            if not universe_assets:
-                self._cached_norm_panel = pl.DataFrame()
-                return
-
-        raw_panel = self._load_bars(fetch_start, fetch_end, assets=universe_assets)
-        assert isinstance(raw_panel, pl.DataFrame)
-        if raw_panel.is_empty():
-            self._cached_norm_panel = pl.DataFrame()
-            return
-
-        _cache_backtest_feature_panel(self, raw_panel, signal_date, fetch_end, panel_key)
+        self._rebuild_panel(signal_date, panel_key)
 
     def _training_slice(self, panel: pl.DataFrame, signal_date: datetime.date) -> pl.DataFrame:
         """训练用面板：剔除今日 forming bar，避免用盘中价污染前瞻标签。"""
@@ -808,7 +848,8 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         signal_date = self._resolve_signal_date(tm)
         if self._last_executed_signal_date == signal_date:
             return
-        ranked, _, _ = self._rank_for_bar(tm)
+        self._last_full_ranking = []
+        ranked, _, full_ranks = self._rank_for_bar(tm)
         if self._data_missing:
             # The slot is closed but data/model is not ready.  Publish a
             # retryable outcome; a later tick can upgrade it to ready/empty.
@@ -822,6 +863,8 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
                 "waiting_on": self._decision_waiting_on,
                 "engine": self._model_engine,
                 "model_ref": self._model_ref,
+                "provenance": self.provenance(),
+                "full_ranking": [],
             }
             return
         # Publish the selection this run actually computed, so the durable
@@ -834,6 +877,10 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
             "data_cutoff": self._cutoff_text(),
             "engine": self._model_engine,
             "model_ref": self._model_ref,
+            "provenance": self.provenance(),
+            "full_ranking": resolve_decision_full_ranking(
+                self._last_full_ranking, ranked, full_ranks
+            ),
         }
         self._last_executed_signal_date = signal_date
 

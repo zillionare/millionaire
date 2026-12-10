@@ -24,7 +24,7 @@ Windows 如果通过 Python Launcher 安装 Python 3.13，可使用：
 py -3.13 scripts\install.py
 ```
 
-LightGBM 策略相关依赖（`lightgbm` 与 `scikit-learn`，`LightGBM1DStrategy` / `LightGBM30mStrategy` / `LightGBM1MStrategy` 均需使用；日线策略缺失时会降级并记录告警，30m/1M 直接要求导入 `lightgbm`）默认不安装，需要时显式启用：
+LightGBM 策略相关依赖（`lightgbm` 与 `scikit-learn`，`LightGBM1DStrategy` / `LightGBM30mStrategy` / `LightGBM1MStrategy` 均需使用；三个策略在缺少 `lightgbm` 时都会直接报错并提示安装，不再静默降级为岭回归替身）默认不安装，需要时显式启用：
 
 ```bash
 python3 scripts/install.py --ml30m

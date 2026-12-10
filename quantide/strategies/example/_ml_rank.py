@@ -15,7 +15,13 @@ import polars as pl
 from quantide.data.models.daily_bars import daily_bars
 from quantide.factors.alpha import standardize_features
 from quantide.factors.registry import all_factor_ids, compute_feature_panel
+from quantide.strategies.example._ml_observability import (
+    build_full_ranking,
+    clear_last_provenance,
+    take_last_provenance,
+)
 from quantide.strategies.example._ml_support import (
+    InsufficientTrainingDataError,
     _attach_historical_eligibility,
     _fit_ml_model,
     _ranked_prediction_result,
@@ -43,6 +49,8 @@ class MLRank:
         live_min_quote_coverage: float
         _model: object | None
         _model_engine: str
+        _model_provenance: dict[str, Any]
+        _last_full_ranking: list[dict[str, Any]]
         _model_pending: bool
         _model_due_logged: datetime.date | None
         _data_missing: bool
@@ -51,6 +59,7 @@ class MLRank:
         _last_data_missing_log: datetime.date | None
         _cached_norm_panel: pl.DataFrame | None
         _live_universe_assets: set[str] | None
+        _universe_assets: list[str] | None
 
         def log(self, msg: str, *args: Any, level: str = "INFO", **kwargs: Any) -> None: ...
         def _is_live_mode(self) -> bool: ...
@@ -173,15 +182,22 @@ class MLRank:
         feature_cols: list[str],
     ) -> None:
         train_df = norm_df.filter(pl.col("date") < target_date)
-        self._model, self._model_engine = _fit_ml_model(
-            train_df,
-            train_window=self.train_window,
-            horizon=self.future_return_horizon,
-            use_lightgbm=self.use_lightgbm,
-            feature_cols=feature_cols,
-            label_kind=self.label_kind,
-            seed=self.seed,
-        )
+        clear_last_provenance()
+        try:
+            self._model, self._model_engine = _fit_ml_model(
+                train_df,
+                train_window=self.train_window,
+                horizon=self.future_return_horizon,
+                use_lightgbm=self.use_lightgbm,
+                feature_cols=feature_cols,
+                label_kind=self.label_kind,
+                seed=self.seed,
+            )
+        except InsufficientTrainingDataError as exc:
+            self._model_pending = self._model is None
+            self.log(f"模型训练数据不足: {exc}", level="WARNING")
+            return
+        self._model_provenance = take_last_provenance()
         self._save_model_artifact(
             self._model,
             self._model_engine,
@@ -226,6 +242,9 @@ class MLRank:
         if not self._rank_model_ready(norm_df, target_date, feature_cols, is_live):
             return [], {}, {}
         cross_df = norm_df.filter(pl.col("date") == target_date)
+        self._last_full_ranking = build_full_ranking(
+            cross_df, self._model, self._model_engine, feature_cols
+        )
         return _ranked_prediction_result(
             cross_df, self._model, self._model_engine, feature_cols, target_date, self.top_k
         )
@@ -303,11 +322,15 @@ class MLRank:
         cross_df = self._ranked_cross_section(hist_slice, target_date)
         if cross_df.is_empty():
             return [], {}, {}
+        cols = self.selected_features or all_factor_ids(self.bar_interval)
+        self._last_full_ranking = build_full_ranking(
+            cross_df, self._model, self._model_engine, cols
+        )
         return _ranked_prediction_result(
             cross_df,
             self._model,
             self._model_engine,
-            self.selected_features or all_factor_ids(self.bar_interval),
+            cols,
             target_date,
             self.top_k,
         )

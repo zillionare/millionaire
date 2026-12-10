@@ -904,16 +904,34 @@ def _weekdays(start: dt.date, count: int) -> list[dt.date]:
 
 
 def test_replay_panel_builds_follow_rebalance_grid(monkeypatch) -> None:
-    """面板按 universe_rebalance_days 刷新，回放序列与回测一致。"""
+    """选股池按 universe_rebalance_days 刷新，回放序列与回测一致。"""
     days = _weekdays(dt.date(2024, 1, 1), 40)
     strategy = _stub_strategy(monkeypatch, days, universe_rebalance_days=5)
 
     builds = strategy._replay_panel_builds(days[0], days[-1])
 
-    # 首个 bar 的信号日是前一个交易日；窗口为 [信号日, 信号日+5]，
-    # 因此下一次重建发生在信号日越过窗口的那一根 bar（滞后一根 → 每 6 个 bar）
+    # 收盘决策（cheat_on_close / 队列代理）读到的是当日完整日线；窗口为
+    # [信号日, 信号日+5]，因此下一次重建发生在信号日越过窗口的那一根 bar。
     assert builds[0][0] == days[0]
     assert [b[0] for b in builds][:3] == [days[0], days[6], days[12]]
+
+
+def test_replay_signal_date_follows_the_resolved_execution_plan(monkeypatch) -> None:
+    """显式 next_open（队列代理）在收盘重放；未排队 09:30 才看上一交易日。"""
+    from types import SimpleNamespace as _NS
+
+    days = _weekdays(dt.date(2024, 1, 1), 40)
+    strategy = _stub_strategy(monkeypatch, days, fill_mode="next_open")
+
+    # 回测里策略默认配置总带 fill_mode → 计划显式排队 → 代理把 bar 推到收盘。
+    assert strategy.execution.mode == "next_open"
+    assert strategy.execution.queued is True
+    assert strategy._backtest_signal_date(days[5]) == days[5]
+
+    strategy.execution = _NS(mode="next_open", queued=False, explicit=False)
+    assert strategy._backtest_signal_date(days[5]) == days[4]
+    builds = strategy._replay_panel_builds(days[2], days[-1])
+    assert [b[0] for b in builds][:3] == [days[1], days[7], days[13]]
 
 
 def test_replay_context_finds_panel_and_refit(monkeypatch) -> None:
@@ -927,10 +945,10 @@ def test_replay_context_finds_panel_and_refit(monkeypatch) -> None:
     )
 
     assert target_build == days[6]  # 该信号日正是第 2 个面板窗口的构建日
-    # retrain_days=2 → 在 bar 1,3,5,7... 重训；目标信号日最近的一次重训在 days[5]
-    # （该 bar 的信号日），它落在第 1 个面板窗口里
-    assert refit_signal == days[5]
-    assert refit_build == days[0]
+    # retrain_days=2 → 在 bar 0,2,4,6... 重训；收盘决策的信号日就是 bar 日，
+    # 因此目标信号日当天正好重训一次，用的是当次构建的面板。
+    assert refit_signal == days[6]
+    assert refit_build == days[6]
 
 
 def test_replay_retrain_defers_until_realized_labels(monkeypatch) -> None:

@@ -134,6 +134,12 @@ class MLExplanation:
         _panel_identity_token: tuple[Any, ...] | None
         seed: int
         config: dict[str, Any]
+        #: Resolved execution plan (``next_open``/``cheat_on_close``); replay
+        #: uses it to know which bar a backtest decision actually read.
+        execution: Any
+        _universe_start: datetime.date | None
+        _universe_end: datetime.date | None
+        _universe_assets: list[str] | None
 
         def _held_assets(self, as_of: datetime.date | None = None) -> list[str]: ...
         def _ensure_backtest_panel(self, signal_date: datetime.date) -> None: ...
@@ -167,6 +173,24 @@ class MLExplanation:
         )
         return base, base + (self.use_lightgbm, self._model_ref or "")
 
+    def _backtest_signal_date(self, bar_date: datetime.date) -> datetime.date:
+        """Replay the signal date a backtest decision on ``bar_date`` actually used.
+
+        The runner decides at 09:30 with the previous completed bar only when a
+        ``next_open`` run has no queued proxy (no explicit execution plan).  The
+        queued proxy and ``cheat_on_close`` both re-trigger the bar at/after the
+        session close, so the decision reads ``bar_date``'s own daily bar.
+        """
+        plan = getattr(self, "execution", None)
+        decides_at_close = getattr(plan, "mode", "next_open") == "cheat_on_close"
+        queued_proxy = bool(getattr(plan, "queued", False) and getattr(plan, "explicit", False))
+        if decides_at_close or queued_proxy:
+            return bar_date
+        try:
+            return calendar.day_shift(bar_date, -1)
+        except Exception:
+            return bar_date - datetime.timedelta(days=1)
+
     def _backtest_bar_dates(
         self, bt_start: datetime.date, bt_end: datetime.date
     ) -> list[datetime.date]:
@@ -180,18 +204,15 @@ class MLExplanation:
     def _replay_panel_builds(
         self, bt_start: datetime.date, bt_end: datetime.date
     ) -> list[tuple[datetime.date, datetime.date]]:
-        """回放回测过程中每次重建因子面板的 (构建信号日, 窗口结束信号日)。
+        """回放回测过程中每个选股池窗口的 (构建信号日, 窗口结束信号日)。
 
-        面板按 ``universe_rebalance_days`` 刷新一次，因此选股池在两次刷新之间
-        保持不变；归因必须用同一个构建日，才能复现当时的选池。
+        选股池按 ``universe_rebalance_days`` 刷新一次，因此池成员在两次刷新
+        之间保持不变；归因必须用同一个构建日，才能复现当时的选池。
         """
         builds: list[tuple[datetime.date, datetime.date]] = []
         window_end: datetime.date | None = None
         for bar_date in self._backtest_bar_dates(bt_start, bt_end):
-            try:
-                signal_date = calendar.day_shift(bar_date, -1)
-            except Exception:
-                continue
+            signal_date = self._backtest_signal_date(bar_date)
             if window_end is None or signal_date > window_end:
                 rebalance_end = calendar.shift(
                     signal_date, self.universe_rebalance_days, FrameType.DAY
@@ -231,10 +252,7 @@ class MLExplanation:
         refit_signal = target_signal
         refit_build = target_build
         for index, bar_date in enumerate(bar_dates):
-            try:
-                signal_date = calendar.day_shift(bar_date, -1)
-            except Exception:
-                continue
+            signal_date = self._backtest_signal_date(bar_date)
             if signal_date > target_signal:
                 break
             position = index + 1
