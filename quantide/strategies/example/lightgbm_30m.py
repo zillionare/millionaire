@@ -12,7 +12,9 @@ Design points that come straight from the v0.5-003 contract:
   :mod:`quantide.strategies.example._ml_intraday_labels`, never a same-day
   round trip.
 * **Purged training** (FR-5307): only labels whose exit bar already closed at
-  the decision instant enter the model.
+  the decision instant enter the model, and ``embargo_bars`` additionally
+  excludes the newest closed decision slots (default 1) so a label cannot share
+  the boundary bar with the decision it trains for.
 * **Deterministic** (D-22): single-threaded LightGBM, fixed seed.
 * **No silent degradation** (FR-5303): a missing pool bar or a missing model
   skips the slot and records why; the strategy never invents data.
@@ -148,6 +150,9 @@ class LightGBM30mStrategy(BaseStrategy):
         self.invest_amount = float(merged["invest_amount"])
         self.train_window_bars = max(1, int(merged["train_window_bars"]))
         self.retrain_bars = max(1, int(merged["retrain_bars"]))
+        #: Decision slots reserved between the newest training exit and the
+        #: decision instant (interfaces §9, default 1).  See ``training_rows``.
+        self.embargo_bars = max(0, int(merged.get("embargo_bars", 0)))
         self.min_history_bars = max(2, int(merged["min_history_bars"]))
         self._minute_features, self._daily_features = self._split_feature_ids(merged)
         self._bindings = bind_feature_columns(self._minute_features, self._daily_features)
@@ -220,8 +225,14 @@ class LightGBM30mStrategy(BaseStrategy):
         first bar.  Fetching exactly ``train_window_bars`` bars per asset would
         leave the purge short of that count, so add the label-maturity lag plus
         the factor warm-up; the per-timestamp window then trims any surplus.
+        An ``embargo_bars > 0`` gap additionally drops the newest closed slots
+        (a retrain at 10:00 excludes the whole ~8-bar batch exiting there), so
+        fetch that many extra bars plus one session of margin.
         """
-        return self.train_window_bars + self.min_history_bars + SLOTS_PER_SESSION
+        headroom = self.train_window_bars + self.min_history_bars + SLOTS_PER_SESSION
+        if self.embargo_bars > 0:
+            headroom += SLOTS_PER_SESSION + self.embargo_bars
+        return headroom
 
     def load_pool_bars(
         self,
@@ -372,9 +383,12 @@ class LightGBM30mStrategy(BaseStrategy):
             train_window_bars=self.train_window_bars,
             feature_ids=self.feature_ids,
             cross_interval_columns=self._cross_interval_columns,
+            embargo_bars=self.embargo_bars,
         )
         try:
-            self._model = MinuteRankModel(bindings=self._bindings).fit(rows)
+            self._model = MinuteRankModel(bindings=self._bindings).fit(
+                rows, embargo_bars=self.embargo_bars
+            )
         except InsufficientMinuteTrainingData as exc:
             self._retrain_reason = str(exc)
             self.log(f"暂不训练：{exc}", level="WARNING")
@@ -569,7 +583,10 @@ class LightGBM30mStrategy(BaseStrategy):
         empty_slots = self.top_k - len(held)
         if empty_slots <= 0:
             return
-        budget = float(self.broker.cash) * 0.98 / empty_slots
+        cash_share = float(self.broker.cash) * 0.98 / empty_slots
+        # ``invest_amount`` is the per-slot ceiling; low cash still splits the
+        # available balance evenly across the empty slots.
+        budget = min(self.invest_amount, cash_share) if self.invest_amount > 0 else cash_share
         if budget <= 500.0:
             return
         bought = 0

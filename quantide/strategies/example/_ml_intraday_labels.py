@@ -125,10 +125,49 @@ def _forward_return(entry_bar: dict[str, Any], exit_bar: dict[str, Any] | None) 
 
 def purge_mask(labels: pl.DataFrame, decision_time: dt.datetime) -> pl.Series:
     """Keep only rows whose exit bar closed at or before ``decision_time``."""
+    return matured_mask(labels, _comparable(decision_time))
+
+
+def embargo_cutoff(
+    slot_dates: pl.Series, decision_time: dt.datetime, embargo_bars: int = 0
+) -> dt.datetime | None:
+    """Latest label exit instant allowed by an ``embargo_bars`` decision-slot gap.
+
+    ``slot_dates`` is the panel's bar timestamps (duplicates collapse to distinct
+    decision slots).  Only slots closed at or before the decision instant count.
+    A zero gap returns the decision instant itself — the plain purge rule.  A
+    positive gap reserves the most recent ``embargo_bars`` closed decision slots
+    and puts the boundary on the slot before them, so a label exiting inside the
+    gap is excluded before the training window is cut.  ``None`` means the panel
+    holds no more closed slots than the gap, so nothing may train yet.
+    """
+    boundary = _comparable(decision_time)
+    gap = max(0, int(embargo_bars))
+    if gap == 0:
+        return boundary
+    closed = sorted(
+        {
+            moment
+            for value in slot_dates.drop_nulls().to_list()
+            if (moment := _comparable(_as_datetime(value))) <= boundary
+        }
+    )
+    if len(closed) <= gap:
+        return None
+    return closed[-(1 + gap)]
+
+
+def matured_mask(labels: pl.DataFrame, cutoff: dt.datetime) -> pl.Series:
+    """Keep only rows whose exit bar closed at or before a naive ``cutoff``.
+
+    The caller supplies an already exchange-local cutoff so an embargo gap can
+    move the boundary earlier by whole decision slots without re-deriving the
+    clock.  ``purge_mask`` is the plain ``cutoff == decision_time`` case.
+    """
     if labels.is_empty():
         return pl.Series("keep", [], dtype=pl.Boolean)
     keep = [
-        exit_time is not None and _comparable(exit_time) <= _comparable(decision_time)
+        exit_time is not None and _comparable(exit_time) <= cutoff
         for exit_time in labels["exit_date"].to_list()
     ]
     return pl.Series("keep", keep, dtype=pl.Boolean)

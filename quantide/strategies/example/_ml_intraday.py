@@ -11,7 +11,8 @@ that must be identical between training and inference:
   :mod:`quantide.strategies.example._ml_intraday_labels`;
 * the **model** — a single-threaded, fixed-seed LightGBM ranker (``D-22``);
 * the **purge** — training only on labels whose exit bar has already closed at
-  the decision instant.
+  the decision instant, plus an optional ``embargo_bars`` gap that reserves the
+  newest closed decision slots before the window is cut.
 
 Everything here is pure so the golden tests can recompute it by hand.
 """
@@ -33,7 +34,8 @@ from quantide.factors.registry import compute_feature_panel
 from quantide.strategies.example._ml_intraday_labels import (
     ReturnLabelSpec,
     compute_minute_labels,
-    purge_mask,
+    embargo_cutoff,
+    matured_mask,
 )
 
 #: Daily factors reused at 30m; computed at a close, visible from the next bar.
@@ -262,6 +264,8 @@ class MinuteRankModel:
     fitted_rows: int = 0
     train_start: str = ""
     train_end: str = ""
+    #: Decision slots reserved between the last training exit and the decision.
+    embargo_bars: int = 0
     label_spec: dict[str, str] = field(default_factory=lambda: MINUTE_LABEL_SPEC.as_dict())
     _model: Any = None
 
@@ -284,8 +288,15 @@ class MinuteRankModel:
             return self.bindings
         return resolve_feature_bindings(self.feature_ids or feature_columns())
 
-    def fit(self, panel: pl.DataFrame, label_col: str = "label") -> MinuteRankModel:
-        """Fit on matured rows only; cross-interval nulls are excluded (D-39)."""
+    def fit(
+        self, panel: pl.DataFrame, label_col: str = "label", *, embargo_bars: int = 0
+    ) -> MinuteRankModel:
+        """Fit on matured rows only; cross-interval nulls are excluded (D-39).
+
+        ``embargo_bars`` is stored in the model's provenance so a report can
+        verify the gap a decision was trained with; the rows themselves are
+        already embargo-filtered by :func:`training_rows` before they get here.
+        """
         bindings = self._resolved_bindings()
         model_columns = tuple(binding.model_column for binding in bindings)
         cross_columns = [binding.input_column for binding in bindings if binding.cross_interval]
@@ -307,6 +318,7 @@ class MinuteRankModel:
         self.feature_ids = model_columns
         self.bindings = bindings
         self.fitted_rows = usable.height
+        self.embargo_bars = max(0, int(embargo_bars))
         dates = usable["date"].to_list()
         self.train_start = str(min(dates))
         self.train_end = str(max(dates))
@@ -348,6 +360,7 @@ class MinuteRankModel:
             "fitted_rows": self.fitted_rows,
             "train_start": self.train_start,
             "train_end": self.train_end,
+            "embargo_bars": self.embargo_bars,
             "label_spec": dict(self.label_spec),
         }
 
@@ -777,21 +790,31 @@ def training_rows(
     train_window_bars: int = 480,
     feature_ids: tuple[str, ...] | None = None,
     cross_interval_columns: Sequence[str] | None = None,
+    embargo_bars: int = 0,
 ) -> pl.DataFrame:
     """Return the labelled rows a model may train on at ``decision_time``.
 
     Order is fixed and causal: purge labels whose exit bar has not closed by the
-    decision instant, drop cross-interval rows with null/NaN/non-finite values
-    (D-39), then keep **every asset's rows at the last ``train_window_bars``
-    distinct matured timestamps** — a per-timestamp window, never the last N
-    rows.  Purge and validity run before the window so an invalid row cannot
-    occupy a slot that a valid bar at the same timestamp would fill.  Callers
-    that already know the bound cross-interval columns should pass them
-    explicitly instead of relying on an ``_d1`` suffix guess.
+    decision instant (and, when ``embargo_bars > 0``, also those exiting inside
+    the gap — see :func:`quantide.strategies.example._ml_intraday_labels.embargo_cutoff`),
+    drop cross-interval rows with null/NaN/non-finite values (D-39), then keep
+    **every asset's rows at the last ``train_window_bars`` distinct matured
+    timestamps** — a per-timestamp window, never the last N rows.  Purge and
+    validity run before the window so an invalid row cannot occupy a slot that a
+    valid bar at the same timestamp would fill.  Callers that already know the
+    bound cross-interval columns should pass them explicitly instead of relying
+    on an ``_d1`` suffix guess.
+
+    ``embargo_bars`` defaults to ``0`` (plain purge) so existing direct callers
+    keep their exact behaviour.
     """
     if standardized.is_empty() or "label" not in standardized.columns:
         return standardized.head(0)
-    matured = standardized.filter(purge_mask(standardized, decision_time))
+    cutoff = embargo_cutoff(standardized["date"], decision_time, embargo_bars)
+    if cutoff is None:
+        # Fewer closed slots than the gap: nothing can train yet.
+        return standardized.head(0)
+    matured = standardized.filter(matured_mask(standardized, cutoff))
     if matured.is_empty():
         return matured
     if cross_interval_columns is not None:

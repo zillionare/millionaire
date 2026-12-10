@@ -15,6 +15,7 @@ from quantide.strategies.example._ml_intraday_labels import (
     SLOTS_PER_DAY,
     available_to_sell,
     compute_minute_labels,
+    embargo_cutoff,
     purge_mask,
     sell_is_legal,
 )
@@ -78,7 +79,9 @@ def test_first_signal_uses_next_bar_open_and_next_day_first_open():
 
 
 def test_last_slot_enters_next_trading_day_first_bar():
-    labels = compute_minute_labels(_bars([(DAY1, DAY1_OPENS), (DAY2, DAY2_OPENS), (DAY3, DAY3_OPENS)]))
+    labels = compute_minute_labels(
+        _bars([(DAY1, DAY1_OPENS), (DAY2, DAY2_OPENS), (DAY3, DAY3_OPENS)])
+    )
     # 15:00 signal -> entry day 2 10:00 open 11.00 -> exit day 3 10:00 open 12.00.
     row = _label_for(labels, dt.datetime.combine(DAY1, dt.time(15, 0), tzinfo=TZ))
     assert row["entry_date"] == dt.datetime.combine(DAY2, dt.time(10, 0), tzinfo=TZ)
@@ -128,6 +131,21 @@ def test_purge_keeps_only_matured_exits():
     assert kept.height
     for exit_time in kept["exit_date"].to_list():
         assert exit_time <= decision
+
+
+def test_embargo_cutoff_moves_the_purge_boundary_back_by_whole_slots():
+    """Hand-checked: the gap reserves the newest closed decision slots."""
+    labels = compute_minute_labels(
+        _bars([(DAY1, DAY1_OPENS), (DAY2, DAY2_OPENS), (DAY3, DAY3_OPENS)])
+    )
+    decision = dt.datetime.combine(DAY2, dt.time(10, 30), tzinfo=TZ)
+    slots = labels["date"]
+    # Closed slots at 10:00 and 10:30 on day 2, after day 1's eight bars.
+    assert embargo_cutoff(slots, decision) == decision.replace(tzinfo=None)
+    assert embargo_cutoff(slots, decision, 1) == dt.datetime.combine(DAY2, dt.time(10, 0))
+    assert embargo_cutoff(slots, decision, 2) == dt.datetime.combine(DAY1, dt.time(15, 0))
+    # A gap that swallows every closed slot leaves nothing to train on.
+    assert embargo_cutoff(slots, dt.datetime.combine(DAY1, dt.time(10, 0), tzinfo=TZ), 1) is None
 
 
 def test_availability_blocks_same_day_lot():

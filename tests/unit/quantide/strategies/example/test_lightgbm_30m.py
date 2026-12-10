@@ -222,6 +222,31 @@ def test_top_k_limits_the_target_set():
     assert len(strategy._decision["targets"]) <= 2
 
 
+def test_buy_budget_is_capped_by_invest_amount():
+    assets = _assets()
+    minutes = _pool_bars(assets)
+    daily = _daily_bars(assets)
+    strategy, broker = _strategy(minutes, daily, assets, top_k=3, invest_amount=100_000)
+    broker.cash = 1_000_000.0
+    ranked = [{"asset": asset} for asset in assets[:3]]
+    tm = dt.datetime(2024, 1, 5, 10, 0)
+    asyncio.run(strategy._buy_targets(ranked, tm))
+    # 1_000_000 * 0.98 / 3 would be 326_666.67; invest_amount is the ceiling.
+    assert [amount for _, amount in broker.buy_calls] == [100_000.0] * 3
+
+
+def test_buy_budget_splits_low_cash_evenly_below_invest_amount():
+    assets = _assets()
+    minutes = _pool_bars(assets)
+    daily = _daily_bars(assets)
+    strategy, broker = _strategy(minutes, daily, assets, top_k=3, invest_amount=100_000)
+    broker.cash = 150_000.0
+    ranked = [{"asset": asset} for asset in assets[:3]]
+    tm = dt.datetime(2024, 1, 5, 10, 0)
+    asyncio.run(strategy._buy_targets(ranked, tm))
+    assert [amount for _, amount in broker.buy_calls] == [pytest.approx(49_000.0)] * 3
+
+
 def test_same_day_lot_is_never_sold():
     assets = _assets()
     minutes = _pool_bars(assets)
@@ -530,6 +555,102 @@ def test_daily_fetch_reaches_past_the_window_for_factor_warmup():
     assert start <= dt.date(2023, 11, 1) - dt.timedelta(days=25)
 
 
+def test_embargo_parse_defaults_and_clamps():
+    """``embargo_bars`` is parsed from config, defaults to PARAMS' 1, never negative."""
+    assets = _assets()
+    minutes, daily = _pool_bars(assets, days=2), _daily_bars(assets)
+    assert LightGBM30mStrategy.PARAMS["embargo_bars"] == 1
+    assert _strategy(minutes, daily, assets)[0].embargo_bars == 1
+    assert _strategy(minutes, daily, assets, embargo_bars=0)[0].embargo_bars == 0
+    assert _strategy(minutes, daily, assets, embargo_bars=2)[0].embargo_bars == 2
+    assert _strategy(minutes, daily, assets, embargo_bars=-5)[0].embargo_bars == 0
+    assert _strategy(minutes, daily, assets, embargo_bars=0)[0]._history_bars() == (
+        _strategy(minutes, daily, assets, embargo_bars=1)[0]._history_bars() - 9
+    )
+
+
+def test_embargo_cutoff_reserves_the_newest_closed_decision_slots():
+    """The boundary is the slot just before the most recent ``embargo_bars`` slots."""
+    from quantide.strategies.example._ml_intraday_labels import embargo_cutoff
+
+    slots = pl.Series(
+        [dt.datetime(2024, 1, 2, 10, 0) + dt.timedelta(minutes=30 * i) for i in range(5)]
+    )
+    decision = dt.datetime(2024, 1, 2, 12, 0)
+    assert embargo_cutoff(slots, decision) == decision  # 0 -> plain purge
+    assert embargo_cutoff(slots, decision, 1) == dt.datetime(2024, 1, 2, 11, 30)
+    assert embargo_cutoff(slots, decision, 2) == dt.datetime(2024, 1, 2, 11, 0)
+    # Fewer closed slots than the gap: nothing has matured far enough yet.
+    assert embargo_cutoff(slots, decision, 5) is None
+    # Slots after the decision instant are not counted as closed decisions.
+    assert embargo_cutoff(slots, dt.datetime(2024, 1, 2, 10, 30), 1) == dt.datetime(
+        2024, 1, 2, 10, 0
+    )
+
+
+def _slot_matured_rows(count: int, per_timestamp: int = 2) -> pl.DataFrame:
+    """``count`` intraday slots whose label exits on the *next* slot's bar."""
+    slots = [dt.datetime(2024, 1, 2, 10, 0) + dt.timedelta(minutes=30 * i) for i in range(count)]
+    rows = []
+    for index, stamp in enumerate(slots):
+        exit_stamp = slots[index + 1] if index + 1 < len(slots) else stamp
+        for asset_index in range(per_timestamp):
+            rows.append(
+                {
+                    "date": stamp,
+                    "asset": f"{asset_index:06d}.SZ",
+                    "exit_date": exit_stamp,
+                    "label": 0.01 * asset_index + 0.001 * index,
+                    "f1": float(index),
+                }
+            )
+    return pl.DataFrame(rows).with_columns(pl.col("date").cast(pl.Datetime("ms")))
+
+
+def test_training_rows_embargo_moves_the_exit_cutoff_exactly():
+    """``training_rows`` excludes exits inside the gap before cutting the window."""
+    panel = _slot_matured_rows(count=6, per_timestamp=2)
+    decision_time = dt.datetime(2024, 1, 2, 12, 30)  # the newest closed slot
+    slots = [dt.datetime(2024, 1, 2, 10, 0) + dt.timedelta(minutes=30 * i) for i in range(6)]
+    full = training_rows(panel, decision_time, train_window_bars=1000)
+    one = training_rows(panel, decision_time, train_window_bars=1000, embargo_bars=1)
+    two = training_rows(panel, decision_time, train_window_bars=1000, embargo_bars=2)
+    # Slots run 10:00..12:30 and each sample exits on the next slot.  Embargo 1
+    # puts the exit cutoff on 12:00, dropping the samples exiting at 12:30 (the
+    # 12:00 signal) and 12:30 itself; embargo 2 moves the cutoff to 11:30.
+    assert full["date"].n_unique() == 6
+    assert sorted(one["date"].unique().to_list())[-1] == slots[3]  # 11:30
+    assert sorted(two["date"].unique().to_list())[-1] == slots[2]  # 11:00
+    assert one.height == 4 * 2 and two.height == 3 * 2
+    assert max(one["exit_date"].to_list()) == slots[4]  # the 12:00 bar
+    assert max(two["exit_date"].to_list()) == slots[3]  # the 11:30 bar
+    # The default keeps today's behaviour bit-for-bit.
+    assert training_rows(panel, decision_time, train_window_bars=1000).equals(full)
+    # When the gap hides everything, training has no rows (fit raises).
+    assert training_rows(panel, decision_time, train_window_bars=1000, embargo_bars=6).is_empty()
+
+
+def test_strategy_model_records_the_embargo_it_was_trained_with():
+    """The retrained model's provenance exposes the configured embargo gap."""
+    assets = _assets()
+    minutes = _pool_bars(assets)
+    daily = _daily_bars(assets)
+    for embargo in (0, 1, 2):
+        strategy, _ = _strategy(minutes, daily, assets, embargo_bars=embargo, top_k=2)
+        last_day = max(value.date() for value in minutes["date"].to_list())
+        for slot in SLOTS:
+            asyncio.run(strategy.on_bar(dt.datetime.combine(last_day, slot, tzinfo=_tz())))
+        model = strategy._model
+        assert model is not None and model.ready
+        assert model.embargo_bars == embargo
+        provenance = model.provenance()
+        assert provenance["embargo_bars"] == embargo
+        assert provenance["fitted_rows"] == model.fitted_rows
+        # An embargo never lets the training window reach the decision slot.
+        decision = dt.datetime.combine(last_day, SLOTS[-1])
+        assert dt.datetime.fromisoformat(provenance["train_end"]) <= decision
+
+
 class _WeekdayCalendar:
     """Minimal exchange calendar for cadence tests: Mon–Fri are sessions."""
 
@@ -570,14 +691,29 @@ def test_decision_bars_since_counts_lunch_asone_and_weekends_as_sessions():
     """The retrain clock counts real slots across sessions, not wall-clock time."""
     cal = _WeekdayCalendar()
     # Across the lunch break: one decision bar, not four natural half-hours.
-    assert decision_bars_since(dt.datetime(2024, 1, 2, 11, 30), dt.datetime(2024, 1, 2, 13, 30), cal) == 1
+    assert (
+        decision_bars_since(dt.datetime(2024, 1, 2, 11, 30), dt.datetime(2024, 1, 2, 13, 30), cal)
+        == 1
+    )
     # Overnight: Fri 15:00 -> Mon 10:00 is one bar, not 24 calendar-day half-hours.
-    assert decision_bars_since(dt.datetime(2024, 1, 5, 15, 0), dt.datetime(2024, 1, 8, 10, 0), cal) == 1
+    assert (
+        decision_bars_since(dt.datetime(2024, 1, 5, 15, 0), dt.datetime(2024, 1, 8, 10, 0), cal)
+        == 1
+    )
     # Same slot on consecutive sessions is eight bars.
-    assert decision_bars_since(dt.datetime(2024, 1, 8, 10, 0), dt.datetime(2024, 1, 9, 10, 0), cal) == 8
+    assert (
+        decision_bars_since(dt.datetime(2024, 1, 8, 10, 0), dt.datetime(2024, 1, 9, 10, 0), cal)
+        == 8
+    )
     # A forming 14:57 decision and a final-close 15:00 decision are the same slot.
-    assert decision_bars_since(dt.datetime(2024, 1, 8, 14, 30), dt.datetime(2024, 1, 8, 14, 57), cal) == 1
-    assert decision_bars_since(dt.datetime(2024, 1, 8, 14, 57), dt.datetime(2024, 1, 8, 15, 0), cal) == 0
+    assert (
+        decision_bars_since(dt.datetime(2024, 1, 8, 14, 30), dt.datetime(2024, 1, 8, 14, 57), cal)
+        == 1
+    )
+    assert (
+        decision_bars_since(dt.datetime(2024, 1, 8, 14, 57), dt.datetime(2024, 1, 8, 15, 0), cal)
+        == 0
+    )
 
 
 def test_decision_bars_since_handles_a_long_holiday_weekend():
@@ -586,8 +722,13 @@ def test_decision_bars_since_handles_a_long_holiday_weekend():
 
     class _HolidayCalendar(_WeekdayCalendar):
         # Treat 2024-02-12..2024-02-16 (Spring Festival week) as closed.
-        closed = {dt.date(2024, 2, 12), dt.date(2024, 2, 13), dt.date(2024, 2, 14),
-                  dt.date(2024, 2, 15), dt.date(2024, 2, 16)}
+        closed = {
+            dt.date(2024, 2, 12),
+            dt.date(2024, 2, 13),
+            dt.date(2024, 2, 14),
+            dt.date(2024, 2, 15),
+            dt.date(2024, 2, 16),
+        }
 
         def day_shift(self, day, offset):
             step = 1 if offset >= 0 else -1
@@ -613,9 +754,17 @@ def test_decision_bars_since_handles_a_long_holiday_weekend():
     # Fri 2024-02-09 15:00 -> Mon 2024-02-19 10:00: 02-12..02-16 are closed, so
     # 02-19 is the next session and this is one bar. (From Thursday's close it
     # would be 9, because Friday 02-09 is a full session in between.)
-    assert decision_bars_since(dt.datetime(2024, 2, 9, 15, 0), dt.datetime(2024, 2, 19, 10, 0), holiday) == 1
+    assert (
+        decision_bars_since(
+            dt.datetime(2024, 2, 9, 15, 0), dt.datetime(2024, 2, 19, 10, 0), holiday
+        )
+        == 1
+    )
     # The naive weekday calendar would overcount the same span; sessions do not.
-    assert decision_bars_since(dt.datetime(2024, 2, 9, 15, 0), dt.datetime(2024, 2, 19, 10, 0), cal) > 1
+    assert (
+        decision_bars_since(dt.datetime(2024, 2, 9, 15, 0), dt.datetime(2024, 2, 19, 10, 0), cal)
+        > 1
+    )
 
 
 def test_retrain_due_fires_at_the_40_bar_boundary_only():

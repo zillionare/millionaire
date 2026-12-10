@@ -150,7 +150,10 @@ class _LimitDistanceModel:
         self.feature_ids = feature_ids
         self.bindings = bindings
 
-    def fit(self, panel: pl.DataFrame, label_col: str = "label") -> _LimitDistanceModel:
+    def fit(
+        self, panel: pl.DataFrame, label_col: str = "label", *, embargo_bars: int
+    ) -> _LimitDistanceModel:
+        assert embargo_bars == 1
         del panel, label_col
         return self
 

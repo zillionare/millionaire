@@ -35,12 +35,21 @@ MINUTE_FACTOR_IDS: tuple[str, ...] = (
 VOLUME_RATIO_WINDOW = 8
 #: Minimum closed bars before ``m30_realized_vol`` is defined.
 REALIZED_VOL_WARMUP = 1
+#: Price scale from the canonical bar storage contract: ``amount`` is stored in
+#: thousand CNY (1000 元) and ``volume`` in hands (手 = 100 shares), so
+#: ``amount / volume`` is 1/10 of the traded price in CNY.
+#: Real VWAP = ``cum_amount * 1000 / (cum_volume * 100)`` = ``cum_amount * 10 / cum_volume``.
+MINUTE_VWAP_PRICE_SCALE = 10.0
 #: Group name shared with the factor catalog.
 MINUTE_FACTOR_GROUP = "30分钟内置"
 #: Display name, formula and data requirement for each built-in factor.
 MINUTE_FACTOR_META: dict[str, tuple[str, str, str]] = {
     "m30_open_return": ("30 分钟开盘收益", "close / 当日首根 open − 1", "当日已闭合 bar"),
-    "m30_vwap_dev": ("30 分钟 VWAP 偏离", "close / 当日累计 VWAP − 1", "当日已闭合 bar"),
+    "m30_vwap_dev": (
+        "30 分钟 VWAP 偏离",
+        "close / 当日累计 VWAP − 1（amount 千元、volume 手，VWAP = cum_amount × 10 / cum_volume）",
+        "当日已闭合 bar",
+    ),
     "m30_volume_ratio": ("30 分钟量比", "本根 volume / 近 N 根均值", "近 N 根已闭合 bar"),
     "m30_realized_vol": ("30 分钟已实现波动", "当日已闭合 bar 对数收益标准差", "当日已闭合 bar"),
     "m30_limit_distance": ("30 分钟涨停距离", "(up_limit − close) / close", "up_limit"),
@@ -62,12 +71,23 @@ def m30_open_return(frame: pl.DataFrame) -> pl.Series:
 
 
 def m30_vwap_dev(frame: pl.DataFrame) -> pl.Series:
-    """``close / cumulative_vwap - 1``; null while the session has no volume."""
+    """``close / cumulative_vwap - 1``; null while the session has no volume.
+
+    Inputs follow the canonical bar storage contract: ``amount`` is thousand
+    CNY (千元) and ``volume`` is hands (手, 100 shares each).  The session VWAP
+    in CNY is therefore ``cum_amount * MINUTE_VWAP_PRICE_SCALE / cum_volume``;
+    dividing the stored units directly would report roughly ``10 * close /
+    VWAP - 1`` instead of a deviation around zero.
+    """
     ordered = _sorted(frame)
     session = [pl.col("asset"), pl.col("date").dt.date()]
     cum_amount = pl.col("amount").cast(pl.Float64).cum_sum().over(session)
     cum_volume = pl.col("volume").cast(pl.Float64).cum_sum().over(session)
-    vwap = pl.when(cum_volume > 0).then(cum_amount / cum_volume).otherwise(None)
+    vwap = (
+        pl.when(cum_volume > 0)
+        .then(cum_amount * MINUTE_VWAP_PRICE_SCALE / cum_volume)
+        .otherwise(None)
+    )
     return ordered.select(
         pl.when(vwap.is_not_null() & (vwap != 0))
         .then(pl.col("close").cast(pl.Float64) / vwap - 1.0)
