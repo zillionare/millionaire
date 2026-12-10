@@ -74,33 +74,21 @@ class MonthlyRankModel:
         self.fitted_months = len(months)
         self.weights = {}
         self._booster = None
-        if not features:
-            self._fit_rank_mean(labels, months)
-            return
+        self.train_start = self.train_end = ""
         ids = (
             tuple(dict.fromkeys(str(name) for name in feature_ids))
             if feature_ids is not None
             else (self.feature_ids or MONTHLY_FEATURE_IDS)
         )
+        self.feature_ids = ids
+        if not features:
+            return
         rows = _training_rows(labels, features, months)
         if len(rows) < MIN_TRAINING_ROWS:
-            self.feature_ids = ids
-            self._fit_rank_mean(labels, months)
             return
         self._booster = _fit_booster(rows, ids)
-        self.feature_ids = ids
         dates = sorted({row["month"] for row in rows})
         self.train_start, self.train_end = str(dates[0]), str(dates[-1])
-
-    def _fit_rank_mean(
-        self, labels: dict[dt.date, dict[str, float]], months: list[dt.date]
-    ) -> None:
-        totals, counts = 0.0, 0
-        for month in months:
-            for rank in labels[month].values():
-                totals += rank
-                counts += 1
-        self.weights = {"rank": totals / max(counts, 1)}
 
     def rank(self, features: dict[str, dict[str, float]]) -> list[str]:
         """Order assets by their month-end feature score, descending."""

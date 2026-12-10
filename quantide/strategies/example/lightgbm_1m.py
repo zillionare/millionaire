@@ -162,28 +162,42 @@ class LightGBM1MStrategy(BaseStrategy):
             if not self._history_warned:
                 self.log("No daily bars for the pool; check pool", level="WARNING")
                 self._history_warned = True
-            self._publish(day, "awaiting_data", [])
+            self._publish(day, "awaiting_data", [], waiting_on="daily_bars")
             return
         calendar = self._calendar_days(day)
         series = aggregate_monthly(daily, calendar, as_of=day)
-        labels = monthly_rank_labels(series, calendar)
+        series = {
+            asset: history
+            for asset, history in series.items()
+            if month_series_closed(history) >= self.min_history_months
+        }
+        if not series:
+            self._publish(day, "awaiting_data", [], waiting_on="min_history_months")
+            return
+        labels = monthly_rank_labels(series, calendar, as_of=day)
         if self._daily_features:
             self._factor_panel = month_end_factor_features(
                 daily, calendar, self.feature_ids, as_of=day
             )
         self._maybe_retrain(day, labels, series)
-        self._decision_features = (
+        if not self._model.ready:
+            self._publish(day, "awaiting_data", [], waiting_on="training_samples")
+            return
+        features = (
             self._factor_panel.get(datetime.date(day.year, day.month, 1), {})
             if self._daily_features
             else month_end_features(series)
         )
+        self._decision_features = {asset: row for asset, row in features.items() if asset in series}
         ranking = self._model.rank(self._decision_features)
         self._publish(day, "ready" if ranking else "empty", ranking)
         if not ranking:
             return
         await self._rebalance(day, ranking[: self.top_k])
 
-    def _publish(self, day: datetime.date, status: str, ranking: list[str]) -> None:
+    def _publish(
+        self, day: datetime.date, status: str, ranking: list[str], *, waiting_on: str = ""
+    ) -> None:
         """Publish the month's selection so the shadow and signal stores see it."""
         self._decision = {
             "signal_date": day.isoformat(),
@@ -193,7 +207,8 @@ class LightGBM1MStrategy(BaseStrategy):
             ],
             "targets": ranking[: self.top_k],
             "data_cutoff": day.isoformat(),
-            "engine": "LightGBM" if self._model.ready else "RankMean",
+            "engine": "LightGBM" if self._model.ready else "",
+            **({"waiting_on": waiting_on} if waiting_on else {}),
             "model_ref": "",
             "feature_ids": list(self.feature_ids),
             "feature_source": self.feature_source,
@@ -216,10 +231,15 @@ class LightGBM1MStrategy(BaseStrategy):
         ends = cast("list[datetime.date]", raw_ends)
         return completed_month_ends(ends).get(month_start) == day
 
+    def _history_trading_days(self) -> int:
+        """Reserve complete months even if the user requests more than the default lookback."""
+        # A calendar month has at most 23 weekdays; allow one partial leading month.
+        return max(self.HISTORY_TRADING_DAYS, (self.min_history_months + 1) * 23)
+
     def _calendar_days(self, day: datetime.date) -> tuple[datetime.date, ...]:
         from quantide.data.models.calendar import calendar
 
-        start = calendar.day_shift(day, -self.HISTORY_TRADING_DAYS)
+        start = calendar.day_shift(day, -self._history_trading_days())
         return tuple(calendar.get_trade_dates(start, calendar.day_shift(day, 40)))
 
     def _maybe_retrain(
@@ -250,7 +270,8 @@ class LightGBM1MStrategy(BaseStrategy):
             features=features,
             feature_ids=self.feature_ids,
         )
-        self._last_retrain = day
+        if self._model.ready:
+            self._last_retrain = day
 
     async def _rebalance(self, day: datetime.date, targets: list[str]) -> None:
         held = {
@@ -305,7 +326,7 @@ class LightGBM1MStrategy(BaseStrategy):
         from quantide.data.models.calendar import calendar
         from quantide.data.models.daily_bars import daily_bars
 
-        start = calendar.day_shift(day, -self.HISTORY_TRADING_DAYS)
+        start = calendar.day_shift(day, -self._history_trading_days())
         return daily_bars.get_bars_in_range(
             start, day, assets=list(self.pool), adjust=None, eager_mode=True
         )

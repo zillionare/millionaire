@@ -109,7 +109,7 @@ def _strategy(real_calendar, frame: pl.DataFrame) -> LightGBM1MStrategy:
     """Build the real production strategy; ``_is_month_end`` is not overridden."""
     return LightGBM1MStrategy(
         _Broker(),
-        {"pool": list(POOL), "top_k": 2, "features": ["intraday_ret"]},
+        {"pool": list(POOL), "top_k": 2, "features": ["intraday_ret"], "min_history_months": 2},
         store=_Store(),
         history_loader=lambda day: frame.filter(pl.col("date") <= day),
     )
