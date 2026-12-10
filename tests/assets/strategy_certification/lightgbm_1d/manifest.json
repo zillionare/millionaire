@@ -1,0 +1,29 @@
+{
+  "strategy": "LightGBM1DStrategy",
+  "version": "rc1-daily-v2",
+  "input": "ce-strategy-input-v1-rc1.zip",
+  "input_sha256": "e3d822bd724e7320d4b56feed2903ce1bd7e0753fe481633f93f4df70c6c2db2",
+  "profile": "controlled",
+  "replay": [
+    "2024-01-02",
+    "2024-12-30"
+  ],
+  "output_sha256": {
+    "daily_ledger.csv": "0ad18c2ca027b7df3ba00bceb6a780d28e0fda77e052d17bc102f32b60f7323c",
+    "decisions.csv": "21de5f91dbee247694028e399f6a981a7b97b675c73d8563fa3f3469973747f0",
+    "framework_liquidation.csv": "1767c1711bb2c955f20f298aaee5252d0b4f6835064028fdf0594cd3a15937ac",
+    "orders_fills.csv": "55b56a87eba537dd0c2ae9c29f3d548f04afbff14691ea6d27d80d2dbda1252b",
+    "summary.json": "2f9485e728866eec81a03993a6574a4d1c69f35250da67574deb8419aea90fb2",
+    "training.csv": "619cb6079c1c1df4e7ce47dd4072dcf4b3bfee8ea9cae6f3391df6cfcb1c86f4"
+  },
+  "reference_environment": {
+    "python": "3.13.14",
+    "platform": "macOS arm64",
+    "lightgbm": "4.7.0",
+    "numpy": "2.5.4",
+    "pandas": "2.3.3",
+    "pyarrow": "24.0.0",
+    "scikit-learn": "1.9.1",
+    "polars": "1.44.2"
+  }
+}

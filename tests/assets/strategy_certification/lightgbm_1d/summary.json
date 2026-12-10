@@ -1,0 +1,69 @@
+{
+  "framework_liquidation_fills": 4,
+  "metrics_post_liquidation": {
+    "from_first_day_240d": {
+      "cagr_252": 1.1372046388532637,
+      "days": 240,
+      "ending_equity": 2061290.25757,
+      "max_drawdown": 0.0,
+      "sharpe_ddof1": 70.42868754554024,
+      "start_equity": 1000000.0,
+      "total_return": 1.06129025757,
+      "volatility_ann_ddof1": 0.010801029493218787
+    },
+    "from_initial_241d": {
+      "cagr_252": 1.1304799534751546,
+      "days": 241,
+      "ending_equity": 2061290.25757,
+      "max_drawdown": 0.0,
+      "sharpe_ddof1": 67.56686382285861,
+      "start_equity": 1000000.0,
+      "total_return": 1.06129025757,
+      "volatility_ann_ddof1": 0.01121179594964228
+    }
+  },
+  "metrics_pre_liquidation": {
+    "from_first_day_240d": {
+      "cagr_252": 1.1393053149262138,
+      "days": 240,
+      "ending_equity": 2063219.7926199997,
+      "max_drawdown": 0.0,
+      "sharpe_ddof1": 70.3826948476312,
+      "start_equity": 1000000.0,
+      "total_return": 1.0632197926199995,
+      "volatility_ann_ddof1": 0.010822091310871952
+    },
+    "from_initial_241d": {
+      "cagr_252": 1.1325653264763158,
+      "days": 241,
+      "ending_equity": 2063219.7926199997,
+      "max_drawdown": 0.0,
+      "sharpe_ddof1": 67.52608150689376,
+      "start_equity": 1000000.0,
+      "total_return": 1.0632197926199995,
+      "volatility_ann_ddof1": 0.011233102861959545
+    }
+  },
+  "post_liquidation_final": {
+    "cash": 1310852.25757,
+    "equity": 2061290.25757,
+    "liquidation_cost": 1929.5350499998312,
+    "market_value": 750438.0,
+    "remaining_t1_locked_positions": {
+      "000063.SZ": [
+        35100,
+        0
+      ]
+    }
+  },
+  "pre_liquidation_final": {
+    "cash": 230306.79261999973,
+    "equity": 2063219.7926199997,
+    "market_value": 1832913.0
+  },
+  "replay_days": 241,
+  "retrain_count": 49,
+  "strategy_fills": 229,
+  "strategy_orders_executed_or_queued": 229,
+  "variant": "forming_safe"
+}
