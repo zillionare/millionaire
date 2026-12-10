@@ -217,6 +217,13 @@ FEATURE_DOCS: dict[str, str] = {
 }
 
 
+def _strictly_above(a: pl.Expr, b: pl.Expr) -> pl.Expr:
+    """Compare adjusted prices without turning rolling-mean roundoff into a signal."""
+    # Relative to the adjusted prices, not an absolute tick or a trading threshold.
+    noise = pl.max_horizontal(a.abs(), b.abs()) * (4 * np.finfo(np.float64).eps)
+    return a - b > noise
+
+
 def compute_alpha_features(
     df: pl.DataFrame,
     stock_meta: pl.DataFrame | None = None,
@@ -409,9 +416,9 @@ def compute_alpha_features(
             (pl.col("ma20") / pl.col("ma20").shift(5).over("asset") - 1.0).alias("ma20_slope"),
             (
                 (
-                    (pl.col("close") > pl.col("ma5")).cast(pl.Float64)
-                    + (pl.col("ma5") > pl.col("ma10")).cast(pl.Float64)
-                    + (pl.col("ma10") > pl.col("ma20")).cast(pl.Float64)
+                    _strictly_above(pl.col("close"), pl.col("ma5")).cast(pl.UInt8)
+                    + _strictly_above(pl.col("ma5"), pl.col("ma10")).cast(pl.UInt8)
+                    + _strictly_above(pl.col("ma10"), pl.col("ma20")).cast(pl.UInt8)
                 )
                 / 3.0
             ).alias("ma_alignment"),
@@ -512,9 +519,9 @@ def compute_alpha_features(
             .alias("intraday_vs_overnight_5d"),
             # Group 3: MA Slope & Support
             pl.when(
-                (pl.col("ma20_slope") > 0)
-                & (pl.col("low") <= pl.col("ma20") * 1.02)
-                & (pl.col("close") >= pl.col("ma20") * 0.995)
+                _strictly_above(pl.col("ma20"), pl.col("ma20").shift(5).over("asset"))
+                & ~_strictly_above(pl.col("low"), pl.col("ma20") * 1.02)
+                & ~_strictly_above(pl.col("ma20") * 0.995, pl.col("close"))
             )
             .then(
                 pl.col("lower_shadow_atr")
@@ -555,6 +562,45 @@ def compute_alpha_features(
     return out
 
 
+def _discrete_zscore(raw: pl.Expr, scale: pl.Expr) -> pl.Expr:
+    """Use integer moments for trend votes and half-ranks; skip missing observations."""
+    votes = (raw * scale).round().cast(pl.Int64)
+    n = votes.count().over("date").cast(pl.Int64)
+    total = votes.sum().over("date")
+    squares = (votes * votes).sum().over("date")
+    # Sample variance in raw-factor units; include scale² inside the square root.
+    # CE stock counts are small enough for these integer products to be exact.
+    variance_numerator = n * squares - total * total
+    std = (
+        pl.when(n > 1)
+        .then((variance_numerator / (scale * scale * n * (n - 1))).sqrt())
+        .otherwise(0)
+    )
+    centered = (n * votes - total) / (scale * n)
+    return (centered.clip(-3 * std, 3 * std) / (std + 1e-6)).fill_null(0.0)
+
+
+def _cross_section_zscore(col: str) -> pl.Expr:
+    """Use exact counts for discrete factors and ordinary moments for continuous factors."""
+    raw = pl.col(col).cast(pl.Float64).fill_nan(None)
+    if col == "ma_alignment":
+        return _discrete_zscore(raw, pl.lit(3, dtype=pl.Int64))
+    mean = raw.mean().over("date")
+    std = raw.std().over("date").fill_null(0.0)
+    clipped = raw.clip(mean - 3.0 * std, mean + 3.0 * std)
+    z = ((clipped - mean) / (std + 1e-6)).fill_null(0.0).fill_nan(0.0)
+    if col != "rs_market_rank":
+        return z
+    # Average ranks are integers or half-integers. If an upstream filter kept
+    # percentiles from a larger universe, do not snap them to the smaller grid.
+    size = pl.len().over("date").cast(pl.Int64)
+    scale = 2 * size
+    units = (raw * scale).round()
+    on_grid = raw.eq_missing(units / scale).all().over("date")
+    # All integer products in the sample-variance calculation must fit int64.
+    return pl.when(on_grid & (size <= 32000)).then(_discrete_zscore(raw, scale)).otherwise(z)
+
+
 def standardize_features(
     df: pl.DataFrame,
     feature_cols: list[str] | None = None,
@@ -572,16 +618,7 @@ def standardize_features(
 
     z_exprs: list[pl.Expr] = []
     if n_assets > 1:
-        for col in cols:
-            raw = pl.col(col).cast(pl.Float64).fill_nan(None)
-            mean = raw.mean().over("date")
-            std = raw.std().over("date").fill_null(0.0)
-            clipped = raw.clip(
-                lower_bound=mean - 3.0 * std,
-                upper_bound=mean + 3.0 * std,
-            )
-            z = ((clipped - mean) / (std + 1e-6)).fill_null(0.0).fill_nan(0.0)
-            z_exprs.append(z.alias(f"{col}_z"))
+        z_exprs = [_cross_section_zscore(col).alias(f"{col}_z") for col in cols]
     else:
         for col in cols:
             raw = pl.col(col).cast(pl.Float64).fill_nan(None)
