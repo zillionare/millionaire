@@ -230,6 +230,21 @@ def verify(installation):
     # Refuse to operate if another application already owns the production port.
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 8130))
+    if sys.platform == "darwin" and installation.package:
+        # Installer gives postinstall a fixed environment, so the package cannot
+        # take MILLIONAIRE_SERVICE_NAME. Refuse to displace a real installation
+        # that already registers the production launchd job for this account.
+        installed = Path.home() / "Library/LaunchAgents/ai.quantide.millionaire.plist"
+        registered = subprocess.run(
+            ["launchctl", "print", f"gui/{os.getuid()}/ai.quantide.millionaire"],
+            capture_output=True,
+        )
+        if installed.exists() or registered.returncode == 0:
+            raise RuntimeError(
+                "A Millionaire service is already registered for this account; "
+                "the macOS package acceptance would replace it. "
+                "Remove or stop that installation before verifying the package."
+            )
     installation.install()
     expected = installation.expected_health()
     first = health(expected=expected)
