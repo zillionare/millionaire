@@ -252,24 +252,22 @@ def test_restart_verifies_structural_identity_without_any_report(monkeypatch):
 
 
 def test_strategy_detail_shows_qualification_badge(monkeypatch):
-    from quantide.web.pages import strategy as strategy_page
+    from quantide.web.pages.qualification_ui import strategy_qualification_card
 
-    html = str(Div(strategy_page._detail_qualification_card("RuleRotationStrategy", RuleRotationStrategy)))
+    html = str(Div(strategy_qualification_card("RuleRotationStrategy", RuleRotationStrategy, {})))
     assert "实现资格" in html
     assert "strategy_qualification_badge_RuleRotationStrategy" in html
     assert "RELEASE_QUALIFIED" in html
 
 
 def test_strategy_detail_qualification_survives_badge_error(monkeypatch):
-    from quantide.web.pages import strategy as strategy_page
+    from quantide.web.pages.qualification_ui import strategy_qualification_card
 
     def _boom(*_a, **_k):
         raise RuntimeError("identity unavailable")
 
-    monkeypatch.setattr(
-        "quantide.service.strategy_qualification.qualification_for", _boom
-    )
-    html = str(Div(strategy_page._detail_qualification_card("X", RuleRotationStrategy)))
+    monkeypatch.setattr("quantide.service.strategy_qualification.qualification_for", _boom)
+    html = str(Div(strategy_qualification_card("X", RuleRotationStrategy, {})))
     assert "无法核对实现资格" in html
     assert "identity unavailable" in html
 
@@ -294,7 +292,9 @@ def test_backtest_report_renders_qualification_next_to_the_gate(monkeypatch):
         lambda _pid: run,
     )
     monkeypatch.setattr(strategy_report_views, "_current_gate_job", lambda _pid: None)
-    monkeypatch.setattr("quantide.service.factor_presets.resolve_strategy", lambda _n: RuleRotationStrategy)
+    monkeypatch.setattr(
+        "quantide.service.factor_presets.resolve_strategy", lambda _n: RuleRotationStrategy
+    )
     monkeypatch.setattr(
         "quantide.service.strategy_gate.deploy_gate_verdict",
         lambda *_a, **_k: SimpleNamespace(badge=WStatus.INCONCLUSIVE, reason="成交模型未对齐"),
