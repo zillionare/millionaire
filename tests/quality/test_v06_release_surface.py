@@ -36,6 +36,9 @@ class ReleaseVersionSurfaceTest(unittest.TestCase):
             f"millionaire-{release_version}-macos-arm64.tar.gz", native_installation
         )
         self.assertIn(
+            f"millionaire-{release_version}-macos-arm64.pkg", native_installation
+        )
+        self.assertIn(
             f"millionaire-{release_version}-ubuntu-amd64.deb", native_installation
         )
         self.assertIn(

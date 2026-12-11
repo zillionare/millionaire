@@ -21,7 +21,7 @@ def run(command, environment):
     subprocess.run(list(map(str, command)), check=True, env=environment, timeout=120)
 
 
-def health(previous_pid=None, expected=None, *, url=None, timeout=45.0):
+def health(previous_pid=None, expected=None, *, url=None, timeout=120.0):
     """Wait for a strictly healthy service, optionally requiring a new process.
 
     The default expectation comes from this program's version definitions. The
@@ -69,9 +69,10 @@ def verify_checksum(artifact):
 class NativeInstallation:
     """Platform-specific installer commands with one shared acceptance contract."""
 
-    def __init__(self, artifact, directory):
+    def __init__(self, artifact, directory, *, home_root=None):
         self.artifact = artifact.resolve()
         self.directory = directory
+        self.home_root = Path(home_root) if home_root is not None else None
         if os.name == "nt":
             service_home = directory / "service-data"
             config_home = service_home / "config"
@@ -94,12 +95,48 @@ class NativeInstallation:
             "QUANTIDE_CONFIG_HOME": str(config_home),
             "QUANTIDE_DATA_HOME": str(data_home),
         }
+        if self.home_root is not None:
+            # The current-user-home package runs postinstall as the real user
+            # with only HOME honoured from the caller; defaults then resolve
+            # beneath this isolated home.
+            self.environment["HOME"] = str(self.home_root)
+            self.environment["XDG_CONFIG_HOME"] = str(self.home_root / ".config")
         self.python = None
         self.config = config_home
         self.source = directory / "extracted"
 
+    @property
+    def package(self):
+        """Whether this artifact is a double-click macOS installer package."""
+        return self.artifact.suffix == ".pkg"
+
     def install(self):
         """Install or upgrade, using the exact same distributable twice."""
+        if sys.platform == "darwin" and self.package:
+            # Installer starts postinstall in a fixed environment: only HOME is
+            # taken from the caller, so verify against the real defaults rather
+            # than the env overrides used for the scripted archive.
+            home = self.home_root if self.home_root is not None else Path.home()
+            environment = {**os.environ, "HOME": str(home)}
+            run(
+                ["installer", "-pkg", self.artifact, "-target", "CurrentUserHomeDirectory"],
+                environment,
+            )
+            self.python = home / ".local/share/millionaire/current/runtime/bin/python3.13"
+            self.config = home / ".config/millionaire"
+            for name in (
+                "MILLIONAIRE_SERVICE_NAME",
+                "MILLIONAIRE_INSTALL_ROOT",
+                "MILLIONAIRE_BIN_DIR",
+                "MILLIONAIRE_APPLICATIONS_DIR",
+                "MILLIONAIRE_SERVICE_HOME",
+                "QUANTIDE_CONFIG_HOME",
+                "QUANTIDE_DATA_HOME",
+                "XDG_CONFIG_HOME",
+            ):
+                self.environment.pop(name, None)
+            self.environment["HOME"] = str(home)
+            return
         if sys.platform == "darwin":
             if not self.source.exists():
                 self.source.mkdir()
@@ -131,12 +168,12 @@ class NativeInstallation:
         """Exercise the public symlink, not just the internal runtime executable."""
         if os.name == "nt":
             return [self.python, "-m", "quantide.cli"]
-        entry = (
-            self.directory / "bin/millionaire"
-            if sys.platform == "darwin"
-            else Path("/usr/bin/millionaire")
-        )
-        return [entry]
+        if sys.platform == "darwin":
+            if self.package:
+                home = self.home_root if self.home_root is not None else Path.home()
+                return [home / ".local/bin/millionaire"]
+            return [self.directory / "bin/millionaire"]
+        return [Path("/usr/bin/millionaire")]
 
     def expected_health(self):
         """Read acceptance versions from the installed artifact, not the response."""
@@ -173,8 +210,17 @@ class NativeInstallation:
                 self.environment,
             )
         elif sys.platform == "darwin":
-            # End users may run the archive's script from their extraction folder.
-            run(["sh", next(self.source.glob("*/uninstall.sh"))], self.environment)
+            if self.package:
+                # The package leaves the installed archive beside the runtime;
+                # its uninstaller retains user data like the archive's script.
+                home = self.home_root if self.home_root is not None else Path.home()
+                run(
+                    ["sh", home / ".local/share/millionaire/uninstall.sh"],
+                    self.environment,
+                )
+            else:
+                # End users may run the archive's script from their extraction folder.
+                run(["sh", next(self.source.glob("*/uninstall.sh"))], self.environment)
         else:
             run(["dpkg", "--remove", "millionaire"], self.environment)
 
@@ -232,29 +278,21 @@ def verify(installation):
     }
 
 
-def main():
-    """Publish evidence only for actual native installation checks."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", nargs="?", type=Path, default=artifact_root() / "installers")
-    parser.add_argument(
-        "--report-dir", type=external_path, default=artifact_root() / "quality/installers"
-    )
-    args = parser.parse_args()
-    artifacts = [
-        path for path in args.directory.iterdir() if path.name.endswith((".tar.gz", ".deb", ".exe"))
-    ]
-    if len(artifacts) != 1:
-        raise ValueError("Expected exactly one native installer for this platform")
-    verify_checksum(artifacts[0])
-    evidence = args.report_dir
-    evidence.mkdir(parents=True, exist_ok=True)
-    work = artifact_root() / "work"
-    work.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="millionaire-installer-", dir=work) as temporary:
-        installation = NativeInstallation(artifacts[0], Path(temporary))
+def _verify_one(artifact, work, evidence):
+    """Run one installer's full lifecycle in its own isolated directory."""
+    verify_checksum(artifact)
+    temporary = tempfile.mkdtemp(prefix="millionaire-installer-", dir=work)
+    try:
+        installation = NativeInstallation(
+            artifact,
+            Path(temporary),
+            home_root=Path(temporary) / "home" if artifact.suffix == ".pkg" else None,
+        )
         try:
             result = verify(installation)
-            (evidence / "verified.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+            (evidence / f"{artifact.name}.verified.json").write_text(
+                json.dumps(result, indent=2), encoding="utf-8"
+            )
         finally:
             for log in Path(temporary).rglob("*.log"):
                 shutil.copy2(log, evidence / log.name)
@@ -276,6 +314,34 @@ def main():
                 )
             for log in Path(temporary).rglob("*.log"):
                 shutil.copy2(log, evidence / log.name)
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+
+
+def main():
+    """Publish evidence only for actual native installation checks."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", nargs="?", type=Path, default=artifact_root() / "installers")
+    parser.add_argument(
+        "--report-dir", type=external_path, default=artifact_root() / "quality/installers"
+    )
+    args = parser.parse_args()
+    artifacts = [
+        path
+        for path in args.directory.iterdir()
+        if path.name.endswith((".tar.gz", ".deb", ".exe", ".pkg"))
+    ]
+    expected = 2 if sys.platform == "darwin" else 1
+    if len(artifacts) != expected:
+        raise ValueError(
+            f"Expected {expected} native installer(s) for this platform, found {len(artifacts)}"
+        )
+    evidence = args.report_dir
+    evidence.mkdir(parents=True, exist_ok=True)
+    work = artifact_root() / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    for artifact in sorted(artifacts):
+        _verify_one(artifact, work, evidence)
     return 0
 
 

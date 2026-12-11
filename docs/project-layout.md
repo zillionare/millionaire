@@ -36,7 +36,7 @@ python -m scripts.validate_release_artifacts
 mkdocs build --strict --site-dir "$ce_artifacts/site"
 ```
 
-PowerShell 中将第一行改为 `$ce_artifacts = python -m scripts.artifact_paths`。原生安装器使用 `python -m scripts.build_installer --wheel <已验证wheel的路径>`，默认将安装包放在产物根目录的 `installers`，构建 staging 在临时工作目录中自动清理。`python -m scripts.verify_installer` 默认验收该目录，证据写入 `quality/installers`。
+PowerShell 中将第一行改为 `$ce_artifacts = python -m scripts.artifact_paths`。原生安装器使用 `python -m scripts.build_installer --wheel <已验证wheel的路径>`，默认将安装包放在产物根目录的 `installers`，构建 staging 在临时工作目录中自动清理。macOS 在该目录生成同名的 `.pkg`（双击、当前用户安装）和 `.tar.gz`（脚本安装）两个包，`.pkg` 内嵌与 `.tar.gz` 逐字节一致的归档。`python -m scripts.verify_installer` 默认验收该目录，证据写入 `quality/installers`；macOS 上要求两个包都存在并分别通过完整生命周期验收。
 
 ## 防止回归
 

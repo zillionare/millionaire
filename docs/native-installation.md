@@ -4,13 +4,18 @@
 
 | 平台 | 产物 | 默认服务 |
 | --- | --- | --- |
-| macOS Apple Silicon（ARM64） | `.tar.gz`，解压后运行 `sh install.sh` | 当前用户的后台服务与菜单栏控件，登录后启动 |
+| macOS Apple Silicon（ARM64） | `.pkg` 双击安装，或 `.tar.gz` 解压后运行 `sh install.sh` | 当前用户的后台服务与菜单栏控件，登录后启动 |
 | Ubuntu x86_64 | `.deb`，`sudo apt install ./millionaire-…deb` | systemd 系统服务，开机启动 |
 | Windows x64 | `.exe` 图形安装向导，需要管理员权限 | WinSW 系统服务开机启动；系统托盘控件随登录启动 |
 
 macOS 官方支持范围仅包含 Apple Silicon（M 系列芯片）；不提供 Intel（x86_64）安装包或验收支持。
 
-macOS 只提供 `.tar.gz` 形式的自包含原生应用包，不提供双击安装的 `.pkg` 或 `.dmg`：包内是 `Millionaire.app`（菜单栏控件）、`MillionaireService.app`、内嵌 Python 3.13 运行时和 `install.sh`，解压后运行安装脚本完成安装。没有 Apple Developer ID 签名与公证时，`.pkg`/`.dmg` 同样会被 Gatekeeper 拦截，因此不再额外提供。
+macOS 同时提供两种安装方式，内容相同，任选其一：
+
+- `.pkg`：双击打开安装器，按提示完成安装。它只为当前登录用户安装，不需要管理员密码，与下面的脚本安装写入同一位置。
+- `.tar.gz`：自包含的原生应用包，包内是 `Millionaire.app`（菜单栏控件）、`MillionaireService.app`、内嵌 Python 3.13 运行时和 `install.sh`；解压后运行安装脚本。
+
+两种方式都安装到当前用户目录；需要安装为系统级后台服务时，使用 `.tar.gz` 并运行 `sh install.sh --system --user <账户>`。没有 Apple Developer ID 签名与公证时，两包都会被 Gatekeeper 拦截并需要一次手动放行，`.pkg` 不会因此获得更好的信任状态。
 
 平台验证边界见[本版能力](scope.md)。未签名包的 SHA-256 校验、macOS Gatekeeper 与 Windows SmartScreen 放行步骤见下文“先校验，再放行”。WinSW 和 OpenMP 的版权许可声明随相应安装包提供。
 
@@ -21,7 +26,8 @@ Millionaire 当前发布包没有 Apple Developer ID/公证或 Windows 发行者
 下载安装包和同名 `.sha256` 后，先做完整性校验：
 
 ```bash
-# macOS
+# macOS（下载了哪个包就校验哪个）
+shasum -a 256 -c millionaire-0.6.0-macos-arm64.pkg.sha256
 shasum -a 256 -c millionaire-0.6.0-macos-arm64.tar.gz.sha256
 
 # Ubuntu
@@ -38,7 +44,7 @@ if ($actual -ne $expected) { throw 'SHA256 校验失败，请重新下载' }
 
 校验失败时不要继续安装，删除文件并从 Release 重新下载。校验通过后仍需处理未签名提示：
 
-- **macOS Gatekeeper**：若解压或首次打开 `Millionaire.app` 时提示无法验证开发者，先在 Finder 中右键选择“打开”，或进入“系统设置 → 隐私与安全性”，在安全提示下选择“仍要打开”。必要时可在确认校验值后移除该下载文件的隔离标记：`xattr -d com.apple.quarantine millionaire-0.6.0-macos-arm64.tar.gz`；若应用仍被拦截，再对应用执行 `xattr -dr com.apple.quarantine "$HOME/Applications/Millionaire.app"`。不要全局关闭 Gatekeeper。
+- **macOS Gatekeeper**：若打开 `.pkg`、解压归档或首次打开 `Millionaire.app` 时提示无法验证开发者，先在 Finder 中右键选择“打开”，或进入“系统设置 → 隐私与安全性”，在安全提示下选择“仍要打开”。必要时可在确认校验值后移除该下载文件的隔离标记：`xattr -d com.apple.quarantine millionaire-0.6.0-macos-arm64.pkg`（或对应的 `.tar.gz`）；若应用仍被拦截，再对应用执行 `xattr -dr com.apple.quarantine "$HOME/Applications/Millionaire.app"`。不要全局关闭 Gatekeeper。
 - **Windows SmartScreen**：若出现“Windows 已保护你的电脑”，点击“更多信息”，核对文件名与 SHA-256 后选择“仍要运行”。可在 PowerShell 中对已校验文件执行 `Unblock-File .\millionaire-0.6.0-windows-x64.exe`；不要关闭 Defender 或系统级安全功能。
 
 这些步骤只用于显式放行本次已校验的安装包。若校验值、文件名、发布页或系统提示与本文不一致，停止安装并保留证据，先向发布方确认。
@@ -49,11 +55,26 @@ if ($actual -ne $expected) { throw 'SHA256 校验失败，请重新下载' }
 
 | 平台 | 文件名 |
 | --- | --- |
-| macOS ARM64 | `millionaire-0.6.0-macos-arm64.tar.gz` |
+| macOS ARM64（双击安装） | `millionaire-0.6.0-macos-arm64.pkg` |
+| macOS ARM64（脚本安装） | `millionaire-0.6.0-macos-arm64.tar.gz` |
 | Ubuntu x86_64 | `millionaire-0.6.0-ubuntu-amd64.deb` |
 | Windows x64 | `millionaire-0.6.0-windows-x64.exe` |
 
 ## macOS 安装
+
+两个 macOS 包内容相同、安装位置相同，任选其一。
+
+### 方式一：`.pkg` 双击安装
+
+先按上文校验 `.pkg` 及其 `.sha256`，然后在 Finder 中双击 `.pkg`。安装器只为当前登录用户安装，不要求管理员密码，也不会写入系统级目录；必要时按 Gatekeeper 提示完成一次放行。安装完成后菜单栏会出现 **M** 图标，可用命令重新打开控件：
+
+```bash
+~/.local/bin/millionaire control
+```
+
+升级时下载新版 `.pkg` 再次双击即可，用户配置、扩展和数据会被保留。
+
+### 方式二：`.tar.gz` 脚本安装
 
 在存放这两个下载文件的目录打开终端：
 
@@ -71,11 +92,7 @@ sh install.sh
 - 打开网页界面、打开服务日志目录。
 - 退出菜单栏控件；后台服务继续运行。
 
-控件随用户登录启动，不占用 Dock。退出后，可在 Finder 的用户“应用程序”目录（`~/Applications`）打开 **Millionaire**，或运行以下命令重新显示菜单栏图标：
-
-```bash
-~/.local/bin/millionaire control
-```
+控件随用户登录启动，不占用 Dock。退出后，可在 Finder 的用户“应用程序”目录（`~/Applications`）打开 **Millionaire**，或运行 `~/.local/bin/millionaire control` 重新显示菜单栏图标。
 
 如系统提示来源无法验证，先确认下载来源及校验值，再使用 macOS 对该文件提供的安全确认流程；安装不要求全局关闭 Gatekeeper。
 
@@ -132,7 +149,7 @@ sh "$HOME/.local/share/millionaire/uninstall.sh"
 
 新版解压目录中的 `sh uninstall.sh` 也会找到默认用户安装；系统安装使用 `sudo sh uninstall.sh --system`。自定义位置设置 `MILLIONAIRE_INSTALL_ROOT`。脚本会核对安装标记及服务信息，只删除识别出的安装目录。
 
-macOS 服务器可安装为无需登录的系统 LaunchDaemon，并指定运行账户：
+macOS 服务器可安装为无需登录的系统 LaunchDaemon，并指定运行账户（此方式只提供 `.tar.gz`；`.pkg` 是当前用户的安装器）：
 
 ```bash
 sudo sh install.sh --system --user quantide

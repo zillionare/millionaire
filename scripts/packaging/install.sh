@@ -183,10 +183,13 @@ rollback() {
         fi
         "$destination/millionaire" service uninstall "$@" >/dev/null 2>&1 || true
     fi
-    # Put the old ``current`` back only if this run replaced it.
-    if [ "$switched" = true ] && [ -n "$previous" ]; then
+    # Put the old ``current`` back only if this run replaced it. A first
+    # install has no previous version, so it must leave no dangling link.
+    if [ "$switched" = true ]; then
         rm -f "$install_root/current"
-        ln -s "$previous" "$install_root/current"
+        if [ -n "$previous" ]; then
+            ln -s "$previous" "$install_root/current"
+        fi
     fi
     # Restart the old service only if this run actually stopped it and it is
     # safe to run the old program against the database.

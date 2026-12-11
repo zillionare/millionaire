@@ -12,6 +12,24 @@ from __future__ import annotations
 import argparse
 import urllib.request
 
+#: A first launch imports the full application, opens SQLite and binds the
+#: port; a cold, loaded machine can take well over the old 45 seconds. The
+#: budget is generous because a slow success must not be reported as failure.
+DEFAULT_TIMEOUT = 120.0
+
+
+def _default_timeout() -> float:
+    """Allow an installer to raise the readiness budget without code changes."""
+    import os
+
+    raw = os.environ.get("MILLIONAIRE_INSTALL_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_TIMEOUT
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        return DEFAULT_TIMEOUT
+
 
 def main(argv: list[str] | None = None) -> int:
     """Wait for the installed service to satisfy the strict health contract."""
@@ -28,7 +46,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Non-install compatibility mode: accept status=ok only. "
         "Never use this for v0.6 installation acceptance.",
     )
-    parser.add_argument("--timeout", type=float, default=45.0)
+    parser.add_argument("--timeout", type=float, default=_default_timeout())
     parser.add_argument("--interval", type=float, default=0.2)
     args = parser.parse_args(argv)
 

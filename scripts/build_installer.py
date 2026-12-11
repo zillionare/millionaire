@@ -163,6 +163,73 @@ def build_deb(payload, version, output):
     run("dpkg-deb", "--root-owner-group", "--build", root, output)
 
 
+_MACOS_PKG_ID = "ai.quantide.millionaire.installer"
+
+
+def _macos_distribution(version):
+    """Return the productbuild distribution: current-user home only, scripts run."""
+    identifier = _MACOS_PKG_ID
+    domains = (
+        '  <domains enable_anywhere="false" enable_currentUserHome="true" '
+        'enable_localSystem="false"/>\n'
+    )
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<installer-gui-script minSpecVersion="2">\n'
+        f"  <title>Millionaire {version}</title>\n"
+        '  <options customize="never" require-scripts="true" hostArchitectures="arm64"/>\n'
+        f"{domains}"
+        f'  <pkg-ref id="{identifier}"/>\n'
+        f'  <choices-outline><line choice="default"><line choice="{identifier}"/>'
+        "</line></choices-outline>\n"
+        '  <choice id="default"/>\n'
+        f'  <choice id="{identifier}" visible="false"><pkg-ref id="{identifier}"/></choice>\n'
+        f'  <pkg-ref id="{identifier}" version="{version}" onConclusion="none">'
+        "component.pkg</pkg-ref>\n"
+        "</installer-gui-script>\n"
+    )
+
+
+def build_macos_pkg(payload, version, output, tarball):
+    """Wrap the same archive in a current-user-home package for double-click install.
+
+    The package carries no payload of its own; its postinstall extracts the
+    byte-identical archive beside itself and runs the archive's own installer
+    as the logged-in user. Enabling only the current-user-home domain keeps
+    the install under that user's home without administrator rights, matching
+    ``sh install.sh``.
+    """
+    work = payload.parent / "macos-pkg"
+    scripts = work / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy2(PACKAGING / "macos/pkg-postinstall.sh", scripts / "postinstall")
+    (scripts / "postinstall").chmod(0o755)
+    shutil.copy2(tarball, scripts / "payload.tar.gz")
+    component = work / "component.pkg"
+    run(
+        "pkgbuild",
+        "--nopayload",
+        "--scripts",
+        scripts,
+        "--identifier",
+        _MACOS_PKG_ID,
+        "--version",
+        version,
+        component,
+    )
+    distribution = work / "distribution.xml"
+    distribution.write_text(_macos_distribution(version), encoding="utf-8")
+    run(
+        "productbuild",
+        "--distribution",
+        distribution,
+        "--package-path",
+        work,
+        output,
+    )
+    return output
+
+
 def build_platform(payload, version, output_dir):
     """Build on the target OS, then let CI install the resulting artifact."""
     architecture = platform.machine().lower()
@@ -191,8 +258,12 @@ def build_platform(payload, version, output_dir):
     (payload / "install.sh").chmod(0o755)
     (payload / "VERSION").write_text(version, encoding="utf-8")
     name = f"millionaire-{version}-macos-{architecture}"
-    with tarfile.open(output_dir / f"{name}.tar.gz", "w:gz") as archive:
+    tarball = payload.parent / "macos-payload" / f"{name}.tar.gz"
+    tarball.parent.mkdir()
+    with tarfile.open(tarball, "w:gz") as archive:
         archive.add(payload, arcname=name)
+    build_macos_pkg(payload, version, output_dir / f"{name}.pkg", tarball)
+    shutil.copy2(tarball, output_dir / f"{name}.tar.gz")
 
 
 def build_installer(wheel, work, output):
@@ -218,7 +289,7 @@ def build_installer(wheel, work, output):
     output.mkdir(parents=True, exist_ok=True)
     build_platform(payload, version, output)
     for path in sorted(output.iterdir()):
-        if not path.name.endswith((".tar.gz", ".deb", ".exe")):
+        if not path.name.endswith((".tar.gz", ".deb", ".exe", ".pkg")):
             continue
         path.with_name(path.name + ".sha256").write_text(
             hashlib.sha256(path.read_bytes()).hexdigest() + "  " + path.name + "\n",
