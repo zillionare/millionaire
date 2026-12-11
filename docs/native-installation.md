@@ -10,6 +10,8 @@
 
 macOS 官方支持范围仅包含 Apple Silicon（M 系列芯片）；不提供 Intel（x86_64）安装包或验收支持。
 
+macOS 只提供 `.tar.gz` 形式的自包含原生应用包，不提供双击安装的 `.pkg` 或 `.dmg`：包内是 `Millionaire.app`（菜单栏控件）、`MillionaireService.app`、内嵌 Python 3.13 运行时和 `install.sh`，解压后运行安装脚本完成安装。没有 Apple Developer ID 签名与公证时，`.pkg`/`.dmg` 同样会被 Gatekeeper 拦截，因此不再额外提供。
+
 平台验证边界见[本版能力](scope.md)。未签名包的 SHA-256 校验、macOS Gatekeeper 与 Windows SmartScreen 放行步骤见下文“先校验，再放行”。WinSW 和 OpenMP 的版权许可声明随相应安装包提供。
 
 ## 先校验，再放行
@@ -36,7 +38,7 @@ if ($actual -ne $expected) { throw 'SHA256 校验失败，请重新下载' }
 
 校验失败时不要继续安装，删除文件并从 Release 重新下载。校验通过后仍需处理未签名提示：
 
-- **macOS Gatekeeper**：若打开安装包或已安装的 `Millionaire.app` 时提示无法验证开发者，先在 Finder 中右键选择“打开”，或进入“系统设置 → 隐私与安全性”，在安全提示下选择“仍要打开”。必要时可在确认校验值后移除该下载文件的隔离标记：`xattr -d com.apple.quarantine millionaire-0.6.0-macos-arm64.tar.gz`；若应用仍被拦截，再对应用执行 `xattr -dr com.apple.quarantine "$HOME/Applications/Millionaire.app"`。不要全局关闭 Gatekeeper。
+- **macOS Gatekeeper**：若解压或首次打开 `Millionaire.app` 时提示无法验证开发者，先在 Finder 中右键选择“打开”，或进入“系统设置 → 隐私与安全性”，在安全提示下选择“仍要打开”。必要时可在确认校验值后移除该下载文件的隔离标记：`xattr -d com.apple.quarantine millionaire-0.6.0-macos-arm64.tar.gz`；若应用仍被拦截，再对应用执行 `xattr -dr com.apple.quarantine "$HOME/Applications/Millionaire.app"`。不要全局关闭 Gatekeeper。
 - **Windows SmartScreen**：若出现“Windows 已保护你的电脑”，点击“更多信息”，核对文件名与 SHA-256 后选择“仍要运行”。可在 PowerShell 中对已校验文件执行 `Unblock-File .\millionaire-0.6.0-windows-x64.exe`；不要关闭 Defender 或系统级安全功能。
 
 这些步骤只用于显式放行本次已校验的安装包。若校验值、文件名、发布页或系统提示与本文不一致，停止安装并保留证据，先向发布方确认。

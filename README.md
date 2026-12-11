@@ -57,7 +57,7 @@ Millionaire 做的事，说穿了就是把这几个"必然摔倒"的台阶拆掉
 
 不用折腾环境，也没有强制付费门槛：
 
-1. **下载安装**：前往 [GitHub Releases](https://github.com/zillionare/millionaire/releases) 下载对应系统安装包（支持 macOS Apple Silicon、Windows、Ubuntu），双击或按提示安装即可（未签名安装包的校验与系统放行步骤见[原生安装](docs/native-installation.md#先校验再放行)）。
+1. **下载安装**：前往 [GitHub Releases](https://github.com/zillionare/millionaire/releases) 下载对应系统安装包（支持 macOS Apple Silicon、Windows、Ubuntu）。Windows 是图形安装向导，Ubuntu 用 `apt install` 安装 `.deb`；macOS 是自包含的原生应用包 `.tar.gz`，解压后运行 `sh install.sh`（未签名安装包的校验与系统放行步骤见[原生安装](docs/native-installation.md#先校验再放行)）。
 2. **跟着向导点几下（免 Token 可用）**：浏览器打开 `http://127.0.0.1:8130`，设好你的管理员密码：
    - **历史行情**：没有付费数据接口也能直接用——向导支持**免 Token** 免费联网下载 A 股历史日线与示例 30 分钟线（也可使用自己的 Tushare 账号）。
    - **AI 模型**：支持接入 DeepSeek、通义千问、OpenAI 或本地模型（Ollama 等）；暂时不配也可以直接跳过，不影响回测与研究功能。
