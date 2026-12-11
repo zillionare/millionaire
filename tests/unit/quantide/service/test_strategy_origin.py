@@ -111,3 +111,31 @@ def test_reloaded_shipped_module_refreshes_registry_identity() -> None:
         assert factor_presets._builtin_strategies()["MonthlyMAStrategy"] is (
             monthly_ma.MonthlyMAStrategy
         )
+
+
+def test_class_imported_before_a_reload_keeps_its_builtin_origin() -> None:
+    """A reload must not turn a previously imported shipped class into user code.
+
+    The full suite imports ``DualMAStrategy`` early and a later discovery scan
+    reloads its module, so the early reference is a different object from the
+    registry's current class.  It was canonical, so it must still classify as
+    built-in; a subclass of the reloaded class must still be user code.
+    """
+    import importlib
+
+    from quantide.service import factor_presets
+    from quantide.strategies.example import dual_ma
+
+    before = dual_ma.DualMAStrategy
+    try:
+        reloaded = importlib.reload(dual_ma).DualMAStrategy
+        assert reloaded is not before
+        assert classify_origin(before).kind == "builtin"
+
+        class UserDualMA(reloaded):  # noqa: N801 - deliberate collision
+            pass
+
+        assert classify_origin(UserDualMA).kind == "user"
+    finally:
+        importlib.reload(dual_ma)
+        factor_presets._builtin_strategies()

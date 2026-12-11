@@ -69,6 +69,12 @@ def _strategy_class(strategy_id: str) -> Any:
 
 _BUILTIN_STRATEGIES: dict[str, Any] | None = None
 
+#: Classes that were once the canonical object for a shipped strategy name.
+#: A reload replaces the class object in its module; callers that imported the
+#: previous object before the reload must still be recognised as built-ins.
+#: User subclasses and same-named lookalikes were never in this set.
+_BUILTIN_CLASS_HISTORY: dict[str, set[Any]] = {}
+
 #: Canonical map of a built-in strategy class name to ``(module, attribute)``.
 #: The registry resolves each entry at read time so a reloaded shipped module is
 #: reflected by identity.  This is the single source of truth other modules
@@ -87,14 +93,53 @@ BUILTIN_STRATEGY_MODULES: dict[str, tuple[str, str]] = {
 }
 
 
+def _remember_builtin_classes(classes: dict[str, Any]) -> None:
+    """Record each resolved class as a valid canonical object for its name."""
+    for name, strategy_class in classes.items():
+        if isinstance(strategy_class, type):
+            _BUILTIN_CLASS_HISTORY.setdefault(name, set()).add(strategy_class)
+
+
+def _remember_module_classes(module: Any) -> None:
+    """Record a shipped module's current classes before discovery reloads it.
+
+    ``importlib.reload`` keeps the module object but replaces its classes, so a
+    class imported earlier (``from ... import DualMAStrategy``) stops being the
+    registry's object.  Calling this immediately before the reload preserves
+    those exact objects as canonical for their names.  Classes from any other
+    module are ignored, so user subclasses are never recorded.
+    """
+    module_name = getattr(module, "__name__", "")
+    for name, (expected_module, attribute) in BUILTIN_STRATEGY_MODULES.items():
+        if module_name != expected_module:
+            continue
+        strategy_class = getattr(module, attribute, None)
+        if isinstance(strategy_class, type):
+            _BUILTIN_CLASS_HISTORY.setdefault(name, set()).add(strategy_class)
+
+
+def _was_builtin_class(strategy_class: object) -> bool:
+    """Whether ``strategy_class`` is, or was, the canonical object of a built-in.
+
+    The registry is refreshed first, so a reloaded module's current class is
+    canonical.  An object captured before that reload remains trusted only if
+    the registry itself recorded it; a user subclass or spoofed class was never
+    recorded and therefore still fails closed.
+    """
+    _builtin_strategies()
+    return any(strategy_class in history for history in _BUILTIN_CLASS_HISTORY.values())
+
+
 def _resolve_builtin_sources() -> dict[str, Any]:
     """Import each built-in module and read its current class object."""
     import importlib
 
-    return {
+    resolved = {
         name: getattr(importlib.import_module(module_name), attribute)
         for name, (module_name, attribute) in BUILTIN_STRATEGY_MODULES.items()
     }
+    _remember_builtin_classes(resolved)
+    return resolved
 
 
 def _builtin_strategy_map() -> dict[str, Any]:

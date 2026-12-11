@@ -264,6 +264,11 @@ class StrategyLoader:
                 sys.modules.pop(module_name, None)
                 module = None
         if module is not None:
+            # A shipped module's reload replaces its class objects; remember the
+            # ones already imported so strict identity checks keep trusting them.
+            from quantide.service.factor_presets import _remember_module_classes
+
+            _remember_module_classes(module)
             return importlib.reload(module)
         return importlib.import_module(module_name)
 
