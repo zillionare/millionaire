@@ -1,0 +1,28 @@
+{
+  "strategy": "MonthlyMAStrategy",
+  "version": "rc1-monthly_ma-v1",
+  "input": "ce-strategy-input-v1-rc1.zip",
+  "input_sha256": "e3d822bd724e7320d4b56feed2903ce1bd7e0753fe481633f93f4df70c6c2db2",
+  "profile": "controlled",
+  "replay": [
+    "2024-04-29",
+    "2024-12-30"
+  ],
+  "output_sha256": {
+    "daily_ledger.csv": "85bf117aab15581e60fe527823d07bbece492ca3804a4866a138b0a18b3399b8",
+    "decisions.csv": "121b7b2d4cceba5cab328fcc0855fd28386c9ab50892045639a83905f4148db6",
+    "framework_liquidation.csv": "4767491857c387cb2ae0bf137ae05f115caad14a46a1ceffbc6e6c09325d2596",
+    "orders_fills.csv": "0acf0e07a6821e8eaf5887a1d0b689a4738b2cb3c30ac3f76a07dff8210c316f",
+    "summary.json": "a371ed077297bf482fcda887d74886f42c8cf95472995548fc76435a1adec7fa"
+  },
+  "reference_environment": {
+    "python": "3.13.14",
+    "platform": "macOS arm64",
+    "lightgbm": "4.7.0",
+    "numpy": "2.5.4",
+    "pandas": "2.3.3",
+    "pyarrow": "24.0.0",
+    "scikit-learn": "1.9.1",
+    "polars": "1.44.2"
+  }
+}

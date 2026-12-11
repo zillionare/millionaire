@@ -1,0 +1,28 @@
+{
+  "strategy": "Rule30mStrategy",
+  "version": "rc1-rule_30m-v1",
+  "input": "ce-strategy-input-v1-rc1.zip",
+  "input_sha256": "e3d822bd724e7320d4b56feed2903ce1bd7e0753fe481633f93f4df70c6c2db2",
+  "profile": "controlled",
+  "replay": [
+    "2024-11-11",
+    "2024-12-30"
+  ],
+  "output_sha256": {
+    "daily_ledger.csv": "ab5a9254b4983dbf30b4a831c407b4c31a968839f2bc5332c9a18762c6222a2d",
+    "decisions.csv": "8009d9256a3488736501f7e5043790bf7e7b3224a2798bcbcc2198511f2f5ce7",
+    "framework_liquidation.csv": "4767491857c387cb2ae0bf137ae05f115caad14a46a1ceffbc6e6c09325d2596",
+    "orders_fills.csv": "2c172ef7baf36b9fa683b196cdf6ced25ee8205284757e42c7658ab76dfdd026",
+    "summary.json": "3f8ec3e35fabf6f7ff1b4d85af60c80a833b3bd79811a451225f0981a477b1d3"
+  },
+  "reference_environment": {
+    "python": "3.13.14",
+    "platform": "macOS arm64",
+    "lightgbm": "4.7.0",
+    "numpy": "2.5.4",
+    "pandas": "2.3.3",
+    "pyarrow": "24.0.0",
+    "scikit-learn": "1.9.1",
+    "polars": "1.44.2"
+  }
+}

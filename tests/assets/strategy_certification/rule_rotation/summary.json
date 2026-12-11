@@ -1,0 +1,14 @@
+{
+  "final": {
+    "cash": 1001575.5075,
+    "market_value": 0.0,
+    "equity": 1001575.5075
+  },
+  "metrics": {
+    "Total Return": "0.16%",
+    "CAGR": "1.14%",
+    "Volatility (ann.)": "0.52%",
+    "Sharpe Ratio": "2.19",
+    "Max Drawdown": "-0.41%"
+  }
+}

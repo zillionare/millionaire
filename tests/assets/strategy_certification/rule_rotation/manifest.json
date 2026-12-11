@@ -1,0 +1,28 @@
+{
+  "strategy": "RuleRotationStrategy",
+  "version": "rc1-rule_rotation-v1",
+  "input": "ce-strategy-input-v1-rc1.zip",
+  "input_sha256": "e3d822bd724e7320d4b56feed2903ce1bd7e0753fe481633f93f4df70c6c2db2",
+  "profile": "controlled",
+  "replay": [
+    "2024-11-11",
+    "2024-12-30"
+  ],
+  "output_sha256": {
+    "daily_ledger.csv": "3760b55308116e5d3e60dfb83f30e5016b72375332fe4769b4f3992b474325fb",
+    "decisions.csv": "c33f4bc08e2d899fc09020de34cf0bb19d4730414ef25f2a8788a3b63d8ed733",
+    "framework_liquidation.csv": "b242076f66c74056e5793e1e6c1ded41d6180370d3ae4cf29b833319b4502076",
+    "orders_fills.csv": "2780429bd1c4357cbd2f73ef8c3e953f1bd4bd66e13fed58324237b8dcac0b7e",
+    "summary.json": "0f3accccaf23287404357a17b9c87cc002a7bfd447d408d374f931c92ee4f863"
+  },
+  "reference_environment": {
+    "python": "3.13.14",
+    "platform": "macOS arm64",
+    "lightgbm": "4.7.0",
+    "numpy": "2.5.4",
+    "pandas": "2.3.3",
+    "pyarrow": "24.0.0",
+    "scikit-learn": "1.9.1",
+    "polars": "1.44.2"
+  }
+}
