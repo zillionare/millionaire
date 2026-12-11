@@ -56,6 +56,8 @@ python -m unittest discover -s tests/quality -v
 
 运行 `python -m scripts.artifact_paths` 查看产物根目录，使用 `--run` 自动配置工具缓存与覆盖率数据路径；完整约定见[仓库布局](project-layout.md)。根目录生成物也属于质量门禁。
 
+七个 CE 内置策略的按需数值回归另见[内置策略数值回归](builtin-strategy-regression.md)：只有独立预期与真实回测逐项匹配才能报告该场景通过，不能用风洞、历史报告或两次相同的生产输出替代。
+
 ## 日常 CI
 
 `.github/workflows/ci.yml` 是 PR、分支 push、手工及 release 共用入口：

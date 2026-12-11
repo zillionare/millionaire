@@ -42,6 +42,7 @@ nav:
       - 源码安装与开发启动: installation.md
       - 仓库布局与临时产物: project-layout.md
       - 开发者验收: developer-acceptance.md
+      - 内置策略数值回归: builtin-strategy-regression.md
       - 代码质量与发布门禁: quality.md
       - 策略与因子审计: strategy-audit.md
       - 版本功能边界: design/edition_features.md

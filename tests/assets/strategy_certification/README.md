@@ -3,12 +3,22 @@
 | 内容 | 唯一来源（相对仓库根目录） |
 |---|---|
 | 七策略共用的 RC1 行情、日历及辅助表 | `tests/assets/strategy_certification/ce-strategy-input-v1-rc1.zip`、`SHA256SUMS`、`build-rc1.py.txt` |
-| LightGBM1D 正式日频预期 | `tests/assets/strategy_certification/lightgbm_1d/`：`manifest.json` 锁定输入、环境和六份预期；`decisions.csv`、`training.csv`、`orders_fills.csv`、`framework_liquidation.csv`、`daily_ledger.csv`、`summary.json` |
-| LightGBM1D 独立计算、真实回测及比较 | `tests/certification/`（入口 `check_daily.py`，参考计算不导入 `quantide`） |
+| 六个合成场景的正式预期 | 本目录按策略分开：`monthly_ma/`、`rule_rotation/`、`rule_30m/`、`lightgbm_1m/`、`lightgbm_30m/`、`lightgbm_1d/`。每目录 `manifest.json` 锁定输入、环境和五份预期（ML 多一份 `training.csv`）。 |
+| 独立计算、真实回测及比较 | `tests/certification/check_strategies.py` 为七策略入口；`check_daily.py` 保持兼容。参考计算不读取生产结果。 |
 | 双均线公开预期（回测、仿真、实盘对照片段） | `tests/assets/baselines/dual_ma_2024.*.json` |
-| 历史复核记录，不是回归输入 | `.louke/project/reviews/2026-12-09/`、`.louke/project/reviews/2026-12-10/`。其余策略不能因为有报告就视为具备与日频相同的、自包含的预期和运行程序。 |
+| 历史复核记录，不是回归输入 | `.louke/project/reviews/2026-12-09/`、`.louke/project/reviews/2026-12-10/`。重跑不需要旧报告或原机器的临时目录。 |
 
-## 按需运行 LightGBM1D 回归
+## 按需运行七策略回归
+
+在仓库根目录、项目 Python 3.13 测试环境（含 `ml30m`）中运行：
+
+```sh
+python -B -m scripts.artifact_paths --run python -I -B tests/certification/check_strategies.py
+```
+
+默认依次运行 `dual_ma`（使用已有的公开黄金回测）和六个 `controlled` 场景。指定单一场景例如 `--scenario lightgbm_30m`；参数可重复。`--mode oracle` 只独立重建六个合成场景的预期并核对提交的哈希；`--mode replay` 只把真实回放与冻结预期对比。各策略使用独立的行情、数据库和账户目录；临时输出位置会打印到终端。每个策略的边界、命令以及失败处理见开发者文档 `docs/builtin-strategy-regression.md`。
+
+## 仅运行 LightGBM1D 回归
 
 在项目 Python 3.13 环境中安装项目和 `ml30m` extra。从仓库根目录运行：
 

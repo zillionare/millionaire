@@ -111,6 +111,10 @@ ce_artifacts=$(.venv/bin/python -m scripts.artifact_paths)
 
 用途：执行已收集的 v0.5 全部验收测试节点（覆盖 `AC-50/52/53` 共 81 项、79 项有效，`AC-5224` 为编号跳空撤销、`AC-5325` 按 D-41 延至 v0.6）与 CE `release_gate` e2e 主链路（开启 `--strict-markers --runxfail --disable-socket`），并核验 JUnit 零失败/零 skip/零 xfail 及 `release_ready == True`。e2e 合成行情夹具会在 pytest 临时目录自动生成（无需手工维护 `tests/assets/synthetic/`，要求 0 skip）。
 
+### 内置策略数值回归
+
+涉及策略信号、因子、交易日历、撮合或账本时，按[内置策略数值回归](builtin-strategy-regression.md)选择用例。该页列出七个策略各自的正式基准、统一运行命令，以及如何从干净检出验收。
+
 ### 三模式一致性定向核查
 
 ```bash
