@@ -581,9 +581,7 @@ def test_build_strategy_rows_shows_display_name_and_interval_not_one_click_selec
         lambda name: pl.DataFrame(),
     )
 
-    rows = strategy_page._build_strategy_rows(
-        {"LightGBM1DStrategy": LightGBM1DStrategy}
-    )
+    rows = strategy_page._build_strategy_rows({"LightGBM1DStrategy": LightGBM1DStrategy})
     html = to_xml(rows[0])
 
     # User-facing name and period; the ad-hoc one-click selection entry is gone.
@@ -701,9 +699,7 @@ def test_build_strategy_rows_marks_global_loading_indicator(monkeypatch) -> None
         lambda name: pl.DataFrame(),
     )
 
-    rows = strategy_page._build_strategy_rows(
-        {"LightGBM1DStrategy": LightGBM1DStrategy}
-    )
+    rows = strategy_page._build_strategy_rows({"LightGBM1DStrategy": LightGBM1DStrategy})
     html = to_xml(rows[0])
 
     assert 'hx-indicator="#global-loading"' in html
@@ -741,9 +737,7 @@ def test_filter_universe_market_cap_trim_draws_random_sample(monkeypatch):
     assets = lightgbm_1d._filter_universe(
         panel, total_date, 3, mode="market_cap_trim", trim_pct=0.0
     )
-    again = lightgbm_1d._filter_universe(
-        panel, total_date, 3, mode="market_cap_trim", trim_pct=0.0
-    )
+    again = lightgbm_1d._filter_universe(panel, total_date, 3, mode="market_cap_trim", trim_pct=0.0)
 
     assert len(assets) == 3
     # 同一日期重复调用必须得到同一批股票
@@ -766,12 +760,8 @@ def test_filter_universe_membership_is_stable_across_rebalance_dates(monkeypatch
     )
     dates = sorted(panel["date"].unique().to_list())
 
-    first = lightgbm_1d._filter_universe(
-        panel, dates[0], 5, mode="market_cap_trim", trim_pct=0.0
-    )
-    last = lightgbm_1d._filter_universe(
-        panel, dates[-1], 5, mode="market_cap_trim", trim_pct=0.0
-    )
+    first = lightgbm_1d._filter_universe(panel, dates[0], 5, mode="market_cap_trim", trim_pct=0.0)
+    last = lightgbm_1d._filter_universe(panel, dates[-1], 5, mode="market_cap_trim", trim_pct=0.0)
 
     assert len(first) == 5
     assert first == last
@@ -1425,3 +1415,30 @@ def test_training_target_frozen_three_label_oracle(monkeypatch) -> None:
             for index in range(9)
             if (asset, index) not in ineligible
         }
+
+
+def test_panel_identity_is_memoized_until_a_fingerprint_changes(monkeypatch) -> None:
+    """每天重建面板都会查身份，但不得每天重复扫描全部因子版本。"""
+    from quantide.strategies.example import _ml_support
+
+    days = _weekdays(dt.date(2024, 1, 1), 10)
+    strategy = _stub_strategy(monkeypatch, days)
+    calls: list[str] = []
+    real = _ml_support.factor_version
+
+    def counted(name: str) -> str:
+        calls.append(name)
+        return real(name)
+
+    monkeypatch.setattr(_ml_support, "factor_version", counted)
+    monkeypatch.setattr(_ml_support, "_bars_fingerprint", lambda: ("bars", 1))
+    first = _ml_support._panel_identity(strategy)
+    lookups = len(calls)
+    assert lookups > 0
+
+    assert _ml_support._panel_identity(strategy) == first
+    assert len(calls) == lookups, "same data and features must reuse the versions"
+
+    monkeypatch.setattr(_ml_support, "_bars_fingerprint", lambda: ("bars", 2))
+    assert _ml_support._panel_identity(strategy) != first
+    assert len(calls) > lookups, "a new bars fingerprint must re-read the versions"

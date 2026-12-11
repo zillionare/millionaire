@@ -17,7 +17,7 @@ import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import polars as pl
@@ -496,15 +496,36 @@ def _retrain_replay_model(
 
 
 def _panel_identity(strategy: Any) -> tuple[Any, ...]:
-    """Identify the catalog and exact factor versions used to build a panel."""
+    """Identify the catalog and exact factor versions used to build a panel.
+
+    ``factor_version`` re-reads each factor's plugin record, and a backtest asks
+    for this identity once per session.  The result only depends on the bar/pit
+    fingerprints and the feature list, so it is memoized per strategy instance
+    and recomputed whenever either fingerprint (or the feature list) changes.
+    """
+    bars, pit = _bars_fingerprint(), _pit_fingerprint()
     features = strategy.selected_features or all_factor_ids(strategy.bar_interval)
-    return (
+    memo = getattr(strategy, "_panel_identity_memo", None)
+    if memo is not None and memo[:4] == (strategy.bar_interval, tuple(features), bars, pit):
+        return cast("tuple[Any, ...]", memo[4])
+    identity = (
         catalog_version(),
         strategy.bar_interval,
         tuple((name, factor_version(name)) for name in features),
-        _bars_fingerprint(),
-        _pit_fingerprint(),
+        bars,
+        pit,
     )
+    try:
+        strategy._panel_identity_memo = (
+            strategy.bar_interval,
+            tuple(features),
+            bars,
+            pit,
+            identity,
+        )
+    except AttributeError:  # pragma: no cover - exotic strategy objects
+        pass
+    return identity
 
 
 def _bars_fingerprint() -> tuple[object, ...]:
