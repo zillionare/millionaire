@@ -264,11 +264,28 @@ def _check_macos_account():
             raise RuntimeError(f"{label} already registered; use a clean macOS test account")
 
 
+def _require_free_port(address, *, timeout=0.0):
+    """Allow the previous installer's TCP connections to leave TIME_WAIT."""
+    import errno
+    import time
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with socket.socket() as probe:
+                probe.bind(address)
+            return
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
+
+
 def verify(installation):
     """Assert persistence and recovery, rather than only successful installer exits."""
-    # Refuse to operate if another application already owns the production port.
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 8130))
+    # Only the second macOS pass follows a verified uninstall. Never bypass bind.
+    after_package = sys.platform == "darwin" and not installation.package
+    _require_free_port(("127.0.0.1", 8130), timeout=90 if after_package else 0)
     if sys.platform == "darwin" and installation.package:
         _check_macos_account()
     installation.install()

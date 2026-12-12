@@ -110,6 +110,22 @@ class PackageBuildTests(unittest.TestCase):
 
 
 class PackageRecognitionTests(unittest.TestCase):
+    def test_port_probe_requires_successful_rebind(self):
+        import errno
+
+        with patch.object(verify_installer.socket, "socket") as factory, patch("time.sleep"):
+            bind = factory.return_value.__enter__.return_value.bind
+            busy = OSError(errno.EADDRINUSE, "busy")
+            bind.side_effect = [busy, None, busy, PermissionError(errno.EACCES, "denied")]
+            address = ("127.0.0.1", 8130)
+            verify_installer._require_free_port(address, timeout=90)
+            self.assertEqual(bind.call_count, 2)
+            with self.assertRaises(OSError) as caught:
+                verify_installer._require_free_port(address)
+            self.assertEqual(caught.exception.errno, errno.EADDRINUSE)
+            with self.assertRaises(PermissionError):
+                verify_installer._require_free_port(address, timeout=90)
+
     def test_package_suffix_selects_the_package_installation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
