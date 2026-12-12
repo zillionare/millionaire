@@ -167,6 +167,73 @@ def test_worker_executes_and_stops(tmp_path) -> None:
     assert run_id
 
 
+@pytest.mark.parametrize("action", ["claim", "recover", "release", "cancel_after_expiry"])
+def test_cancelled_run_never_reenters_queue(tmp_path, action) -> None:
+    store = _store(tmp_path)
+    run_id = _enqueue(store)[0]
+    budget = RunBudget(max_attempts=2)
+    assert store.claim("a", budget=budget)
+    if action != "cancel_after_expiry":
+        assert store.request_cancel(run_id)
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE factor_runs SET lease_until = 0 WHERE run_id = ?", (run_id,))
+    assert not store.finish(run_id, "a", SUCCEEDED)
+    assert not store.touch(run_id, "a", 60)
+    assert not store.checkpoint(run_id, "a", phase="late", checkpoint={}, lease_seconds=60)
+    if action == "recover":
+        assert store.recover() == 1
+    elif action == "release":
+        assert store.release_owner("a") == 1
+    elif action == "cancel_after_expiry":
+        assert store.request_cancel(run_id)
+    else:
+        assert store.claim("b", budget=budget) is None
+    run = store.get(run_id)
+    assert run.status == CANCELLED and run.finished_at and run.attempt == 1
+    assert store.claim("b", budget=budget) is None
+    assert not store.set_result(run_id, {"late": True}, owner="a")
+
+
+def test_cancel_request_fences_inflight_result(tmp_path) -> None:
+    store = _store(tmp_path)
+    run_id = _enqueue(store)[0]
+    assert store.claim("a", budget=RunBudget())
+    assert store.request_cancel(run_id)
+    assert not store.set_result(run_id, {"late": True}, owner="a")
+    assert store.finish(run_id, "a", SUCCEEDED)
+    assert store.get(run_id).status == CANCELLED
+
+
+def test_sibling_reclaim_fences_the_previous_executor(tmp_path, monkeypatch) -> None:
+    store = _store(tmp_path)
+    run_id = _enqueue(store)[0]
+    first, second, release = threading.Event(), threading.Event(), threading.Event()
+    owners = []
+
+    def execute(run, cancel, checkpoint):
+        owners.append(run.owner)
+        (first if run.attempt == 1 else second).set()
+        release.wait(10)
+        return SUCCEEDED
+
+    # Simulate a lost heartbeat without relying on machine load or a short sleep.
+    monkeypatch.setattr("quantide.service.factor_runs._heartbeat_loop", lambda *_: None)
+    worker = FactorRunWorker(store, execute, concurrency=2, poll_seconds=0.01)
+    worker.start()
+    try:
+        assert first.wait(5)
+        with sqlite3.connect(store.path) as connection:
+            connection.execute("UPDATE factor_runs SET lease_until = 0 WHERE run_id = ?", (run_id,))
+        assert second.wait(5)
+        assert owners[0] != owners[1]
+        assert not store.finish(run_id, owners[0], CANCELLED)
+        assert not store.set_result(run_id, {"late": True}, owner=owners[0])
+        assert store.owns(run_id, owners[1])
+    finally:
+        release.set()
+        worker.stop()
+
+
 def test_worker_cancellation_and_timeout(tmp_path) -> None:
     store = _store(tmp_path)
     _enqueue(store)

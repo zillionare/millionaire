@@ -111,13 +111,65 @@ class PackageBuildTests(unittest.TestCase):
 
 class PackageRecognitionTests(unittest.TestCase):
     def test_package_suffix_selects_the_package_installation(self):
-        installation = verify_installer.NativeInstallation(
-            Path("/tmp/millionaire-0.6.0-macos-arm64.pkg"),
-            Path("/tmp/work"),
-            home_root=Path("/tmp/home"),
-        )
-        self.assertTrue(installation.package)
-        self.assertEqual(installation.environment["HOME"], "/tmp/home")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            package = root / "candidate.pkg"
+            with self.assertRaisesRegex(ValueError, "isolated home"):
+                verify_installer.NativeInstallation(package, root)
+            installation = verify_installer.NativeInstallation(
+                package, root, home_root=root / "home"
+            )
+            self.assertTrue(installation.package)
+            self.assertTrue((root / "home").is_dir())
+            self.assertEqual(installation.environment["HOME"], str(root / "home"))
+            self.assertNotIn("QUANTIDE_CONFIG_HOME", installation.environment)
+
+    def test_reject_wrong_pair_before_installing(self):
+        for names in [("a.pkg", "b.pkg"), ("a.pkg", "b.tar.gz"), ("a.tar.gz",)]:
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for name in names:
+                    (root / name).touch()
+                with (
+                    patch.object(sys, "platform", "darwin"),
+                    self.assertRaisesRegex(ValueError, "matching macOS"),
+                ):
+                    verify_installer._verified_artifacts(root, root)
+
+    def test_reject_different_embedded_tarball(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ["a.pkg", "a.tar.gz"]:
+                (root / name).write_bytes(b"original")
+                (root / (name + ".sha256")).write_text(verify_installer._digest(root / name))
+
+            def expand(command, *, check):
+                self.assertEqual(command[:2], ["pkgutil", "--expand"])
+                scripts = command[-1] / "component.pkg/Scripts"
+                scripts.mkdir(parents=True)
+                (scripts / "payload.tar.gz").write_bytes(b"different")
+
+            with (
+                patch.object(sys, "platform", "darwin"),
+                patch.object(subprocess, "run", expand),
+                self.assertRaisesRegex(ValueError, "different archive"),
+            ):
+                verify_installer._verified_artifacts(root, root)
+
+    @DARWIN_ONLY
+    def test_refuse_existing_menu_even_with_isolated_home(self):
+        from types import SimpleNamespace
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("pwd.getpwuid", return_value=SimpleNamespace(pw_dir=tmp)),
+            patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=113)),
+        ):
+            agents = Path(tmp) / "Library/LaunchAgents"
+            agents.mkdir(parents=True)
+            (agents / "ai.quantide.millionaire.controller.plist").touch()
+            with self.assertRaisesRegex(RuntimeError, "controller already registered"):
+                verify_installer._check_macos_account()
 
     def test_tarball_is_not_a_package(self):
         installation = verify_installer.NativeInstallation(
