@@ -1,69 +1,99 @@
-# auth/database.py
+"""Use the application's SQLite library for every connection to the profile."""
+
+import sqlite3
 import threading
+from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any
-
-from fastlite import database
 
 from quantide.config.output_paths import external_runtime_path
 from quantide.config.paths import get_app_db_path
 
-_APSW_HOOK_LOCK = threading.Lock()
+from .models import User
 
 
-def _open_auth_database(db_path: str | Path) -> Any:
-    """Open fastlite in DELETE journal mode without apsw's global WAL hook."""
-    import apsw
+class _Users:
+    """The account table shared by request threads; no cursor escapes the lock."""
 
-    with _APSW_HOOK_LOCK:
-        saved_hooks = list(apsw.connection_hooks)
-        apsw.connection_hooks[:] = []
-        try:
-            db_instance = database(db_path, wal=False)
-        finally:
-            apsw.connection_hooks[:] = saved_hooks
-    if str(db_path) != ":memory:":
-        db_instance.conn.execute("PRAGMA busy_timeout = 30000")
-    return db_instance
+    def __init__(self, conn: sqlite3.Connection, lock: threading.RLock) -> None:
+        self.conn = conn
+        self.lock = lock
+
+    def _select(self, sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+        with self.lock:
+            return [dict(row) for row in self.conn.execute(sql, params)]
+
+    def __call__(self, where: str = "", params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        if where == "username=?":
+            return self._select("SELECT * FROM user WHERE username = ?", params)
+        if where:
+            raise ValueError("Unsupported user lookup")
+        return self._select("SELECT * FROM user", ())
+
+    def __getitem__(self, key: int) -> dict[str, Any] | None:
+        rows = self._select("SELECT * FROM user WHERE id = ?", (key,))
+        return rows[0] if rows else None
+
+    def insert(self, user: User) -> User:
+        with self.lock:
+            cursor = self.conn.execute(
+                "INSERT INTO user (username,email,password,role,created_at,last_login,active) "
+                "VALUES (:username,:email,:password,:role,:created_at,:last_login,:active)",
+                asdict(user),
+            )
+            user.id = cursor.lastrowid
+        return user
+
+    def update(self, *, id: int, **values: Any) -> None:
+        allowed = {field.name for field in fields(User)} - {"id"}
+        if not values or not values.keys() <= allowed:
+            raise ValueError("Invalid user fields")
+        assignments = ", ".join(f"{name} = ?" for name in values)
+        with self.lock:
+            cursor = self.conn.execute(
+                f"UPDATE user SET {assignments} WHERE id = ?", (*values.values(), id)
+            )
+            if not cursor.rowcount:
+                raise KeyError(id)
+
+    def delete(self, key: int) -> None:
+        with self.lock:
+            self.conn.execute("DELETE FROM user WHERE id = ?", (key,))
 
 
 class AuthDatabase:
-    """Database manager owned by auth system"""
+    """Keep the original user table in quantide.db, without a second SQLite library."""
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         if db_path is None:
             db_path = get_app_db_path()
         if str(db_path) != ":memory:":
             db_path = external_runtime_path(db_path)
-        # Ensure directory exists
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        # Keep DELETE journal mode so idle crashes and live read-only upgrade
-        # checks never trip on persistent WAL/SHM sidecars.
-        self.db = _open_auth_database(db_path)
+            db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = str(db_path)
+        self._lock = threading.RLock()
+        # Each operation is one statement. Avoid mixing APSW's independent file
+        # locks and rollback journal with the sqlite3 connections in this process.
+        self.conn = sqlite3.connect(
+            self.db_path, timeout=30, check_same_thread=False, isolation_level=None
+        )
+        self.conn.row_factory = sqlite3.Row
+        self.users = _Users(self.conn, self._lock)
 
-        # Table references (will be populated)
-        self.users = None
-        self.sessions = None  # Optional session storage
-        self.audit_log = None  # Optional security audit
+    def initialize_auth_tables(self) -> "AuthDatabase":
+        with self._lock:
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS [user] ("
+                "[id] INTEGER PRIMARY KEY, [username] TEXT, [email] TEXT, [password] TEXT, "
+                "[role] TEXT, [created_at] TEXT, [last_login] TEXT, [active] INTEGER)"
+            )
+        return self
 
-    def initialize_auth_tables(self) -> Any:
-        # Force User to be fully processed as a dataclass
-        import dataclasses
-
-        from .models import User
-
-        if not dataclasses.is_dataclass(User):
-            raise Exception("User is not a proper dataclass!")
-
-        self.users = self.db.create(User, pk=User.pk)
-
-        return self.db
-
-    def get_db(self) -> Any:
-        """Get database instance for app to add tables"""
-        return self.db
+    def get_db(self) -> "AuthDatabase":
+        """Return the storage bound to this profile."""
+        return self
 
     def close(self) -> None:
         """Release the authentication database's own connection and file handle."""
-        self.db.close()
+        with self._lock:
+            self.conn.close()

@@ -54,7 +54,7 @@ class AuthManager:
         self.auth_db = AuthDatabase(db_path)
         self._closed = False
         self.middleware = AuthBeforeware(self, self.config)
-        self.db = None
+        self.db: AuthDatabase | None = None
         self.routes: dict[str, Any] = {}  # Store route references
         self.user_repo: UserRepository | None = None
         self.route_handler = AuthRoutes(self)

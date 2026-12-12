@@ -9,7 +9,7 @@ class UserRepository:
 
     def __init__(self, db: Any) -> None:
         self.db = db
-        self.users = db.t.user
+        self.users = db.users
 
     def _dict_to_user(self, user_dict: User | Mapping[str, Any]) -> User:
         """Convert dictionary from database to User object"""
@@ -76,9 +76,7 @@ class UserRepository:
     def authenticate(self, username: str, password: str) -> User | None:
         """Authenticate user and update last_login"""
         user = self.get_by_username(username)
-        print(f"User: {user}")
         if user and user.active and user.password and User.verify_password(password, user.password):
-            # Update last_login using the new fastlite approach
             from datetime import datetime
 
             now = datetime.now().isoformat()
