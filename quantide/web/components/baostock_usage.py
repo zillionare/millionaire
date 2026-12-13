@@ -42,7 +42,9 @@ def baostock_usage_notice(*, notice_id: str | None = None) -> Any:
     )
 
 
-def minute30_background_notice(*, notice_id: str = "minute30-background-notice") -> Any:
+def minute30_background_notice(
+    *, notice_id: str = "minute30-background-notice", include_usage: bool = True
+) -> Any:
     """Render the optional 30-minute background job state plus local usage.
 
     Returns ``None`` when no 30-minute download was requested. While the job is
@@ -76,7 +78,7 @@ def minute30_background_notice(*, notice_id: str = "minute30-background-notice")
 
     usage_node = (
         baostock_usage_notice(notice_id=f"{notice_id}-usage")
-        if active_minute_uses_baostock()
+        if include_usage and active_minute_uses_baostock()
         else None
     )
     return Div(

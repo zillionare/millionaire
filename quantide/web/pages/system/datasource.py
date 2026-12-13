@@ -34,7 +34,7 @@ from quantide.data.models.app_state import AppState
 from quantide.data.sqlite import db
 from quantide.service.init_wizard import init_wizard
 from quantide.web.application import fast_app
-from quantide.web.components.baostock_usage import baostock_usage_notice
+from quantide.web.components.baostock_usage import baostock_usage_notice, minute30_background_notice
 from quantide.web.components.data_source_comparison import (
     data_source_comparison_modal,
     data_source_comparison_trigger,
@@ -200,6 +200,7 @@ def _build_config_card(config: dict[str, Any], *, viewer_is_admin: bool = True) 
             cls="grid grid-cols-1 md:grid-cols-2 gap-4",
         ),
         baostock_usage_notice(notice_id="baostock-usage-notice"),
+        minute30_background_notice(notice_id="datasource-minute30-notice", include_usage=False),
         Div(
             fh.Button("保存配置", type="submit", cls="q-btn q-btn--sm q-settings-action")
             if viewer_is_admin
