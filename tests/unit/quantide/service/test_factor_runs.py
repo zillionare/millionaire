@@ -97,6 +97,37 @@ def test_enqueue_dedupes_same_input_and_supersedes_older(tmp_path) -> None:
     assert statuses[newer[0]] == PENDING
 
 
+def _automatic(store: FactorRunStore, factors=("bias_5",), revision: int = 0):
+    return store.enqueue(
+        factors,
+        lookback="3y",
+        profile_revisions={factor: 0 for factor in factors},
+        source_revision=revision,
+        source_versions={"source_market_version": f"m{revision}"},
+        budget=RunBudget(),
+        force=False,
+    )
+
+
+def test_automatic_enqueue_does_not_cancel_explicit_recompute(tmp_path) -> None:
+    store = _store(tmp_path)
+    explicit = _enqueue(store)
+    assert len(explicit) == 1
+
+    assert _automatic(store) == []
+    assert store.get(explicit[0]).status == PENDING
+
+
+def test_automatic_enqueue_still_supersedes_stale_automatic_runs(tmp_path) -> None:
+    store = _store(tmp_path)
+    first = _automatic(store)
+    assert len(first) == 1
+
+    newer = _automatic(store, revision=1)
+    assert len(newer) == 1
+    assert store.get(first[0]).status == "superseded"
+
+
 def test_owns_fences_released_or_foreign_owners(tmp_path) -> None:
     store = _store(tmp_path)
     run_id = _enqueue(store)[0]
@@ -447,6 +478,8 @@ def test_tracking_executor_runs_in_isolation(monkeypatch) -> None:
     assert calls
     assert calls[0][0] is factor_tracking_worker._tracking_target
     assert calls[0][1] == (run,)
+    assert calls[0][2]["timeout"] == factor_tracking_worker.BUDGET.max_seconds == 3600
+    assert RunBudget().max_seconds == 900
 
 
 def test_worker_exits_when_its_store_directory_is_gone(tmp_path) -> None:

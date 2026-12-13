@@ -464,15 +464,14 @@ def _collect_pairs(
 
 def _diagnostics(
     request: HorizonRequest,
-    prepared: _PreparedPanel,
-    selected: list[dict[str, Any]],
-    pairs: list[dict[str, Any]],
+    actual: list[dt.date],
+    selected_count: int,
+    pair_count: int,
     points: list[DailyIC],
     allowed: list[dt.date],
     coverage: list[dt.date],
     exclusions: dict[str, int],
 ) -> HorizonDiagnostics:
-    actual = sorted({row["date"] for row in selected})
     return HorizonDiagnostics(
         request.start,
         request.end,
@@ -484,8 +483,8 @@ def _diagnostics(
         coverage[-1] if coverage else None,
         request.data_cutoff,
         request.min_cross_section,
-        len(selected),
-        len(pairs),
+        selected_count,
+        pair_count,
         len(points),
         exclusions,
     )
@@ -527,13 +526,29 @@ def study_horizon(
     )
     if "forward" not in frame.columns:
         frame = frame.with_columns(pl.lit(None, dtype=pl.Float64).alias("forward"))
+    actual = sorted({row["date"] for row in selected})
+    return summarize_pairs(request, frame, actual, len(selected), allowed, coverage, exclusions)
+
+
+def summarize_pairs(
+    request: HorizonRequest,
+    frame: pl.DataFrame,
+    actual: list[dt.date],
+    selected_count: int,
+    allowed: list[dt.date],
+    coverage: list[dt.date],
+    exclusions: dict[str, int],
+) -> HorizonResult:
+    """Apply the same IC, Pearson and decile calculations to aligned label pairs."""
     points = daily_rank_ic(frame, request.factor, request.min_cross_section)
     pearson_points = daily_pearson_ic(frame, request.factor, request.min_cross_section)
     return HorizonResult(
         request.factor,
         request.effective_holding,
         request.price,
-        _diagnostics(request, prepared, selected, pairs, points, allowed, coverage, exclusions),
+        _diagnostics(
+            request, actual, selected_count, frame.height, points, allowed, coverage, exclusions
+        ),
         points,
         summarize_ic([point.ic for point in points], request.annualization),
         decile_profile(frame, request.factor, request.min_cross_section),

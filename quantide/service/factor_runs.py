@@ -306,7 +306,15 @@ class FactorRunStore:
         source_versions: dict[str, Any],
         budget: RunBudget,
         now: datetime.datetime | None = None,
+        force: bool = True,
     ) -> list[str]:
+        """Queue one tracking run.
+
+        ``force=True`` preserves an explicit recompute.  ``force=False`` is the
+        automatic/resume path: it never disturbs an active run over the same
+        factors at the same source revision, and the executor may skip factors
+        whose stored snapshot is already current.
+        """
         with self._fence():
             factors = tuple(sorted(set(factor_ids)))[: budget.max_factors]
             if not factors:
@@ -317,6 +325,7 @@ class FactorRunStore:
                     "lookback": lookback,
                     "profiles": {factor: profile_revisions.get(factor, 0) for factor in factors},
                     "sources": source_versions,
+                    "force": bool(force),
                 }
             )
             stamp = (now or market_now()).isoformat()
@@ -327,6 +336,13 @@ class FactorRunStore:
                     (*ACTIVE, key),
                 ).fetchone()
                 if active:
+                    connection.commit()
+                    return []
+                if not force and self._active_overlap(
+                    connection, factors, source_revision, lookback
+                ):
+                    # An automatic refresh must not cancel an explicit recompute
+                    # (or any other active run already covering these inputs).
                     connection.commit()
                     return []
                 self._supersede(
@@ -344,9 +360,41 @@ class FactorRunStore:
                     source_revision,
                     profile_revisions,
                     stamp,
+                    payload={"force": bool(force)},
                 )
                 connection.commit()
             return [run_id]
+
+    @staticmethod
+    def _active_overlap(
+        connection: sqlite3.Connection,
+        factors: tuple[str, ...],
+        source_revision: int,
+        lookback: str,
+    ) -> bool:
+        """Whether an explicit recompute already covers these inputs.
+
+        Automatic runs must not supersede a user-initiated recompute for the
+        same source revision; the explicit run keeps running and the caller
+        can retry its automatic follow-up later.
+        """
+        rows = connection.execute(
+            "SELECT factor_ids, lookback, source_revision, payload FROM factor_runs "
+            "WHERE status IN (?, ?) AND scope IN (?, ?)",
+            (*ACTIVE, "factor", "group"),
+        ).fetchall()
+        targets = set(factors)
+        for row in rows:
+            if row["lookback"] != lookback:
+                continue
+            if int(row["source_revision"]) < source_revision:
+                continue
+            payload = json.loads(row["payload"] or "{}")
+            if not bool(payload.get("force", True)):
+                continue
+            if targets.intersection(json.loads(row["factor_ids"])):
+                return True
+        return False
 
     def enqueue_task(
         self,

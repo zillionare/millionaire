@@ -664,9 +664,11 @@ def _resolve_gap(dataset: str, window: BackfillWindow) -> None:
 
 def _trigger_factor_refresh() -> None:
     try:
-        from quantide.service.factor_tracking import trigger_refresh_all
+        from quantide.service.factor_tracking import scheduled_refresh
 
-        trigger_refresh_all()
+        # Maintenance is automatic invalidation, not an explicit recompute:
+        # only factors whose raw inputs actually changed are refreshed.
+        scheduled_refresh()
     except Exception as exc:
         logger.warning("行情维护完成后触发因子跟踪失败: {}", exc)
 

@@ -153,6 +153,130 @@ def test_group_refresh_shares_one_panel(monkeypatch) -> None:
     assert factor_tracking.tracking_view("rs_board_5d").status == "normal"
 
 
+def test_shared_daily_labels_match_independent_studies() -> None:
+    from dataclasses import replace
+
+    from quantide.service.factor_study import _study_horizons
+    from quantide.service.factor_tracking_inputs import TrackingPanel
+
+    # Shuffled rows, a suspended asset, invalid prices, distinct nulls and ties.
+    raw = (
+        _panel()
+        .filter(~((pl.col("asset") == "000001") & (pl.col("date") == _DAYS[4])))
+        .with_columns(
+            pl.when(pl.col("asset") != "000002").then(pl.col("bias_5").floor()).alias("custom"),
+            pl.when(pl.col("asset") != "000003").then(pl.col("open")).alias("open"),
+        )
+        .sample(fraction=1, shuffle=True, seed=42)
+    )
+    batch = TrackingPanel(raw, _DAYS[-1], tuple(_DAYS))
+    base = factor_tracking.load_profile("bias_5")
+    for price in ("open", "close"):
+        for factor in ("bias_5", "custom"):
+            profile = replace(base, factor_id=factor, price_field=price)
+            batch.prepare(profile)
+            actual = batch.horizons(profile)
+            expected = _study_horizons(
+                factor,
+                batch.start,
+                batch.cutoff,
+                profile.effective_holding_days,
+                batch.panel,
+                batch.cutoff,
+                batch.days,
+                price,
+                None,
+            )
+            assert [r.as_dict() for r in actual] == [r.as_dict() for r in expected]
+            if factor == "bias_5":
+                shared = batch._forward(1)
+            else:
+                assert batch._forward(1) is shared
+
+
+def _count_builds(monkeypatch) -> list[str]:
+    built: list[str] = []
+    original = factor_tracking._build_snapshot
+
+    def counting(factor_id, *args, **kwargs):
+        built.append(factor_id)
+        return original(factor_id, *args, **kwargs)
+
+    monkeypatch.setattr(factor_tracking, "_build_snapshot", counting)
+    return built
+
+
+def test_resume_group_skips_current_and_prioritizes_missing(monkeypatch) -> None:
+    """An automatic retry must resume, not restart the batch from the top."""
+    monkeypatch.setattr(factor_tracking, "load_factor_panel", lambda start, end: _panel())
+    factor_tracking.refresh_factor("bias_5")
+    built = _count_builds(monkeypatch)
+
+    factor_tracking._refresh_group(["bias_5", "rs_board_5d"], "3y", force=False)
+
+    # ``bias_5`` is already current; only the missing factor is computed.
+    assert built == ["rs_board_5d"]
+
+
+def test_resume_group_computes_missing_factor_before_stale_ones(monkeypatch) -> None:
+    panel = _panel().with_columns(pl.col("bias_5").alias("bias_20"))
+    monkeypatch.setattr(factor_tracking, "load_factor_panel", lambda start, end: panel)
+    factor_tracking.refresh_factor("bias_5")
+    # A stale success (older source revision) still needs a recompute.
+    monkeypatch.setattr(
+        factor_tracking,
+        "_source_versions",
+        lambda **_: _source(source_token=[2.0, "2024-01-13"], source_market_version="market-2"),
+    )
+    factor_tracking.refresh_factor("rs_board_5d")
+    built = _count_builds(monkeypatch)
+
+    factor_tracking._refresh_group(["rs_board_5d", "bias_5", "bias_20"], "3y", force=False)
+
+    # The never-computed factor comes first, then the now-stale success.
+    assert built == ["bias_20", "bias_5"]
+
+
+def test_explicit_force_group_recomputes_every_selected_factor(monkeypatch) -> None:
+    monkeypatch.setattr(factor_tracking, "load_factor_panel", lambda start, end: _panel())
+    factor_tracking.refresh_factor("bias_5")
+    built = _count_builds(monkeypatch)
+
+    factor_tracking._refresh_group(["bias_5"], "3y", force=True)
+
+    assert built == ["bias_5"]
+
+
+def test_cancelled_batch_retry_computes_only_remaining_factors(monkeypatch) -> None:
+    """Cancelling mid-batch leaves finished factors intact for the retry."""
+    panel = _panel().with_columns(pl.col("bias_5").alias("bias_20"))
+    monkeypatch.setattr(factor_tracking, "load_factor_panel", lambda start, end: panel)
+    factor_tracking.refresh_factor("bias_5")
+    built = _count_builds(monkeypatch)
+
+    checks: list[bool] = []
+
+    def _cancel_after_first() -> bool:
+        checks.append(True)
+        return bool(built)
+
+    with pytest.raises(InterruptedError):
+        factor_tracking._refresh_group(
+            ["bias_5", "rs_board_5d", "bias_20"], "3y", should_cancel=_cancel_after_first
+        )
+
+    # Missing factors run first (deterministic order); the cancel lands after
+    # the first one, so the second missing factor never starts.
+    assert built == ["bias_20"]
+    assert factor_tracking.load_state("bias_20")["last_attempt"]["status"] == "succeeded"
+    assert factor_tracking.load_state("rs_board_5d")["last_attempt"]["status"] == "cancelled"
+
+    resumed = _count_builds(monkeypatch)
+    factor_tracking._refresh_group(["bias_5", "rs_board_5d", "bias_20"], "3y", force=False)
+    # Both completed factors stay finished; only the cancelled one retries.
+    assert resumed == ["rs_board_5d"]
+
+
 def test_failed_refresh_keeps_previous_snapshot(monkeypatch) -> None:
     monkeypatch.setattr(factor_tracking, "load_factor_panel", lambda start, end: _panel())
     factor_tracking.refresh_factor("bias_5")

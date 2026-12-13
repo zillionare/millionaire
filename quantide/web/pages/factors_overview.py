@@ -232,7 +232,7 @@ def overview_toolbar(
         TextInput(type="hidden", name="sort", value=sort_key),
         TextInput(type="hidden", name="dir", value=sort_dir),
         Div(
-            ActionButton("应用筛选", type="submit", cls="q-btn q-btn--primary h-9 px-3"),
+            ActionButton("应用筛选", type="submit", cls="q-btn h-9 px-3"),
             (
                 A(
                     "清除",

@@ -112,7 +112,7 @@ class TrackingService:
         from quantide.service.factor_tracking_worker import ensure_worker
 
         ft.scheduler.add_job(
-            ft.trigger_refresh_all,
+            ft.scheduled_refresh,
             "cron",
             hour=18,
             minute=45,

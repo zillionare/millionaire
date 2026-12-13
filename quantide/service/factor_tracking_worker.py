@@ -30,7 +30,9 @@ from quantide.service.process_runner import (
 from quantide.service.process_runner import run_isolated
 from quantide.service.worker_slot import WorkerSlot
 
-BUDGET = RunBudget()
+# A daily tracking batch can cover the full market at multiple holding periods.
+# Keep the shorter shared default for interactive studies and other jobs.
+BUDGET = RunBudget(max_seconds=3600.0)
 _LOCK = threading.RLock()
 _STORE: FactorRunStore | None = None
 
@@ -44,6 +46,10 @@ def run_store() -> FactorRunStore:
         return _STORE
 
 
+def _isolated_status(state: dict[str, Any]) -> str:
+    return ft._attempt_status(state.get("last_attempt")) or "failed"
+
+
 def _tracking_target(run: FactorRun) -> dict[str, Any]:
     """Run the long numeric refresh in a child process, not the web process."""
     from quantide.config.settings import get_data_home
@@ -52,24 +58,32 @@ def _tracking_target(run: FactorRun) -> dict[str, Any]:
     init_data(get_data_home(), init_db=False)
     factor_ids = list(run.factor_ids)
     fence = RunFence(run_store(), run.run_id, run.owner)
-    if run.scope == "factor" and len(factor_ids) == 1:
+    # A retry after a budget cancellation re-claims the same run; it must
+    # resume the batch (missing/stale factors only) rather than restart it.
+    force = bool(run.payload.get("force", True)) and run.attempt <= 1
+    if run.scope == "factor" and len(factor_ids) == 1 and force:
         state = ft.refresh_factor(factor_ids[0], fence=fence)
-        status = ft._attempt_status(state.get("last_attempt")) or "failed"
+        status = _isolated_status(state)
     else:
-        ft._refresh_group(factor_ids, run.lookback, fence=fence)
-        statuses = [
-            ft._attempt_status(ft.load_state(factor_id).get("last_attempt"))
-            for factor_id in factor_ids
-        ]
-        if "cancelled" in statuses or "superseded" in statuses:
-            status = "cancelled"
-        elif "failed" in statuses:
-            status = "failed"
-        elif "insufficient" in statuses:
-            status = "insufficient"
+        # Automatic runs (and automatic single-factor follow-ups) share the
+        # current-input skip so a resumed batch never redoes finished factors.
+        refreshed = ft._refresh_group(factor_ids, run.lookback, fence=fence, force=force)
+        if run.scope == "factor" and len(factor_ids) == 1 and not refreshed:
+            status = _isolated_status(ft.load_state(factor_ids[0]))
         else:
-            status = SUCCEEDED
+            status = _group_status(factor_ids)
     return {"status": status, "pending": ft._take_pending(factor_ids)}
+
+
+def _group_status(factor_ids: list[str]) -> str:
+    statuses = [_isolated_status(ft.load_state(factor_id)) for factor_id in factor_ids]
+    if "cancelled" in statuses or "superseded" in statuses:
+        return CANCELLED
+    if "failed" in statuses:
+        return "failed"
+    if "insufficient" in statuses:
+        return "insufficient"
+    return SUCCEEDED
 
 
 def _execute_run(
@@ -136,6 +150,7 @@ def enqueue(
     *,
     lookback: str | None = None,
     profile_revisions: dict[str, int] | None = None,
+    force: bool = True,
 ) -> list[str]:
     if _SLOT.closed:
         # Shutdown is in progress: do not create a run store, touch profile
@@ -164,22 +179,25 @@ def enqueue(
         source_revision=ft._manifest_revision(),
         source_versions=ft._source_versions(),
         budget=BUDGET,
+        force=force,
     )
     if runs:
         ensure_worker()
     return runs
 
 
-def trigger_refresh(factor_id: str) -> bool:
+def trigger_refresh(factor_id: str, *, force: bool = True) -> bool:
     profile = ft.load_profile(factor_id)
-    return bool(enqueue([factor_id], lookback=profile.lookback))
+    return bool(enqueue([factor_id], lookback=profile.lookback, force=force))
 
 
 def cancel_refresh(factor_id: str) -> bool:
     return bool(run_store().cancel_factors([factor_id]))
 
 
-def trigger_refresh_all(should_stop: Callable[[], bool] | None = None) -> int:
+def trigger_refresh_all(
+    should_stop: Callable[[], bool] | None = None, *, force: bool = True
+) -> int:
     groups: dict[str, list[str]] = {}
     for factor_id in all_factor_ids():
         profile = ft.load_profile(factor_id)
@@ -189,7 +207,7 @@ def trigger_refresh_all(should_stop: Callable[[], bool] | None = None) -> int:
     for lookback, factor_ids in groups.items():
         if should_stop is not None and should_stop():
             break
-        if enqueue(factor_ids, lookback=lookback):
+        if enqueue(factor_ids, lookback=lookback, force=force):
             count += len(factor_ids)
     return count
 

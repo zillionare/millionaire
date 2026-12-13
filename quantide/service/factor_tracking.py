@@ -23,13 +23,8 @@ from quantide.core.scheduler import scheduler as _scheduler_import
 from quantide.factors.alphatest import MIN_CROSS_SECTION, load_factor_panel
 from quantide.factors.metadata import Holding
 from quantide.factors.registry import all_factor_ids, factor_version
-from quantide.factors.research import (
-    STATISTICS_VERSION,
-    HorizonRequest,
-    common_cohort,
-    study_horizon,
-)
-from quantide.factors.universe import UniverseFilterConfig, attach_universe_eligibility
+from quantide.factors.research import STATISTICS_VERSION, common_cohort
+from quantide.factors.universe import UniverseFilterConfig
 from quantide.service import factor_profiles as _fp
 from quantide.service import factor_tracking_summary as _summary
 from quantide.service.factor_profiles import TrackingProfile, profiles_path
@@ -73,10 +68,11 @@ from quantide.service.factor_study import calendar_version, trading_days
 from quantide.service.factor_tracking_context import RefreshContext as _RefreshContext
 from quantide.service.factor_tracking_dates import lookback_start, panel_start
 from quantide.service.factor_tracking_inputs import (
+    TrackingPanel,
     _idempotency_key,
-    _panel_fingerprint,
-    _universe_hash,
     dispatch_panel_groups,
+    is_current,
+    refresh_order,
 )
 from quantide.service.worker_slot import TrackingService
 
@@ -374,37 +370,18 @@ def _load_panel(
 def _build_snapshot(
     factor_id: str,
     profile: TrackingProfile,
-    panel: Any,
-    data_cutoff: datetime.date,
+    batch: TrackingPanel,
     now: datetime.datetime,
-    calendar_days: tuple[datetime.date, ...],
     source: dict[str, Any],
     source_revision: int | None,
 ) -> dict[str, Any]:
-    panel, universe_diagnostics = attach_universe_eligibility(
-        panel,
-        UniverseFilterConfig.from_mapping(profile.universe_filter),
-        fill_timing="next_open" if profile.price_field == "open" else "auction_close",
-    )
-    results = [
-        study_horizon(
-            panel,
-            HorizonRequest(
-                factor=factor_id,
-                holding_days=holding,
-                start=lookback_start(data_cutoff, profile.lookback),
-                end=data_cutoff,
-                data_cutoff=data_cutoff,
-                price=profile.price_field,
-                calendar=calendar_days,
-            ),
-        )
-        for holding in profile.effective_holding_days
-    ]
+    batch.prepare(profile)
+    data_cutoff = batch.cutoff
+    results = batch.horizons(profile)
     primary = next(
         result for result in results if result.holding_days == profile.primary_holding_days
     )
-    latest_symbols = _latest_symbols(panel, factor_id, data_cutoff)
+    latest_symbols = _latest_symbols(batch.panel, factor_id, data_cutoff)
     snapshot = {
         "factor_id": factor_id,
         "profile_revision": profile.revision,
@@ -414,9 +391,9 @@ def _build_snapshot(
         "dependency_hash": source.get("source_dependency_version"),
         "panel_start": panel_start(profile.lookback, data_cutoff).isoformat(),
         "evaluation_start": lookback_start(data_cutoff, profile.lookback).isoformat(),
-        "data_hash": _panel_fingerprint(panel),
-        "universe_hash": _universe_hash(panel),
-        "calendar_version": calendar_version(calendar_days),
+        "data_hash": batch.data_hash,
+        "universe_hash": batch.universe_hash,
+        "calendar_version": calendar_version(batch.days),
         "data_cutoff": data_cutoff.isoformat(),
         "source_token": source.get("source_token"),
         "source_revision": source_revision,
@@ -428,7 +405,7 @@ def _build_snapshot(
         "horizon_metrics": {str(result.holding_days): result.as_dict() for result in results},
         "common_cohort": common_cohort(results).as_dict(),
         "universe_filter": UniverseFilterConfig.from_mapping(profile.universe_filter).as_dict(),
-        "universe_diagnostics": universe_diagnostics,
+        "universe_diagnostics": batch.diagnostics,
         "coverage": {
             "coverage_date": data_cutoff.isoformat(),
             "latest_symbols": latest_symbols,
@@ -627,10 +604,8 @@ def _refresh_attempt(context: _RefreshContext) -> dict[str, Any]:
         snapshot = _build_snapshot(
             context.factor_id,
             context.profile,
-            panel,
-            data_cutoff,
+            TrackingPanel(panel, data_cutoff, days),
             context.now,
-            days,
             context.source,
             context.source_revision,
         )
@@ -714,12 +689,6 @@ def _begin_group_runs(
     return runs
 
 
-def _load_group_panel(
-    profile: TrackingProfile, now: datetime.datetime
-) -> tuple[Any, datetime.date, tuple[datetime.date, ...]]:
-    return _load_panel(profile, now.date())
-
-
 def _fail_group(
     current: list[TrackingProfile],
     runs: dict[str, tuple[str, str]],
@@ -734,9 +703,7 @@ def _fail_group(
 def _refresh_group_factor(
     profile: TrackingProfile,
     run: tuple[str, str],
-    panel: Any,
-    data_cutoff: datetime.date,
-    days: tuple[datetime.date, ...],
+    batch: TrackingPanel,
     now: datetime.datetime,
     source: dict[str, Any],
     source_revision: int,
@@ -745,9 +712,7 @@ def _refresh_group_factor(
 ) -> bool:
     run_id, started_at = run
     try:
-        snapshot = _build_snapshot(
-            profile.factor_id, profile, panel, data_cutoff, now, days, source, source_revision
-        )
+        snapshot = _build_snapshot(profile.factor_id, profile, batch, now, source, source_revision)
     except Exception as exc:
         _record_failure(profile.factor_id, now, exc, run_id=run_id, started_at=started_at)
         return False
@@ -792,6 +757,7 @@ def _run_group(
     checkpoint: Any,
     fence: Any = None,
 ) -> None:
+    batch = TrackingPanel(panel, data_cutoff, days)
     for index, profile in enumerate(current):
         if callable(should_cancel) and should_cancel():
             _cancel_group(current[index:], runs, now)
@@ -799,9 +765,7 @@ def _run_group(
         _refresh_group_factor(
             profile,
             runs[profile.factor_id],
-            panel,
-            data_cutoff,
-            days,
+            batch,
             now,
             source,
             source_revision,
@@ -818,7 +782,14 @@ def _refresh_group(
     should_cancel: Any = None,
     checkpoint: Any = None,
     fence: Any = None,
-) -> None:
+    force: bool = True,
+) -> list[str]:
+    """Refresh one panel group and return the factors actually recomputed.
+
+    ``force=True`` recomputes every selected factor (explicit user action).
+    ``force=False`` is the automatic/resume path: it computes only factors
+    whose stored snapshot is missing, failed or stale, missing ones first.
+    """
     if dispatch_panel_groups(
         factor_ids,
         lookback,
@@ -826,42 +797,50 @@ def _refresh_group(
         should_cancel=should_cancel,
         checkpoint=checkpoint,
         fence=fence,
+        force=force,
     ):
-        return
+        return []
     now = market_now()
     current = _active_profiles(factor_ids, lookback)
     if not current:
-        return
-    runs = _begin_group_runs(current, now)
+        return []
     source = _group_source(current, now)
     if source is None:
-        return
-    active_ids = [profile.factor_id for profile in current]
+        return []
+    revision = _manifest_revision()
+    # Automatic and resumed runs only compute what is missing or stale; an
+    # explicit recompute (``force``) still refreshes every selected factor.
+    pending = [profile for profile in current if force or not is_current(profile, source, revision)]
+    if not pending:
+        return []
+    pending = refresh_order(pending)
+    runs = _begin_group_runs(pending, now)
     try:
         _check_cancel(should_cancel)
-        panel, data_cutoff, days = _load_group_panel(current[0], now)
+        panel_data = _load_panel(pending[0], now.date())
     except InterruptedError:
-        _cancel_group(current, runs, now)
+        _cancel_group(pending, runs, now)
         raise
     except Exception as exc:
-        _fail_group(current, runs, now, exc)
-        return
+        _fail_group(pending, runs, now, exc)
+        return []
     if callable(checkpoint):
-        checkpoint("panel", {"factors": active_ids, "rows": panel.height})
+        checkpoint(
+            "panel", {"factors": [p.factor_id for p in pending], "rows": panel_data[0].height}
+        )
     _run_group(
-        current,
+        pending,
         runs,
-        panel,
-        data_cutoff,
-        days,
+        *panel_data,
         now,
         source,
-        _manifest_revision(),
+        revision,
         should_cancel,
         checkpoint,
         fence,
     )
-    _requeue_group(source, active_ids)
+    _requeue_group(source, [p.factor_id for p in current])
+    return [profile.factor_id for profile in pending]
 
 
 def _cancel_group(
@@ -882,14 +861,19 @@ def _take_pending(factor_ids: list[str]) -> list[str]:
 
 
 def _release_pending(factor_ids: list[str]) -> None:
+    from quantide.service.factor_tracking_worker import enqueue as _enqueue
+
     for factor_id in _take_pending(factor_ids):
-        trigger_refresh(factor_id)
+        # This is automatic follow-up work: recompute only what the advanced
+        # source actually invalidated instead of restarting the whole group.
+        _enqueue([factor_id], lookback=load_profile(factor_id).lookback, force=False)
 
 
-def trigger_refresh(factor_id: str) -> bool:
+def trigger_refresh(factor_id: str, *, force: bool = True) -> bool:
+    """Explicit per-factor recompute (UI button, profile change or reset)."""
     from quantide.service.factor_tracking_worker import trigger_refresh as _trigger
 
-    return _trigger(factor_id)
+    return _trigger(factor_id, force=force)
 
 
 def cancel_refresh(factor_id: str) -> bool:
@@ -898,12 +882,24 @@ def cancel_refresh(factor_id: str) -> bool:
     return _cancel(factor_id)
 
 
-def trigger_refresh_all(should_stop: Callable[[], bool] | None = None) -> int:
+def trigger_refresh_all(
+    should_stop: Callable[[], bool] | None = None, *, force: bool = True
+) -> int:
+    """Refresh every trackable factor.
+
+    ``force`` preserves an explicit recompute; automatic schedules and resumed
+    catch-up pass ``force=False`` so finished factors are not recomputed.
+    """
     from quantide.service.factor_tracking_worker import (
         trigger_refresh_all as _trigger_all,
     )
 
-    return _trigger_all(should_stop)
+    return _trigger_all(should_stop, force=force)
+
+
+def scheduled_refresh() -> int:
+    """Daily automatic catch-up: only missing or stale factors are recomputed."""
+    return trigger_refresh_all(force=False)
 
 
 def _recover_interrupted() -> None:
@@ -956,7 +952,7 @@ def _startup_catch_up(stop: threading.Event | None = None) -> None:
         if stop is not None and stop.is_set():
             return
         if _needs_backfill() and not (stop is not None and stop.is_set()):
-            trigger_refresh_all(should_stop=stop.is_set if stop is not None else None)
+            trigger_refresh_all(should_stop=stop.is_set if stop is not None else None, force=False)
     except Exception as exc:
         logger.warning("因子跟踪启动补查失败: {}", exc)
 
