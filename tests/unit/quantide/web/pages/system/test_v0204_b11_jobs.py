@@ -16,7 +16,6 @@ import pytest
 
 from quantide.web.pages.system import jobs as jobs_mod
 
-
 # ---------------------------------------------------------------------------
 # _init_job_history_table create path (lines 116, 128)
 # ---------------------------------------------------------------------------
@@ -83,8 +82,10 @@ def test_toggle_job_resume_and_pause_through_scheduler():
     and the scheduler job is fetched (325-326).
     """
     try:
-        with patch.object(jobs_mod, "scheduler") as mock_sched, \
-                patch.object(jobs_mod, "_save_job_enabled_state") as mock_save:
+        with (
+            patch.object(jobs_mod, "scheduler") as mock_sched,
+            patch.object(jobs_mod, "_save_job_enabled_state") as mock_save,
+        ):
             mock_sched.scheduler.get_job.return_value = MagicMock()
 
             jobs_mod._toggle_job("daily_bars_sync", True)
@@ -115,15 +116,17 @@ def test_run_job_now_success_path_records_success(db):
     success record is written with the job_id and duration. Covers lines 335-347.
     """
     sync_func = MagicMock()
-    with patch.dict(jobs_mod.JOB_FUNCTIONS, {"daily_bars_sync": sync_func}, clear=False), \
-            patch.object(jobs_mod, "_save_job_history") as mock_save:
+    with (
+        patch.dict(jobs_mod.JOB_FUNCTIONS, {"daily_bars_sync": sync_func}, clear=False),
+        patch.object(jobs_mod, "_save_job_history") as mock_save,
+    ):
         jobs_mod._run_job_now("daily_bars_sync")
     sync_func.assert_called_once_with()
     mock_save.assert_called_once()
     saved = mock_save.call_args
     assert saved.args[0] == "daily_bars_sync"
     assert saved.args[2] == "success"
-    assert saved.args[3] == "手动执行成功"
+    assert saved.args[3] == "更新完成"
     assert isinstance(saved.args[4], int)
 
 
@@ -139,8 +142,10 @@ def test_run_job_now_error_path_records_error_and_reraises(db):
     error history entry with the exception message, then re-raises (363).
     """
     sync_func = MagicMock(side_effect=RuntimeError("boom"))
-    with patch.dict(jobs_mod.JOB_FUNCTIONS, {"daily_bars_sync": sync_func}, clear=False), \
-            patch.object(jobs_mod, "_save_job_history") as mock_save:
+    with (
+        patch.dict(jobs_mod.JOB_FUNCTIONS, {"daily_bars_sync": sync_func}, clear=False),
+        patch.object(jobs_mod, "_save_job_history") as mock_save,
+    ):
         with pytest.raises(RuntimeError, match="boom"):
             jobs_mod._run_job_now("daily_bars_sync")
     sync_func.assert_called_once_with()

@@ -1,4 +1,4 @@
-"""系统设置 - 定时任务模块
+"""系统设置 - 数据同步
 
 提供定时任务的可视化管理，包括查看任务列表、启用/禁用任务、
 手动触发执行、查看最近执行结果。
@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote
 
+import fasthtml.common as fh
 from apscheduler.triggers.cron import CronTrigger
 from fasthtml.common import *
 from fasthtml.common import (
@@ -47,6 +51,7 @@ from quantide.data.models.stocks import stock_list
 from quantide.data.sqlite import db
 from quantide.service import maintenance
 from quantide.web.application import fast_app
+from quantide.web.components.baostock_usage import minute30_background_notice
 from quantide.web.layouts.main import MainLayout
 from quantide.web.pages.system._auth import require_admin
 from quantide.web.theme import PRIMARY_COLOR, AppTheme
@@ -243,67 +248,22 @@ def _get_all_job_history(limit: int = 20) -> list[JobHistoryRecord]:
 # ========== 任务执行函数 ==========
 
 
-def _run_daily_bars_sync() -> None:
-    """日线数据同步任务"""
-    try:
-        message = maintenance.maintain_data()
-        _save_job_history("daily_bars_sync", "每日数据维护", "success", message)
-    except Exception as exc:
-        logger.exception("每日数据维护失败")
-        _save_job_history("daily_bars_sync", "每日数据维护", "error", str(exc))
-
-
-def _run_stock_list_sync() -> None:
-    """股票列表同步任务"""
-    logger.info("Running stock list sync job")
-    try:
-        stock_list.update()
-        _save_job_history("stock_list_sync", "股票列表同步", "success", "更新完成")
-    except Exception as e:
-        logger.error(f"Stock list sync failed: {e}")
-        _save_job_history("stock_list_sync", "股票列表同步", "error", str(e))
-
-
-def _run_calendar_sync() -> None:
-    """交易日历同步任务"""
-    logger.info("Running calendar sync job")
-    try:
-        trade_calendar.update()
-        _save_job_history("calendar_sync", "交易日历同步", "success", "更新完成")
-    except Exception as e:
-        logger.error(f"Calendar sync failed: {e}")
-        _save_job_history("calendar_sync", "交易日历同步", "error", str(e))
-
-
-def _run_snapshot(job_id: str, label: str, operation: Callable[[], str]) -> None:
-    try:
-        message = operation()
-        _save_job_history(job_id, label, "success", message)
-    except Exception as exc:
-        _save_job_history(job_id, label, "error", str(exc))
-
-
-def _run_daily_snapshot() -> None:
-    """日终快照任务。"""
-    from quantide.service.maintenance import snapshot_accounts
-
-    _run_snapshot("daily_snapshot", "日终快照", snapshot_accounts)
-
-
-def _run_market_snapshot() -> None:
-    """行情快照任务。"""
-    from quantide.service.maintenance import snapshot_market
-
-    _run_snapshot("market_snapshot", "行情快照", snapshot_market)
-
-
-JOB_FUNCTIONS = {
-    "daily_bars_sync": _run_daily_bars_sync,
-    "stock_list_sync": _run_stock_list_sync,
-    "calendar_sync": _run_calendar_sync,
-    "daily_snapshot": _run_daily_snapshot,
-    "market_snapshot": _run_market_snapshot,
+# The scheduler and the manual actions share one dispatch and one history write.
+JOB_FUNCTIONS: dict[str, Callable[[], Any]] = {
+    "daily_bars_sync": lambda: maintenance.maintain_data(),
+    "stock_list_sync": lambda: stock_list.update(),
+    "calendar_sync": lambda: trade_calendar.update(),
+    "daily_snapshot": lambda: maintenance.snapshot_accounts(),
+    "market_snapshot": lambda: maintenance.snapshot_market(),
 }
+_JOB_LOCKS = {job_id: threading.Lock() for job_id in PREDEFINED_JOBS}
+
+
+def _run_scheduled(job_id: str) -> None:
+    try:
+        _run_job_now(job_id)
+    except Exception:
+        logger.exception("定时执行失败：{}", job_id)
 
 
 # ========== 任务状态管理 ==========
@@ -324,15 +284,15 @@ def _scheduler_timezone() -> Any:
 
 def _register_predefined_job(job_id: str) -> None:
     job_def = PREDEFINED_JOBS.get(job_id)
-    func = JOB_FUNCTIONS.get(job_id)
-    if not job_def or func is None:
+    if not job_def or job_id not in JOB_FUNCTIONS:
         return
     # ``CronTrigger`` defaults to the *host* timezone. Without the explicit
     # market timezone a UTC host fires every crontab field hours late even
     # though the scheduler object itself is configured for Shanghai.
     trigger = CronTrigger.from_crontab(job_def["cron"], timezone=_scheduler_timezone())
     scheduler.add_job(
-        func,
+        _run_scheduled,
+        args=[job_id],
         trigger=trigger,
         id=job_id,
         name=job_def["name"],
@@ -376,8 +336,9 @@ def _init_scheduler_jobs(*, catch_up: bool = True) -> None:
 
     if catch_up and _job_enabled_state.get("daily_bars_sync", True):
         scheduler.add_job(
-            _run_daily_bars_sync,
+            _run_scheduled,
             "date",
+            args=["daily_bars_sync"],
             id="data_maintenance_startup",
             replace_existing=True,
             misfire_grace_time=None,
@@ -402,37 +363,25 @@ def _toggle_job(job_id: str, enabled: bool) -> None:
         _register_predefined_job(job_id)
 
 
-def _run_job_now(job_id: str) -> None:
-    """立即执行任务"""
-    func = JOB_FUNCTIONS.get(job_id)
-    if func:
-        import asyncio
-        import time
-
-        start = time.time()
-        try:
-            if asyncio.iscoroutinefunction(func):
-                asyncio.run(func())
-            else:
-                func()
-            duration_ms = int((time.time() - start) * 1000)
-            _save_job_history(
-                job_id,
-                PREDEFINED_JOBS[job_id]["name"],
-                "success",
-                "手动执行成功",
-                duration_ms,
-            )
-        except Exception as e:
-            duration_ms = int((time.time() - start) * 1000)
-            _save_job_history(
-                job_id,
-                PREDEFINED_JOBS[job_id]["name"],
-                "error",
-                str(e),
-                duration_ms,
-            )
-            raise
+def _run_job_now(job_id: str) -> str:
+    """Run one known operation, never overlap it or log a failure as a success."""
+    name = PREDEFINED_JOBS[job_id]["name"]
+    lock = _JOB_LOCKS[job_id]
+    if not lock.acquire(blocking=False):
+        return f"{name}正在执行，请勿重复提交。"
+    start = time.monotonic()
+    status, message = "success", "更新完成"
+    try:
+        result = JOB_FUNCTIONS[job_id]()
+        if isinstance(result, str) and result:
+            message = result
+    except Exception as exc:
+        status, message = "error", str(exc)
+        raise
+    finally:
+        lock.release()
+        _save_job_history(job_id, name, status, message, int((time.monotonic() - start) * 1000))
+    return f"{name}：{message}"
 
 
 def _get_job_status(job_id: str) -> dict[str, Any]:
@@ -459,6 +408,10 @@ def _get_job_status(job_id: str) -> dict[str, Any]:
 
 def _format_cron(cron: str) -> str:
     """将 cron 表达式格式化为可读文本"""
+    if cron == "35 17,18 * * 1-5":
+        return "周一至周五 17:35、18:35"
+    if cron == "*/5 9-15 * * 1-5":
+        return "周一至周五 9–15 时，每 5 分钟"
     parts = cron.split()
     if len(parts) == 5:
         minute, hour, day, month, dow = parts
@@ -521,7 +474,10 @@ def _build_history_table(history: list[JobHistoryRecord]) -> Table:
                     "执行时间",
                     cls="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase",
                 ),
-                Th("状态", cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase"),
+                Th(
+                    "定时状态",
+                    cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase",
+                ),
                 Th("说明", cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase"),
             )
         ),
@@ -530,11 +486,38 @@ def _build_history_table(history: list[JobHistoryRecord]) -> Table:
     )
 
 
+def _sync_button(job_id: str, name: str) -> Any:
+    return fh.Form(
+        fh.Button(
+            "立即同步",
+            type="submit",
+            cls="q-btn q-btn--sm q-settings-action",
+            aria_label=f"立即同步：{name}",
+        ),
+        method="post",
+        action=f"/system/jobs/run/{job_id}",
+        cls="inline-flex m-0",
+    )
+
+
+def _minute_row() -> Any:
+    return Tr(
+        Td("沪深 30 分钟线", cls="px-4 py-3 text-sm font-medium"),
+        Td(
+            "仅本次补齐全部沪深股票最近一年的数据，不改变自动同步范围。",
+            colspan=4,
+            cls="px-4 py-3 text-sm text-gray-500",
+        ),
+        Td(_sync_button("minute30", "沪深 30 分钟线"), cls="px-4 py-3"),
+        id="minute30-sync",
+        data_job_id="minute30",
+    )
+
+
 def _build_jobs_table(jobs_status: list[dict[str, Any]]) -> Table:
     """构建任务列表表格"""
     rows = []
     for job in jobs_status:
-        _build_status_dot(job["enabled"])
         toggle_url = f"/system/jobs/toggle/{job['id']}"
         detail_url = f"/system/jobs/detail/{job['id']}"
 
@@ -562,7 +545,8 @@ def _build_jobs_table(jobs_status: list[dict[str, Any]]) -> Table:
                     ),
                     cls="px-4 py-3 text-sm",
                 ),
-                cls="hover:bg-gray-50 cursor-pointer job-row",
+                Td(_sync_button(job["id"], job["name"]), cls="px-4 py-3"),
+                cls="hover:bg-gray-50 job-row",
                 data_job_id=job["id"],
             )
         )
@@ -578,15 +562,19 @@ def _build_jobs_table(jobs_status: list[dict[str, Any]]) -> Table:
                     "调度时间",
                     cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase",
                 ),
-                Th("状态", cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase"),
+                Th(
+                    "定时状态",
+                    cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase",
+                ),
                 Th(
                     "上次执行",
                     cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase",
                 ),
                 Th("操作", cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase"),
+                Th("手动同步", cls="px-4 py-3 text-left text-xs font-medium text-gray-500"),
             )
         ),
-        Tbody(*rows),
+        Tbody(*rows, _minute_row()),
         cls="min-w-full divide-y divide-gray-200",
     )
 
@@ -609,7 +597,7 @@ def _build_detail_panel(job_id: str) -> Div:
         Div(
             P(f"调度时间: {_format_cron(job['cron'])}", cls="text-sm text-gray-600 mb-1"),
             P(f"描述: {job['description']}", cls="text-sm text-gray-600 mb-1"),
-            P("状态: ", cls="text-sm text-gray-600 mb-3"),
+            P("定时状态：", _build_job_status_badge(job["enabled"]), cls="text-sm mb-3"),
             cls="mb-4",
         ),
         Div(
@@ -618,11 +606,7 @@ def _build_detail_panel(job_id: str) -> Div:
             cls="mb-4",
         ),
         Div(
-            A(
-                "立即执行",
-                href=f"/system/jobs/run/{job_id}",
-                cls="btn btn-primary",
-            ),
+            _sync_button(job_id, job["name"]),
             cls="text-center",
         ),
         cls="bg-white rounded-lg shadow-lg p-6 mb-4 job-detail",
@@ -666,33 +650,35 @@ async def index(req: Request) -> Any:
     message = str(query.get("message") or "")
     tone = str(query.get("tone") or "success")
 
-    layout = MainLayout(title="定时任务")
+    layout = MainLayout(title="数据同步")
     layout.set_sidebar_active("/system/jobs")
 
     page_content = Div(
         Div(
             Div(
                 UkIcon("clock", size=32, cls="mr-3", style=f"color: {PRIMARY_COLOR};"),
-                H2("定时任务", cls="text-2xl font-bold"),
+                H2("数据同步", cls="text-2xl font-bold"),
                 cls="flex items-center",
             ),
             _build_sync_all_form(),
-            cls="mb-6 flex items-start justify-between gap-4",
+            cls="mb-6 flex flex-wrap items-center justify-between gap-4",
         ),
         _build_flash(message, tone) if message else None,
         Div(
             P(
-                "系统预置定时任务，用于自动同步行情数据和执行日终处理；"
-                "同步操作与执行记录统一在本页查看。",
+                "点击「立即同步」只执行该行任务一次，不改变定时设置。自动同步范围请在",
+                A("数据源", href="/system/datasource/", cls="underline"),
+                "中设置。",
                 cls="text-sm text-gray-500 mb-4",
             ),
         ),
         Div(
             _build_jobs_table(jobs_status),
             id="jobs-table",
-            cls="bg-white rounded-lg shadow overflow-hidden",
+            cls="card overflow-x-auto",
         ),
-        cls="p-8",
+        minute30_background_notice(notice_id="jobs-minute30-notice"),
+        cls="p-4 md:p-8",
     )
 
     layout.set_main_block(page_content)
@@ -702,29 +688,7 @@ async def index(req: Request) -> Any:
 @rt("/sync-all", methods=["POST"])
 async def sync_all(req: Request) -> Any:
     """Run the full data maintenance job and report its result on the job page."""
-    import time
-    from urllib.parse import quote
-
-    denied = require_admin(req)
-    if denied is not None:
-        return denied
-    start = time.time()
-    try:
-        message = await asyncio.to_thread(maintenance.maintain_data)
-    except Exception as exc:
-        duration_ms = int((time.time() - start) * 1000)
-        _save_job_history("daily_bars_sync", "每日数据维护", "error", str(exc), duration_ms)
-        logger.error(f"Manual full sync failed: {exc}")
-        return RedirectResponse(
-            f"/system/jobs/?message={quote(f'同步失败：{exc}')}&tone=error",
-            status_code=303,
-        )
-    duration_ms = int((time.time() - start) * 1000)
-    _save_job_history("daily_bars_sync", "每日数据维护", "success", message, duration_ms)
-    return RedirectResponse(
-        f"/system/jobs/?message={quote('已执行全部数据同步，结果见下方执行记录')}",
-        status_code=303,
-    )
+    return await run_job(req, "daily_bars_sync")
 
 
 @rt("/toggle/{job_id}")
@@ -748,23 +712,33 @@ async def toggle_job(req: Request, job_id: str) -> Any:
     return RedirectResponse("/system/jobs/", status_code=303)
 
 
-@rt("/run/{job_id}")
+def _start_minute_sync() -> str:
+    from quantide.web.pages.wizard_sync import start_minute30_background_sync
+
+    if start_minute30_background_sync(mode="all_shsz"):
+        return "已启动沪深 30 分钟线后台同步。完成后请重新运行回测。"
+    return "30 分钟线正在后台同步，请勿重复提交。"
+
+
+@rt("/run/{job_id}", methods=["POST"])
 async def run_job(req: Request, job_id: str) -> Any:
-    """手动执行任务"""
+    """Run only the requested job. Minute backfills own a separate async slot."""
     denied = require_admin(req)
     if denied is not None:
         return denied
-    job_def = PREDEFINED_JOBS.get(job_id)
-    if not job_def:
+    if job_id != "minute30" and job_id not in PREDEFINED_JOBS:
         return RedirectResponse("/system/jobs/", status_code=303)
-
     try:
-        _run_job_now(job_id)
-        logger.info(f"Job {job_id} executed manually")
-    except Exception as e:
-        logger.error(f"Job {job_id} execution failed: {e}")
-
-    return RedirectResponse("/system/jobs/", status_code=303)
+        if job_id == "minute30":
+            message = _start_minute_sync()
+        else:
+            message = await asyncio.to_thread(_run_job_now, job_id)
+    except Exception as exc:
+        logger.error("Manual job {} failed: {}", job_id, exc)
+        return RedirectResponse(
+            f"/system/jobs/?message={quote(f'同步失败：{exc}')}&tone=error", status_code=303
+        )
+    return RedirectResponse(f"/system/jobs/?message={quote(str(message))}", status_code=303)
 
 
 @rt("/detail/{job_id}")

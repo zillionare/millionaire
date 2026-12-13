@@ -21,7 +21,9 @@ def test_wizard_page_sets_millionaire_title_not_fasthtml_default(monkeypatch):
     state = AppState()
     monkeypatch.setattr(wizard_mod.init_wizard, "is_initialized", lambda: False)
     monkeypatch.setattr(wizard_mod.init_wizard, "get_state", lambda force_refresh=False: state)
-    monkeypatch.setattr(wizard_mod.init_wizard, "start_initialization", lambda reset_step=True: None)
+    monkeypatch.setattr(
+        wizard_mod.init_wizard, "start_initialization", lambda reset_step=True: None
+    )
     monkeypatch.setattr(wizard_mod, "load_access_report", lambda st: None)
 
     client = TestClient(init_wizard_app)
@@ -62,7 +64,7 @@ def test_comparison_document_is_updatable_and_served_in_wizard_and_system():
     assert "历史涨跌停" in resp.text
 
 
-def test_system_datasource_card_exposes_comparison_doc_and_minute30_sync_all():
+def test_system_datasource_card_configures_but_does_not_sync():
     html = str(
         _build_config_card(
             {
@@ -76,8 +78,8 @@ def test_system_datasource_card_exposes_comparison_doc_and_minute30_sync_all():
     )
     assert "/system/datasource/comparison" in html
     assert "数据源差异" in html
-    assert "/system/datasource/sync-minute30-all" in html
-    assert "立即后台补齐全部沪深 30 分钟线" in html
+    assert "sync-minute30-all" not in html
+    assert 'action="/system/datasource/save"' in html
     assert 'name="minute30_mode"' in html
 
 
@@ -85,8 +87,12 @@ def test_sync_progress_dialog_hides_baostock_usage_when_tushare_serves_all(monke
     from quantide.web.pages.wizard_layout import SyncProgressDialog
     from quantide.web.pages.wizard_sync import minute30_status_payload
 
-    monkeypatch.setattr("quantide.service.baostock_usage.active_sync_uses_baostock", lambda *a, **kw: False)
-    monkeypatch.setattr("quantide.service.baostock_usage.active_minute_uses_baostock", lambda: False)
+    monkeypatch.setattr(
+        "quantide.service.baostock_usage.active_sync_uses_baostock", lambda *a, **kw: False
+    )
+    monkeypatch.setattr(
+        "quantide.service.baostock_usage.active_minute_uses_baostock", lambda: False
+    )
 
     html = SyncProgressDialog().__html__()
     assert 'id="sync-usage"' in html
@@ -180,12 +186,8 @@ def test_run_backtest_prompts_to_adjust_to_local_range_and_runs_when_confirmed(m
         end=datetime.date(2026, 12, 7),
     )
     monkeypatch.setattr("quantide.data.models.daily_bars.daily_bars", fake_daily)
-    monkeypatch.setattr(
-        "quantide.data.models.calendar.calendar.ceiling", lambda d, _ft: d
-    )
-    monkeypatch.setattr(
-        "quantide.data.models.calendar.calendar.floor", lambda d, _ft: d
-    )
+    monkeypatch.setattr("quantide.data.models.calendar.calendar.ceiling", lambda d, _ft: d)
+    monkeypatch.setattr("quantide.data.models.calendar.calendar.floor", lambda d, _ft: d)
 
     started: list[dict[str, object]] = []
 

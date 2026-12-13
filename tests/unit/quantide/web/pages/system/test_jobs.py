@@ -1,4 +1,4 @@
-"""系统设置 - 定时任务页面测试"""
+"""系统设置 - 数据同步页面测试"""
 
 import pytest
 from starlette.testclient import TestClient
@@ -21,7 +21,7 @@ def client():
 
 
 class TestJobsPage:
-    """定时任务页面测试"""
+    """数据同步页面测试"""
 
     def test_jobs_page_ok(self, client):
         """页面返回 200"""
@@ -41,17 +41,42 @@ class TestJobsPage:
         assert "<aside" in resp.text.lower()
 
     def test_jobs_has_content(self, client):
-        """页面包含定时任务内容"""
+        """页面包含数据同步内容"""
         resp = client.get("/system/jobs/", follow_redirects=True)
-        assert "定时任务" in resp.text
+        assert "数据同步" in resp.text
         assert "每日数据维护" in resp.text
 
-    def test_jobs_has_table(self, client):
-        """页面包含任务表格"""
+    def test_each_row_posts_only_its_job(self, client, monkeypatch):
+        """每行按任务提交，重复点击不会执行或记录两次。"""
         resp = client.get("/system/jobs/", follow_redirects=True)
         assert "<table" in resp.text.lower()
-        assert "任务名称" in resp.text
-        assert "状态" in resp.text
+        from bs4 import BeautifulSoup
+
+        from quantide.web.pages.system import jobs
+
+        rows = BeautifulSoup(resp.text, "html.parser").select("#jobs-table tr[data-job-id]")
+        assert {row["data-job-id"] for row in rows} == {*jobs.PREDEFINED_JOBS, "minute30"}
+        for row in rows:
+            form = row.find("form", action=f"/system/jobs/run/{row['data-job-id']}")
+            assert form["method"].lower() == "post"
+            assert form.button.get_text(strip=True) == "立即同步"
+        assert any(row.get("id") == "minute30-sync" for row in rows)
+
+        # Exercise the rendered action. Re-entry must not run or log the same task twice.
+        path = next(row for row in rows if row["data-job-id"] == "calendar_sync").form["action"]
+        history = []
+        monkeypatch.setattr(jobs, "_save_job_history", lambda *args: history.append(args))
+
+        def sync_calendar():
+            assert "正在执行" in jobs._run_job_now("calendar_sync")
+            return "calendar refreshed"
+
+        monkeypatch.setattr(jobs.trade_calendar, "update", sync_calendar)
+        assert client.get(path, follow_redirects=False).status_code == 405
+        assert client.post(path, follow_redirects=False).status_code == 303
+        assert [(r[0], r[2], r[3]) for r in history] == [
+            ("calendar_sync", "success", "calendar refreshed")
+        ]
 
 
 class TestManualFullSync:
@@ -114,30 +139,25 @@ class TestManualFullSync:
 def test_sync_all_requires_admin_and_runs_off_the_event_loop(monkeypatch):
     """手动同步必须是管理员操作，且用线程执行以免阻塞事件循环。"""
     import asyncio
-    import inspect
+    import threading
     from unittest.mock import MagicMock
 
     from quantide.web.pages.system import jobs as jobs_mod
 
-    source = inspect.getsource(jobs_mod.sync_all)
-    assert "require_admin(req)" in source
-    assert "asyncio.to_thread(maintenance.maintain_data)" in source
-
+    caller = threading.get_ident()
     request = MagicMock()
     request.session = {}
     response = asyncio.run(jobs_mod.sync_all(request))
     assert response.status_code == 403
 
-    called: list[str] = []
-    monkeypatch.setattr(
-        "quantide.web.pages.system._auth.is_admin", lambda req: True
-    )
+    called: list[int] = []
+    monkeypatch.setattr("quantide.web.pages.system._auth.is_admin", lambda req: True)
     monkeypatch.setattr(jobs_mod, "_save_job_history", lambda *a, **k: None)
     monkeypatch.setattr(
         jobs_mod.maintenance,
         "maintain_data",
-        lambda: called.append("sync") or "ok",
+        lambda: called.append(threading.get_ident()) or "ok",
     )
     response = asyncio.run(jobs_mod.sync_all(request))
-    assert called == ["sync"]
+    assert len(called) == 1 and called[0] != caller
     assert response.status_code == 303

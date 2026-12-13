@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from fasthtml.common import H3, Div, P, Span, Table, Tbody, Td, Th, Thead, Tr
+from fasthtml.common import H3, Details, Div, P, Span, Summary, Table, Tbody, Td, Th, Thead, Tr
 
 from quantide.data.datasets.schema import CORE_DATASETS, OPTIONAL_DATASETS, DatasetId
 
@@ -103,7 +103,7 @@ def provider_panel(listing: dict[str, Any]) -> Any:
             else f"{error}（请检查、修复或重置 registry.json 注册表文件后刷新页面）"
         )
         return Div(
-            H3("数据集 Provider", cls="text-lg font-semibold text-gray-900 mb-3"),
+            H3("自定义数据源（可选）", cls="text-base font-semibold mb-2"),
             Div(
                 P("数据源注册表加载失败，已停止渲染可用列表：", cls="font-semibold text-red-800"),
                 P(guidance, cls="text-sm text-red-700 mt-1"),
@@ -111,7 +111,7 @@ def provider_panel(listing: dict[str, Any]) -> Any:
                 role="alert",
                 data_provider_error="1",
             ),
-            cls="p-6 bg-white rounded-lg shadow",
+            cls="card p-5",
             data_provider_panel="1",
         )
     rows = _rows(listing)
@@ -122,7 +122,14 @@ def provider_panel(listing: dict[str, Any]) -> Any:
                 Tr(
                     *[
                         Th(label, cls="px-3 py-2 text-left text-xs text-gray-500")
-                        for label in ("数据集", "市场", "周期", "Provider", "风洞", "启用")
+                        for label in (
+                            "数据类型",
+                            "市场",
+                            "周期",
+                            "自定义数据源",
+                            "风洞验证",
+                            "启用状态",
+                        )
                     ]
                 )
             ),
@@ -130,10 +137,12 @@ def provider_panel(listing: dict[str, Any]) -> Any:
             cls="min-w-full divide-y divide-gray-200",
         )
         if rows
-        else P(
-            "尚未发现 Provider。运行 millionaire provider init 生成模板，"
-            "通过 provider check 后即可在此启用。",
-            cls="text-sm text-gray-500",
+        else Details(
+            Summary("如何接入自己的数据？", cls="cursor-pointer text-sm text-gray-600"),
+            P(
+                "在命令行用 millionaire provider init 创建数据源插件，再通过风洞验证、注册并启用。",
+                cls="mt-2 text-sm text-gray-500",
+            ),
             data_provider_empty="1",
         )
     )
@@ -153,16 +162,17 @@ def provider_panel(listing: dict[str, Any]) -> Any:
         else Span("")
     )
     return Div(
-        H3("数据集 Provider", cls="text-lg font-semibold text-gray-900 mb-3"),
+        H3("自定义数据源（可选）", cls="text-base font-semibold mb-2"),
         P(
-            "每个（数据集, 市场, 周期）同时只启用一个 Provider；"
-            "只有当前风洞通过（PASS）的 Provider 可启用。",
+            "同一市场、周期和数据类型只能启用一个通过风洞验证的自定义数据源。"
+            if rows
+            else "还没有接入自定义数据源。只使用内置行情时，无需在这里设置。",
             cls="text-sm text-gray-500 mb-3",
         ),
         _consistency_banner(),
         Div(body, cls="overflow-x-auto"),
         diagnostics,
-        cls="p-6 bg-white rounded-lg shadow",
+        cls="card p-5",
         data_provider_panel="1",
     )
 

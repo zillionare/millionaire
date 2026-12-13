@@ -75,59 +75,26 @@ def test_r1_multi_fetch_calendar_propagates_error_and_calendar_update_preserves_
 
 
 # ---------------------------------------------------------------------------
-# R2: Non-admin user must receive 403 on POST /system/datasource/sync-minute30-all
-# ---------------------------------------------------------------------------
+# R2: Only admins may request a one-off minute sync. It never rewrites settings.
 def test_r2_sync_minute30_all_requires_admin(monkeypatch):
-    from starlette.responses import JSONResponse
+    from quantide.web.pages.system import jobs
 
-    from quantide.web.pages.system import datasource
-
-    saved_called = []
-    started_called = []
+    started = []
     monkeypatch.setattr(
         "quantide.service.init_wizard.init_wizard.save_data_init_config",
-        lambda **kw: saved_called.append(kw),
+        lambda **kw: pytest.fail("manual sync must not change saved settings"),
     )
     monkeypatch.setattr(
         "quantide.web.pages.wizard_sync.start_minute30_background_sync",
-        lambda **kw: started_called.append(kw) or True,
+        lambda **kw: started.append(kw) or True,
     )
-
-    regular_req = SimpleNamespace(
-        state=SimpleNamespace(user=SimpleNamespace(role="user", is_admin=False))
-    )
-    monkeypatch.setattr(
-        "quantide.web.pages.system._auth.require_admin",
-        lambda req: None if getattr(req.state.user, "is_admin", False) else JSONResponse(
-            {"detail": "Forbidden"}, status_code=403
-        ),
-    )
-    denied = asyncio.run(datasource.sync_minute30_all(regular_req))  # type: ignore[arg-type]
-    assert denied.status_code == 403
-    assert saved_called == []
-    assert started_called == []
-
-    admin_req = SimpleNamespace(
-        state=SimpleNamespace(user=SimpleNamespace(role="admin", is_admin=True)),
-        url=SimpleNamespace(path="/system/datasource/sync-minute30-all"),
-    )
-    monkeypatch.setattr(
-        datasource,
-        "_load_datasource_config",
-        lambda: {
-            "data_source": "baostock",
-            "tushare_token": "",
-            "epoch": "2005-01-01",
-            "history_years": 1,
-            "minute30_mode": "example_pool",
-        },
-    )
-    monkeypatch.setattr(datasource, "provider_listing", lambda: [])
-    monkeypatch.setattr(datasource, "_render_page", lambda *a, **kw: ("ok", kw))
-    allowed = asyncio.run(datasource.sync_minute30_all(admin_req))  # type: ignore[arg-type]
-    assert allowed[0] == "ok"
-    assert len(saved_called) == 1
-    assert len(started_called) == 1
+    monkeypatch.setattr("quantide.web.pages.system._auth.is_admin", lambda req: req.admin)
+    req = SimpleNamespace(admin=False)
+    assert asyncio.run(jobs.run_job(req, "minute30")).status_code == 403
+    assert not started
+    req.admin = True
+    assert asyncio.run(jobs.run_job(req, "minute30")).status_code == 303
+    assert started == [{"mode": "all_shsz"}]
 
 
 # ---------------------------------------------------------------------------
@@ -181,7 +148,9 @@ def test_r3_missing_daily_bar_not_inferred_as_suspension():
 def test_r4_daily_trial_cap_falls_back_on_first_and_mid_chunk_but_not_invalid_token(monkeypatch):
     import quantide.data.fetchers.tushare_minute as tm
 
-    monkeypatch.setattr(tm, "_MINUTE_PACER", SimpleNamespace(wait=lambda: None, slow_down=lambda: 20.0))
+    monkeypatch.setattr(
+        tm, "_MINUTE_PACER", SimpleNamespace(wait=lambda: None, slow_down=lambda: 20.0)
+    )
 
     class _OkBaostock:
         def __init__(self) -> None:
@@ -404,7 +373,8 @@ def test_r8_cached_tushare_minute_permission_tri_state_and_expiry(tmp_path):
         path = tmp_path / "data-source-check.json"
         now_iso = datetime.datetime.now(datetime.UTC).isoformat()
         expired_iso = (
-            datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=access.CACHE_SECONDS + 60)
+            datetime.datetime.now(datetime.UTC)
+            - datetime.timedelta(seconds=access.CACHE_SECONDS + 60)
         ).isoformat()
 
         def _write(status: str, checked_at: str = now_iso) -> None:
@@ -505,9 +475,7 @@ def test_r9_tushare_minute_handles_missing_vol_amount_and_missing_ohlc():
         datetime.date(2024, 1, 2),
         datetime.date(2024, 1, 2),
         period="30",
-        pro=_FakePro(
-            [{"ts_code": "000001.SZ", "trade_time": "2024-01-02 10:00:00", "open": 10.0}]
-        ),
+        pro=_FakePro([{"ts_code": "000001.SZ", "trade_time": "2024-01-02 10:00:00", "open": 10.0}]),
     )
     assert frame_bad.empty
     assert len(err_bad) == 1
@@ -586,9 +554,7 @@ def test_r2_round2_non_admin_blocked_on_save_enable_toggle_and_run_job(monkeypat
     from quantide.web.pages.system import datasource, jobs
 
     denied_resp = Response("Forbidden", status_code=403)
-    monkeypatch.setattr(
-        "quantide.web.pages.system._auth.require_admin", lambda _req: denied_resp
-    )
+    monkeypatch.setattr("quantide.web.pages.system._auth.require_admin", lambda _req: denied_resp)
     monkeypatch.setattr(jobs, "require_admin", lambda _req: denied_resp)
 
     saved = []
@@ -676,9 +642,7 @@ def test_r3_round2_legacy_suspensions_ignored_and_strict_suspend_d_validation(tm
         "000001.SZ",
         datetime.date(2025, 1, 2),
         datetime.date(2025, 1, 3),
-        pro=_BadPro(
-            [{"ts_code": "000001.SZ", "trade_date": "20250102", "suspend_type": "S"}]
-        ),
+        pro=_BadPro([{"ts_code": "000001.SZ", "trade_date": "20250102", "suspend_type": "S"}]),
     )
     assert no_timing.empty
 
@@ -722,7 +686,9 @@ def test_r4_round2_thrown_auth_error_mixed_quota_and_throttled_trading_status():
         fetchers={"tushare": _ThrowAuthTushare(), "baostock": _Bao()},
         stages={"minute_bars": ["tushare", "baostock"]},
     )
-    f1, e1 = multi_auth.fetch_minute_bars("000001.SZ", datetime.date(2024, 1, 2), datetime.date(2024, 1, 3))
+    f1, e1 = multi_auth.fetch_minute_bars(
+        "000001.SZ", datetime.date(2024, 1, 2), datetime.date(2024, 1, 3)
+    )
     assert f1.empty
     assert bao_calls == 0
     assert e1 and e1[0][2].kind == DataSourceErrorKind.AUTH_ERROR
@@ -733,7 +699,11 @@ def test_r4_round2_thrown_auth_error_mixed_quota_and_throttled_trading_status():
             return (
                 pd.DataFrame(columns=STANDARD_MINUTE_BAR_COLUMNS),
                 [
-                    ["stk_mins", asset, SourceErrorMessage("timeout", DataSourceErrorKind.TRANSIENT)],
+                    [
+                        "stk_mins",
+                        asset,
+                        SourceErrorMessage("timeout", DataSourceErrorKind.TRANSIENT),
+                    ],
                     [
                         "stk_mins",
                         asset,
@@ -746,7 +716,9 @@ def test_r4_round2_thrown_auth_error_mixed_quota_and_throttled_trading_status():
         fetchers={"tushare": _MixedQuotaTushare(), "baostock": _Bao()},
         stages={"minute_bars": ["tushare", "baostock"]},
     )
-    f2, e2 = multi_mixed.fetch_minute_bars("000001.SZ", datetime.date(2024, 1, 2), datetime.date(2024, 1, 3))
+    f2, e2 = multi_mixed.fetch_minute_bars(
+        "000001.SZ", datetime.date(2024, 1, 2), datetime.date(2024, 1, 3)
+    )
     assert e2 == []
     assert not f2.empty
     assert bao_calls == 1
@@ -756,7 +728,13 @@ def test_r4_round2_thrown_auth_error_mixed_quota_and_throttled_trading_status():
         def fetch_minute_bars(self, asset, *args, **kwargs):
             return (
                 pd.DataFrame(columns=STANDARD_MINUTE_BAR_COLUMNS),
-                [["stk_mins", asset, SourceErrorMessage("缺列", DataSourceErrorKind.INVALID_REQUEST)]],
+                [
+                    [
+                        "stk_mins",
+                        asset,
+                        SourceErrorMessage("缺列", DataSourceErrorKind.INVALID_REQUEST),
+                    ]
+                ],
             )
 
     bao_before = bao_calls
@@ -764,7 +742,9 @@ def test_r4_round2_thrown_auth_error_mixed_quota_and_throttled_trading_status():
         fetchers={"tushare": _FieldErrTushare(), "baostock": _Bao()},
         stages={"minute_bars": ["tushare", "baostock"]},
     )
-    f3, e3 = multi_field.fetch_minute_bars("000001.SZ", datetime.date(2024, 1, 2), datetime.date(2024, 1, 3))
+    f3, e3 = multi_field.fetch_minute_bars(
+        "000001.SZ", datetime.date(2024, 1, 2), datetime.date(2024, 1, 3)
+    )
     assert f3.empty
     assert bao_calls == bao_before
     assert e3 and e3[0][2].kind == DataSourceErrorKind.INVALID_REQUEST
@@ -775,7 +755,9 @@ def test_r4_round2_thrown_auth_error_mixed_quota_and_throttled_trading_status():
         stages={"minute_bars": ["baostock"]},
     )
     with pytest.raises(BaostockThrottledError):
-        multi_bs.fetch_trading_status("000001.SZ", datetime.date(2024, 1, 2), datetime.date(2024, 1, 3))
+        multi_bs.fetch_trading_status(
+            "000001.SZ", datetime.date(2024, 1, 2), datetime.date(2024, 1, 3)
+        )
 
 
 def test_r5_round2_atomic_owner_prevents_double_start_in_same_turn(monkeypatch):
@@ -950,9 +932,7 @@ def test_round2_1_and_4_shared_minute_suspension_manifest_and_validation(tmp_pat
         encoding="utf-8",
     )
     assert suspension_evidence(store) == {}  # type: ignore[arg-type]
-    assert {
-        row["asset"] for row in read_store_suspensions(data_dir).to_dicts()
-    } == {"000002.SZ"}
+    assert {row["asset"] for row in read_store_suspensions(data_dir).to_dicts()} == {"000002.SZ"}
 
     # 4. Invalid date in explicit v2 manifest: coverage_starts skips cleanly, local snapshot rejects
     import polars as pl
@@ -982,8 +962,14 @@ def test_round2_1_and_4_shared_minute_suspension_manifest_and_validation(tmp_pat
     empty_min_store = SimpleNamespace(
         _store_path=bars_dir / "minute30",
         get=lambda **kw: pl.DataFrame(
-            schema={"date": pl.Datetime("ms"), "asset": pl.Utf8, "open": pl.Float64,
-                    "high": pl.Float64, "low": pl.Float64, "close": pl.Float64}
+            schema={
+                "date": pl.Datetime("ms"),
+                "asset": pl.Utf8,
+                "open": pl.Float64,
+                "high": pl.Float64,
+                "low": pl.Float64,
+                "close": pl.Float64,
+            }
         ).lazy(),
     )
     import quantide.service.minute_gaps as mg
@@ -1019,7 +1005,9 @@ def test_round2_2_jobs_index_is_readonly_and_datasource_never_echoes_raw_token(m
     )
     monkeypatch.setattr(jobs, "scheduler", fake_sched)
     monkeypatch.setattr(jobs, "_init_job_history_table", lambda: None)
-    monkeypatch.setattr(jobs, "_load_persisted_job_enabled_state", lambda: {"daily_bars_sync": True})
+    monkeypatch.setattr(
+        jobs, "_load_persisted_job_enabled_state", lambda: {"daily_bars_sync": True}
+    )
     monkeypatch.setattr(jobs, "_get_job_history", lambda _jid, limit=1: [])
     fake_req = SimpleNamespace(query_params={}, url=SimpleNamespace(path="/system/jobs"))
     asyncio.run(jobs.index(fake_req))  # type: ignore[arg-type]
@@ -1101,9 +1089,9 @@ def test_round2_5_calendar_allows_baostock_downgrade_and_catches_interior_histor
     # Existing Tushare calendar: historical 5, 6, 7 + future 10 (today = 7)
     seed = pd.DataFrame(
         {
-            "date": pd.to_datetime(
-                ["2025-01-05", "2025-01-06", "2025-01-07", "2025-01-10"]
-            ).astype("datetime64[ms]"),
+            "date": pd.to_datetime(["2025-01-05", "2025-01-06", "2025-01-07", "2025-01-10"]).astype(
+                "datetime64[ms]"
+            ),
             "is_open": [1, 1, 1, 1],
         }
     )
@@ -1155,7 +1143,13 @@ def test_round2_6_minute_backfill_aborts_immediately_on_auth_error(tmp_path, mon
             calls.append(asset)
             return (
                 pd.DataFrame(columns=STANDARD_MINUTE_BAR_COLUMNS),
-                [["stk_mins", asset, SourceErrorMessage("token无效", DataSourceErrorKind.AUTH_ERROR)]],
+                [
+                    [
+                        "stk_mins",
+                        asset,
+                        SourceErrorMessage("token无效", DataSourceErrorKind.AUTH_ERROR),
+                    ]
+                ],
             )
 
         def close(self):
@@ -1271,9 +1265,7 @@ def test_round2_7_shared_required_columns_and_symbol_identity():
                 df["ts_code"] = "000002.SZ"
             return df
 
-    rep = access.check_tushare_access(
-        "tok", "2024-01-02", client=_MismatchClient(minute=True)
-    )
+    rep = access.check_tushare_access("tok", "2024-01-02", client=_MismatchClient(minute=True))
     stk = next(r for r in rep["checks"] if r["endpoint"] == "stk_mins")
     assert stk["status"] == "incompatible"
 
@@ -1286,7 +1278,9 @@ def test_round2_8_precise_quota_phrases_priority_summary_and_token_bound_denial(
 
     # 1. "daily maintenance timeout" must NOT become QUOTA_EXHAUSTED or denied
     assert classify_source_error("daily maintenance timeout") is DataSourceErrorKind.TRANSIENT
-    status, _ = access._failure_status(RuntimeError("daily maintenance timeout"), endpoint="stk_mins")
+    status, _ = access._failure_status(
+        RuntimeError("daily maintenance timeout"), endpoint="stk_mins"
+    )
     assert status == "unavailable"
 
     class _TimeoutPro:
@@ -1305,8 +1299,18 @@ def test_round2_8_precise_quota_phrases_priority_summary_and_token_bound_denial(
     summary = access._summarize_minute_burst(
         "30 分钟历史线",
         [
-            {"endpoint": "stk_mins", "label": "30 分钟历史线", "status": "unavailable", "message": "timeout"},
-            {"endpoint": "stk_mins", "label": "30 分钟历史线", "status": "rate_limited", "message": "受限"},
+            {
+                "endpoint": "stk_mins",
+                "label": "30 分钟历史线",
+                "status": "unavailable",
+                "message": "timeout",
+            },
+            {
+                "endpoint": "stk_mins",
+                "label": "30 分钟历史线",
+                "status": "rate_limited",
+                "message": "受限",
+            },
         ],
         total=20,
     )
@@ -1326,7 +1330,13 @@ def test_round2_8_precise_quota_phrases_priority_summary_and_token_bound_denial(
                 if active_token["val"] == "tok-old":
                     return (
                         pd.DataFrame(columns=STANDARD_MINUTE_BAR_COLUMNS),
-                        [["stk_mins", asset, SourceErrorMessage("无权限", DataSourceErrorKind.PERMISSION_DENIED)]],
+                        [
+                            [
+                                "stk_mins",
+                                asset,
+                                SourceErrorMessage("无权限", DataSourceErrorKind.PERMISSION_DENIED),
+                            ]
+                        ],
                     )
                 return (
                     pd.DataFrame(
@@ -1638,14 +1648,11 @@ def test_round3_5_calendar_preserves_pre_epoch_history_after_epoch_advance(tmp_p
                 ]
             )
 
-    monkeypatch.setattr(
-        "quantide.data.models.calendar.get_data_fetcher", lambda: _PartialFetcher()
-    )
+    monkeypatch.setattr("quantide.data.models.calendar.get_data_fetcher", lambda: _PartialFetcher())
     cal.update()
     assert seen_starts == [datetime.date(2000, 1, 4)]
     saved_dates = {
-        d.date() if isinstance(d, datetime.datetime) else d
-        for d in cal.day_frames.to_pylist()
+        d.date() if isinstance(d, datetime.datetime) else d for d in cal.day_frames.to_pylist()
     }
     assert saved_dates == {
         datetime.date(2000, 1, 4),
@@ -1675,7 +1682,13 @@ def test_round3_6_mixed_auth_trial_and_suspend_d_auth_abort_batch(monkeypatch):
         def fetch_minute_bars(self, asset, start_date=None, end_date=None, **kw):
             return (
                 pd.DataFrame(columns=STANDARD_MINUTE_BAR_COLUMNS),
-                [["stk_mins", asset, SourceErrorMessage(mixed_msg, classify_source_error(mixed_msg))]],
+                [
+                    [
+                        "stk_mins",
+                        asset,
+                        SourceErrorMessage(mixed_msg, classify_source_error(mixed_msg)),
+                    ]
+                ],
             )
 
     class _BaoTrap:
@@ -1733,9 +1746,7 @@ def test_round3_6_mixed_auth_trial_and_suspend_d_auth_abort_batch(monkeypatch):
         SimpleNamespace(
             is_trade_day=lambda d: d == datetime.date(2024, 1, 2),
             get_frames=lambda start, end, frame_type: (
-                [datetime.date(2024, 1, 2)]
-                if start <= datetime.date(2024, 1, 2) <= end
-                else []
+                [datetime.date(2024, 1, 2)] if start <= datetime.date(2024, 1, 2) <= end else []
             ),
         ),
     )
@@ -1776,12 +1787,21 @@ def test_round3_6_mixed_auth_trial_and_suspend_d_auth_abort_batch(monkeypatch):
 
 
 def test_round3_7_clips_out_of_range_bars_and_probe_validates_normalized_rows():
-    from tests.init_access_support import AccessClient
     from quantide.service import data_source_access as access
     from quantide.service.minute_coverage import require_minute_coverage
+    from tests.init_access_support import AccessClient
 
     def _session_rows(asset: str, day: datetime.date) -> list[dict[str, Any]]:
-        times = ["10:00:00", "10:30:00", "11:00:00", "11:30:00", "13:30:00", "14:00:00", "14:30:00", "15:00:00"]
+        times = [
+            "10:00:00",
+            "10:30:00",
+            "11:00:00",
+            "11:30:00",
+            "13:30:00",
+            "14:00:00",
+            "14:30:00",
+            "15:00:00",
+        ]
         return [
             {
                 "ts_code": asset,
@@ -1818,7 +1838,16 @@ def test_round3_7_clips_out_of_range_bars_and_probe_validates_normalized_rows():
 
     bad_coverage_df = pd.DataFrame(
         [
-            {"date": pd.Timestamp(r["trade_time"]), "asset": r["ts_code"], "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2, "volume": 10.0, "amount": 10.0}
+            {
+                "date": pd.Timestamp(r["trade_time"]),
+                "asset": r["ts_code"],
+                "open": 10.0,
+                "high": 10.5,
+                "low": 9.8,
+                "close": 10.2,
+                "volume": 10.0,
+                "amount": 10.0,
+            }
             for r in raw_df.to_dict("records")
         ]
     )
@@ -1861,7 +1890,13 @@ def test_round3_8_inflight_token_swap_and_close_reset(tmp_path, monkeypatch):
                     active_token["val"] = "token-B"
                     return (
                         pd.DataFrame(columns=STANDARD_MINUTE_BAR_COLUMNS),
-                        [["stk_mins", asset, SourceErrorMessage("无权限", DataSourceErrorKind.PERMISSION_DENIED)]],
+                        [
+                            [
+                                "stk_mins",
+                                asset,
+                                SourceErrorMessage("无权限", DataSourceErrorKind.PERMISSION_DENIED),
+                            ]
+                        ],
                     )
                 return (
                     pd.DataFrame(
@@ -1923,7 +1958,13 @@ def test_round3_8_inflight_token_swap_and_close_reset(tmp_path, monkeypatch):
                 "tushare": SimpleNamespace(
                     fetch_minute_bars=lambda asset, *a, **kw: (
                         pd.DataFrame(columns=STANDARD_MINUTE_BAR_COLUMNS),
-                        [["stk_mins", asset, SourceErrorMessage("无权限", DataSourceErrorKind.PERMISSION_DENIED)]],
+                        [
+                            [
+                                "stk_mins",
+                                asset,
+                                SourceErrorMessage("无权限", DataSourceErrorKind.PERMISSION_DENIED),
+                            ]
+                        ],
                     )
                 ),
                 "baostock": _OkBao(),

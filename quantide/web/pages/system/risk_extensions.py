@@ -8,19 +8,17 @@ from __future__ import annotations
 
 from typing import Any
 
+import fasthtml.common as fh
 from fasthtml.common import *
 from fasthtml.common import (
     Code,
     Div,
     P,
-    Span,
 )
 from monsterui.all import *
 from monsterui.all import (
     H2,
     H3,
-    Button,
-    Form,
     UkIcon,
 )
 from starlette.requests import Request
@@ -33,7 +31,7 @@ from quantide.web.application import fast_app
 from quantide.web.layouts.main import MainLayout
 from quantide.web.pages.system._auth import require_admin
 from quantide.web.pages.system._flash import flash_banners
-from quantide.web.theme import PRIMARY_COLOR, AppTheme
+from quantide.web.theme import AppTheme
 
 # 定义子路由应用
 system_risk_extensions_app, rt = fast_app(hdrs=AppTheme.headers())
@@ -49,39 +47,38 @@ def _build_extension_card() -> Div:
             cls="p-6 bg-red-50 rounded-lg text-red-700",
         )
     if status["enabled"]:
-        switch = Form(
-            Button("停用用户风控扩展", type="submit", cls="btn"),
-            action="/system/risk-extensions/disable",
-            method="post",
-        )
-        state = Span("已启用（重启服务后按当前状态重新装配）", cls="text-sm text-green-700")
+        action, label = "disable", "停用扩展"
+        state = "已启用" if status["file_exists"] else "已启用，但找不到扩展文件"
+        hint = "停用后保留扩展文件。"
     elif status["file_exists"]:
-        switch = Form(
-            Button("启用用户风控扩展", type="submit", cls="btn btn-primary"),
-            action="/system/risk-extensions/enable",
-            method="post",
-        )
-        state = Span("扩展文件已就绪，尚未启用", cls="text-sm text-amber-700")
+        action, label = "enable", "启用扩展"
+        state = "已找到扩展文件，尚未启用"
+        hint = "启用后，服务将在下次启动时执行该文件。请先确认代码来源可信。"
     else:
-        switch = Form(
-            Button("复制教学模板并启用", type="submit", cls="btn btn-primary"),
-            action="/system/risk-extensions/copy-example",
-            method="post",
-        )
-        state = Span("默认空注册表；扩展文件尚未创建", cls="text-sm text-gray-600")
-    loaded = ", ".join(status["loaded_program_ids"]) or "无"
+        action, label = "copy-example", "复制教学模板并启用"
+        state = "尚未创建扩展文件"
+        hint = "没有自己的风控代码？可以先复制教学模板，了解如何编写规则。"
+    loaded = "、".join(status["loaded_program_ids"]) or "无"
     return Div(
-        H3("用户风控扩展（可选）", cls="text-lg font-semibold text-gray-900 mb-2"),
-        P(
-            "CE 默认不注册任何风险程序。只有显式启用后，服务启动时才加载 ",
-            Code("extensions/risk_extensions.py"),
-            "；修改状态后需重启服务。",
-            cls="text-sm text-gray-600",
+        H3("用户风控扩展（可选）", cls="text-base font-semibold mb-3"),
+        P(state, cls="text-sm font-medium"),
+        P(hint, cls="mt-1 text-sm text-gray-600"),
+        Div(
+            P("扩展文件：", Code("extensions/risk_extensions.py", cls="break-all")),
+            P(f"当前已加载的风控规则：{loaded}", cls="mt-2 break-words"),
+            cls="mt-4 p-3 rounded-md bg-gray-50 text-sm text-gray-600",
         ),
-        P(state, cls="mt-3"),
-        P(f"当前进程已加载：{loaded}", cls="mt-1 text-xs text-gray-500"),
-        Div(switch, cls="mt-3"),
-        cls="p-6 bg-white border border-gray-200 rounded-lg shadow",
+        Div(
+            P("启用、停用或修改代码后，请重启后台服务。", cls="text-xs text-gray-500"),
+            fh.Form(
+                fh.Button(label, type="submit", cls="q-btn q-btn--sm"),
+                action=f"/system/risk-extensions/{action}",
+                method="post",
+                cls="inline-flex m-0",
+            ),
+            cls="mt-4 pt-4 border-t flex flex-wrap items-center justify-between gap-3",
+        ),
+        cls="card p-5",
     )
 
 
@@ -99,19 +96,19 @@ def _render_page(
     page_content = Div(
         Div(
             Div(
-                UkIcon("shield", size=32, cls="mr-3", style=f"color: {PRIMARY_COLOR};"),
+                UkIcon("shield", size=22, cls="mr-2 text-gray-500"),
                 H2("风控扩展", cls="text-2xl font-bold"),
                 cls="flex items-center",
             ),
             P(
-                "可插拔风控程序与主策略独立；启用后回测向导的「选择风控」步骤会列出它们。",
+                "为策略添加自己的止损等规则。重启服务后，可在回测向导的「选择风控」中选用。",
                 cls="mt-2 text-sm text-gray-500",
             ),
             cls="mb-6",
         ),
         *flashes,
         _build_extension_card(),
-        cls="p-8",
+        cls="max-w-4xl mx-auto p-4 md:p-8",
     )
     layout.set_main_block(page_content)
     return layout.render(req)

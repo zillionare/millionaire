@@ -1,8 +1,7 @@
 """系统设置 - 数据源页面测试"""
 
-from starlette.testclient import TestClient
-
 import pytest
+from starlette.testclient import TestClient
 
 
 @pytest.fixture(scope="module")
@@ -54,9 +53,11 @@ class TestDatasourcePage:
         assert "最近同步记录" not in resp.text
 
     def test_datasource_has_no_sync_button(self, client):
-        """手动同步已迁到「系统设置 → 定时任务」"""
+        """手动同步已迁到「系统设置 → 数据同步」"""
         resp = client.get("/system/datasource/", follow_redirects=True)
         assert "手动同步全部数据" not in resp.text
+        assert "sync-minute30-all" not in resp.text
+        assert "自定义数据源" in resp.text
 
     def test_datasource_has_no_demo_or_risk_extension_cards(self, client):
         resp = client.get("/system/datasource/", follow_redirects=True)

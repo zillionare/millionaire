@@ -1,7 +1,7 @@
 """系统设置 - 数据源模块
 
 只保留当前数据源配置表单与 Flash 提示。数据覆盖概览在「数据维护 → 行情数据」，
-同步操作与执行记录统一收口在「系统设置 → 定时任务」。
+同步操作与执行记录统一收口在「系统设置 → 数据同步」。
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime
 from typing import Any
 
+import fasthtml.common as fh
 from fasthtml.common import *
 from fasthtml.common import (
     Div,
@@ -24,9 +25,6 @@ from monsterui.all import *
 from monsterui.all import (
     H2,
     H3,
-    Button,
-    Form,
-    Input,
     UkIcon,
 )
 from starlette.requests import Request
@@ -36,10 +34,7 @@ from quantide.data.models.app_state import AppState
 from quantide.data.sqlite import db
 from quantide.service.init_wizard import init_wizard
 from quantide.web.application import fast_app
-from quantide.web.components.baostock_usage import (
-    baostock_usage_notice,
-    minute30_background_notice,
-)
+from quantide.web.components.baostock_usage import baostock_usage_notice
 from quantide.web.components.data_source_comparison import (
     data_source_comparison_modal,
     data_source_comparison_trigger,
@@ -48,7 +43,7 @@ from quantide.web.components.data_source_comparison import (
 from quantide.web.layouts.main import MainLayout
 from quantide.web.pages.provider_panel import enable_from_form, provider_listing, provider_panel
 from quantide.web.pages.system._flash import flash_banner, flash_banners
-from quantide.web.theme import PRIMARY_COLOR, AppTheme
+from quantide.web.theme import AppTheme
 
 # 定义子路由应用
 system_datasource_app, rt = fast_app(hdrs=AppTheme.headers())
@@ -110,10 +105,10 @@ def _token_input_group(raw_token: object, *, viewer_is_admin: bool) -> Any:
             else "已配置（仅管理员可修改）"
         )
     else:
-        placeholder = "选填；填写后自动切换为 Tushare 主源"
+        placeholder = "不填即可使用免费的 BaoStock"
     clear_row = (
         Div(
-            Input(
+            fh.Input(
                 type="checkbox",
                 name="clear_tushare_token",
                 value="1",
@@ -132,16 +127,19 @@ def _token_input_group(raw_token: object, *, viewer_is_admin: bool) -> Any:
     )
     return Div(
         _Label(
-            "Tushare Token（选配，强烈推荐；留空自动使用 BaoStock）",
+            "Tushare Token（选填）",
+            fr="source-token",
             cls="block text-sm font-medium text-gray-700 mb-1",
         ),
-        Input(
+        fh.Input(
             type="password",
             name="tushare_token",
+            id="source-token",
+            disabled=not viewer_is_admin,
             value="",
             placeholder=placeholder,
             autocomplete="new-password",
-            cls="input input-bordered w-full",
+            cls="q-input w-full",
         ),
         clear_row,
         cls="mb-4",
@@ -150,104 +148,67 @@ def _token_input_group(raw_token: object, *, viewer_is_admin: bool) -> Any:
 
 def _build_config_card(config: dict[str, Any], *, viewer_is_admin: bool = True) -> Div:
     """构建配置信息卡片（绝不在 HTML 表单中回传明文 Token）。"""
-    epoch_str = ""
-    if config.get("epoch"):
-        epoch_str = (
-            config["epoch"].strftime("%Y-%m-%d")
-            if hasattr(config["epoch"], "strftime")
-            else str(config["epoch"])
-        )
-
-    has_token = bool(str(config.get("tushare_token") or "").strip())
-    minute30_mode = str(config.get("minute30_mode") or "example_pool")
-    active_source_label = (
-        "Tushare Pro（主要数据源，已配置 Token）"
-        if has_token
-        else "内置 BaoStock（未配置 Tushare，免 Token）"
+    epoch = config.get("epoch")
+    mode = config.get("minute30_mode") or "example_pool"
+    source = "Tushare Pro" if str(config.get("tushare_token") or "").strip() else "BaoStock"
+    choices = (
+        ("example_pool", "仅示例股票（约 30 只）"),
+        ("all_shsz", "全部沪深股票"),
+        ("none", "不自动下载"),
     )
-
-    return Div(
+    return fh.Form(
         Div(
-            H3("当前数据源与 30 分钟线配置", cls="text-lg font-semibold text-gray-900 mb-3"),
-            cls="border-b pb-2 mb-4",
+            H3("历史行情", cls="text-base font-semibold"),
+            data_source_comparison_trigger("/system/datasource/comparison"),
+            cls="flex flex-wrap items-center justify-between gap-2 mb-2",
         ),
-        Form(
+        P(
+            f"当前使用 {source}。填写 ",
+            tushare_homepage_link(),
+            " Token 并保存后，优先使用 Tushare。已有 Token 时留空不会删除。",
+            cls="text-sm text-gray-600 leading-relaxed mb-4",
+        ),
+        fh.Input(type="hidden", name="data_source", value="auto"),
+        fh.Input(type="hidden", name="history_years", value=str(config.get("history_years", 1))),
+        _token_input_group(config.get("tushare_token"), viewer_is_admin=viewer_is_admin),
+        Div(
             Div(
-                P(
-                    f"当前生效主源：{active_source_label}。",
-                    "填写 ",
-                    tushare_homepage_link(),
-                    " Token 将自动以 Tushare 为主源；留空则使用内置 BaoStock，"
-                    "但会缺少历史涨跌停等数据。查看 ",
-                    data_source_comparison_trigger("/system/datasource/comparison"),
-                    cls="text-sm text-gray-600 leading-relaxed mb-3",
-                ),
-                Input(type="hidden", name="data_source", value="auto"),
-            ),
-            _token_input_group(config.get("tushare_token"), viewer_is_admin=viewer_is_admin),
-            Div(
-                _Label("30 分钟线同步范围", cls="block text-sm font-medium text-gray-700 mb-1"),
-                _Select(
-                    Option(
-                        "仅示例标的（约 30 只沪深标的、最近 1 年）",
-                        value="example_pool",
-                        selected=minute30_mode == "example_pool",
-                    ),
-                    Option(
-                        "全部沪深标的（后台增量下载，可中断续传）",
-                        value="all_shsz",
-                        selected=minute30_mode == "all_shsz",
-                    ),
-                    Option(
-                        "暂不下载",
-                        value="none",
-                        selected=minute30_mode == "none",
-                    ),
-                    name="minute30_mode",
-                    cls="select select-bordered w-full",
-                ),
-                P(
-                    "从「仅示例标的」切换为「全部沪深标的」时，已下载的标的会自动增量合并、不会产生数据冲突。",
-                    cls="mt-1 text-xs text-gray-500",
-                ),
-                baostock_usage_notice(notice_id="baostock-usage-notice"),
-                minute30_background_notice(notice_id="datasource-minute30-notice"),
-                cls="mb-4",
-            ),
-            Div(
-                _Label("数据起始日", cls="block text-sm font-medium text-gray-700 mb-1"),
-                Input(
+                _Label("数据起始日", fr="source-epoch", cls="q-label"),
+                fh.Input(
                     type="date",
                     name="epoch",
-                    value=epoch_str,
-                    cls="input input-bordered w-full",
+                    id="source-epoch",
+                    value=str(epoch or "")[:10],
+                    cls="q-input w-full",
+                    disabled=not viewer_is_admin,
                 ),
-                Input(
-                    type="hidden",
-                    name="history_years",
-                    value=str(config.get("history_years", 1)),
-                ),
-                cls="mb-4",
             ),
             Div(
-                Button(
-                    "保存配置",
-                    type="submit",
-                    formaction="/system/datasource/save",
-                    formmethod="post",
-                    cls="btn btn-primary",
+                _Label("30 分钟线自动同步范围", fr="source-minute", cls="q-label"),
+                _Select(
+                    *(
+                        Option(label, value=value, selected=mode == value)
+                        for value, label in choices
+                    ),
+                    name="minute30_mode",
+                    id="source-minute",
+                    cls="q-input w-full",
+                    disabled=not viewer_is_admin,
                 ),
-                Button(
-                    "立即后台补齐全部沪深 30 分钟线",
-                    type="submit",
-                    formaction="/system/datasource/sync-minute30-all",
-                    formmethod="post",
-                    cls="btn btn-outline ml-3",
-                ),
-                cls="flex flex-wrap items-center gap-2",
+                P("最多同步最近一年，且不会早于数据起始日。", cls="mt-1 text-xs text-gray-500"),
             ),
+            cls="grid grid-cols-1 md:grid-cols-2 gap-4",
         ),
-        cls="p-6 bg-white rounded-lg shadow",
+        baostock_usage_notice(notice_id="baostock-usage-notice"),
+        Div(
+            fh.Button("保存配置", type="submit", cls="q-btn q-btn--sm q-settings-action")
+            if viewer_is_admin
+            else fh.Span("仅管理员可修改配置", cls="text-xs text-gray-500"),
+            cls="mt-5 pt-4 border-t border-gray-100 flex justify-end",
+        ),
+        action="/system/datasource/save",
+        method="post",
+        cls="card p-5",
     )
 
 
@@ -277,15 +238,14 @@ def _render_page(
     page_content = Div(
         Div(
             Div(
-                UkIcon("database", size=32, cls="mr-3", style=f"color: {PRIMARY_COLOR};"),
+                UkIcon("database", size=22, cls="mr-2 text-gray-500"),
                 H2("数据源", cls="text-2xl font-bold"),
                 cls="flex items-center",
             ),
             P(
-                (
-                    "数据覆盖状态见「数据维护 → 行情数据」，"
-                    "同步操作与执行记录见「系统设置 → 定时任务」。"
-                ),
+                "保存配置不会立即下载行情。如需补齐数据，请前往",
+                fh.A("数据同步", href="/system/jobs/", cls="underline"),
+                "。",
                 cls="mt-2 text-sm text-gray-500",
             ),
             cls="mb-6",
@@ -293,7 +253,7 @@ def _render_page(
         *flashes,
         Div(_build_config_card(config, viewer_is_admin=viewer_is_admin), cls="mb-6"),
         Div(provider_panel(listing), cls="mb-6", data_provider_section="1"),
-        cls="p-8",
+        cls="max-w-4xl mx-auto p-4 md:p-8",
     )
 
     layout.set_main_block(page_content)
@@ -329,7 +289,7 @@ async def enable_provider(req: Request) -> Any:
         config = await run_blocking(_load_datasource_config)
         listing = await run_blocking(provider_listing)
         return _render_page(
-            req, config, error_message="启用 Provider 缺少必要参数", listing=listing
+            req, config, error_message="请选择要启用的自定义数据源、数据类型和市场", listing=listing
         )
     message = await run_blocking(enable_from_form, provider_id, dataset, market, interval)
     config = await run_blocking(_load_datasource_config)
@@ -349,46 +309,6 @@ async def comparison_doc(req: Request) -> Any:
     """渲染可更新的「数据源差异」说明弹窗。"""
     del req
     return data_source_comparison_modal()
-
-
-@rt("/sync-minute30-all", methods=["POST"])
-async def sync_minute30_all(req: Request) -> Any:
-    """在后台启动全部沪深标的 30 分钟线增量补齐（不阻塞系统使用）。"""
-    from quantide.service.background import run_blocking
-    from quantide.web.pages.system._auth import require_admin
-    from quantide.web.pages.wizard_sync import start_minute30_background_sync
-
-    denied = require_admin(req)
-    if denied is not None:
-        return denied
-
-    def _persist_all_mode() -> dict[str, Any]:
-        cfg = _load_datasource_config()
-        epoch_val = cfg.get("epoch")
-        epoch = (
-            epoch_val
-            if isinstance(epoch_val, datetime.date)
-            else datetime.date.fromisoformat(str(epoch_val or "2005-01-01")[:10])
-        )
-        token = str(cfg.get("tushare_token") or "").strip()
-        init_wizard.save_data_init_config(
-            epoch=epoch,
-            tushare_token=token,
-            history_years=max(1, int(cfg.get("history_years") or 1)),
-            data_source="tushare" if token else "baostock",
-            minute30_mode="all_shsz",
-        )
-        return _load_datasource_config()
-
-    saved = await run_blocking(_persist_all_mode)
-    started = start_minute30_background_sync(mode="all_shsz")
-    listing = await run_blocking(provider_listing)
-    message = (
-        "已启动全部沪深标的 30 分钟线后台补齐（按标的增量合并、支持中断续传），可继续使用系统。"
-        if started
-        else "已有 30 分钟线后台下载任务正在运行中，请稍候查看进度。"
-    )
-    return _render_page(req, saved, success_message=message, listing=listing)
 
 
 def _extract_save_payload(form: Any, current: dict[str, Any]) -> dict[str, Any]:
