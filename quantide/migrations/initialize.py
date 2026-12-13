@@ -48,9 +48,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from filelock import FileLock, Timeout
-
 from quantide.config.output_paths import external_runtime_path
+from quantide.core.kernel_lock import HeldLock, LockBusy, LockUnavailable, acquire_persistent_lock
 from quantide.data.schema_guard import StorageInspection, StorageState
 from quantide.migrations.baseline import BaselineError, create_v1_database
 from quantide.migrations.errors import StorageGateError
@@ -330,27 +329,25 @@ def _lock_targets(roots: _ProfileRoots) -> tuple[Path, ...]:
     return tuple(sorted(targets, key=lambda path: str(path.resolve())))
 
 
-def _acquire_lock(lock_path: Path, timeout: float) -> FileLock:
-    lock = FileLock(str(lock_path), timeout=timeout)
+def _acquire_lock(lock_path: Path, timeout: float) -> HeldLock:
     try:
-        lock.acquire()
-    except Timeout as error:
+        return acquire_persistent_lock(lock_path, timeout)
+    except LockBusy as error:
         raise ProfileInitError(
             StorageState.UNKNOWN,
             "另一个进程正在初始化该 profile，锁等待超时",
             stage="lock",
         ) from error
-    except OSError as error:
+    except (LockUnavailable, OSError) as error:
         raise ProfileInitError(
             StorageState.UNKNOWN,
             "无法获取 profile 初始化锁，拒绝写入",
             stage="lock",
         ) from error
-    return lock
 
 
-def _acquire_locks(roots: _ProfileRoots, timeout: float) -> tuple[FileLock, ...]:
-    locks: list[FileLock] = []
+def _acquire_locks(roots: _ProfileRoots, timeout: float) -> tuple[HeldLock, ...]:
+    locks: list[HeldLock] = []
     try:
         for target in _lock_targets(roots):
             locks.append(_acquire_lock(target, timeout))
@@ -361,7 +358,7 @@ def _acquire_locks(roots: _ProfileRoots, timeout: float) -> tuple[FileLock, ...]
     return tuple(locks)
 
 
-def _release_locks(locks: tuple[FileLock, ...]) -> None:
+def _release_locks(locks: tuple[HeldLock, ...]) -> None:
     for lock in reversed(locks):
         lock.release()
 
@@ -382,7 +379,7 @@ def initialize_v1_profile(
 
     A complete, strictly ``CURRENT`` v1 profile is returned read-only with
     ``created=False`` and all three files untouched. A fresh pair of roots is
-    initialized under one cross-process ``filelock`` per root, acquired in a
+    initialized under one persistent kernel lock per root, acquired in a
     stable order, and re-checked after the locks are held. First-time creation
     writes one random ``profile_id`` into both manifests so cross-paired config
     and data directories are refused instead of treated as idempotent.

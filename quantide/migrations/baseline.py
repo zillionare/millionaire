@@ -22,10 +22,9 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from filelock import FileLock, Timeout
-
 from quantide.config.branding import get_runtime_version
 from quantide.config.output_paths import external_runtime_path
+from quantide.core.kernel_lock import HeldLock, LockBusy, LockUnavailable, acquire_persistent_lock
 from quantide.data.schema_guard import (
     SchemaInspection,
     StorageState,
@@ -669,20 +668,18 @@ def _guarded_runtime_path(value: str | Path, message: str) -> Path:
 
 def _acquire_initialization_lock(
     target: Path, lock_path: str | Path | None, timeout: float
-) -> FileLock | None:
+) -> HeldLock | None:
     if lock_path is None:
         return None
     lock_target = _guarded_runtime_path(lock_path, "迁移锁路径必须位于源码树之外，拒绝写入")
     if _same_path(target, lock_target):
         raise BaselineError(StorageState.UNKNOWN, "迁移锁文件不能与数据库文件同址")
-    lock = FileLock(str(lock_target), timeout=timeout)
     try:
-        lock.acquire()
-    except Timeout as error:
+        return acquire_persistent_lock(lock_target, timeout)
+    except LockBusy as error:
         raise BaselineError(StorageState.UNKNOWN, "另一个初始化进程持有迁移锁") from error
-    except OSError as error:
+    except (LockUnavailable, OSError) as error:
         raise BaselineError(StorageState.UNKNOWN, f"无法获取初始化锁：{error}") from error
-    return lock
 
 
 def create_v1_database(

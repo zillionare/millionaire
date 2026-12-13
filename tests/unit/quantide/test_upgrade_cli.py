@@ -288,10 +288,6 @@ def test_partial_profile_is_unknown_not_current(profile):
 
 
 def test_held_profile_lock_is_reported_without_touching_the_lock(profile):
-    import os
-
-    from filelock import FileLock
-
     from quantide.core.kernel_lock import hold_lock
 
     config_home, data_home = profile
@@ -299,15 +295,8 @@ def test_held_profile_lock_is_reported_without_touching_the_lock(profile):
     lock_path.write_bytes(b"existing-lock-bytes")
     before = _snapshot(config_home) | _snapshot(data_home)
 
-    if os.name == "nt":
-        held = hold_lock(lock_path, create=False)
-        try:
-            payload, exit_code = doctor_payload(config_home=config_home)
-        finally:
-            held.release()
-    else:
-        with FileLock(str(lock_path), timeout=0):
-            payload, exit_code = doctor_payload(config_home=config_home)
+    with hold_lock(lock_path, create=False):
+        payload, exit_code = doctor_payload(config_home=config_home)
 
     assert exit_code == 5
     assert payload["status"] == StorageState.LOCKED.value
@@ -529,10 +518,6 @@ def test_migrate_apply_refuses_a_checksum_mismatch(profile):
 
 
 def test_migrate_apply_reports_a_held_lock_without_touching_it(profile):
-    import os
-
-    from filelock import FileLock
-
     from quantide.core.kernel_lock import hold_lock
 
     config_home, data_home = profile
@@ -540,19 +525,10 @@ def test_migrate_apply_reports_a_held_lock_without_touching_it(profile):
     lock_path.write_bytes(b"existing-lock-bytes")
     before = _snapshot(config_home) | _snapshot(data_home)
 
-    if os.name == "nt":
-        held = hold_lock(lock_path, create=False)
-        try:
-            payload, exit_code = migrate_apply_payload(
-                config_home=config_home, backup_dir=str(config_home.parent / "backup")
-            )
-        finally:
-            held.release()
-    else:
-        with FileLock(str(lock_path), timeout=0):
-            payload, exit_code = migrate_apply_payload(
-                config_home=config_home, backup_dir=str(config_home.parent / "backup")
-            )
+    with hold_lock(lock_path, create=False):
+        payload, exit_code = migrate_apply_payload(
+            config_home=config_home, backup_dir=str(config_home.parent / "backup")
+        )
 
     assert exit_code == 5
     assert payload["status"] == StorageState.LOCKED.value

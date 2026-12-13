@@ -14,6 +14,7 @@ import errno
 import os
 import stat
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -79,13 +80,24 @@ class HeldLock:
     path: Path
     descriptor: int
     created: bool
+    remove_on_release: bool = True
+
+    def __enter__(self) -> HeldLock:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
 
     def release(self) -> None:
         if sys.platform == "win32":  # pragma: no cover - Windows only
             self._release_windows()
             return
         with contextlib.suppress(OSError):
-            if self.created and _can_unlink_own_scaffolding(self.path, os.fstat(self.descriptor)):
+            if (
+                self.remove_on_release
+                and self.created
+                and _can_unlink_own_scaffolding(self.path, os.fstat(self.descriptor))
+            ):
                 os.unlink(self.path)
             _unlock_fd(self.descriptor)
         os.close(self.descriptor)
@@ -94,7 +106,7 @@ class HeldLock:
         opened: os.stat_result | None = None
         should_unlink = False
         with contextlib.suppress(OSError):
-            if self.created:
+            if self.remove_on_release and self.created:
                 opened = os.fstat(self.descriptor)
                 should_unlink = _can_unlink_own_scaffolding(self.path, opened)
             _unlock_fd(self.descriptor)
@@ -178,7 +190,25 @@ def _require_same_file(held: HeldLock) -> None:
         raise LockUnavailable
 
 
+def acquire_persistent_lock(path: str | Path, timeout: float = -1) -> HeldLock:
+    """Wait for an exclusive lock whose file must survive release, even on POSIX."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            held = hold_lock(path, create=True)
+        except LockBusy:
+            remaining = deadline - time.monotonic()
+            if timeout >= 0 and remaining <= 0:
+                raise
+            time.sleep(0.05 if timeout < 0 else min(0.05, remaining))
+        else:
+            # This inode is durable scaffolding, not a temporary probe file.
+            held.remove_on_release = False
+            return held
+
+
 __all__ = [
+    "acquire_persistent_lock",
     "HeldLock",
     "LockBusy",
     "LockUnavailable",

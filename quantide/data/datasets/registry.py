@@ -15,11 +15,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from filelock import FileLock
-
 from quantide.config.output_paths import external_runtime_path
 from quantide.config.paths import get_app_config_dir
 from quantide.core.atomic_files import write_json
+from quantide.core.kernel_lock import acquire_persistent_lock
 from quantide.data.datasets.ports import (
     DatasetCapability,
     DatasetRequest,
@@ -357,7 +356,7 @@ def _persist_record(
         if expect_current_sample
         else None
     )
-    with FileLock(str(_lock_path(target))):
+    with acquire_persistent_lock(_lock_path(target)):
         _guard_source_under_lock(source_path, record.source_hash)
         _guard_sample_under_lock(expected_sample)
         state = load_registry(target)
@@ -434,7 +433,7 @@ def enable_provider(
     target.parent.mkdir(parents=True, exist_ok=True)
     key = enable_key(dataset, market, interval)
     stamp = (now or dt.datetime.now(dt.UTC)).isoformat()
-    with FileLock(str(_lock_path(target))):
+    with acquire_persistent_lock(_lock_path(target)):
         state = load_registry(target)
         record = state.providers.get(provider_id)
         if record is None:
