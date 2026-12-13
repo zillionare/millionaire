@@ -131,8 +131,11 @@ class RuntimeBootstrap:
         market_data_hub.start()
         from quantide.service.limit_price_refresher import limit_price_refresher
         from quantide.service.minute_bar_aggregator import minute_bar_aggregator
+        from quantide.service.preopen import preopen
         from quantide.service.quote_monitor import quote_monitor
 
+        market_data_hub.preopen = preopen
+        preopen.start()
         minute_bar_aggregator.ensure_started()
         limit_price_refresher.start()
         quote_monitor.start()
@@ -150,27 +153,36 @@ class RuntimeBootstrap:
         global _quote_publisher
         from quantide.config.realtime_source import realtime_source
         from quantide.config.tencent_trial import trial_status
-        from quantide.providers.extensions import load_quote_provider, quote_provider_enabled
+        from quantide.providers.extensions import quote_provider_enabled
 
         selected = realtime_source()
-        use_extension = selected == "extension" or (not selected and quote_provider_enabled())
-        use_tushare = selected == "tushare"
-        if selected == "none" or not (use_tushare or use_extension or trial_status().enabled):
+        if not selected:
+            selected = "extension" if quote_provider_enabled() else "tencent"
+        if selected == "none" or (selected == "tencent" and not trial_status().enabled):
             return
         with _quote_publisher_lock:
             if _quote_publisher is None:
-                if use_tushare:
-                    from quantide.providers.tushare_publisher import TusharePublisher
-
-                    _quote_publisher = TusharePublisher()
-                else:
-                    _quote_publisher = (
-                        load_quote_provider() if use_extension else self._create_tencent_publisher()
-                    )
+                _quote_publisher = self._publisher_for(selected)
             publisher = _quote_publisher
             publisher.start()
-        name = "tushare" if use_tushare else ("user" if use_extension else "tencent")
-        adapters.register("quote_publisher", name, publisher)
+        adapters.register(
+            "quote_publisher", "user" if selected == "extension" else selected, publisher
+        )
+
+    def _publisher_for(self, selected: str) -> Any:
+        if selected == "workshop":
+            from quantide.providers.quote_plan import selected_publisher
+
+            return selected_publisher()
+        if selected == "tushare":
+            from quantide.providers.tushare_publisher import TusharePublisher
+
+            return TusharePublisher()
+        if selected == "extension":
+            from quantide.providers.extensions import load_quote_provider
+
+            return load_quote_provider()
+        return self._create_tencent_publisher()
 
     @staticmethod
     def _create_tencent_publisher() -> TencentPublisher:

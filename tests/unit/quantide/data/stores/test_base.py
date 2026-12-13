@@ -638,3 +638,9 @@ def test_last_update_time(single_file_store):
 
         assert store.last_update_time >= start
         assert store.last_update_time <= end
+
+
+def test_parquet_byte_usage_is_not_a_count_of_rows(partition_store):
+    files = list(partition_store._store_path.rglob("*.parquet"))
+    assert files and partition_store.storage_bytes == sum(p.stat().st_size for p in files)
+    assert partition_store.storage_bytes != partition_store.size

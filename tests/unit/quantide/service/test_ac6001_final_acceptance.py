@@ -374,6 +374,8 @@ def test_real_shadow_entry_replays_the_final_close_once_without_touching_paper(
             strategy = session.strategy
             assert type(strategy) is LightGBM30mStrategy
             assert strategy.execution is runtime.execution_plan
+            # The other 18 admission-only placeholders have no historical feed.
+            runtime.symbols = [ASSET_A, ASSET_B]
             strategy.pool = (ASSET_A, ASSET_B)
             strategy._model = _InverseLimitDistanceModel()
             strategy._last_retrain_slot = SLOT_1500
@@ -471,6 +473,8 @@ def test_next_open_uses_the_closed_signal_and_waits_for_the_next_tradable_open(
             session = manager._prepare_session(runtime, "30m")
             strategy = session.strategy
             assert session.queued is True
+            # The other 18 admission-only placeholders have no historical feed.
+            runtime.symbols = [ASSET_A, ASSET_B]
             strategy.pool = (ASSET_A, ASSET_B)
             strategy._model = _InverseLimitDistanceModel()
             strategy._last_retrain_slot = SLOT_1500

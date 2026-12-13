@@ -183,11 +183,11 @@ def test_cli_preset_payloads_use_the_same_validation(
 
 def test_ablation_spec_rejects_duplicate_or_too_many_variants() -> None:
     day = dt.date(2024, 1, 2)
-    with pytest.raises(ValueError, match="1~5"):
+    with pytest.raises(ValueError, match="1 至 5"):
         AblationStudySpec("baseline", (), day, day)
     with pytest.raises(ValueError, match="不能重复"):
         AblationStudySpec("baseline", ("variant", "variant"), day, day)
-    with pytest.raises(ValueError, match="Baseline"):
+    with pytest.raises(ValueError, match="基准组合"):
         AblationStudySpec("baseline", ("baseline",), day, day)
     with pytest.raises(ValueError, match="开始日期"):
         AblationStudySpec("baseline", ("variant",), day, day - dt.timedelta(days=1))

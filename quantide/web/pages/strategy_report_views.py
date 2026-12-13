@@ -10,9 +10,7 @@ from fasthtml.common import *
 from fasthtml.common import (
     H3,
     A,
-    Button,
     Div,
-    Form,
     Input,
     P,
     Script,
@@ -42,6 +40,7 @@ from quantide.service.factor_audit import (
 from quantide.service.strategy_runtime import strategy_runtime_manager
 from quantide.web.components.pagination import PaginationBar, paginate_groups
 from quantide.web.layouts.main import MainLayout
+from quantide.web.pages.qualification_ui import verification_progress
 from quantide.web.pages.strategy_format import (
     _format_number,
     _format_percent,
@@ -247,7 +246,7 @@ def _gate_job_status_line(job: Any, error: str) -> Any:
         return None
     if job.status == "failed":
         return P(
-            f"本地重检失败：{job.error or job.message}",
+            f"风洞验证失败：{job.error or job.message}",
             id="strategy_gate_job_status",
             cls="text-xs text-red-600 mt-2",
         )
@@ -259,7 +258,7 @@ def _gate_job_status_line(job: Any, error: str) -> Any:
     if job.status == "completed" and job.result_status:
         result = Status(job.result_status)
         tone = "text-green-700" if result is Status.PASS else "text-amber-700"
-        message = f"本地风洞重检：{badge_label(result)}"
+        message = f"风洞验证：{badge_label(result)}"
     return P(
         message,
         id="strategy_gate_job_status",
@@ -268,38 +267,6 @@ def _gate_job_status_line(job: Any, error: str) -> Any:
 
 
 _PENDING_BACKTEST_STATUSES = frozenset({"running", "pending", "stopping"})
-
-
-def _gate_action_control(portfolio_id: str, run_status: str, job: Any) -> Any:
-    from quantide.service.strategy_gate_jobs import ACTIVE_JOB_STATUSES
-
-    active = job is not None and job.status in ACTIVE_JOB_STATUSES
-    if active:
-        label = "正在本地行情上重检…"
-        disabled = True
-    elif run_status in _PENDING_BACKTEST_STATUSES:
-        label = "回测完成后可重检"
-        disabled = True
-    elif run_status != "finished":
-        label = "回测未成功完成，不可重检"
-        disabled = True
-    else:
-        label = "在本地行情上重检"
-        disabled = False
-    return Form(
-        Button(
-            label,
-            type="submit",
-            disabled=disabled,
-            id="strategy_gate_check_btn",
-            cls="q-btn q-btn--sm mt-3",
-        ),
-        method="post",
-        action=f"/strategy/backtest/{portfolio_id}/gate/check",
-        hx_post=f"/strategy/backtest/{portfolio_id}/gate/check",
-        hx_target="#strategy_gate",
-        hx_swap="outerHTML",
-    )
 
 
 def _current_gate_job(portfolio_id: str) -> Any:
@@ -441,11 +408,28 @@ def _report_strategy_gate(
         P(reason, cls="text-xs text-gray-600") if reason and not cached_job else None,
         _report_strategy_qualification(portfolio_id),
         _gate_job_status_line(job, error),
-        _gate_action_control(portfolio_id, run_status, job) if run is not None else None,
+        _verification_link(run, badge) if run is not None and not polling else None,
     ]
     return Div(
         *[item for item in items if item is not None],
         **_gate_card_attrs(portfolio_id, polling),
+    )
+
+
+def _verification_link(run: Any, badge: Any) -> Any:
+    from quantide.data.datasets.wind_tunnel import Status
+
+    # A run with custom factors can need validation even when the default is certified.
+    name = run.strategy_name
+    needed = (
+        badge in {Status.STALE, Status.FAIL, Status.UNVERIFIED}
+        and getattr(run, "status", "finished") == "finished"
+    )
+    query = "?" + urlencode({"verify": name}) if needed else ""
+    return A(
+        "返回策略列表查看风洞验证",
+        href=f"/strategy/{query}#qualification-{name}",
+        cls="inline-block mt-3 text-sm underline",
     )
 
 
@@ -669,11 +653,14 @@ async def run_backtest_gate_check(req: Request, portfolio_id: str) -> Any:
     denied = _require_gate_operator(req)
     if denied is not None:
         return denied
+    in_list = req.query_params.get("view") == "list" and req.headers.get("HX-Request")
     try:
-        start_backtest_gate_check(portfolio_id)
+        job, _ = start_backtest_gate_check(portfolio_id)
     except TunnelToolError as exc:
         code = 404 if exc.code == "backtest_not_found" else 409
         message = str(exc)
+        if in_list:
+            return P(f"无法开始验证：{message}", role="alert", cls="text-sm text-red-700")
         if req.headers.get("HX-Request"):
             # R-18: signing the whole market is blocking work; keep it off the loop.
             rendered = await run_blocking(
@@ -681,6 +668,8 @@ async def run_backtest_gate_check(req: Request, portfolio_id: str) -> Any:
             )
             return HTMLResponse(to_xml(rendered), status_code=code)
         return JSONResponse({"error": str(exc), "code": exc.code}, status_code=code)
+    if in_list:
+        return await run_blocking(verification_progress, portfolio_id, job)
     if req.headers.get("HX-Request"):
         return await run_blocking(_report_strategy_gate, portfolio_id)
     return RedirectResponse(f"/strategy/backtest/{portfolio_id}", status_code=303)
@@ -694,37 +683,42 @@ def backtest_gate_status(req: Request, portfolio_id: str) -> Any:
     denied = _require_gate_operator(req)
     if denied is not None:
         return denied
+    if req.query_params.get("view") == "list":
+        return verification_progress(portfolio_id, get_backtest_gate_job(portfolio_id))
     if req.query_params.get("format") == "json":
-        job = get_backtest_gate_job(portfolio_id)
-        try:
-            cached = _job_gate_state(portfolio_id, job)
-            if cached is not None:
-                run, badge, reason = cached
-            else:
-                run, badge, reason = _strategy_gate_verdict(portfolio_id)
-        except Exception as exc:
-            return JSONResponse(
-                {
-                    "portfolio_id": portfolio_id,
-                    "job": job.as_dict() if job is not None else None,
-                    "badge": "UNVERIFIED",
-                    "paper_eligible": False,
-                    "reason": f"无法核对策略风洞：{type(exc).__name__}: {exc}",
-                }
-            )
-        if run is None:
-            return JSONResponse({"error": f"回测记录不存在：{portfolio_id}"}, status_code=404)
+        return _gate_status_json(portfolio_id, get_backtest_gate_job(portfolio_id))
+    return _report_strategy_gate(portfolio_id, use_job_cache=True)
+
+
+def _gate_status_json(portfolio_id: str, job: Any) -> JSONResponse:
+    try:
+        cached = _job_gate_state(portfolio_id, job)
+        if cached is not None:
+            run, badge, reason = cached
+        else:
+            run, badge, reason = _strategy_gate_verdict(portfolio_id)
+    except Exception as exc:
         return JSONResponse(
             {
                 "portfolio_id": portfolio_id,
-                "backtest_status": str(getattr(run, "status", "finished") or "finished"),
                 "job": job.as_dict() if job is not None else None,
-                "badge": badge.value,
-                "paper_eligible": badge.value == "PASS",
-                "reason": reason,
+                "badge": "UNVERIFIED",
+                "paper_eligible": False,
+                "reason": f"无法核对策略风洞：{type(exc).__name__}: {exc}",
             }
         )
-    return _report_strategy_gate(portfolio_id, use_job_cache=True)
+    if run is None:
+        return JSONResponse({"error": f"回测记录不存在：{portfolio_id}"}, status_code=404)
+    return JSONResponse(
+        {
+            "portfolio_id": portfolio_id,
+            "backtest_status": str(getattr(run, "status", "finished") or "finished"),
+            "job": job.as_dict() if job is not None else None,
+            "badge": badge.value,
+            "paper_eligible": badge.value == "PASS",
+            "reason": reason,
+        }
+    )
 
 
 @rt("/backtest/{portfolio_id}/audit/run", methods=["post"])

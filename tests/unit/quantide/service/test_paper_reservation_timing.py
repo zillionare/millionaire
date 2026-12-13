@@ -165,6 +165,8 @@ async def test_partial_fills_never_drive_cash_negative(tmp_path, clock):
         await asyncio.sleep(0)
         assert broker.cash == pytest.approx(2000.0)
         _quote(broker, 10.0, at=DAY, volume=1)
+        assert broker.cash == pytest.approx(2000.0)  # identical cumulative snapshot
+        _quote(broker, 10.0, at=DAY, volume=2)
         await asyncio.sleep(0)
         assert broker.cash == pytest.approx(995.0)
         _quote(broker, 10.0, at=DAY, volume=5)
@@ -245,7 +247,7 @@ async def test_stale_quote_before_submission_cannot_execute(tmp_path, clock):
         assert ASSET in broker._active_orders
 
         fresh = datetime.datetime(2024, 1, 2, 10, 0, 30)
-        _quote(broker, 10.0, at=fresh, volume=10)
+        _quote(broker, 10.0, at=fresh, volume=11)
         result = await task
         assert result.trades[0].tm == fresh
     finally:
@@ -264,7 +266,7 @@ async def test_each_partial_fill_records_its_own_quote_instant(tmp_path, clock):
         second = datetime.datetime(2024, 1, 2, 10, 10)
         _quote(broker, 10.0, at=first, volume=1)
         await asyncio.sleep(0)
-        _quote(broker, 10.0, at=second, volume=1)
+        _quote(broker, 10.0, at=second, volume=2)
         result = await task
 
         assert [trade.tm for trade in result.trades] == [first, second]
@@ -328,7 +330,7 @@ async def test_aware_submission_rejects_a_quote_at_the_same_shanghai_instant(tmp
             {
                 ASSET: {
                     "lastPrice": 10.0,
-                    "volume": 2,
+                    "volume": 3,
                     "ts": fresh_utc.isoformat(timespec="seconds"),
                 }
             }

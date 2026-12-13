@@ -489,6 +489,19 @@ def _market_result(data: list[dict[str, Any]], total: int, state: _MarketView, e
     return _build_market_table(data, total, state)
 
 
+def _integrity_link(state: _MarketView) -> Any:
+    if not state.intraday:
+        return A("日线完整性与补全", href="/data/market/", cls="q-btn q-btn--sm")
+    params = {
+        "assets": _asset_code(state.code) if state.code else "",
+        "start_date": state.start_date,
+        "end_date": state.end_date,
+    }
+    query = urlencode({k: v for k, v in params.items() if v})
+    href = "/data/market/minute30" + (f"?{query}" if query else "")
+    return A("30 分钟线完整性", href=href, cls="q-btn q-btn--sm")
+
+
 @rt("/")
 async def index(req: Request) -> Any:
     """行情数据页面"""
@@ -510,7 +523,8 @@ async def index(req: Request) -> Any:
                 H2("行情数据", cls="text-2xl font-bold"),
                 cls="flex items-center",
             ),
-            cls="mb-6",
+            _integrity_link(state),
+            cls="mb-6 flex items-center justify-between gap-3",
         ),
         _interval_tabs(state),
         _filter_row(state),

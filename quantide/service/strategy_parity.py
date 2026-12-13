@@ -579,24 +579,9 @@ def _apply_corporate_actions(broker: ShadowBroker, previous: dt.date, day: dt.da
     the new session opens; paper trading must use the same rule or the two
     paths would disagree on quantity for reasons that are not the strategy's.
     """
-    from quantide.data.models.daily_bars import daily_bars
-    from quantide.service.backtest_broker import _adjust_held_position_factors
+    from quantide.service.session_factors import apply_factors
 
-    held = {asset: pos for asset, pos in broker._positions.items() if float(pos.shares or 0) > 0}
-    if not held:
-        return
-    frame = daily_bars.get_close_adjust_factor(list(held), previous, day)
-    if frame is None or frame.is_empty():
-        return
-    factors: dict[str, dict[dt.date, float]] = {}
-    for row in frame.iter_rows(named=True):
-        moment = row["date"]
-        if moment not in (previous, day):
-            continue
-        adjust = float(row.get("adjust") or 0.0)
-        if adjust > 0:
-            factors.setdefault(str(row["asset"]), {})[moment] = adjust
-    _adjust_held_position_factors(held, factors, previous, day)
+    apply_factors(broker._positions, previous, day)
 
 
 def _liquidate(

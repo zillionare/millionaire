@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import datetime
+import threading
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
 from quantide.core.errors import TradeError
+from quantide.core.market_time import market_now
+from quantide.core.order_execution import stamp_submit_time
 from quantide.core.order_identity import client_order_id
+from quantide.core.ports.broker import ExecutionResult
 from quantide.data.models.calendar import calendar
 from quantide.service.intent_execution import reconcile_processing_intents
+from quantide.service.paper_open import AUCTION_END, SESSION_END, intent_asset, opening_print
+from quantide.service.paper_support import exchange_naive
 from quantide.service.runtime_proxies import (
     StrategyBrokerProxy,
 )
@@ -43,7 +49,7 @@ class RuntimeIntentExecution:
             return 0
         if str(getattr(runtime, "interval", "")) != "30m":
             return 0
-        boundary = completed_bar.replace(tzinfo=None)
+        boundary = exchange_naive(completed_bar) or completed_bar
         reconcile_processing_intents(runtime_id, runtime.broker, self.tracking_store)
         try:
             if not calendar.is_trade_day(boundary):
@@ -72,11 +78,23 @@ class RuntimeIntentExecution:
     ) -> int:
         """Submit due durable intents once at the next trading day's open."""
         runtime = self.get_runtime(runtime_id)
-        current = now or datetime.datetime.now()
+        current = exchange_naive(now) or market_now()
         if runtime is None or runtime.status not in {"running", "stopping"}:
             return 0
-        if current.time() < datetime.time(9, 25):
+        if current.time() < AUCTION_END or getattr(runtime, "interval", "1d") != "1d":
             return 0
+        lock_for = getattr(self, "_deploy_lock", None)
+        lock = lock_for("open", runtime_id) if lock_for else threading.Lock()
+        if not lock.acquire(blocking=False):
+            return 0
+        try:
+            return await self._drain_daily(runtime_id, runtime, current)
+        finally:
+            lock.release()
+
+    async def _drain_daily(
+        self, runtime_id: str, runtime: StrategyRuntime, current: datetime.datetime
+    ) -> int:
         reconcile_processing_intents(runtime_id, runtime.broker, self.tracking_store)
         # The persisted target date is the source of truth here.  A freshly
         # installed process may not have the calendar row for that date yet;
@@ -87,7 +105,36 @@ class RuntimeIntentExecution:
         rows = self.tracking_store.list_next_open_intents(
             runtime_id=runtime_id, target_date=current.date()
         )
-        return await self._submit_intent_rows(broker, rows, current)
+        return await self._submit_intent_rows(
+            broker, [r for r in rows if not r["target_bar"]], current
+        )
+
+    def _opening_evidence(
+        self, broker: Any, row: dict[str, Any], current: datetime.datetime
+    ) -> tuple[bool, Any]:
+        if not row.get("target_bar") and (
+            current.date().isoformat() != row["target_date"] or current.time() > SESSION_END
+        ):
+            self.tracking_store.mark_next_open_intent(
+                row["intent_id"], status="failed", error="目标交易日已结束，开盘委托过期"
+            )
+            return False, None
+        port = getattr(broker, "port", broker)
+        from quantide.service.sim_broker import PaperBroker
+
+        if isinstance(port, PaperBroker):
+            clock = exchange_naive(port._clock)
+            if clock is not None and current > clock:
+                port.set_clock(current)
+            if not port.factors_ready({intent_asset(row)}):
+                return False, None
+        if row.get("target_bar"):
+            return True, None
+        read_open = getattr(port, "opening_snapshot", None)
+        if not callable(read_open):
+            return True, None
+        snapshot = read_open(intent_asset(row), current)
+        return snapshot is not None, snapshot
 
     async def _submit_intent_rows(
         self, broker: Any, rows: list[dict[str, Any]], current: datetime.datetime
@@ -95,11 +142,20 @@ class RuntimeIntentExecution:
         """Keep uncertain outcomes in processing for broker reconciliation on the next drain."""
         submitted = 0
         for pending in rows:
+            ready, snapshot = self._opening_evidence(broker, pending, current)
+            if not ready:
+                continue
             row = self.tracking_store.claim_next_open_intent(pending["intent_id"])
             if row is None:
                 continue
+            context = opening_print.set(snapshot)
             try:
-                await self._submit_claimed_intent(broker, row, current)
+                result = await self._submit_claimed_intent(broker, row, current)
+                if isinstance(result, ExecutionResult) and not result.qt_oid:
+                    self.tracking_store.mark_next_open_intent(
+                        row["intent_id"], status="failed", error=result.message or "未生成有效委托"
+                    )
+                    continue
                 self.tracking_store.mark_next_open_intent(row["intent_id"], status="processed")
                 submitted += 1
             except Exception as exc:
@@ -110,19 +166,23 @@ class RuntimeIntentExecution:
                     row["intent_id"], status=status, error=str(exc)
                 )
                 logger.warning("next_open intent {} {}: {}", status, row["intent_id"], exc)
+            finally:
+                opening_print.reset(context)
         return submitted
 
     @staticmethod
     async def _submit_claimed_intent(
         broker: Any, row: dict[str, Any], current: datetime.datetime
-    ) -> None:
+    ) -> Any:
         kwargs = dict(row.get("kwargs") or {})
         target = row.get("target_bar")
         target_time = datetime.datetime.fromisoformat(target) if target else current
-        kwargs["order_time"] = max(target_time, current)
+        args, kwargs = stamp_submit_time(
+            tuple(row.get("args") or []), kwargs, max(target_time, current)
+        )
         method = getattr(broker, str(row["method"]))
         token = client_order_id.set(row["intent_id"])
         try:
-            await method(*(row.get("args") or []), **kwargs)
+            return await method(*args, **kwargs)
         finally:
             client_order_id.reset(token)

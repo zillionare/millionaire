@@ -15,7 +15,6 @@ from typing import Any, cast
 import httpx
 from loguru import logger
 
-from quantide.config.settings import get_factor_dir
 from quantide.service.ai_assistant import (
     AIAssistantConfig,
     load_ai_assistant_config,
@@ -23,6 +22,13 @@ from quantide.service.ai_assistant import (
 )
 from quantide.service.ai_cards import build_card
 from quantide.service.ai_factor_tools import TOOL_SCHEMAS, AIToolError, execute_tool
+from quantide.service.ai_progress import (
+    MODEL_BUDGET_STOP,
+    completed_study,
+    phase_name,
+    smoke_blocked_result,
+    tool_message,
+)
 from quantide.service.ai_protocol import (
     DetectedProtocol,
     chat_payload,
@@ -35,11 +41,19 @@ from quantide.service.ai_protocol import (
     responses_url,
     unsupported_protocol,
 )
-from quantide.service.ai_round_context import round_context
+from quantide.service.ai_protocol import tool_call_parts as _tool_call_parts
+from quantide.service.ai_provider_context import (
+    REALTIME_GUIDANCE,
+    no_comparable_rows,
+    realtime_request,
+)
+from quantide.service.ai_quote_selection import offline_fallback, request_limits
+from quantide.service.ai_round_context import round_messages as _round_messages
 from quantide.service.ai_studio_store import (
     append_message,
+    delete_session,
     get_session,
-    list_messages,
+    latest_factor_id,
     update_session,
 )
 from quantide.service.ai_workbench import FACTOR_PROMPT, WorkbenchProfile, profile_for
@@ -49,7 +63,7 @@ _ROUND_BUDGET_SECONDS = 300.0
 _PROTOCOL_CACHE: dict[tuple[str, str], str] = {}
 
 #: The factor prompt is the default for every factor-kind session; the
-#: workbench module owns it so all three profiles live in one place.
+#: workbench module owns it so all profiles live in one place.
 SYSTEM_PROMPT = FACTOR_PROMPT
 
 _ACTIVE: dict[str, threading.Event] = {}
@@ -58,6 +72,7 @@ _RUNNING: dict[str, object] = {}
 _CANCELLED: dict[str, object] = {}
 _ROUND_THREADS: dict[str, threading.Thread] = {}
 _ACTIVE_LOCK = threading.RLock()
+_PHASE: dict[str, str] = {}
 #: The profile of the round running on this thread; set once per round.
 _CURRENT_PROFILE: contextvars.ContextVar[WorkbenchProfile | None] = contextvars.ContextVar(
     "workbench_profile", default=None
@@ -257,44 +272,11 @@ def _safe_http_error(response: httpx.Response, api_key: str) -> str:
     return text
 
 
-def _history(session_id: str) -> list[dict[str, str]]:
-    messages = []
-    for row in list_messages(session_id):
-        if row.get("role") not in {"user", "assistant"}:
-            continue
-        content = str(row.get("content") or "").strip()
-        if content:
-            messages.append({"role": row["role"], "content": content})
-    return messages[-12:]
-
-
 _card = build_card
 
 
-def _tool_call_parts(call: dict[str, Any]) -> tuple[str, str, dict[str, Any], str]:
-    function = call.get("function") if isinstance(call, dict) else None
-    if not isinstance(function, dict):
-        return "", "", {}, "missing function"
-    name = str(function.get("name") or "")
-    call_id = str(call.get("id") or "")
-    raw = function.get("arguments") or "{}"
-    try:
-        arguments = json.loads(raw) if isinstance(raw, str) else dict(raw)
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return name, call_id, {}, "arguments must be a JSON object"
-    if not isinstance(arguments, dict):
-        return name, call_id, {}, "arguments must be a JSON object"
-    return name, call_id, arguments, ""
-
-
 def _execute(name: str, arguments: dict[str, Any], cancel: threading.Event) -> dict[str, Any]:
-    """Run one tool through the profile of the round on this thread.
-
-    Factor sessions resolve through this module's ``execute_tool`` binding so the
-    long-standing test/web seam keeps working; other kinds carry their own
-    executor.  The profile lives in a context variable, so the three-argument
-    signature stays stable for callers that replace it.
-    """
+    """Use the thread-local profile, preserving the factor tool test seam."""
     profile = _CURRENT_PROFILE.get()
     if profile is None or profile.kind == "factor":
         return execute_tool(name, arguments, cancel=cancel)
@@ -441,6 +423,7 @@ class _RoundState:
     round_token: object | None = None
     ic_done: bool = False
     smoke_failed: bool = False
+    recheck_only: bool = False
     # A one-click repair round gets a fresh budget instead of the global limit.
     repair_budget: int = 0
     #: The artifact kind's template, tool set and repair policy.
@@ -468,9 +451,29 @@ def _fail_state(state: _RoundState, message: str) -> dict[str, Any]:
     )
 
 
+def _working(state: _RoundState, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    with _ACTIVE_LOCK:
+        if _ACTIVE.get(state.session_id) is state.cancel:
+            _PHASE[state.session_id] = phase_name(name)
+    try:
+        if state.profile.kind == "quote_provider":
+            key = state.active_factor_id or "quote_" + state.session_id
+            arguments = {**arguments, "provider_id": key, "limits": request_limits(state.messages)}
+        return _execute(name, arguments, state.cancel)
+    finally:
+        with _ACTIVE_LOCK:
+            if _ACTIVE.get(state.session_id) is state.cancel:
+                _PHASE.pop(state.session_id, None)
+
+
+def session_phase(session_id: str) -> str:
+    with _ACTIVE_LOCK:
+        return _PHASE.get(session_id, "思考中") if is_session_running(session_id) else ""
+
+
 def _auto_study(state: _RoundState, factor_id: str) -> None:
     tool = state.profile.followup_tool
-    result = _execute(tool, {"factor_id": factor_id, "lookback": "1y"}, state.cancel)
+    result = _working(state, tool, {"factor_id": factor_id, "lookback": "1y"})
     if not _round_is_current(state.session_id, state.round_token):
         return
     state.used_steps += 1
@@ -494,17 +497,23 @@ def _wind_followup(
             f"原因：{result.get('message') or result.get('code')}。"
             "请先修正插件文件或运行环境，再让我继续。",
         )
+    state.active_factor_id = state.profile.active_id(result, arguments) or state.active_factor_id
     if result.get("status") == "PASS":
         if (
             state.profile.followup_tool
             and not state.ic_done
             and state.used_steps < state.config.max_tool_steps
         ):
-            _auto_study(
-                state,
-                state.active_factor_id or str(arguments.get(state.profile.id_argument) or ""),
-            )
+            _auto_study(state, state.active_factor_id)
         return None
+    if state.profile.kind == "strategy" and result["status"] == "INCONCLUSIVE":
+        return _finish_state(
+            state, "completed", "策略验证证据不足，暂未通过。请查看诊断，不会自动改写交易规则。"
+        )
+    if no_comparable_rows(state.profile.kind, result):
+        return _fail_state(
+            state, "没有可比的历史样本。请核对数据类型、市场、证券格式和日期范围后重试。"
+        )
     if result.get("budget_limited"):
         # Every unresolved check hit the execution budget, so there is no
         # evidence either way about the formula.
@@ -513,6 +522,12 @@ def _wind_followup(
             "风洞因执行/数据预算不足未完成，这次没有取得可判断因子对错的证据，"
             "已停止本轮且不消耗自动修复轮次。请按卡片中的提示调整相应预算或缩小窗口后重试。",
         )
+    if state.recheck_only:
+        return _fail_state(state, "风洞未通过，请查看诊断。本次未修改因子。")
+    return _repair_after_wind(state, result)
+
+
+def _repair_after_wind(state: _RoundState, result: dict[str, Any]) -> dict[str, Any] | None:
     budget_checks = [str(item) for item in result.get("budget_checks") or [] if item]
     if budget_checks:
         state.cards.append(
@@ -527,16 +542,22 @@ def _wind_followup(
     state.cards.append(
         _card(
             "repair",
-            "running" if state.repair_rounds < limit else "failed",
-            f"自动修复第 {state.repair_rounds} 轮",
+            "failed",
+            f"第 {state.repair_rounds} 轮",
             first_difference=result.get("first_difference"),
         )
     )
+    if state.repair_rounds < limit:
+        _commit_if_current(
+            state.session_id,
+            state.round_token,
+            lambda: append_message(state.session_id, "assistant", "", step_cards=state.cards),
+        )
     if state.repair_rounds >= limit:
         return _fail_state(
             state,
             f"风洞连续 {limit} 轮未通过，已停止自动修复。"
-            "请查看首次差异与诊断后调整需求，或手动编辑因子。",
+            "请查看首次差异与诊断后调整需求，或手动编辑插件。",
         )
     return None
 
@@ -555,7 +576,7 @@ def _tool_result(
         return {"ok": False, "code": "invalid_arguments", "message": argument_error}, None
     if name not in state.profile.handlers:
         return {"ok": False, "code": "unknown_tool", "message": f"未知工具: {name}"}, None
-    result = _execute(name, arguments, state.cancel)
+    result = _working(state, name, arguments)
     if not _round_is_current(state.session_id, state.round_token):
         return None, _superseded_result()
     if state.cancel.is_set():
@@ -563,31 +584,9 @@ def _tool_result(
     return result, None
 
 
-#: Factor-only tools refused after a failed smoke check; other kinds carry their
-#: own set on the profile.
-_SMOKE_GATED_TOOLS = {
-    "run_factor_wind_tunnel",
-    "run_factor_ic_study",
-    "save_preset_and_run_ablation",
-}
-
-
 def _smoke_rejected(result: dict[str, Any]) -> bool:
     smoke = result.get("smoke_check")
-    return isinstance(smoke, dict) and smoke.get("passed") is False
-
-
-def _append_tool_message(
-    state: _RoundState, call_id: str, name: str, result: dict[str, Any]
-) -> None:
-    state.messages.append(
-        {
-            "role": "tool",
-            "tool_call_id": call_id,
-            "name": name,
-            "content": json.dumps(result, ensure_ascii=False, default=str)[:12000],
-        }
-    )
+    return not result.get("ok") or (isinstance(smoke, dict) and smoke.get("passed") is False)
 
 
 def _persist_tool_result(
@@ -606,30 +605,8 @@ def _persist_tool_result(
     )
     if not committed:
         return False
-    _append_tool_message(state, call_id, name, result)
+    state.messages.append(tool_message(call_id, name, result))
     return True
-
-
-def _smoke_blocked_result(state: _RoundState, arguments: dict[str, Any]) -> dict[str, Any]:
-    write_tool = state.profile.write_tool
-    return {
-        "ok": False,
-        state.profile.id_argument: arguments.get(state.profile.id_argument),
-        "code": "smoke_check_failed",
-        "status": "FILE_NOT_READY",
-        "message": (
-            f"{write_tool} 的 smoke_check 未通过，插件文件尚不可用。"
-            "请按 smoke_check.message 修正代码并再次调用 "
-            f"{write_tool}，不要调用风洞等后续工具消耗额度。"
-        ),
-    }
-
-
-def _gated_tools(state: _RoundState) -> frozenset[str]:
-    """Factor sessions keep their historical gate set; profiles carry their own."""
-    if state.profile.kind == "factor":
-        return frozenset(_SMOKE_GATED_TOOLS)
-    return state.profile.smoke_gated
 
 
 def _run_tool_call(state: _RoundState, call: dict[str, Any]) -> dict[str, Any] | None:
@@ -643,8 +620,8 @@ def _run_tool_call(state: _RoundState, call: dict[str, Any]) -> dict[str, Any] |
     if state.cancel.is_set():
         return _finish_state(state, "cancelled", "已停止本轮 AI 工作。")
     name, call_id, arguments, argument_error = _tool_call_parts(call)
-    if state.smoke_failed and name in _gated_tools(state):
-        blocked = _smoke_blocked_result(state, arguments)
+    if state.smoke_failed and name in state.profile.smoke_gated:
+        blocked = smoke_blocked_result(state.profile, arguments)
         if not _persist_tool_result(state, name, call_id, arguments, blocked):
             return _blocked_result(state)
         return None
@@ -653,8 +630,9 @@ def _run_tool_call(state: _RoundState, call: dict[str, Any]) -> dict[str, Any] |
     if terminal is not None:
         return terminal
     assert result is not None
-    if name == state.profile.write_tool and result.get("ok"):
+    if name == state.profile.write_tool:
         state.smoke_failed = _smoke_rejected(result)
+    if name == state.profile.write_tool and result.get("ok"):
         state.active_factor_id = state.profile.active_id(result, arguments)
         committed = _commit_if_current(
             state.session_id,
@@ -682,6 +660,14 @@ def _handle_calls(state: _RoundState, tool_calls: list[dict[str, Any]]) -> dict[
     return None
 
 
+def _summary_stop(state: _RoundState, message: str) -> dict[str, Any]:
+    if completed_study(state.cards):
+        return _finish_state(
+            state, "completed", "风洞已通过，IC 研究已完成。模型未能总结，请查看结果卡片。"
+        )
+    return _fail_state(state, message)
+
+
 def _model_turn(
     state: _RoundState,
     client: AIChatClient,
@@ -691,48 +677,17 @@ def _model_turn(
         return None, _finish_state(state, "cancelled", "已停止本轮 AI 工作。")
     model_limit = max(1, int(state.config.max_tool_steps))
     if state.model_rounds >= model_limit or time.monotonic() >= state.deadline:
-        return None, _fail_state(state, "模型轮次或时间预算已耗尽，受控停止。")
+        return None, _summary_stop(state, MODEL_BUDGET_STOP)
     state.model_rounds += 1
     try:
         message = client.chat(state.messages, cancel=cancel)
     except AIClientError as exc:
         if exc.code == "cancelled" or cancel.is_set():
             return None, _finish_state(state, "cancelled", "已停止本轮 AI 工作。")
-        return None, _fail_state(state, f"模型调用失败：{exc}")
+        return None, _summary_stop(state, f"模型调用失败：{exc}")
     if cancel.is_set():
         return None, _finish_state(state, "cancelled", "已停止本轮 AI 工作。")
     return message, None
-
-
-def _profile_directory(profile: WorkbenchProfile) -> str:
-    """Return the one directory the active profile may write into."""
-    if profile.kind == "data_provider":
-        from quantide.data.datasets.registry import provider_dir
-
-        return str(provider_dir())
-    if profile.kind == "strategy":
-        from quantide.config.settings import get_strategy_dir
-
-        return str(get_strategy_dir())
-    return str(get_factor_dir())
-
-
-def _round_messages(
-    session_id: str, user_text: str, profile: WorkbenchProfile | None = None
-) -> list[dict[str, Any]]:
-    profile = profile or profile_for((get_session(session_id) or {}).get("artifact_kind"))
-    history = _history(session_id)
-    if history and history[-1].get("role") == "user" and history[-1].get("content") == user_text:
-        history = history[:-1]
-    context = round_context(get_session(session_id), profile=profile)
-    system = (
-        profile.prompt + f"\n当前 {profile.directory_hint}：{_profile_directory(profile)}" + context
-    )
-    return [
-        {"role": "system", "content": system},
-        *history,
-        {"role": "user", "content": user_text},
-    ]
 
 
 def _run_loop(
@@ -742,6 +697,7 @@ def _run_loop(
     cancel: threading.Event,
     generation: object | None = None,
     autorounds: int | None = None,
+    retry_wind: bool = False,
 ) -> dict[str, Any]:
     transport = _TRANSPORTS.get(session_id)
     profile = profile_for((get_session(session_id) or {}).get("artifact_kind"))
@@ -757,7 +713,13 @@ def _run_loop(
         round_token=generation or cancel,
         repair_budget=autorounds or 0,
         profile=profile,
+        active_factor_id=_current_factor_id(session_id),
+        recheck_only=retry_wind,
     )
+    if profile.kind == "data_provider" and realtime_request(state.messages):
+        return _finish_state(state, "completed", REALTIME_GUIDANCE)
+    if retry_wind and profile.kind == "factor":
+        return _retry_wind(state)
     while state.used_steps < config.max_tool_steps:
         message, terminal = _model_turn(state, client, cancel)
         if terminal is not None:
@@ -767,7 +729,23 @@ def _run_loop(
         terminal = _consume_message(state, message)
         if terminal is not None:
             return terminal
-    return _fail_state(state, f"已达到单轮最多 {config.max_tool_steps} 个工具步数，受控停止。")
+    return _summary_stop(state, f"已达到单轮最多 {config.max_tool_steps} 个工具步数，受控停止。")
+
+
+def _retry_wind(state: _RoundState) -> dict[str, Any]:
+    call = {
+        "id": "retry",
+        "function": {
+            "name": state.profile.wind_tool,
+            "arguments": {"factor_id": state.active_factor_id},
+        },
+    }
+    terminal = _run_tool_call(state, call)
+    if terminal is not None:
+        return terminal
+    if completed_study(state.cards):
+        return _finish_state(state, "completed", "风洞已通过，IC 研究已完成，请查看结果卡片。")
+    return _fail_state(state, "风洞已通过，但 IC 研究未完成，请查看结果卡片。")
 
 
 def _consume_message(state: _RoundState, message: dict[str, Any]) -> dict[str, Any] | None:
@@ -776,6 +754,15 @@ def _consume_message(state: _RoundState, message: dict[str, Any]) -> dict[str, A
     tool_calls = message.get("tool_calls") or []
     state.messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
     if not isinstance(tool_calls, list) or not tool_calls:
+        if state.profile.kind == "quote_provider" and offline_fallback(state):
+            call = {"name": "write_quote_plan", "arguments": {"plan": '{"source":"auto"}'}}
+            terminal = _run_tool_call(state, {"id": "local_auto", "function": call})
+            if terminal is not None:
+                return terminal
+            result = state.cards[-1]
+            if state.smoke_failed:
+                return _fail_state(state, result.get("message") or "未能生成替代方案。")
+            content = result["recommendation"] + "样例已通过，尚未实测。请点「安排一日观察」。"
         return _finish_state(state, "completed", content or "本轮没有新的工具动作，已结束。")
     return _handle_calls(state, tool_calls)
 
@@ -788,6 +775,7 @@ def run_agent_round(
     cancel: threading.Event | None = None,
     _generation: object | None = None,
     autorounds: int | None = None,
+    retry_wind: bool = False,
 ) -> dict[str, Any]:
     """Run one synchronous bounded agent round; useful to workers and tests."""
     if get_session(session_id) is None:
@@ -806,15 +794,14 @@ def run_agent_round(
             _GENERATION[session_id] = generation
 
     def _start() -> None:
-        _RUNNING[session_id] = generation
-        update_session(session_id, status="running")
-        append_message(session_id, "user", text)
+        if _RUNNING.get(session_id) is not generation:
+            _begin_round(session_id, generation, text)
 
     started = _commit_if_current(session_id, generation, _start)
     if not started:
         return _superseded_result()
     try:
-        return _run_loop(session_id, text, resolved, event, generation, autorounds)
+        return _run_loop(session_id, text, resolved, event, generation, autorounds, retry_wind)
     except AIToolError as exc:
         return _safe_failure(
             session_id,
@@ -836,7 +823,11 @@ def run_agent_round(
 
 def _current_factor_id(session_id: str) -> str:
     """Keep the active factor linked when a round fails outside the tool loop."""
-    return str((get_session(session_id) or {}).get("active_factor_id") or "")
+    session = get_session(session_id) or {}
+    current = str(session.get("active_factor_id") or "")
+    if not current and session.get("artifact_kind") == "factor":
+        return latest_factor_id(session_id)
+    return current
 
 
 def _release_round(
@@ -859,22 +850,33 @@ def _release_round(
             _CANCELLED.pop(session_id, None)
 
 
+def _begin_round(session_id: str, generation: object, text: str) -> None:
+    _RUNNING[session_id] = generation
+    update_session(session_id, status="running")
+    append_message(session_id, "user", text)
+
+
 def start_agent_round(
     session_id: str,
     user_text: str,
     config: AIAssistantConfig | None = None,
     *,
     auto_repair_rounds: int | None = None,
+    retry_wind: bool = False,
+    require_idle: bool = False,
 ) -> threading.Event:
     """Start one background agent round and return its cancellation event."""
-    if get_session(session_id) is None:
-        raise KeyError(f"AI 会话不存在: {session_id}")
     event = threading.Event()
     generation = object()
     with _ACTIVE_LOCK:
+        if get_session(session_id) is None:
+            raise KeyError(f"AI 会话不存在: {session_id}")
         previous = _ACTIVE.get(session_id)
+        if require_idle and previous is not None:
+            raise ValueError("AI 正在工作，请等待本轮结束。")
         if previous is not None:
             previous.set()
+        _PHASE.pop(session_id, None)
         _ACTIVE[session_id] = event
         _GENERATION[session_id] = generation
 
@@ -887,6 +889,7 @@ def start_agent_round(
                 cancel=event,
                 _generation=generation,
                 autorounds=auto_repair_rounds,
+                retry_wind=retry_wind,
             )
         finally:
             _release_round(session_id, event, generation, thread)
@@ -898,6 +901,8 @@ def start_agent_round(
     with _ACTIVE_LOCK:
         _ROUND_THREADS[session_id] = thread
         try:
+            if _GENERATION.get(session_id) is generation:
+                _begin_round(session_id, generation, user_text)
             thread.start()
         except BaseException:
             _release_round(session_id, event, generation, thread)
@@ -905,15 +910,17 @@ def start_agent_round(
     return event
 
 
-def shutdown_agent_rounds(timeout: float = 5.0) -> list[str]:
-    """Cancel every in-flight studio round and join it within one deadline.
+def delete_idle_session(session_id: str) -> bool:
+    """Do not race an agent's start, cancellation or final write."""
+    with _ACTIVE_LOCK:
+        if session_id in _ACTIVE:
+            return False
+        delete_session(session_id)
+        return True
 
-    Round progress is persisted under the app profile, so a round must stop
-    before the application closes that profile or its database.  The deadline
-    keeps a wedged model request or tool from holding shutdown open
-    indefinitely; the returned session ids are the ones still running so the
-    caller can log them instead of hiding a real failure.
-    """
+
+def shutdown_agent_rounds(timeout: float = 5.0) -> list[str]:
+    """Join rounds before closing the profile, returning any still live at the deadline."""
     deadline = time.monotonic() + max(0.0, timeout)
     with _ACTIVE_LOCK:
         sessions = list(_ACTIVE)
@@ -978,7 +985,9 @@ __all__ = [
     "AIClientError",
     "SYSTEM_PROMPT",
     "cancel_session",
+    "delete_idle_session",
     "is_session_running",
+    "session_phase",
     "register_transport",
     "run_agent_round",
     "shutdown_agent_rounds",

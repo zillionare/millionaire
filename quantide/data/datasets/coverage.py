@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import datetime as dt
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -372,9 +372,37 @@ def _missing_weekday_coverage(
     return None
 
 
+def _market_start(request: CoverageRequest, market: str) -> dt.date:
+    """Exclude pre-listing sessions from a whole-market replay.
+
+    Never infer inception from the first downloaded bar: that would hide real
+    missing history. Keep explicit assets and incomplete masters fail-closed.
+    """
+    if request.assets:
+        return request.start
+    master = _read_parquet(request.home / LOCAL_PATHS["security_list"], ("asset", "list_date"))
+    if master is None or not {"asset", "list_date"}.issubset(master.columns):
+        return request.start
+    if master.schema["list_date"] != pl.Date or master.schema["asset"] != pl.String:
+        return request.start
+    dates = master.filter(pl.col("asset").str.to_uppercase().str.ends_with(f".{market}"))[
+        "list_date"
+    ]
+    if dates.is_empty() or dates.null_count():
+        return request.start
+    first = dates.min()
+    return max(request.start, first) if isinstance(first, dt.date) else request.start
+
+
 def _market_day_reason(
     market: str, actual_days: set[dt.date], request: CoverageRequest
 ) -> str | None:
+    start = _market_start(request, market)
+    if start > request.end:
+        return None
+    if start > request.start:
+        request = replace(request, start=start)
+        actual_days = {day for day in actual_days if day >= start}
     expected_open = _calendar_open_days(request.home, market, request.start, request.end)
     if expected_open:
         missing = sorted(expected_open - actual_days)
@@ -475,6 +503,8 @@ def _missing_gaps(
         )
     present_markets = {mkt for asset in available if (mkt := _market_from_asset(asset)) is not None}
     for market in request.markets:
+        if market not in present_markets and _market_start(request, market) > request.end:
+            continue
         if market not in present_markets:
             gaps.append(
                 _gap(

@@ -9,12 +9,14 @@ import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from copy import copy
 from pathlib import Path
 from typing import Any
 
 from quantide.config.output_paths import external_runtime_path
 from quantide.config.paths import get_app_db_path
 from quantide.service.sqlite_support import open_connection
+from quantide.service.tracking_bars import bar_fields
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS strategy_tracking_daily (
@@ -146,6 +148,17 @@ class TrackingStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.ensure_schema()
 
+    _transaction: sqlite3.Connection | None = None
+
+    @contextmanager
+    def transaction(self) -> Iterator[TrackingStore]:
+        """Bind a private store view to one write transaction for multi-row commits."""
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            view = copy(self)
+            view._transaction = connection
+            yield view
+
     def rebind(self, path: str | Path) -> None:
         """Move the process-wide store after the app config override is set."""
         self.path = external_runtime_path(path)
@@ -155,6 +168,9 @@ class TrackingStore:
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         """Own both the transaction and connection; SQLite's context alone stays open."""
+        if self._transaction is not None:
+            yield self._transaction
+            return
         with open_connection(self.path) as connection:
             yield connection
 
@@ -254,7 +270,6 @@ class TrackingStore:
                 ON CONFLICT(runtime_id) DO UPDATE SET
                     portfolio_id=excluded.portfolio_id,
                     fill_timing=excluded.fill_timing,
-                    dry_run_enabled=excluded.dry_run_enabled,
                     bar_interval=excluded.bar_interval,
                     shadow_start_slot=CASE
                         WHEN strategy_tracking_runs.shadow_start_slot=''
@@ -510,7 +525,8 @@ class TrackingStore:
         params.append(limit)
         with self._connect() as connection:
             rows = connection.execute(
-                f"SELECT * FROM strategy_tracking_daily {where} ORDER BY date ASC LIMIT ?",
+                f"SELECT * FROM (SELECT * FROM strategy_tracking_daily {where} "
+                "ORDER BY date DESC, source DESC LIMIT ?) ORDER BY date, source",
                 params,
             ).fetchall()
         result = []
@@ -681,10 +697,15 @@ class TrackingStore:
         bars: list[dict[str, Any]],
         shadow_state: dict[str, Any] | None = None,
         processed_intent_ids: list[str] | None = None,
+        checkpoint_state: dict[str, str] | None = None,
     ) -> None:
         """Commit bar rows, shadow state, intents and progress atomically."""
         now = datetime.datetime.now().isoformat(timespec="seconds")
         with self._connect() as connection:
+            if checkpoint_state:
+                from quantide.service.minute_checkpoint import write_checkpoint
+
+                write_checkpoint(connection, runtime_id, "dry_run", checkpoint_state)
             for bar in bars:
                 self._write_tracking_bar(
                     connection,
@@ -692,15 +713,8 @@ class TrackingStore:
                     portfolio_id=portfolio_id,
                     bar_slot=bar_slot,
                     bar_interval=bar_interval,
-                    source=str(bar["source"]),
-                    nav=float(bar.get("nav") or 0),
-                    cash=float(bar.get("cash") or 0),
-                    market_value=float(bar.get("market_value") or 0),
-                    positions=list(bar.get("positions") or []),
-                    trades=list(bar.get("trades") or []),
-                    model_hash=str(bar.get("model_hash") or ""),
-                    model_ref=str(bar.get("model_ref") or ""),
-                    write_once=str(bar.get("source") or "") == "actual",
+                    **bar_fields(bar),
+                    write_once=bar["source"] == "actual",
                 )
             if shadow_state is not None:
                 self._write_shadow_state(

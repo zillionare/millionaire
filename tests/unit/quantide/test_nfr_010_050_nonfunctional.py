@@ -81,22 +81,22 @@ def test_nfr_030_paper_broker_module_single_responsibility():
     assert "class PaperBroker" in src
 
 
-def test_nfr_040_no_unused_imports_paper_broker():
+def test_nfr_040_no_unused_imports_paper_broker(tmp_path):
     """AC-NFR-040: sim_broker.py 无未用 import (静态检查)."""
     import py_compile
 
     from quantide.service import sim_broker
 
-    py_compile.compile(sim_broker.__file__, doraise=True)
+    py_compile.compile(sim_broker.__file__, cfile=str(tmp_path / "sim_broker.pyc"), doraise=True)
 
 
-def test_nfr_040_no_unused_imports_notifications():
+def test_nfr_040_no_unused_imports_notifications(tmp_path):
     """AC-NFR-040: notifications.py 无未用 import."""
     import py_compile
 
     from quantide.core import notifications
 
-    py_compile.compile(notifications.__file__, doraise=True)
+    py_compile.compile(notifications.__file__, cfile=str(tmp_path / "notifications.pyc"), doraise=True)
 
 
 def test_nfr_050_paper_broker_uses_logger():

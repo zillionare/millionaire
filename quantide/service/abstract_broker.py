@@ -20,7 +20,7 @@ from quantide.core.ports.broker import (
     OrderView,
     PositionView,
 )
-from quantide.data.models import Position, StrategyLog, Trade
+from quantide.data.models import Asset, Position, StrategyLog, Trade
 from quantide.data.sqlite import db
 from quantide.service.backtest_logs import record_backtest_log
 
@@ -377,9 +377,12 @@ class AbstractBroker:
             )
         return result
 
+    def _asset_view_source(self) -> Asset | None:
+        return db.get_asset(portfolio_id=self.portfolio_id)
+
     def query_assets(self) -> AssetView | None:
         """查询资产 (BrokerPort Protocol)."""
-        asset = db.get_asset(portfolio_id=self.portfolio_id)
+        asset = self._asset_view_source()
         if asset is None:
             return None
         return AssetView(

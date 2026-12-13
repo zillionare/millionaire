@@ -74,6 +74,27 @@ def _positions_text(bar: Mapping[str, Any] | None) -> str:
     )
 
 
+def _bar_facts(bar: Mapping[str, Any] | None) -> Any:
+    if bar is None:
+        return "-"
+    digest = str(bar.get("model_hash") or "")
+    trades = bar.get("trades") or []
+    return Div(
+        Span(f"模型 {digest[:12]}" if digest else "无模型记录", title=digest),
+        *[
+            Div(
+                f"{trade.get('tm', '')} {trade.get('asset', '')} "
+                f"{ {1: '买入', -1: '卖出'}.get(trade.get('side'), trade.get('side', '')) } "
+                f"{trade.get('shares', '')} 股 × {trade.get('price', '')}",
+                title=str(trade.get("tid") or ""),
+            )
+            for trade in trades
+        ],
+        "" if trades else Div("无成交"),
+        cls="whitespace-nowrap text-xs",
+    )
+
+
 def _intraday_row(slot: str, sources: Mapping[str, Mapping[str, Any]]) -> Any:
     shadow = sources.get("dry_run")
     actual = sources.get("actual")
@@ -88,6 +109,8 @@ def _intraday_row(slot: str, sources: Mapping[str, Mapping[str, Any]]) -> Any:
         Td(f"{diff:,.2f}" if diff is not None else "-", cls="text-right"),
         Td(_positions_text(shadow), cls="text-xs"),
         Td(_positions_text(actual), cls="text-xs"),
+        Td(_bar_facts(shadow)),
+        Td(_bar_facts(actual)),
     )
 
 
@@ -102,7 +125,7 @@ def _intraday_rows(bars: list[dict[str, Any]]) -> list[Any]:
         Tr(
             Td(
                 "暂无已闭合 30m bar；缺口会在下一交易时段自动回补。",
-                colspan=6,
+                colspan=8,
                 cls="py-6 text-center text-gray-500",
             )
         )
@@ -140,6 +163,8 @@ def _intraday_section(portfolio_id: str, run: Mapping[str, Any] | None) -> Any:
                         Th("差异", cls="text-right"),
                         Th("影子运行持仓"),
                         Th("实际持仓"),
+                        Th("影子模型与成交"),
+                        Th("实际模型与成交"),
                     ),
                     cls="text-xs text-gray-500 border-b",
                 ),
@@ -391,6 +416,13 @@ def _render_demo(req: Request, layout: MainLayout, view: str) -> Any:
     return render_layout(req, layout)
 
 
+def _factor_alert(portfolio_id: str) -> Any:
+    from quantide.service.session_factors import factor_notice
+
+    notice = factor_notice(tracking_store, portfolio_id)
+    return Div(notice, role="alert", cls="text-amber-700") if notice else None
+
+
 def tracking_page(req: Request) -> Any:
     query = getattr(req, "query_params", {}) or {}
     demo = str(query.get("demo") or "").lower() in {"1", "true", "yes"}
@@ -437,12 +469,9 @@ def tracking_page(req: Request) -> Any:
         latest_model=latest_model,
         toggle=toggle,
     )
-    demo_entry = A(
-        "查看只读示例 →",
-        href=_view_href(portfolio_id, view, demo=True),
-        cls="text-xs text-gray-500 hover:text-gray-900",
+    layout.set_main_block(
+        Div(_factor_alert(portfolio_id), body, cls="mx-auto w-full max-w-[1200px] p-6")
     )
-    layout.set_main_block(Div(demo_entry, body, cls="mx-auto w-full max-w-[1200px] p-6"))
     return render_layout(req, layout)
 
 

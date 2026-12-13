@@ -152,7 +152,7 @@ class TestTushareFetcher:
                     result["type_name"] = "特别处理"
                 return _select_fields(result, fields)
 
-        monkeypatch.setattr(tushare_module.ts, "pro_api", lambda: FakePro())
+        monkeypatch.setattr(tushare_module.ts, "pro_api", lambda *, token: FakePro())
 
     def test_fetch_calendar(self, calendar_data):
         fetched = fetch_calendar(datetime.date(2024, 1, 1))
@@ -527,3 +527,8 @@ class TestTushareFetcher:
         ):
             actual, errors = fetch_bars_ext(dates)
             assert errors[0][0] == "daily"
+
+
+@pytest.fixture(autouse=True)
+def _offline_sdk_token(monkeypatch):
+    monkeypatch.setattr("quantide.data.fetchers.tushare.get_tushare_token", lambda: "test-token")

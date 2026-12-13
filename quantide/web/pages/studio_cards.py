@@ -8,6 +8,7 @@ page module also keeps that module inside the file-size budget.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from fasthtml.common import (
@@ -48,15 +49,19 @@ def percent(value: Any, digits: int = 2) -> str:
 
 def status_badge(item: dict[str, Any]) -> Span:
     status = str(item.get("status_text") or item.get("status") or "")
-    tone = {
-        "PASS": "bg-green-50 text-green-700",
-        "passed": "bg-green-50 text-green-700",
-        "FAIL": "bg-red-50 text-red-700",
-        "failed": "bg-red-50 text-red-700",
-        "done": "bg-blue-50 text-blue-700",
-        "running": "bg-amber-50 text-amber-700",
-    }.get(status, "bg-gray-100 text-gray-600")
-    return Span(status or "—", cls=f"rounded-full px-2 py-0.5 text-xs {tone}")
+    smoke = item.get("smoke_check")
+    if isinstance(smoke, dict) and smoke.get("passed") is False:
+        status = "预检未通过"
+    label = {
+        "done": "已完成",
+        "failed": "未通过",
+        "FAIL": "未通过",
+        "PASS": "通过",
+        "passed": "通过",
+        "INCONCLUSIVE": "证据不足",
+        "running": "进行中",
+    }.get(status, status)
+    return Span(label or "—", cls="rounded-full px-2 py-0.5 text-xs bg-gray-100 text-gray-600")
 
 
 def difference_note(item: dict[str, Any]) -> Any:
@@ -77,7 +82,7 @@ def code_block(item: dict[str, Any], index: int = 0) -> Any:
         return None
     factor_id = str(item.get("factor_id") or "unknown")
     return Details(
-        Summary("查看生成代码（默认折叠）", cls="cursor-pointer text-xs font-medium text-gray-600"),
+        Summary("查看生成代码", cls="cursor-pointer text-xs font-medium text-gray-600"),
         Pre(
             code,
             cls="mt-2 max-h-80 overflow-auto rounded-lg bg-gray-950 p-3 text-xs text-gray-100",
@@ -457,22 +462,48 @@ def budget_note(item: dict[str, Any]) -> Any:
     )
 
 
-def smoke_check_note(item: dict[str, Any]) -> Any:
+def _diagnostic_details(message: str, index: int) -> Any:
+    lines = re.split(r"[ \t]*;;[ \t]*|\r?\n", message)
+    return Details(
+        Summary("查看技术详情", cls="cursor-pointer text-xs text-gray-600"),
+        Pre(
+            "\n".join(lines),
+            cls="mt-2 max-h-60 overflow-auto rounded bg-gray-50 p-3 text-xs",
+            style="white-space:pre-wrap;overflow-wrap:anywhere",
+        ),
+        id=f"smoke-details-{index}",
+        cls="mt-2 min-w-0",
+    )
+
+
+def _smoke_summary(stage: str, message: str) -> str:
+    if stage == "memory":
+        return "插件内存预算不足，未完成预检。请调整内存上限后重试。"
+    if "DatasetRequest_fields=" in message or "SCHEMAS[" in message:
+        return "插件加载时抛出了接口诊断信息，未完成预检。请移除调试代码后重试。"
+    if stage == "ImportError":
+        return "插件未能正常加载，请检查导入和初始化代码。"
+    return "请检查插件声明与代码。"
+
+
+def smoke_check_note(item: dict[str, Any], index: int = 0) -> Any:
     """Surface a failed write-time smoke check next to the generated code."""
     smoke = item.get("smoke_check")
     if not isinstance(smoke, dict) or smoke.get("passed") is not False:
         return None
     stage = str(smoke.get("stage") or "")
     message = str(smoke.get("message") or "")
-    if stage == "memory":
-        return P(
-            f"烟雾预检未通过（{stage}）：{message}。这是内存预算不足，不是代码缺陷。",
-            _budget_link(),
-            cls="mt-1 text-xs text-amber-800",
-        )
-    return P(
-        f"烟雾预检未通过（{stage}）：{message}",
-        cls="mt-1 text-xs text-gray-600",
+    text = _smoke_summary(stage, message)
+    long = len(message) > 150 or "\n" in message or ";;" in message
+    return Div(
+        P(f"烟雾预检未通过 · {stage}" if stage else "烟雾预检未通过", cls="text-sm font-medium"),
+        P(
+            text if long or stage == "memory" or not message else message,
+            _budget_link() if stage == "memory" else None,
+            cls="text-sm text-gray-600 break-words",
+        ),
+        _diagnostic_details(message, index) if long or stage == "memory" and message else None,
+        cls="mt-2 space-y-1 min-w-0",
     )
 
 
@@ -510,6 +541,17 @@ _DETAIL_LABELS = (
 )
 
 
+def request_content(text: str) -> Any:
+    """Keep a sent report readable in both the user bubble and the task card."""
+    summary, _, details = text.partition("\n")
+    if not details or len(text) < 160 or len(summary) > 120:
+        return text
+    return Details(
+        Summary(summary, cls="cursor-pointer"),
+        Div(details, cls="mt-2 whitespace-pre-wrap break-words text-xs"),
+    )
+
+
 def card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) -> Any:
     stage = str(item.get("stage") or "")
     title = str(item.get("title") or stage)
@@ -521,15 +563,16 @@ def card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) 
         )
     ]
     if stage == "understand":
-        children.append(P(str(item.get("request") or ""), cls="mt-1 text-sm text-gray-600"))
+        request = request_content(str(item.get("request") or ""))
+        children.append(Div(request, cls="mt-1 text-sm text-gray-600"))
     if stage == "generate":
-        children.append(smoke_check_note(item))
+        children.append(smoke_check_note(item, index))
         children.append(code_block(item, index))
     if stage in {"wind_tunnel", "repair"}:
         children.append(difference_note(item))
         children.append(orthogonality(item))
         children.append(coverage_note(item))
-    if stage in {"register", "sync", "backtest"}:
+    if stage in {"register", "sync", "backtest", "mapping"}:
         children.append(detail_rows(item))
     if stage in {"wind_tunnel", "repair", "register", "sync", "backtest"}:
         for diagnostic in item.get("diagnostics") or []:

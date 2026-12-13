@@ -8,7 +8,14 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
-from quantide.core.order_execution import BROKER_ORDER_METHODS
+from quantide.core.order_execution import BROKER_ORDER_METHODS, stamp_submit_time
+from quantide.service.minute_checkpoint import (
+    checkpoint,
+    model_digest,
+    restore_checkpoint,
+    save_checkpoint,
+)
+from quantide.service.runtime_quotes import RuntimeQuotes
 from quantide.service.strategy_signals import (
     ACTUAL,
     FAILED,
@@ -91,27 +98,13 @@ class _CloseWindowBroker:
                     object.__getattribute__(self, "__dict__")["missed"] = exc
                     raise
                 object.__getattribute__(self, "__dict__")["delegated"] += 1
-                args, kwargs = _stamp_submit_time(args, kwargs, submit_now)
+                args, kwargs = stamp_submit_time(args, kwargs, submit_now)
                 return await getattr(object.__getattribute__(self, "_broker"), item)(
                     *args, **kwargs
                 )
 
             return guarded
         return object.__getattribute__(self, item)
-
-
-def _stamp_submit_time(
-    args: tuple[Any, ...], kwargs: dict[str, Any], submit_now: datetime.datetime
-) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    """Carry the verified submit instant into the broker's ``order_time``.
-
-    All order methods take ``order_time`` as their fourth positional argument;
-    strategies may pass it either way, so both shapes are handled.
-    """
-    if len(args) > 3:
-        kwargs = {key: value for key, value in kwargs.items() if key != "order_time"}
-        return (*args[:3], submit_now, *args[4:]), kwargs
-    return args, {**kwargs, "order_time": submit_now}
 
 
 def fill_timing(strategy_cls: type[Any], config: dict[str, Any] | None) -> str:
@@ -150,6 +143,7 @@ class StrategySession:
         clock: Any = None,
     ) -> None:
         self.manager = manager
+        self.quotes = RuntimeQuotes(manager, runtime, interval)
         self.runtime = runtime
         self.strategy = strategy
         self.risks = risks
@@ -201,12 +195,15 @@ class StrategySession:
 
     async def start(self) -> None:
         """Initialize the host before the selected risk programs."""
+        self.quotes.refresh()
         for strategy in [self.strategy, *self.risks]:
             await strategy.init()
             await strategy.on_start()
 
     async def stop(self) -> None:
         """Give every strategy an opportunity to release its own resources."""
+        self.quotes.close()
+        self.quotes.release_clock()
         for strategy in [*self.risks, self.strategy]:
             try:
                 await strategy.on_stop()
@@ -215,15 +212,26 @@ class StrategySession:
 
     async def tick(self, now: datetime.datetime) -> None:
         """Run risk checks before dispatching a new host signal."""
+        self.quotes.refresh()
+        if self.interval == "30m" and hasattr(self.strategy, "_last_retrain_slot"):
+            restore_checkpoint(
+                self.manager.tracking_store, self.runtime.runtime_id, "actual", self.strategy, now
+            )
         if hasattr(self.runtime.broker, "set_clock"):
             self.runtime.broker.set_clock(now)
         self.strategy._current_time = now
+        if not self.quotes.factors_ready():
+            if datetime.time(9, 25) <= now.time() <= datetime.time(15):
+                self.manager._sync_strategy_data_alarm(self.runtime, True)
+            return
         await self._check_risk(now)
         if self.interval == "30m":
             await self._minute_signal(now)
         elif self.interval == "1M":
             await self._run_direct(now)
         elif self.queued:
+            if self.runtime.mode == "paper":
+                await self.manager.process_next_open_intents(self.runtime.runtime_id, now)
             await self._daily_signal(now)
         else:
             await self._run_direct(now)
@@ -333,17 +341,13 @@ class StrategySession:
         slot = bar_slot_text(completed)
         signal_date = completed.date().isoformat()
         await self._bar_on_bar(completed, slot=slot, signal_date=signal_date)
-        # A slot that is still waiting for data is retried on a later tick and
-        # may trade then, so its snapshot must stay updatable; a concluded slot
-        # is guarded by ``_signal_already_processed`` above and needs no
-        # second write-once barrier.
+        # Retried waiting slots may gain fills; concluded slots were filtered above.
         self._record_actual_bar(completed, write_once=False)
         self._record_actual_signal(slot=slot, signal_date=signal_date)
         decision = getattr(self.strategy, "_decision", None)
         status = str(decision.get("status") or "") if isinstance(decision, dict) else ""
         if status in RETRYABLE_STATUSES:
-            # The bar is not decided yet: leave ``last_bar`` so a later tick
-            # retries it and a successful run can upgrade the durable record.
+            # Retry until a successful decision upgrades this slot.
             return
         self.manager.tracking_store.update_run(self.runtime.runtime_id, last_signal_slot=slot)
         self.last_bar = completed
@@ -817,7 +821,7 @@ class StrategySession:
             raise
 
     def _previous_actual_trade_ids(self, runtime_id: str) -> set[str]:
-        rows = self.manager.tracking_store.list_bars(runtime_id, source="actual")
+        rows = self.manager.tracking_store.list_bars(runtime_id, source="actual", limit=-1)
         return {
             str(trade.get("tid") or "")
             for row in rows
@@ -862,31 +866,27 @@ class StrategySession:
         ]
 
     def _record_actual_bar(self, completed: datetime.datetime, *, write_once: bool = True) -> None:
-        """Persist the factual account after this real paper bar.
-
-        ``write_once`` makes the snapshot immutable for an ordinary bar.  A
-        retried 30m slot passes ``write_once=False`` because its first attempt
-        may legitimately have ended ``awaiting_data`` and the successful retry
-        owns the fills recorded here.
-        """
+        """Persist a factual bar; waiting slots remain updatable until decided."""
         broker = getattr(self, "broker", None)
         if broker is None:
             return
         slot_text = bar_slot_text(completed)
         store = self.manager.tracking_store
-        if (
-            write_once
-            and store.get_bar(self.runtime.runtime_id, slot_text, source="actual") is not None
-        ):
+        existing = store.get_bar(self.runtime.runtime_id, slot_text, source="actual")
+        if write_once and existing is not None:
             return
         try:
             asset = broker.asset
             from quantide.service.shadow_support import position_snapshots
 
             positions = position_snapshots(broker)
-            trades = self._actual_fills(broker, completed)
+            trades = list((existing or {}).get("trades") or [])
+            trades.extend(self._actual_fills(broker, completed))
             model_ref = str(getattr(self.strategy, "_model_ref", "") or "")
             model_hash = model_ref.rsplit("/", 1)[-1] if model_ref else ""
+            if state := checkpoint(self.strategy):
+                model_hash = model_digest(state)
+                save_checkpoint(store, self.runtime.runtime_id, "actual", state)
             store.save_bar(
                 runtime_id=self.runtime.runtime_id,
                 portfolio_id=self.runtime.portfolio_id,
@@ -944,17 +944,7 @@ class StrategySession:
         signal_date: str | None = None,
         error: Exception | None = None,
     ) -> None:
-        """Persist this instance's own selection for the closed slot it decided on.
-
-        The selection is whatever ``on_bar`` published for *this* call; nothing is
-        inferred from fills, and the shadow instance writes only its own
-        ``source`` key.  When ``on_bar`` raised, a decision published before the
-        failure is kept (an order failure is not a selection failure); only a
-        known slot with no published decision is recorded as ``failed``.
-
-        Signal bookkeeping is diagnostic: a store initialisation/query error is
-        logged and never allowed to escape into matching or replay.
-        """
+        """Keep published decisions even when a subsequent order fails."""
         published = self._published_signal_date()
         resolved = signal_date or published
         if not resolved:

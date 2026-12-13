@@ -2,6 +2,7 @@
 
 import datetime
 import math
+import re
 import threading
 from collections.abc import Iterable
 from typing import Any, cast
@@ -9,20 +10,24 @@ from typing import Any, cast
 import pandas as pd
 import tushare as ts
 
-from quantide.config.settings import get_tushare_token
+from quantide.config.settings import DEFAULT_TIMEZONE, get_tushare_token
 from quantide.core.market_time import market_now
 
 
 def _timestamp(value: Any, now: datetime.datetime) -> datetime.datetime | None:
-    text = str(value or "").strip()
-    if len(text) == 8 and text.count(":") == 2:
+    text = str(value).strip()
+    if not re.match(r"^\d{4}[-/]?\d{2}[-/]?\d{2}[ T]?\d{2}:?\d{2}:?\d{2}", text):
         return None
     try:
         parsed = pd.to_datetime(text, format="%Y%m%d%H%M%S" if text.isdigit() else None)
         if pd.isna(parsed):
             return None
         stamp = parsed.to_pydatetime()
-        return stamp.replace(tzinfo=now.tzinfo) if stamp.tzinfo is None else stamp
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=DEFAULT_TIMEZONE)
+        if now.tzinfo is None:
+            return stamp.astimezone(DEFAULT_TIMEZONE).replace(tzinfo=None)
+        return stamp.astimezone(now.tzinfo)
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -77,7 +82,12 @@ class TushareRealtimeFetcher:
     """Fetch subscribed A-share snapshots and exact same-day price limits."""
 
     def __init__(self, client: Any = None, cancel: threading.Event | None = None) -> None:
-        self.client = client or ts.pro_api(token=get_tushare_token(), timeout=5)
+        if client is None:
+            token = str(get_tushare_token() or "").strip()
+            if not token:
+                raise ValueError("未配置 Tushare token")
+            client = ts.pro_api(token=token, timeout=5)
+        self.client = client
         self._day: datetime.date | None = None
         self._limits: dict[str, dict[str, Any]] = {}
         self._cancel = cancel or threading.Event()

@@ -52,7 +52,7 @@ python -m pip install -e ".[ml30m]"
 
 回测与运行时共用同一份 30 分钟历史库。回测提交前会按策略配置的标的与区间检查是否存在已收盘的 30 分钟 K 线：完全没有数据时任务以中文错误失败并提示补齐分钟行情，不能把空数据当成“无信号”的 0 成交成功。预检不会自动拉取全市场分钟数据，也不会用日线或未收盘 K 线伪造分钟线。
 
-进入仿真前必须通过基于本地 30m 签名行情（`local-30m:`）的策略风洞（S1–S5）并持有当前指纹与一致参数的 `PASS`（由真实回测引擎执行，含完整声明预热 `WARMUP_SESSIONS = 80` / `train_window_bars // 8 + 20`、停牌状态、日线参考帧及 PIT `index_weight` 切片；通过 `--backtest <portfolio_id>`、`--start/--end` 或 Web「在本地行情上重检」触发）。离线样本验证结果标注 `evidence: offline_sample`（`paper_eligible=False`），不可用于清除仿真门禁。此外，30m 策略详情与回测报告页面若检测到 30m/日线口径差异，会展示非阻塞黄色一致性 `WARN` 徽章（不阻断回测与仿真放行）。
+进入仿真前必须通过基于本地 30m 签名行情（`local-30m:`）的策略风洞（S1–S5）并持有当前指纹与一致参数的 `PASS`（由真实回测引擎执行，含完整声明预热 `WARMUP_SESSIONS = 80` / `train_window_bars // 8 + 20`、停牌状态、日线参考帧及 PIT `index_weight` 切片；通过 `--backtest <portfolio_id>`、`--start/--end` 或 Web 策略列表「风洞验证」触发）。离线样本验证结果标注 `evidence: offline_sample`（`paper_eligible=False`），不可用于清除仿真门禁。此外，30m 策略详情与回测报告页面若检测到 30m/日线口径差异，会展示非阻塞黄色一致性 `WARN` 徽章（不阻断回测与仿真放行）。
 
 ## 相关
 

@@ -74,7 +74,7 @@ def test_studio_shows_inline_config_when_ai_is_not_configured() -> None:
 
         response = session.client.get("/factors/studio")
         assert response.status_code == 200
-        assert "AI 写因子" in response.text
+        assert "AI工坊" in response.text
         assert "保存并开始" in response.text
         assert 'name="api_key"' in response.text
         assert "sk-web-secret" not in response.text
@@ -85,7 +85,7 @@ def test_studio_starts_conversation_after_save() -> None:
         session.client.post("/system/ai/save", data=FORM, follow_redirects=False)
         response = session.client.get("/factors/studio")
         assert response.status_code == 200
-        assert "新建会话" in response.text
+        assert "新建因子会话" in response.text
         assert "发送" in response.text
         assert "继续自动修复" not in response.text
         assert "sk-web-secret-4321" not in response.text
@@ -94,6 +94,7 @@ def test_studio_starts_conversation_after_save() -> None:
 def test_studio_chat_layout_keeps_composer_outside_polled_thread() -> None:
     with system_settings_e2e_session() as session:
         session.client.post("/system/ai/save", data=FORM, follow_redirects=False)
+        create_session("已有会话")
         response = session.client.get("/factors/studio")
         assert response.status_code == 200
         tree = lxml.html.fromstring(response.text)
@@ -123,9 +124,11 @@ def test_studio_chat_layout_keeps_composer_outside_polled_thread() -> None:
 
         main = tree.get_element_by_id("studio-main")
         sidebar = tree.get_element_by_id("studio-sidebar")
-        siblings = [child for child in main.getparent() if isinstance(child.tag, str)]
-        assert siblings.index(main) + 1 == siblings.index(sidebar)
-        assert "lg:flex-row" in (main.getparent().get("class") or "")
+        assert sidebar.getparent().get("id") == "layout-sidebar"
+        assert sidebar.xpath("ancestor::aside/following-sibling::main[@id='layout-main-content']")
+        assert not main.xpath(".//*[@id='studio-sidebar']")
+        assert not sidebar.xpath(".//a[@href='/factors/']")
+        assert sidebar.xpath(".//a[@aria-current='page']")
         assert "重命名" in response.text
 
 
@@ -350,7 +353,12 @@ def test_wizard_ai_models_route_returns_models_without_echoing_the_key(monkeypat
     response = asyncio.run(init_wizard_page.list_wizard_ai_models(_Request()))
     payload = json.loads(response.body)
 
-    assert payload == {"ok": True, "models": ["m1", "m2"], "code": "ok", "message": "已获取 2 个模型。"}
+    assert payload == {
+        "ok": True,
+        "models": ["m1", "m2"],
+        "code": "ok",
+        "message": "已获取 2 个模型。",
+    }
     assert "sk-route-secret" not in response.body.decode()
 
 
@@ -485,8 +493,7 @@ def test_design_system_uses_monochrome_combobox_and_form_controls() -> None:
     from pathlib import Path
 
     css = (
-        Path(__file__).resolve().parents[4]
-        / "quantide/web/templates/design-system.css.tmpl"
+        Path(__file__).resolve().parents[4] / "quantide/web/templates/design-system.css.tmpl"
     ).read_text(encoding="utf-8")
 
     assert ".q-combo-option" in css
@@ -506,8 +513,7 @@ def test_design_system_tab_button_overrides_pico_defaults() -> None:
     from pathlib import Path
 
     css = (
-        Path(__file__).resolve().parents[4]
-        / "quantide/web/templates/design-system.css.tmpl"
+        Path(__file__).resolve().parents[4] / "quantide/web/templates/design-system.css.tmpl"
     ).read_text(encoding="utf-8")
 
     assert "button.q-tab {" in css
@@ -521,18 +527,25 @@ def test_design_system_tab_button_overrides_pico_defaults() -> None:
     assert "color: var(--fg-muted) !important" in tab_block
 
 
-def test_studio_offers_the_three_artifact_kinds() -> None:
+def test_studio_offers_the_four_artifact_kinds() -> None:
     with system_settings_e2e_session() as session:
         session.client.post("/system/ai/save", data=FORM, follow_redirects=False)
         response = session.client.get("/factors/studio")
-        assert "新建数据源会话" in response.text
+        menu = lxml.html.fromstring(response.text).get_element_by_id("studio-create-menu")
+        assert menu.tag == "details" and "open" not in menu.attrib
+        assert menu.xpath("normalize-space(./summary/text()[1])") == "＋ 创建会话"
+        assert menu.xpath("./form/button[@name='kind']/@value") == [
+            "factor", "data_provider", "quote_provider", "strategy",
+        ]
+        assert "新建历史数据源会话" in response.text
+        assert "新建实时行情源会话" in response.text
         assert "新建策略会话" in response.text
 
 
 def test_studio_kind_query_creates_a_session_of_that_kind() -> None:
     with system_settings_e2e_session() as session:
         session.client.post("/system/ai/save", data=FORM, follow_redirects=False)
-        for kind, label in (("data_provider", "数据源"), ("strategy", "策略")):
+        for kind, label in (("data_provider", "历史数据源"), ("quote_provider", "实时行情源"), ("strategy", "策略")):
             response = session.client.get(f"/factors/studio/?kind={kind}")
             assert response.status_code == 200
             assert f"当前{label}" in response.text or f"新的 AI {label}会话" in response.text
@@ -546,3 +559,33 @@ def test_studio_ignores_an_unknown_kind_query() -> None:
         response = session.client.get("/factors/studio/?kind=portfolio")
         assert response.status_code == 200
         assert "sk-web-secret-4321" not in response.text
+
+
+def test_workshop_is_a_top_level_destination_and_keeps_session_kinds():
+    with system_settings_e2e_session() as session:
+        client = session.client
+        factor = lxml.html.fromstring(client.get("/factors/").text)
+        header = factor.xpath("//header//a")
+        labels = [link.text_content().strip() for link in header]
+        start = labels.index("因子")
+        assert labels[start : start + 3] == ["因子", "策略", "AI工坊"]
+        studio = header[start + 2]
+        assert studio.get("href") == "/factors/studio/" and not studio.get("hx-get")
+        assert not factor.xpath("//aside//a[contains(@href, '/factors/studio')]")
+        assert "AI 写因子" not in factor.text_content()
+        client.post("/system/ai/save", data=FORM)
+        for kind in ("factor", "data_provider", "quote_provider", "strategy"):
+            created = client.post(
+                "/factors/studio/sessions", data={"kind": kind}, follow_redirects=False
+            )
+            assert created.status_code == 303
+            url = created.headers["location"]
+            assert get_session(url.split("session_id=")[1])["artifact_kind"] == kind
+            page = lxml.html.fromstring(client.get(url).text)
+            assert page.xpath(
+                "//header//a[normalize-space()='AI工坊' and contains(@class,'border-primary')]"
+            )
+            assert page.xpath("//aside//a[@aria-current='page']/@href") == [url]
+        fragment = client.get(url, headers={"HX-Request": "true"})
+        tree = lxml.html.fromstring(fragment.text)
+        assert tree.xpath("//aside[@hx-swap-oob='true']//*[@id='studio-sidebar']")

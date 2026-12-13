@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -325,6 +326,15 @@ def _merge_invariance_checks(
     )
 
 
+def _replay_plugin(plugin: FactorPlugin) -> FactorPlugin:
+    """Give only the shipped objects a worker locator, never an ID lookalike."""
+    from quantide.factors.minute_factors import MINUTE_FACTOR_PLUGINS
+
+    if any(plugin is item for item in MINUTE_FACTOR_PLUGINS):
+        return replace(plugin, source_path=f"builtin:{plugin.factor_id}")
+    return plugin
+
+
 def _future_check(
     frame: pl.DataFrame,
     plugin: FactorPlugin,
@@ -341,6 +351,7 @@ def _future_check(
             message="至少需要 3 个未来截断点",
         )
     checked = _with_availability(frame, date_col)
+    plugin = _replay_plugin(plugin)
 
     def pipeline(data: pl.DataFrame) -> pl.DataFrame:
         if not plugin.source_path:

@@ -122,11 +122,6 @@ factor_app, rt = fast_app(hdrs=AppTheme.headers())
 def _factor_menu(active_url: str = "") -> list[dict[str, Any]]:
     menu: list[dict[str, Any]] = [
         {"title": "因子总览", "url": "/factors/", "active": active_url == "/factors/"},
-        {
-            "title": "AI 写因子",
-            "url": "/factors/studio",
-            "active": active_url.startswith("/factors/studio"),
-        },
     ]
     metadata = factor_metadata()
     for group, ids in feature_groups().items():
@@ -245,6 +240,7 @@ def _status_strip(meta: FactorDefinition, view: TrackingView) -> Div:
                 wind_tunnel_badge(
                     factor_wind_tunnel_badge(meta.factor_id),
                     href=f"/factors/{meta.factor_id}?tab=report",
+                    compact=False,
                 ),
                 _status_badge(view.status),
                 cls="flex items-center gap-2",
@@ -589,7 +585,7 @@ def _report_tab(
         direction_summary(meta, current),
         _metric_cards(current),
         Div(
-            H2("检验报告", cls="text-lg font-semibold text-gray-900"),
+            H2("统计检验报告", cls="text-lg font-semibold text-gray-900"),
             P(
                 "以下指标描述因子与未来收益的统计关系，不代表策略净收益。",
                 cls="mt-1 text-xs text-gray-500",
@@ -741,16 +737,8 @@ def index(req: Request) -> Any:
         Div(
             H1("因子总览", cls="text-2xl font-bold text-gray-900"),
             P(
-                "在策略使用前，先验证因子与未来收益的统计关系。",
+                "风洞验证检查因子计算是否可靠，统计检验报告展示因子与未来收益的历史关系。",
                 cls="mt-1 text-sm text-gray-500",
-            ),
-            A(
-                "✦ AI 写因子（AI 因子工坊）",
-                href="/factors/studio",
-                cls=(
-                    "inline-flex rounded-lg bg-[#e41815] px-4 py-2 text-sm font-medium "
-                    "text-white shadow-sm hover:bg-[#c91512]"
-                ),
             ),
             cls="flex flex-wrap items-end justify-between gap-3",
         ),
@@ -948,14 +936,9 @@ def _render_detail(
     layout = _layout(meta.display_name, f"/factors/{meta.factor_id}")
     content = Div(
         _status_strip(meta, view),
-        A(
-            "✦ 用 AI 继续改进或组合这个因子 →",
-            href="/factors/studio",
-            cls="mt-3 inline-block text-sm font-medium text-[#e41815]",
-        ),
         Div(
             _tab_link(meta.factor_id, "card", "因子卡片", tab == "card"),
-            _tab_link(meta.factor_id, "report", "检验报告", tab == "report"),
+            _tab_link(meta.factor_id, "report", "统计检验报告", tab == "report"),
             cls="mt-4 flex border-b border-gray-100",
         ),
         _card_tab(meta, view)

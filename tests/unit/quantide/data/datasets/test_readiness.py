@@ -882,3 +882,27 @@ def test_corrupt_registry_ready_gate_raises_the_classified_dataset_error(tmp_pat
     assert excinfo.value.cli_diagnostic_code == "INSUFFICIENT_DATA"
     assert "provider_registry_corrupt" in str(excinfo.value)
     assert "registry.json" in str(excinfo.value)
+
+
+@pytest.mark.parametrize('dataset', ['bars:1d', 'limit_price', 'st_status', 'adj_factor'])
+def test_whole_market_coverage_begins_at_first_listing_not_first_download(tmp_path, dataset):
+    days = _window_weekdays()
+    _write_calendar(tmp_path, exchange=('SSE', 'BSE'))
+    root = tmp_path / 'data'
+    securities = pl.DataFrame({'asset': ['600000.SH', '920001.BJ'], 'list_date': [START, days[4]]})
+    securities.write_parquet(root / 'stock_list.parquet')
+    bars = root / 'bars/daily'
+    bars.mkdir(parents=True)
+    frame = pl.DataFrame({
+        'date': days + days[4:], 'asset': ['600000.SH'] * len(days) + ['920001.BJ'] * len(days[4:]),
+    }).with_columns(close=pl.lit(10.), adjust=pl.lit(1.), up_limit=pl.lit(11.), down_limit=pl.lit(9.), is_st=pl.lit(False))
+    frame.write_parquet(bars / 'part.parquet')
+    def gaps(end=END):
+        return local_coverage_gaps(dataset, home=tmp_path, markets=('SH', 'BJ'), start=START, end=end)
+    assert not gaps()
+    assert not gaps(days[3])
+    assert local_coverage_gaps(dataset, home=tmp_path, assets=('920001.BJ',), start=START, end=END)
+    frame.filter((pl.col('asset') != '920001.BJ') | (pl.col('date') != days[4])).write_parquet(bars / 'part.parquet')
+    assert [(x.code, x.market) for x in gaps()] == [('missing_window', 'BJ')]
+    securities.drop('list_date').write_parquet(root / 'stock_list.parquet')
+    assert [(x.code, x.market) for x in gaps(days[3])] == [('missing_market', 'BJ')]

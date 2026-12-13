@@ -165,6 +165,7 @@ def test_f_cb_2_partial_sell_keeps_cost(paper_broker):
     expected_cost = (100 * 10.0 + 100 * 12.0) / 200
     assert paper_broker._positions["AAPL"].price == expected_cost
 
+    paper_broker.settle_t1()
     paper_broker._apply_trade_to_portfolio(
         _make_trade("AAPL", shares=50, price=15.0, side=OrderSide.SELL)
     )
@@ -189,6 +190,7 @@ def test_f_cb_3_full_sell_clears(paper_broker):
     )
     assert "AAPL" in paper_broker._positions
 
+    paper_broker.settle_t1()
     paper_broker._apply_trade_to_portfolio(
         _make_trade("AAPL", shares=100, price=12.0, side=OrderSide.SELL)
     )
@@ -210,6 +212,7 @@ def test_f_cb_2_then_1_partial_sell_then_buy(paper_broker):
     paper_broker._apply_trade_to_portfolio(
         _make_trade("AAPL", shares=100, price=10.0, side=OrderSide.BUY)
     )
+    paper_broker.settle_t1()
     paper_broker._apply_trade_to_portfolio(
         _make_trade("AAPL", shares=50, price=15.0, side=OrderSide.SELL)
     )

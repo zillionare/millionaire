@@ -88,6 +88,13 @@ def _validated_sell_order(
         raise InsufficientPosition(security=asset, amount=shares)
     pos = self._positions[asset]
     self._validate_sell_shares(pos, shares)
+    reserved = sum(
+        max(0.0, order.shares - order.filled)
+        for order in self._active_orders.get(asset, [])
+        if order.side == OrderSide.SELL
+    )
+    if shares > min(pos.shares, pos.avail) - reserved + 1e-7:
+        raise InsufficientPosition(asset, shares)
 
     if price != 0:
         down_limit, up_limit = self._get_price_limits(asset)
@@ -156,6 +163,8 @@ class PaperOrders:
         @property
         def positions(self) -> list[Position]: ...
         def _settle_previous_sessions(self) -> None: ...
+        def require_factors(self, asset: str) -> None: ...
+        def factors_ready(self, symbols: set[str]) -> bool: ...
         def _existing_order_result(self) -> ExecutionResult | None: ...
         def _now(self) -> datetime.datetime: ...
         def _get_today(self) -> datetime.date: ...
@@ -167,11 +176,20 @@ class PaperOrders:
         def _is_halted(self, asset: str) -> bool: ...
         def _validate_sell_shares(self, pos: Position, shares: float) -> None: ...
         def _validate_buy_shares(self, asset: str, shares: float) -> None: ...
+        def _refresh_quote_symbols(self) -> None: ...
+        def _match_opening_order(self, order: Order) -> None: ...
         def _account_snapshot(self) -> Asset: ...
         async def wait(
             self, event_id: Any, timeout: float
         ) -> tuple[ExecutionResult | None, float]: ...
         def awake(self, event_id: Any, result: Any) -> None: ...
+
+    def _register_order(self, order: Order) -> None:
+        """Register under the same account lock as the reservation check."""
+        db.insert_order(order)
+        self._active_orders[order.asset].append(order)
+        self._match_opening_order(order)
+        self._refresh_quote_symbols()
 
     async def buy(
         self,
@@ -202,6 +220,7 @@ class PaperOrders:
         existing = self._existing_order_result()
         if existing is not None:
             return existing
+        self.require_factors(asset)
 
         shares = self.apply_buy_guards(asset, shares, price, order_time)  # type: ignore[attr-defined]
         if shares <= 0:
@@ -229,25 +248,26 @@ class PaperOrders:
                 raise NonMultipleOfLotSize(asset, shares)
             shares = floored
 
-        reserve_price, reserve_amount = _reserve_buy_cash(self, asset, price, shares)
-
-        # 2. 创建订单。预留金额随订单落盘，重启后据此恢复同一笔预留。
-        order = Order(
-            portfolio_id=self.portfolio_id,
-            asset=asset,
-            price=price,
-            shares=shares,
-            side=OrderSide.BUY,
-            bid_type=BidType.MARKET if price == 0 else BidType.FIXED,
-            tm=order_time or self._now(),
-            qtoid=client_order_id.get() or new_uuid_id(),
-            extra=json.dumps({"reserve_amount": reserve_amount, "reserve_price": reserve_price}),
-        )
-        db.insert_order(order)
-
-        # 3. 加入等待队列
         with self._lock:
-            self._active_orders[asset].append(order)
+            if (existing := self._existing_order_result()) is not None:
+                return existing
+            reserve_price, reserve_amount = _reserve_buy_cash(self, asset, price, shares)
+
+            # 2. 创建订单。预留金额随订单落盘，重启后据此恢复同一笔预留。
+            order = Order(
+                portfolio_id=self.portfolio_id,
+                asset=asset,
+                price=price,
+                shares=shares,
+                side=OrderSide.BUY,
+                bid_type=BidType.MARKET if price == 0 else BidType.FIXED,
+                tm=order_time or self._now(),
+                qtoid=client_order_id.get() or new_uuid_id(),
+                extra=json.dumps(
+                    {"reserve_amount": reserve_amount, "reserve_price": reserve_price}
+                ),
+            )
+            self._register_order(order)
 
         # 4. 等待结果
         # 使用父类 AbstractBroker 的 wait 方法，它会返回 (result, cost_time)
@@ -289,6 +309,7 @@ class PaperOrders:
         existing = self._existing_order_result()
         if existing is not None:
             return existing
+        self.require_factors(asset)
 
         if self._dry_run:
             self._dry_run_signals.append(
@@ -302,12 +323,11 @@ class PaperOrders:
             )
             return ExecutionResult(qt_oid="dry-run", trades=[])
 
-        # 1. 检查持仓
-        order = _validated_sell_order(self, asset, shares, price, order_time)
-        db.insert_order(order)
-
         with self._lock:
-            self._active_orders[asset].append(order)
+            if (existing := self._existing_order_result()) is not None:
+                return existing
+            order = _validated_sell_order(self, asset, shares, price, order_time)
+            self._register_order(order)
 
         res, _ = await self.wait(order.qtoid, timeout)
         if res is None:
@@ -422,6 +442,7 @@ class PaperOrders:
             成交结果
         """
         _validate_paper_order_options(kwargs)
+        self.require_factors(asset)
         if asset not in self._positions:
             return ExecutionResult.empty()
 
@@ -521,6 +542,7 @@ class PaperOrders:
         if ref_price <= 0:
             return ExecutionResult.empty()
 
+        self.require_factors(asset)
         total = self.total_assets
         target_val = total * target_pct
 
@@ -564,6 +586,7 @@ class PaperOrders:
                 self._active_orders[asset].remove(order)
                 if not self._active_orders[asset]:
                     del self._active_orders[asset]
+                self._refresh_quote_symbols()
                 trades = self._order_trades.pop(qt_oid, [])
                 self.awake(qt_oid, ExecutionResult(qt_oid=qt_oid, trades=trades))
                 return
@@ -578,13 +601,11 @@ class PaperOrders:
             }:
                 self._persist_cancellation(stored)
 
-    def _persist_cancellation(self, order: Order) -> None:
+    def _persist_cancellation(self, order: Order, reason: str = "Canceled by user") -> None:
         status = OrderStatus.PARTSUCC_CANCEL if order.filled > 0 else OrderStatus.CANCELED
-        db.update_order(
-            order.qtoid, status=status.value, status_msg="Canceled by user", filled=order.filled
-        )
+        db.update_order(order.qtoid, status=status.value, status_msg=reason, filled=order.filled)
         order.status = status
-        order.status_msg = "Canceled by user"
+        order.status_msg = reason
 
     async def cancel_all_orders(self, side: OrderSide | None = None) -> None:
         """Cancel a snapshot of the active queue through the same durable acknowledgement path."""
@@ -624,6 +645,10 @@ class PaperOrders:
         with self._lock:
             today = self._get_today()
 
+            self._settle_previous_sessions()
+            if not self.factors_ready(set()):
+                # Keep the last confirmed durable snapshot as the restart basis.
+                raise RuntimeError(f"{today} 缺少持仓复权因子，暂不写入日终快照")
             # Sync positions with latest prices
 
             for asset, pos in self._positions.items():

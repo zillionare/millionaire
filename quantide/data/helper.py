@@ -7,6 +7,19 @@ from loguru import logger
 DataFrame = pd.DataFrame | pl.DataFrame | pl.LazyFrame
 
 
+def _adjust_prices(frame: pl.LazyFrame, factor: str, *, forward: bool) -> pl.LazyFrame:
+    """Use the same basis for historical price bands as for their corresponding bars."""
+    column = pl.col(factor)
+    anchor = column.last() if forward else column.first()
+    ratio = column / anchor.over("asset")
+    names = frame.collect_schema().names()
+    prices = ("open", "high", "low", "close", "up_limit", "down_limit")
+    expressions = [(pl.col(key) * ratio).alias(key) for key in prices if key in names]
+    if forward and "volume" in names:
+        expressions.append((pl.col("volume") / ratio).alias("volume"))
+    return frame.with_columns(expressions)
+
+
 @overload
 def qfq_adjustment(
     df: pd.DataFrame | pl.DataFrame | pl.LazyFrame,
@@ -59,30 +72,7 @@ def qfq_adjustment(
         lf = df
 
     # 按asset分组，计算每个股票的最新复权因子
-    result = (
-        lf.with_columns([pl.col(adj_factor_col).last().over("asset").alias("latest_adj_factor")])
-        .with_columns(
-            [
-                # 前复权价格计算：price * adj_factor / latest_adj_factor
-                (pl.col("open") * pl.col(adj_factor_col) / pl.col("latest_adj_factor")).alias(
-                    "open"
-                ),
-                (pl.col("high") * pl.col(adj_factor_col) / pl.col("latest_adj_factor")).alias(
-                    "high"
-                ),
-                (pl.col("low") * pl.col(adj_factor_col) / pl.col("latest_adj_factor")).alias("low"),
-                (pl.col("close") * pl.col(adj_factor_col) / pl.col("latest_adj_factor")).alias(
-                    "close"
-                ),
-                # 前复权成交量计算：volume * latest_adj_factor / adj_factor（反向调整）
-                (pl.col("volume") * pl.col("latest_adj_factor") / pl.col(adj_factor_col)).alias(
-                    "volume"
-                ),
-            ]
-        )
-        .drop("latest_adj_factor")
-    )
-
+    result = _adjust_prices(lf, adj_factor_col, forward=True)
     if eager_mode:
         return result.collect()
 
@@ -140,25 +130,7 @@ def hfq_adjustment(
         assert isinstance(df, pl.LazyFrame)
         lf = df
 
-    result = (
-        lf.with_columns([pl.col(adj_factor_col).first().over("asset").alias("base_adj_factor")])
-        .with_columns(
-            [
-                # 后复权价格计算：price * adj_factor / base_adj_factor
-                # 以最早的复权因子为基准，后续价格根据复权因子调整
-                (pl.col("open") * pl.col(adj_factor_col) / pl.col("base_adj_factor")).alias("open"),
-                (pl.col("high") * pl.col(adj_factor_col) / pl.col("base_adj_factor")).alias("high"),
-                (pl.col("low") * pl.col(adj_factor_col) / pl.col("base_adj_factor")).alias("low"),
-                (pl.col("close") * pl.col(adj_factor_col) / pl.col("base_adj_factor")).alias(
-                    "close"
-                ),
-                # 后复权成交量：不调整，保持原始值
-                pl.col("volume").alias("volume"),
-            ]
-        )
-        .drop("base_adj_factor")
-    )
-
+    result = _adjust_prices(lf, adj_factor_col, forward=False)
     if eager_mode:
         return result.collect()
 

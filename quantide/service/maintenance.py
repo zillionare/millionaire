@@ -750,12 +750,18 @@ def snapshot_accounts() -> str:
 
     registry = BrokerRegistry()
     count = 0
+    errors: list[str] = []
     for item in registry.list():
         broker = registry.get(item["kind"], item["id"])
         on_day_close = getattr(broker, "on_day_close", None)
         if callable(on_day_close):
-            asyncio.run(on_day_close())
-            count += 1
+            try:
+                asyncio.run(on_day_close())
+                count += 1
+            except Exception as exc:
+                errors.append(f"{item['id']}: {exc}")
+    if errors:
+        raise RuntimeError(f"已保存 {count} 个账户的日终快照，失败：" + "; ".join(errors))
     return f"已保存 {count} 个账户的日终快照"
 
 

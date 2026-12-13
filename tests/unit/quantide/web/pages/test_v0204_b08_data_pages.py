@@ -190,7 +190,7 @@ def test_mkt_tab_nav_renders():
     assert "overview" in text
     assert "verify" in text
     assert "update" in text
-    assert "browse" in text
+    assert "tab=browse" not in text  # Browsing moved to /system/market/.
 
 
 @pytest.mark.asyncio

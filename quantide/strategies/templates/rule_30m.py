@@ -58,6 +58,7 @@ class Rule30mStrategy(BaseStrategy):
 
     async def on_bar(self, tm: datetime.datetime) -> None:
         """Decide on each closed 30-minute bar; forming bars never trigger."""
+        self._data_missing = False
         for asset in self.symbols:
             bars = self.get_bars(
                 asset,
@@ -67,6 +68,10 @@ class Rule30mStrategy(BaseStrategy):
                 include_forming_bar=False,
             )
             if bars is None or bars.is_empty() or len(bars) < self.slow + 1:
+                continue
+            if bars["date"].max() != tm.replace(tzinfo=None):
+                self._data_missing = True
+                self.log(f"{asset} 缺少 {tm} 已闭合行情，跳过旧槽")
                 continue
             self.completed_bars += 1
             await self._maybe_trade(asset, bars, tm)

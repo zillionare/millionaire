@@ -44,6 +44,8 @@ def configure_wizard_realtime(form: Mapping[str, object]) -> None:
         raise ValueError("当前 Tushare 账号未检测到 rt_k 实时快照权限，请选择其它实时行情方案。")
     if choice == "extension" and not quote_provider_enabled():
         raise ValueError("请先启用自定义行情扩展，再选择该实时行情方案。")
+    if choice == "workshop" and realtime_source() == "workshop":
+        return
     if choice not in {"tushare", "tencent", "extension", "none"}:
         raise ValueError("请选择有效的实时行情方案。")
     try:

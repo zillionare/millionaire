@@ -37,7 +37,7 @@ def test_preset_page_lists_persisted_preset(preset_home: Path) -> None:
     html = to_xml(strategy_presets.preset_index(None, {"auth": "admin"}))
 
     assert "web_preset" in html
-    assert "一键消融对比" in html
+    assert "组合回测对比" in html
 
 
 def test_preset_route_precedes_strategy_detail() -> None:
@@ -100,7 +100,7 @@ def test_ablation_route_runs_calculation_in_worker_thread(
     assert called[0].baseline_preset_id == "base"
     assert called[0].start == dt.date(2024, 1, 2)
     assert "variant" in html
-    assert "2.00%" in html
+    assert "+2.00 个百分点" in html
 
 
 def test_ablation_route_refuses_strict_removal_until_subprocess_isolation(
@@ -142,7 +142,7 @@ def test_ablation_route_refuses_strict_removal_until_subprocess_isolation(
     assert "--remove-source-interval" in message
 
     html = to_xml(strategy_presets.preset_index(_FakeRequest(FormData()), {"auth": "admin"}))
-    assert "严格源周期消融" in html
+    assert "严格源周期消融" not in html
     assert 'name="remove_source_interval"' not in html
 
 
@@ -176,7 +176,7 @@ def test_copying_an_example_from_the_page_creates_a_new_combination(preset_home:
     assert response.status_code == 303
     copied = list((preset_home / "presets").glob("ml_stock_selection_daily_copy.json"))
     assert copied
-    saved = strategy_presets.load_preset("ml_stock_selection_daily_copy")
+    saved = factor_presets.load_preset("ml_stock_selection_daily_copy")
     assert saved.name == "机器学习选股 副本"
     assert saved.label_kind is None
     # The read-only example itself is never written.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from quantide.core.enums import FrameType
 from quantide.core.order_execution import BROKER_ORDER_METHODS
@@ -167,6 +167,12 @@ class StrategyBrokerProxy:
         return await self._broker.trade_target_pct(**kwargs)
 
 
+class DailyIntentSink(Protocol):
+    """Persist or stage a daily next-open intent."""
+
+    def enqueue_next_open_intent(self, **kwargs: Any) -> object: ...
+
+
 class NextOpenBrokerProxy:
     """Turn strategy orders into durable next-trading-day-open intents."""
 
@@ -180,7 +186,7 @@ class NextOpenBrokerProxy:
         portfolio_id: str,
         strategy_id: str,
         signal_date: datetime.date,
-        store: TrackingStore | None = None,
+        store: DailyIntentSink | TrackingStore | None = None,
     ) -> None:
         self._broker = broker
         self._store = store or tracking_store
@@ -194,13 +200,22 @@ class NextOpenBrokerProxy:
 
     def _target_date(self) -> datetime.date:
         try:
-            return calendar.day_shift(self._signal_date, 1)
+            target = calendar.day_shift(self._signal_date, 1)
+            if target > self._signal_date:
+                return target
         except Exception:
-            return self._signal_date + datetime.timedelta(days=1)
+            pass
+        # A truncated calendar may clamp the shift to the last row, even before T.
+        target = self._signal_date + datetime.timedelta(days=1)
+        while target.weekday() >= 5:
+            target += datetime.timedelta(days=1)
+        return target
 
     def _enqueue(
         self, method: str, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> ExecutionResult:
+        if len(args) > 3:
+            args = (*args[:3], None, *args[4:])
         key_payload = {
             "method": method,
             "args": list(args),

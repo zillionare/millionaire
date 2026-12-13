@@ -323,6 +323,9 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         existing = self.get_active_backtest_deployment(run.portfolio_id, "paper")
         if existing is not None:
             return existing
+        from quantide.service.preopen import require_source
+
+        require_source(market_data)
         effective_config = normalize_fee_keys(config if config is not None else run.config)
         self._validate_config_interval(effective_config, run.interval)
         verdict = self._require_simulation_gate(
@@ -670,7 +673,10 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         **params: Any,
     ) -> StrategyRuntime:
         from quantide.service.paper_admission import trusted_runtime_plan
+        from quantide.service.preopen import require_source
 
+        if params["mode"] == "paper":
+            require_source(params["market_data"])
         if not gate_meta.get("gate_verified"):
             self._require_restart_gate(
                 params["mode"],
@@ -953,9 +959,9 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
         return build_live_risk_strategies(strategy_cls, broker, config, frame_type=frame_type)
 
     def _extract_symbols(self, config: dict[str, Any]) -> list[str]:
-        from quantide.service.shadow_support import config_symbols
+        from quantide.service.shadow_support import quote_symbols
 
-        return config_symbols(config)
+        return quote_symbols(config)
 
 
 strategy_runtime_manager = StrategyRuntimeManager()

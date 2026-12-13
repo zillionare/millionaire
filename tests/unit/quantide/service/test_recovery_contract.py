@@ -162,6 +162,10 @@ async def test_accepted_next_open_order_reconciles_without_duplicate(broker, tmp
     manager = RuntimeIntentExecution()
     manager.get_runtime = lambda _: runtime
     manager.tracking_store = store
+    from quantide.core.domain.events import QuoteSnapshot
+    broker._market_data = SimpleNamespace(snapshot=lambda _: {
+        SYMBOL: QuoteSnapshot(SYMBOL, 10, open=10, ts=DAY, volume=1)
+    })
     original_buy = broker.buy
 
     async def accepted_then_disconnected(*args, **kwargs):

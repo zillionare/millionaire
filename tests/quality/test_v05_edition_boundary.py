@@ -56,10 +56,11 @@ class CeBoundaryTest(unittest.TestCase):
                 )
 
         with (
-            patch.object(tushare, "_ensure_tushare_token", lambda: None),
-            patch.object(tushare.ts, "pro_api", lambda: _Pro()),
+            patch.object(tushare, "_ensure_tushare_token", lambda: "mock-token"),
+            patch.object(tushare.ts, "pro_api", return_value=_Pro()) as client,
         ):
             frame, errors = tushare.fetch_daily_basic(__import__("datetime").date(2024, 1, 2))
+        client.assert_called_once_with(token="mock-token")
         self.assertEqual(seen, ["ts_code,trade_date,total_mv,circ_mv"])
         self.assertEqual(list(frame.columns), ["asset", "date", "total_mv", "circ_mv"])
         self.assertEqual(errors, [])

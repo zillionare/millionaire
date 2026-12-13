@@ -57,6 +57,17 @@ def frame_for(slot: datetime.datetime) -> pl.DataFrame | None:
 
 
 def with_calendar(module: Any) -> None:
+    from quantide.data.models.daily_bars import daily_bars
+
+    # This two-day oracle has no ex-date. Both processes must still have
+    # explicit evidence of an unchanged factor, rather than rely on missing data.
+    def references(assets, start, end):
+        return pl.DataFrame([
+            {"asset": asset, "date": day, "adjust": 1.0}
+            for asset in assets for day in DAYS if start <= day <= end
+        ])
+
+    daily_bars.get_close_adjust_factor = references
     ordered = slots()
     following = dict(zip(ordered, ordered[1:], strict=False))
     module.calendar.is_trade_day = lambda _day: True

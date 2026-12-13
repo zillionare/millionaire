@@ -53,7 +53,7 @@ def test_overview_tab_size_in_gb_branch():
         mock_bars.start = "2024-01-01"
         mock_bars.end = "2024-06-30"
         mock_bars.total_dates = 100
-        mock_bars.size = 2 * 1024 * 1024 * 1024  # 2 GB
+        mock_bars.storage_bytes = 2 * 1024 * 1024 * 1024  # 2 GB
         mock_cal.last_trade_date = MagicMock(return_value="2024-06-30")
         out = _OverviewTab()
     text = str(out)
@@ -67,7 +67,7 @@ def test_overview_tab_size_in_mb_branch_stale_data():
         mock_bars.start = "2024-01-01"
         mock_bars.end = "2024-06-28"
         mock_bars.total_dates = 100
-        mock_bars.size = 5 * 1024 * 1024  # 5 MB
+        mock_bars.storage_bytes = 5 * 1024 * 1024  # 5 MB
         mock_cal.last_trade_date = MagicMock(return_value="2024-06-30")
         out = _OverviewTab()
     text = str(out)
@@ -95,7 +95,7 @@ def test_overview_tab_no_last_trade_date_not_stale():
         mock_bars.start = "2024-01-01"
         mock_bars.end = "2024-06-30"
         mock_bars.total_dates = 50
-        mock_bars.size = 1024  # tiny
+        mock_bars.storage_bytes = 1024  # tiny
         mock_cal.last_trade_date = MagicMock(return_value=None)
         out = _OverviewTab()
     text = str(out)

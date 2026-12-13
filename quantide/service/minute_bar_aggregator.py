@@ -23,6 +23,8 @@ from loguru import logger
 
 from quantide.core.domain.events import QuoteSnapshot
 from quantide.core.enums import FrameType
+from quantide.core.market_time import market_now
+from quantide.service.paper_support import exchange_naive, quote_moment
 
 #: 采样间隔（秒）
 DEFAULT_SAMPLE_INTERVAL = 60.0
@@ -33,7 +35,7 @@ AFTERNOON = (datetime.time(13, 0), datetime.time(15, 0))
 
 def _naive(value: datetime.datetime) -> datetime.datetime:
     """去掉时区，统一存 naive 时间。"""
-    return value.replace(tzinfo=None) if value.tzinfo is not None else value
+    return exchange_naive(value) or value
 
 
 class QuoteSource(Protocol):
@@ -77,7 +79,7 @@ class MinuteBarAggregator:
         calendar: CalendarPort | None = None,
     ) -> None:
         self._market_data = market_data
-        self._clock: Callable[[], datetime.datetime] = clock or datetime.datetime.now
+        self._clock: Callable[[], datetime.datetime] = clock or market_now
         if calendar is None:
             from quantide.data.models.calendar import calendar as default_calendar
 
@@ -85,6 +87,7 @@ class MinuteBarAggregator:
         self._calendar = calendar
         self._interval = float(interval)
         self._assets: set[str] = set()
+        self._interests: dict[object, set[str]] = {}
         self._completed: dict[datetime.date, dict[str, list[dict[str, Any]]]] = {}
         self._forming: dict[str, dict[str, Any]] = {}
         self._last_completed: dict[str, datetime.datetime] = {}
@@ -101,6 +104,14 @@ class MinuteBarAggregator:
         """登记需要合成的标的（策略读取时自动调用）。"""
         with self._lock:
             self._assets.update(str(a) for a in assets if str(a).strip())
+
+    def set_interest(self, owner: object, symbols: set[str]) -> None:
+        """Keep runtime demand independent of ad-hoc history subscriptions."""
+        with self._lock:
+            if symbols:
+                self._interests[owner] = symbols.copy()
+            else:
+                self._interests.pop(owner, None)
 
     def ensure_started(self) -> None:
         """确保后台采样线程已启动（无行情源时不启动）。"""
@@ -147,7 +158,7 @@ class MinuteBarAggregator:
             self._finalize_due(now)
             if not self.is_session(now) or not self._calendar.is_trade_day(now):
                 return
-            assets = sorted(self._assets)
+            assets = sorted(self._assets.union(*self._interests.values()))
         if not assets or self._market_data is None:
             return
         try:
@@ -176,15 +187,15 @@ class MinuteBarAggregator:
         cum_volume = float(cast(float | int | str, _quote_field(quote, "volume") or 0.0))
         cum_amount = float(cast(float | int | str, _quote_field(quote, "amount") or 0.0))
         ts = _quote_field(quote, "ts")
-        if isinstance(ts, datetime.datetime):
-            ts = _naive(ts)
-            sample_day = ts.date()
-        else:
-            sample_day = now.date()
-        if sample_day != now.date():
-            # 行情时间戳不是今天（收盘后残留），不参与合成。
+        instant = quote_moment({"ts": ts}) if ts is not None else now
+        if (
+            not instant
+            or instant.date() != now.date()
+            or instant > now
+            or not self.is_session(instant)
+        ):
             return
-        bucket = _naive(cast(datetime.datetime, self._calendar.ceiling(now, FrameType.MIN30)))
+        bucket = _naive(cast(datetime.datetime, self._calendar.ceiling(instant, FrameType.MIN30)))
 
         with self._lock:
             self._update(asset, price, cum_volume, cum_amount, bucket)

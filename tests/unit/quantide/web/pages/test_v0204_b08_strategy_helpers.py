@@ -709,27 +709,31 @@ def test_trade_result_has_order_none():
 
 
 # ---------------------------------------------------------------------------
-# gateway_broker helpers (skip — class not importable)
+# Gateway compatibility facade: no external adapter or live service required.
 # ---------------------------------------------------------------------------
 
 
-def test_empty_history_frame():
-    """[AC-NFR1101-02] Skipped: GatewayBroker requires live app context.
+def test_empty_history_frame(monkeypatch):
+    """[AC-NFR1101-02] A missing provider returns an empty, typed extended bar."""
+    import polars as pl
+    from quantide.core.runtime import gateway_legacy
 
-    `quantide.gateway` is not importable in the unit-test environment
-    (no live gateway / app context). Replaced the prior `pass` placeholder
-    (flagged by Prism M2) with an explicit skip so the test no longer
-    inflates pass counts without exercising code.
-    """
-    pytest.skip("GatewayBroker not importable without live app context")
+    monkeypatch.setattr(gateway_legacy, "daily_bars", None)
+    broker = gateway_legacy.GatewayBrokerWrapper(MagicMock())
+    frame = broker.get_history("000001.SZ", 5)
+    assert frame.is_empty() and frame.schema["date"] == pl.Date
+    assert all(frame.schema[c] == pl.Float64 for c in ("close", "adjust", "up_limit", "down_limit"))
 
 
 def test_gateway_broker_basic():
-    """[AC-NFR1101-02] Skipped: GatewayBroker requires live app context.
+    """[AC-NFR1101-02] Inspect a virtual clock without calling a broker."""
+    from quantide.core.runtime.gateway_legacy import GatewayBrokerWrapper
 
-    See `test_empty_history_frame` rationale.
-    """
-    pytest.skip("GatewayBroker not importable without live app context")
+    adapter = MagicMock()
+    broker = GatewayBrokerWrapper(adapter, portfolio_id="offline")
+    broker.set_clock(datetime.datetime(2024, 1, 3, 9, 25))
+    assert broker.portfolio_id == "offline" and broker._today() == datetime.date(2024, 1, 3)
+    assert not broker.deferred_orders and not adapter.mock_calls
 
 
 # ---------------------------------------------------------------------------

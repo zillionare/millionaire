@@ -184,6 +184,7 @@ def _normalize_limits(frame: Any, dt: datetime.date) -> pl.DataFrame:
             pl.col("up_limit").cast(pl.Float64).fill_null(0.0),
             pl.col("down_limit").cast(pl.Float64).fill_null(0.0),
         )
+        .filter(pl.col("date") == dt)
         .unique(subset=["date", "asset"], keep="last")
         .sort(["date", "asset"])
     )

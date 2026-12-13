@@ -58,8 +58,8 @@ class TusharePublisher:
             self._cancel.clear()
             scheduler.add_job(
                 self.publish_once,
-                "interval",
-                seconds=60,
+                "cron",
+                second=0,
                 id=JOB_ID,
                 replace_existing=True,
                 coalesce=True,
@@ -77,9 +77,9 @@ class TusharePublisher:
 
         now = self._clock()
         with self._lock:
-            if not self._scheduled or not MinuteBarAggregator.is_session(
-                now.replace(second=0, microsecond=0)
-            ):
+            auction = datetime.time(9, 25) <= now.time() < datetime.time(9, 30)
+            session = MinuteBarAggregator.is_session(now.replace(second=0, microsecond=0))
+            if not self._scheduled or not (auction or session):
                 return 0
             if not (self._calendar or calendar).is_trade_day(now):
                 return 0

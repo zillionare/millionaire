@@ -166,3 +166,56 @@ def test_each_shadow_slot_records_the_ml_decision(shadow_market, monkeypatch):
     statuses = {str(item.status or "") for item in recorded}
     assert statuses & {"ready", "empty"}
     assert any(item.engine == "LightGBM" for item in recorded)
+
+
+def test_training_watermark_and_rankings_survive_restart(shadow_market, monkeypatch):
+    from quantide.service.strategy_signals import SHADOW, store_for
+    from quantide.strategies.example import lightgbm_30m
+
+    # The loader retains the prior built-in while discovery exposes a new
+    # class object from the same definition. Keep the replacement test-local.
+    reloaded = type(
+        LightGBM30mStrategy.__name__,
+        LightGBM30mStrategy.__bases__,
+        {
+            "__module__": LightGBM30mStrategy.__module__,
+            "PARAMS": LightGBM30mStrategy.PARAMS,
+            "__init__": LightGBM30mStrategy.__init__,
+        },
+    )
+    monkeypatch.setattr(lightgbm_30m, "LightGBM30mStrategy", reloaded)
+
+    trained = []
+    original = LightGBM30mStrategy.maybe_retrain
+
+    def observe(self, tm, elapsed_bars):
+        success = original(self, tm, elapsed_bars)
+        if success:
+            trained.append(tm)
+        return success
+
+    monkeypatch.setattr(LightGBM30mStrategy, "maybe_retrain", observe)
+    straight = _store(shadow_market, "continuous.db")
+    end = dt.datetime.combine(DAYS[-1], SLOTS[-1])
+    assert _run(straight, end, monkeypatch) == 32
+    assert len(trained) == 1
+    resumed = _store(shadow_market, "resumed.db")
+    assert _run(resumed, dt.datetime.combine(DAYS[2], SLOTS[-1]), monkeypatch) == 24
+    assert _run(TrackingStore(resumed.path), end, monkeypatch) == 8
+    assert len(trained) == 2 and trained[0] == trained[1]
+
+    def decisions(store):
+        rows = store_for(store.path).recent("paper:p1", source=SHADOW, limit=32, bar_interval="30m")
+        assert len(rows) == 32
+        return [(r.slot, r.candidates, r.targets) for r in rows]
+
+    assert decisions(straight) == decisions(resumed)
+
+    def ledger(store):
+        rows = store.list_bars("paper:p1", source="dry_run")
+        assert len(rows) == 32
+        assert rows[-1]["model_hash"]
+        keys = ("bar_slot", "cash", "positions", "trades", "nav", "model_hash")
+        return [tuple(r[key] for key in keys) for r in rows]
+
+    assert ledger(straight) == ledger(resumed)

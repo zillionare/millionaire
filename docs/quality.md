@@ -58,6 +58,10 @@ python -m unittest discover -s tests/quality -v
 
 七个 CE 内置策略的按需数值回归另见[内置策略数值回归](builtin-strategy-regression.md)：只有独立预期与真实回测逐项匹配才能报告该场景通过，不能用风洞、历史报告或两次相同的生产输出替代。
 
+### 内置因子发布门禁
+
+单元测试遍历 `FEATURE_COLS` 和 `MINUTE_FACTOR_IDS`，用离线样本执行真实因子风洞；逐项要求 `PASS`，分钟因子还必须有冷、热两个分支的扰动证据。任一失败或证据不足都不能发布。因子实现或风洞代码变更时，先运行 `tests/unit/quantide/audit/test_builtin_release.py` 和 `tests/unit/quantide/factors/test_minute_plugin_discovery.py`。确认每个因子通过并审查实现变更后，才可用校验给出的摘要更新 `quantide/service/factor_qualification.py` 中的 `_RELEASE_DIGEST`，再完整重跑。该摘要用于展示发布验证，不向用户本地风洞账本写入任何记录。
+
 ## 日常 CI
 
 `.github/workflows/ci.yml` 是 PR、分支 push、手工及 release 共用入口：

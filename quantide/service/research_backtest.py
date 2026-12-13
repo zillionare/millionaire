@@ -24,9 +24,10 @@ from quantide.service.factor_audit import (
 from quantide.service.factor_presets import (
     FactorPreset,
     class_interval,
-    load_preset,
+    resolve_preset_selection,
     resolve_strategy,
     strategy_interval,
+    validate_preset,
 )
 from quantide.service.metrics import metrics
 from quantide.service.runner import BacktestRunner
@@ -622,11 +623,11 @@ class AblationStudySpec:
             if any(str(key) == "features" for key in self.params):
                 raise ValueError("严格来源周期消融的共享参数不能覆盖 features")
         elif not 1 <= len(self.variant_preset_ids) <= 5:
-            raise ValueError("消融对比需要 1~5 个 Variant 组合")
+            raise ValueError("请选择 1 至 5 个对比组合。")
         if len(set(self.variant_preset_ids)) != len(self.variant_preset_ids):
-            raise ValueError("Variant 组合不能重复")
+            raise ValueError("对比组合不能重复。")
         if self.baseline_preset_id in self.variant_preset_ids:
-            raise ValueError("Baseline 不能同时作为 Variant")
+            raise ValueError("基准组合不能同时作为对比组合。")
         if self.start > self.end:
             raise ValueError("开始日期不能晚于结束日期")
 
@@ -704,13 +705,12 @@ def run_ablation(spec: AblationStudySpec) -> dict[str, Any]:
 
     from quantide.service.research_cli import _ensure_data
 
-    _ensure_data()
-    baseline_preset = load_preset(spec.baseline_preset_id)
-    variants = [load_preset(preset_id) for preset_id in spec.variant_preset_ids]
+    baseline_preset = validate_preset(resolve_preset_selection(spec.baseline_preset_id))
+    variants = [validate_preset(resolve_preset_selection(key)) for key in spec.variant_preset_ids]
     strategy_id = spec.strategy_id or baseline_preset.strategy_id
     for preset in (baseline_preset, *variants):
         if preset.strategy_id != strategy_id:
-            raise ValueError("Baseline/Variant 必须绑定同一策略")
+            raise ValueError("基准组合和对比组合必须使用同一策略。")
     strategy_cls = resolve_strategy(strategy_id)
     baseline_config = _config_for(strategy_id, baseline_preset, None)
     baseline_contract = _effective_contract(baseline_config, strategy_cls)
@@ -721,8 +721,9 @@ def run_ablation(spec: AblationStudySpec) -> dict[str, Any]:
         )
         if conflicts:
             raise ValueError(
-                "Variant 必须保持与 Baseline 相同的有效选池/执行合同: " + ", ".join(conflicts)
+                "请保持组合的选股范围和交易条件相同，当前差异：" + ", ".join(conflicts)
             )
+    _ensure_data()
     fixed = _shared_fixed(spec, baseline_config, strategy_cls)
     baseline = run_single_backtest(
         strategy_id,
@@ -746,6 +747,14 @@ def run_ablation(spec: AblationStudySpec) -> dict[str, Any]:
     return {
         "spec": _spec_payload(spec),
         "strategy_id": strategy_id,
+        "preset_names": {
+            key: preset.name
+            for key, preset in zip(
+                (spec.baseline_preset_id, *spec.variant_preset_ids),
+                (baseline_preset, *variants),
+                strict=True,
+            )
+        },
         "baseline": baseline,
         "variants": [_comparison(baseline, run) for run in runs],
     }

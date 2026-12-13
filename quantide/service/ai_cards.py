@@ -32,6 +32,9 @@ def wind_card(result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, An
         first_difference=result.get("first_difference"),
         diagnostics=result.get("diagnostics") or [],
         budget_limited=bool(result.get("budget_limited")),
+        code=result.get("code"),
+        resource=result.get("resource"),
+        message=result.get("message"),
         orthogonality=result.get("orthogonality") or {},
     )
 

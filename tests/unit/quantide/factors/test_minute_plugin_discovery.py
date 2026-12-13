@@ -205,10 +205,11 @@ def test_badge_is_callable_for_every_builtin() -> None:
 
 def _wind_tunnel_bars_30m() -> pl.DataFrame:
     rows = []
-    start = dt.datetime(2024, 1, 2, 10, 0)
+    from quantide.service.local_minute_snapshot import MINUTE_SLOT_TIMES
+
     for day in range(12):
-        for slot in range(8):
-            moment = start + dt.timedelta(days=day, minutes=30 * slot)
+        for slot, time in enumerate(MINUTE_SLOT_TIMES):
+            moment = dt.datetime.combine(dt.date(2024, 1, 2) + dt.timedelta(days=day), time)
             for asset in range(4):
                 close = 10.0 + asset + day * 0.1 + slot * 0.01
                 rows.append(
@@ -220,7 +221,7 @@ def _wind_tunnel_bars_30m() -> pl.DataFrame:
                         "low": close - 0.1,
                         "close": close,
                         "volume": 1000.0 + slot,
-                        "amount": (1000.0 + slot) * close,
+                        "amount": (1000.0 + slot) * close / 10,
                         "up_limit": close * 1.1,
                     }
                 )
@@ -229,7 +230,8 @@ def _wind_tunnel_bars_30m() -> pl.DataFrame:
     )
 
 
-def test_30m_wind_tunnel_never_fails_a_builtin() -> None:
+@pytest.mark.parametrize("factor_id", MINUTE_FACTOR_IDS)
+def test_30m_wind_tunnel_never_fails_a_builtin(factor_id: str) -> None:
     """A real 30m run must not report FAIL for a correct built-in factor.
 
     ``FAIL`` here is not cosmetic: ``resolve_feature_selection`` blocks every
@@ -239,12 +241,31 @@ def test_30m_wind_tunnel_never_fails_a_builtin() -> None:
     pins down.
     """
     frame = _wind_tunnel_bars_30m()
-    cutoffs = tuple(sorted(frame["dt"].unique().to_list())[20:23])
+    result = run_factor_wind_tunnel(factor_id, frame=frame, save=False)
+    assert result.report.status is AuditStatus.PASS, result.report.checks
+    required = {c.check_id for c in result.report.checks if c.required}
+    assert required == {
+        "plugin.contract",
+        "plugin.cross_section_isolation",
+        "plugin.deterministic",
+        "plugin.future_invariance",
+    }
+    future = next(c for c in result.report.checks if c.check_id == "plugin.future_invariance")
+    assert future.details["executed_branches"] == ["cold", "warm"]
+    assert len(future.details["cutoffs"]) >= 3
 
-    for factor_id in MINUTE_FACTOR_IDS:
-        result = run_factor_wind_tunnel(factor_id, frame=frame, cutoffs=cutoffs, save=False)
-        failed = [
-            check.check_id for check in result.report.checks if check.status is AuditStatus.FAIL
-        ]
-        assert failed == [], f"{factor_id} failed: {failed}"
-        assert result.status is not AuditStatus.FAIL
+
+def test_builtin_replay_requires_identity_and_worker_source_hash():
+    from dataclasses import replace
+    from quantide.audit.plugin_factor import _replay_plugin
+    from quantide.factors.minute_factors import MINUTE_FACTOR_PLUGINS
+    from quantide.factors.plugin_worker import _load_verified
+
+    original = MINUTE_FACTOR_PLUGINS[0]
+    copy = replace(original)
+    assert _replay_plugin(copy) is copy
+    locator = _replay_plugin(original).source_path
+    assert _load_verified(locator, original.source_hash) is original
+    for key, fingerprint in ((locator, "bad"), (locator, ""), ("builtin:unknown", "bad")):
+        with pytest.raises(plugins.PluginContractError):
+            _load_verified(key, fingerprint)

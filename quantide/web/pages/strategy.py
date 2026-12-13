@@ -55,6 +55,7 @@ from quantide.service.runner import BacktestRunner
 from quantide.service.strategy_runtime import strategy_runtime_manager
 from quantide.web.components.header import paper_nav_link
 from quantide.web.layouts.main import MainLayout, _build_paper_entry
+from quantide.web.pages.qualification_ui import verification_dialog
 from quantide.web.pages.strategy_backtest_config import (
     _append_selected_risk_programs as _append_selected_risk_programs,
 )
@@ -135,6 +136,7 @@ from quantide.web.pages.strategy_deployment import (
     _get_registry,
     _launch_backtest_job,
     _load_backtest_run_config,
+    _paper_feed_notice,
     _render_deploy_result,
 )
 from quantide.web.pages.strategy_deployment import (
@@ -388,17 +390,11 @@ from quantide.web.session_data import SessionData
 
 
 def _strategy_backtest_history(name: str) -> Any:
-    """Strategy backtest history.
-
-    页面标题已经显示策略名称，这里只列报告 ID、区间与入口，避免每行重复
-    同一个策略名。
-    """
+    """List report identifiers and intervals without repeating the strategy name."""
     portfolios = db.get_portfolios_by_strategy(name)
     history_rows = []
 
     if not portfolios.is_empty():
-        # Sort by start time desc (assuming DB returns roughly in order, or we sort manually)
-        # Polars sort:
         portfolios = portfolios.sort("start", descending=True)
 
         for row in portfolios.iter_rows(named=True):
@@ -452,11 +448,12 @@ def index(req: Request, session: SessionData) -> Any:
                 "2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"
             ),
         },
-        {"title": "因子组合与消融", "url": "/strategy/presets"},
+        {"title": "因子组合与对比", "url": "/strategy/presets"},
     ]
 
     strategy_loader.ensure_builtin_strategies()
     strategies = strategy_loader.load_from_cache()
+    verify = req.query_params.get("verify", "") if req else ""
     strategy_rows = _build_strategy_rows(strategies)
     backtest_rows = _build_backtest_rows(strategies, **_get_backtest_deploy_capabilities(req))
 
@@ -578,7 +575,10 @@ def index(req: Request, session: SessionData) -> Any:
             _strategy_modal_script(),
             _htmx_indicator_style(),
             _global_loading_overlay(),
-            Div(id="modal-container"),
+            Div(
+                verification_dialog(req, verify) if verify in strategies else None,
+                id="modal-container",
+            ),
             cls="space-y-6",
         )
     )
@@ -832,6 +832,7 @@ async def deploy_backtest_to_paper(req: Request, portfolio_id: str) -> Any:
             paper_nav_link(_build_paper_entry(req), "策略", refresh=True),
             _render_deploy_result(
                 f"已转入仿真 · 账户 {runtime.portfolio_id} · 策略 {runtime.strategy_id}"
+                + _paper_feed_notice(req, runtime)
                 + (f"；{warning_message}" if warning_message else ""),
                 is_error=False,
             ),

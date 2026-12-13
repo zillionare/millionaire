@@ -10,6 +10,7 @@ from typing import Any
 
 import polars as pl
 
+from quantide.core.domain.events import QuoteSnapshot
 from quantide.core.enums import (
     BrokerKind,
     FrameType,
@@ -24,7 +25,7 @@ from quantide.core.market_time import market_now
 from quantide.core.message import msg_hub
 from quantide.core.order_identity import client_order_id
 from quantide.core.ports import MarketDataPort
-from quantide.core.ports.broker import ExecutionResult
+from quantide.core.ports.broker import ExecutionResult, PositionView
 from quantide.core.ports.clock import ClockPort
 from quantide.data.models import Asset, Order, Portfolio, Position, Trade
 from quantide.data.models.daily_bars import daily_bars
@@ -35,8 +36,13 @@ from quantide.service.bar_views import LiveBarView
 from quantide.service.market_data_hub import market_data_hub
 from quantide.service.paper_history import PaperHistory
 from quantide.service.paper_matching import PaperMatching
+from quantide.service.paper_open import confirmed_open, opening_quote
 from quantide.service.paper_orders import PaperOrders
+from quantide.service.paper_support import exchange_naive
+from quantide.service.paper_volume import VolumeWindow
+from quantide.service.preopen import possible_session, requires_factors
 from quantide.service.reference_prices import quote_prices
+from quantide.service.session_factors import roll_paper_positions
 
 
 class PaperBroker(BarViewFacade, PaperMatching, PaperOrders, PaperHistory, AbstractBroker):
@@ -106,6 +112,7 @@ class PaperBroker(BarViewFacade, PaperMatching, PaperOrders, PaperHistory, Abstr
             info=info,
         )
         self._active_orders = defaultdict(list)
+        self._volume_windows: dict[str, VolumeWindow] = defaultdict(VolumeWindow)
         self._positions: dict[str, Position] = {}
         # 缓存订单的成交记录，用于在完全成交或取消时返回完整结果
         self._order_trades: dict[str, list[Trade]] = defaultdict(list)
@@ -123,6 +130,7 @@ class PaperBroker(BarViewFacade, PaperMatching, PaperOrders, PaperHistory, Abstr
         self._slippage = slippage
         self._dry_run = dry_run
         self._dry_run_signals: list[dict[str, Any]] = []
+        self._limits_day: datetime.date | None = None
         self._limits: dict[str, dict[str, float]] = {}
         self._clock: datetime.datetime | None = None
         self._clock_port = clock
@@ -130,7 +138,10 @@ class PaperBroker(BarViewFacade, PaperMatching, PaperOrders, PaperHistory, Abstr
         self._restore_fee_config()
 
         # 初始化或加载状态
+        self._strict_factors = requires_factors(market_data)
+        self.factor_gaps: dict[datetime.date, set[str]] = {}
         self._init_or_sync_state()
+        self._refresh_quote_symbols()
 
         # 订阅行情
         self._quote_subscription = self._on_quote_update
@@ -149,6 +160,9 @@ class PaperBroker(BarViewFacade, PaperMatching, PaperOrders, PaperHistory, Abstr
             if self._closed:
                 return
             self._closed = True
+            hub = getattr(self, "_market_data", None) or market_data_hub
+            if callable(getattr(hub, "set_interest", None)):
+                hub.set_interest(self, set())
             msg_hub.unsubscribe(Topics.QUOTES_ALL.value, self._quote_subscription)
             msg_hub.unsubscribe(Topics.STOCK_LIMIT.value, self._limit_subscription)
 
@@ -286,6 +300,10 @@ class PaperBroker(BarViewFacade, PaperMatching, PaperOrders, PaperHistory, Abstr
         with self._lock:
             if self._closed:
                 return
+            today = self._get_today()
+            if getattr(self, "_limits_day", None) != today:
+                self._limits.clear()
+                self._limits_day = today
             for asset, limits in data.items():
                 if isinstance(limits, dict):
                     self._limits[asset] = {
@@ -294,22 +312,36 @@ class PaperBroker(BarViewFacade, PaperMatching, PaperOrders, PaperHistory, Abstr
                     }
 
     def get_prices(self, assets: list[str]) -> dict[str, float]:
+        if not self.factors_ready(set()):
+            return {}
         return quote_prices(assets, self._get_quote)
+
+    def _refresh_quote_symbols(self) -> None:
+        hub = self._market_data or market_data_hub
+        update = getattr(hub, "set_interest", None)
+        if callable(update):
+            symbols = set(self._positions) | set(self._active_orders)
+            update(self, symbols)
+
+    def opening_snapshot(self, asset: str, now: datetime.datetime) -> QuoteSnapshot | None:
+        """Read only the configured source's dated opening print."""
+        hub = self._market_data or market_data_hub
+        return confirmed_open(hub.snapshot([asset]).get(asset), now)
 
     def _get_quote(self, asset: str) -> dict[str, Any] | None:
         """获取行情快照."""
-        if self._market_data is not None:
-            snap = self._market_data.snapshot([asset]).get(asset)
-            if snap is not None:
-                return {
-                    "lastPrice": getattr(snap, "price", 0) or 0,
-                    "open": getattr(snap, "open", 0) or 0,
-                    "high": getattr(snap, "high", 0) or 0,
-                    "low": getattr(snap, "low", 0) or 0,
-                    "volume": getattr(snap, "volume", 0) or 0,
-                    "amount": getattr(snap, "amount", 0) or 0,
-                }
-        return market_data_hub.get_quote(asset)
+        if (opening := opening_quote(asset)) is not None:
+            return opening
+        snap = self._market_data.snapshot([asset]).get(asset) if self._market_data else None
+        strict = getattr(self, "_strict_factors", False)
+        if snap is None:
+            return None if strict else market_data_hub.get_quote(asset)
+        stamp = exchange_naive(getattr(snap, "ts", None))
+        if strict and (not stamp or stamp.date() != self._get_today()):
+            return None
+        quote = {k: getattr(snap, k, 0) or 0 for k in ("open", "high", "low", "volume", "amount")}
+        quote["lastPrice"] = getattr(snap, "price", 0) or 0
+        return quote
 
     def _in_auction(self, now: datetime.datetime | None = None) -> bool:
         """当前是否处于集合竞价撮合窗口。"""
@@ -344,6 +376,8 @@ class PaperBroker(BarViewFacade, PaperMatching, PaperOrders, PaperHistory, Abstr
         优先顺序：本地缓存 → MarketDataHub → 本地日线数据。
         涨跌停是日频静态数据，最后回落到本地存储，避免依赖实时行情源。
         """
+        if (stamp := getattr(self, "_limits_day", None)) and stamp != self._get_today():
+            self._limits.clear()
         limits = self._limits.get(asset)
         if limits is not None:
             return limits["down"], limits["up"]
@@ -356,7 +390,7 @@ class PaperBroker(BarViewFacade, PaperMatching, PaperOrders, PaperHistory, Abstr
                     return (0.0, 0.0)
             except Exception:
                 return (0.0, 0.0)
-        hub_limits = market_data_hub.get_limits(asset)
+        hub_limits = getattr(self._market_data, "get_limits", market_data_hub.get_limits)(asset)
         if hub_limits != (0.0, 0.0):
             return hub_limits
         stored_limits = self._limits_from_limit_store(asset)
@@ -491,10 +525,78 @@ class PaperBroker(BarViewFacade, PaperMatching, PaperOrders, PaperHistory, Abstr
         """Recover T+1 availability even when the process missed the closing job."""
         today = self._get_today()
         with self._lock:
-            for position in self._positions.values():
-                if position.dt < today:
-                    position.avail = position.shares
-                    position.dt = today
+            self._expire_orders(today)
+            overnight = {a for a, pos in self._positions.items() if pos.dt < today}
+            if not overnight:
+                return
+            if getattr(self, "_strict_factors", False):
+                from quantide.data.opening_factors import opening_factors
+
+                waiting = overnight - opening_factors.read(today).keys()
+                if waiting:
+                    for asset in overnight:
+                        self._positions[asset].avail = self._positions[asset].shares
+                    if self._now().time() >= datetime.time(9, 25) and possible_session(today):
+                        self.factor_gaps[today] = waiting
+                    return
+            missing = roll_paper_positions(self._positions, today)
+            if missing:
+                self.factor_gaps[today] = missing
+            else:
+                self.factor_gaps.clear()
+                self._last_mv_update_time = 0.0
+                self._mark_adjusted_positions(overnight)
+
+    def _mark_adjusted_positions(self, overnight: set[str]) -> None:
+        """Use a current quote if the factor followed the first tick, never yesterday's."""
+        if not getattr(self, "_strict_factors", False) or self._market_data is None:
+            return
+        quotes = self._market_data.snapshot(list(overnight))
+        for asset, snap in quotes.items():
+            stamp = exchange_naive(snap.ts)
+            if stamp and stamp.date() == self._get_today() and snap.price and snap.price > 0:
+                position = self._positions[asset]
+                position.mv = position.shares * snap.price
+                position.profit = position.mv - position.shares * position.price
+
+    def factors_ready(self, symbols: set[str]) -> bool:
+        """Fence decisions, matching and durable snapshots until the basis is known."""
+        if not getattr(self, "_strict_factors", False):
+            return True
+        from quantide.data.opening_factors import opening_factors
+
+        with self._lock:
+            self._settle_previous_sessions()
+            today = self._get_today()
+            confirmed = all(pos.dt == today for pos in self._positions.values())
+            return confirmed and symbols <= opening_factors.read(today).keys()
+
+    def require_factors(self, asset: str) -> None:
+        from quantide.core.errors import TradeError, TradeErrors
+
+        if not self.factors_ready({asset}):
+            raise TradeError(TradeErrors.ERROR_NO_DATA, "%s 等待盘前复权因子", asset)
+
+    def query_positions(self) -> list[PositionView]:
+        with self._lock:
+            self._settle_previous_sessions()
+            return super().query_positions()
+
+    def _expire_orders(self, today: datetime.date) -> None:
+        expired = []
+        for orders in self._active_orders.values():
+            for order in orders:
+                stamp = exchange_naive(order.tm)
+                if stamp and stamp.date() < today:
+                    expired.append(order)
+        for order in expired:
+            self._persist_cancellation(order, "Expired at session close")
+            self._active_orders[order.asset].remove(order)
+            if not self._active_orders[order.asset]:
+                del self._active_orders[order.asset]
+            self._order_trades.pop(order.qtoid, None)
+        if expired:
+            self._refresh_quote_symbols()
 
     def settle_t1(self) -> None:
         """T+1 结算: 当日买入的 in-transit 持仓 (shares > avail) 在 day_end 后转为 avail
@@ -553,9 +655,9 @@ class PaperBroker(BarViewFacade, PaperMatching, PaperOrders, PaperHistory, Abstr
                 pos = Position(**row)
                 self._positions[pos.asset] = pos
 
-        self._settle_previous_sessions()
         self._reconcile_position_costs_from_trades()
         self._restore_active_orders()
+        self._settle_previous_sessions()
 
     def _restore_active_orders(self) -> None:
         """Rebuild the matching queue from committed order and fill facts."""
@@ -570,6 +672,7 @@ class PaperBroker(BarViewFacade, PaperMatching, PaperOrders, PaperHistory, Abstr
         }
         for row in orders.to_dicts():
             order = Order(**row)
+            self._volume_windows[order.asset].restore(order)
             if order.status not in active or order.filled >= order.shares:
                 continue
             self._active_orders[order.asset].append(order)
@@ -614,10 +717,15 @@ class PaperBroker(BarViewFacade, PaperMatching, PaperOrders, PaperHistory, Abstr
         """Return current account equity for risk guards."""
         return float(self.total_assets)
 
+    def _asset_view_source(self) -> Asset:
+        return self.asset
+
     @property
     def asset(self) -> Asset:
         """Return the same fact snapshot used by tracking capture."""
-        return self._account_snapshot()
+        with self._lock:
+            self._settle_previous_sessions()
+            return self._account_snapshot()
 
     @property
     def total_assets(self) -> float:

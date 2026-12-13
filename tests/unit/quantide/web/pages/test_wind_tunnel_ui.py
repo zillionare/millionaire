@@ -114,7 +114,7 @@ def test_backtest_report_gate_degrades_to_unverified_on_errors(monkeypatch) -> N
     assert "无法核对策略风洞" in html
 
 
-def test_backtest_report_gate_renders_recheck_button_and_job_states(monkeypatch) -> None:
+def test_backtest_report_gate_links_to_list_and_shows_job_states(monkeypatch) -> None:
     from types import SimpleNamespace
 
     from quantide.data.datasets.wind_tunnel import Status
@@ -143,8 +143,8 @@ def test_backtest_report_gate_renders_recheck_button_and_job_states(monkeypatch)
 
     monkeypatch.setattr(strategy_report_views, "_current_gate_job", lambda _pid: None)
     idle_html = str(Div(strategy_report_views._report_strategy_gate("bt-ui")))
-    assert 'action="/strategy/backtest/bt-ui/gate/check"' in idle_html
-    assert "在本地行情上重检" in idle_html
+    assert "/gate/check" not in idle_html
+    assert 'href="/strategy/?verify=DualMAStrategy#qualification-DualMAStrategy"' in idle_html
     assert "every 1s" not in idle_html
 
     running_job = GateCheckJob(
@@ -159,7 +159,7 @@ def test_backtest_report_gate_renders_recheck_button_and_job_states(monkeypatch)
     assert 'hx-get="/strategy/backtest/bt-ui/gate/status"' in running_html
     assert 'hx-trigger="every 1s"' in running_html
     assert "正在本地重放" in running_html
-    assert "disabled" in running_html
+    assert "/gate/check" not in running_html
 
     failed_job = GateCheckJob(
         job_id="j2",
@@ -186,7 +186,7 @@ def test_backtest_report_gate_polls_while_running_without_scanning_and_stops_on_
     from quantide.web.auth.manager import AuthManager
     from quantide.web.pages import strategy_report_views
 
-    # The request below carries no session.  Auth stays disabled for this
+    # The request below carries no session.  Auth offers no action for this
     # check even when an earlier module-scoped app left its (closed) singleton.
     monkeypatch.setattr(AuthManager, "get_instance", staticmethod(lambda: None))
     badge_calls = 0
@@ -217,30 +217,30 @@ def test_backtest_report_gate_polls_while_running_without_scanning_and_stops_on_
 
     req = Request({"type": "http", "method": "GET", "path": "/gate/status", "query_string": b""})
 
-    # While running: polls every 1s, button disabled, zero market/fingerprint scan.
+    # While running: polls every 1s, no action, zero market/fingerprint scan.
     running_html = str(Div(strategy_report_views._report_strategy_gate("bt-poll")))
     assert 'hx-get="/strategy/backtest/bt-poll/gate/status"' in running_html
     assert 'hx-trigger="every 1s"' in running_html
-    assert "回测完成后可重检" in running_html
-    assert "disabled" in running_html
+    assert "回测进行中" in running_html
+    assert "/gate/check" not in running_html
     assert badge_calls == 0
 
-    # Once finished: /gate/status returns enabled button and stops polling.
+    # Once finished: /gate/status links back to the list and stops polling.
     run.status = "finished"
     finished_html = str(Div(strategy_report_views.backtest_gate_status(req, "bt-poll")))
-    assert "在本地行情上重检" in finished_html
+    assert "返回策略列表查看风洞验证" in finished_html
     assert "every 1s" not in finished_html
     assert badge_calls == 1
 
-    # Failed backtest stops polling, stays disabled, shows error, skips market scan.
+    # Failed backtest stops polling, offers no action, shows error, skips market scan.
     run.status = "failed"
     run.error = "missing bars"
     failed_html = str(Div(strategy_report_views.backtest_gate_status(req, "bt-poll")))
-    assert "回测未成功完成，不可重检" in failed_html
+    assert "请重新运行回测" in failed_html
     assert "missing bars" in failed_html
     assert "回测失败，暂不能转入仿真" in failed_html
     assert "UNVERIFIED ·" not in failed_html
-    assert "disabled" in failed_html
+    assert "/gate/check" not in failed_html
     assert "every 1s" not in failed_html
     assert badge_calls == 1
 
@@ -378,3 +378,56 @@ def test_gate_status_polling_skips_market_scan_when_job_is_running_or_completed(
     done_html = str(Div(strategy_report_views.backtest_gate_status(html_req, "bt-poll-r18")))
     assert "PASS" in done_html or "通过" in done_html
     assert badge_calls == 0
+
+
+def test_stale_strategy_offers_verification_or_first_backtest(monkeypatch):
+    from types import SimpleNamespace
+
+    import polars as pl
+    from fasthtml.common import to_xml
+    from starlette.requests import Request
+
+    from quantide.data.sqlite import db
+    from quantide.service.discovery import strategy_loader
+    from quantide.web.pages import qualification_ui as ui
+
+    name = "LightGBM1DStrategy"
+    cls = SimpleNamespace(DISPLAY_NAME="机器学习选股")
+    verdict = SimpleNamespace(status="STALE", reason="需重新验证", fingerprint="default")
+    monkeypatch.setattr(ui, "_qualification_for_class", lambda *_: verdict)
+    monkeypatch.setattr(strategy_loader, "load_from_cache", lambda: {name: cls})
+    monkeypatch.setattr(db, "get_portfolios_by_strategy", lambda _: pl.DataFrame())
+    cell = to_xml(ui.qualification_cell(name, cls))
+    assert "需重新验证" in cell and ">重新验证</button>" in cell
+    assert f'hx-get="/strategy/{name}/verification"' in cell
+    assert 'class="q-btn q-btn--sm q-btn--ghost"' in cell and "underline" not in cell
+    for status in ("RELEASE_QUALIFIED", "QUALIFIED", "UNRESOLVED"):
+        verdict.status = status
+        rendered = to_xml(ui.qualification_cell(name, cls))
+        assert "<button" not in rendered and "hx-get" not in rendered
+        assert f'data-status="{status}"' in rendered
+    verdict.status = "STALE"
+    req = Request({"type": "http", "method": "GET", "path": "/verification"})
+    modal = to_xml(ui.verification_dialog(req, name))
+    assert "请先运行回测" in modal and "/gate/check" not in modal
+    assert f'hx-get="/strategy/{name}/backtest/modal"' in modal
+
+
+def test_official_factor_badge_is_not_a_local_report_or_a_gate_override(monkeypatch):
+    from dataclasses import replace
+    from quantide.service import factor_audit
+    from quantide.web.pages.wind_tunnel_ui import wind_tunnel_badge, wind_tunnel_card
+
+    monkeypatch.setattr(factor_audit, "_load_records", lambda: {})
+    for name in ("bias_5", "m30_limit_distance"):
+        view = factor_audit.factor_wind_tunnel_badge(name)
+        assert view.badge_status == "UNVERIFIED" and view.run_id is None
+        assert "风洞 · 官方已验证" in str(Div(wind_tunnel_badge(view)))
+        card = str(Div(wind_tunnel_card(view, run_url="/run", export_url="/export")))
+        assert "固定样本" in card and "/export" not in card and "/run" not in card
+        for state in ("FAIL", "STALE", "INCONCLUSIVE", "PASS"):
+            local = replace(view, badge_status=state, run_id="local")
+            badge = str(Div(wind_tunnel_badge(local, compact=False)))
+            assert "本地风洞" in badge and "官方已验证" not in badge
+        for custom in (replace(view, source_hash="other"), replace(view, target_id="custom")):
+            assert "本地风洞 · 未检验" in str(Div(wind_tunnel_badge(custom, compact=False)))

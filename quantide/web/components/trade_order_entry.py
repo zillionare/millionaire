@@ -237,6 +237,14 @@ def LightningTradePanel(
     """Reserve the lightning sidebar for live accounts in supported editions."""
     live = is_live and supports_live_trading()
     return Div(
+        Div(
+            "仿真策略通常会自动下单。若策略运行异常、未能提交委托，可在这里手动补单。"
+            "补单前请先核对委托和成交记录，避免重复下单。",
+            role="note",
+            cls="mb-3 text-sm text-gray-600",
+        )
+        if not live
+        else None,
         Form(
             Div(
                 _order_panel(portfolio_id, kind),

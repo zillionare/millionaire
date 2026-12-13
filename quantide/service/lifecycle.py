@@ -21,6 +21,7 @@ def _component_shutdown_callbacks(modes: ModuleType, app: Starlette) -> list[Cal
     from quantide.service.market_data_hub import market_data_hub
     from quantide.service.minute_bar_aggregator import minute_bar_aggregator
     from quantide.service.optimization_tasks import shutdown_optimizations
+    from quantide.service.preopen import preopen
     from quantide.service.quote_monitor import quote_monitor
 
     publisher = modes._quote_publisher
@@ -32,6 +33,7 @@ def _component_shutdown_callbacks(modes: ModuleType, app: Starlette) -> list[Cal
         data_readiness_monitor.stop,
         factor_tracking_service.stop,
         limit_price_refresher.stop,
+        preopen.stop,
         lambda: scheduler.stop(wait=True),
         quote_monitor.stop,
         minute_bar_aggregator.stop,
@@ -197,7 +199,9 @@ async def application_lifespan(app: Starlette) -> AsyncIterator[None]:
         # it before the background drain and component shutdown close that
         # database, otherwise a late write lands on a removed profile.
         from quantide.service.ai_agent import shutdown_agent_rounds
+        from quantide.service.quote_observation import observation
 
+        observation.shutdown()
         lingering = shutdown_agent_rounds()
         if lingering:
             logger.warning("AI 工坊轮次未在关闭前结束: {}", ", ".join(lingering))

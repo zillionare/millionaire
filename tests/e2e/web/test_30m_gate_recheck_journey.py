@@ -149,11 +149,15 @@ def test_real_30m_backtest_qualifies_once_then_deploys_across_legal_changes(
 
         # Exercise the Web single-flight endpoint and let the real local replay
         # persist S1-S5 for the DB-created backtest's exact saved config.
+        choices = client.get(f"/strategy/{strategy_name}/verification")
+        check_url = f"/strategy/backtest/{portfolio_id}/gate/check?view=list"
+        assert f'hx-post="{check_url}"' in choices.text
         first = client.post(
-            f"/strategy/backtest/{portfolio_id}/gate/check",
+            check_url,
             headers={"HX-Request": "true"},
         )
         assert first.status_code == 200
+        assert "gate/status?view=list" in first.text or "查看回测报告" in first.text
         second = client.post(
             f"/strategy/backtest/{portfolio_id}/gate/check",
             headers={"HX-Request": "true"},
@@ -162,6 +166,12 @@ def test_real_30m_backtest_qualifies_once_then_deploys_across_legal_changes(
         gate = _wait_gate_job_done(client, portfolio_id)
         assert gate["job"]["status"] == "completed"
         assert gate["job"]["result_status"] == "PASS"
+        result = client.get(f"/strategy/backtest/{portfolio_id}/gate/status?view=list",
+                            headers={"HX-Request": "true"})
+        assert "查看回测报告" in result.text and 'hx-swap-oob="outerHTML"' in result.text
+        assert f'id="qualification-{strategy_name}"' in result.text
+        assert 'data-status="QUALIFIED"' in result.text
+        assert f'hx-get="/strategy/{strategy_name}/verification"' not in result.text
         assert gate["badge"] == "PASS"
         assert gate["paper_eligible"] is True
         report = load_report(

@@ -363,15 +363,7 @@ def _trade_account_content(
                 Span(active_account["label"], cls="text-xs text-gray-500"),
                 cls="flex items-center gap-2 min-w-0",
             ),
-            Div(
-                A("净值对照 →", href=f"/tracking/{portfolio_id}", cls="q-btn q-btn--sm"),
-                A(
-                    "信号对照 →",
-                    href=f"/tracking/{portfolio_id}?view=signals",
-                    cls="q-btn q-btn--sm",
-                ),
-                cls="flex gap-2",
-            ),
+            A("影子运行对照", href=f"/tracking/{portfolio_id}", cls="q-btn q-btn--sm"),
             cls="flex flex-wrap items-center justify-between gap-2 mb-4",
         ),
         AssetInfoBar(**capital),

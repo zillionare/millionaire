@@ -1050,3 +1050,107 @@ def test_shutdown_never_joins_a_round_thread_that_has_not_started(db) -> None:
         with ai_agent._ACTIVE_LOCK:
             ai_agent._ACTIVE.pop(session_id, None)
             ai_agent._ROUND_THREADS.pop(session_id, None)
+
+
+def test_legacy_memory_retry_never_edits_code_or_calls_model(db, monkeypatch):
+    session_id = create_session("缩量反转")["session_id"]
+    append_message(
+        session_id,
+        "assistant",
+        "预算不足",
+        step_cards=[
+            {
+                "stage": "wind_tunnel",
+                "factor_id": "vol_shrink",
+                "budget_limited": True,
+                "status_text": "FAIL",
+            }
+        ],
+    )
+    append_message(session_id, "assistant", "没有改动", step_cards=[{"stage": "understand"}])
+    monkeypatch.setenv("QUANTIDE_FACTOR_PLUGIN_MEMORY_MB", "4100")
+    system = ai_agent._round_messages(session_id, "检查")[0]["content"]
+    assert "vol_shrink" in system and "4100 MiB" in system
+    called = []
+
+    def tool(name, args, cancel):
+        assert args["factor_id"] == "vol_shrink"
+        called.append(name)
+        if name == "run_factor_wind_tunnel":
+            return {"ok": True, "status": "PASS"}
+        return {"ok": True, "results": [{"holding_days": 1}]}
+
+    monkeypatch.setattr(ai_agent, "_execute", tool)
+    monkeypatch.setattr(
+        ai_agent.AIChatClient, "chat", lambda *a, **kw: pytest.fail("model request")
+    )
+    result = run_agent_round(session_id, "重新运行风洞", _config(), retry_wind=True)
+    assert called == ["run_factor_wind_tunnel", "run_factor_ic_study"]
+    assert (
+        result["status"] == "completed"
+        and get_session(session_id)["active_factor_id"] == "vol_shrink"
+    )
+
+
+@pytest.mark.parametrize("ic_ok", [True, False])
+def test_workflow_deadline_after_full_wind_and_ic_preserves_evidence(db, monkeypatch, ic_ok):
+    from types import SimpleNamespace
+
+    session_id = create_session("完整耗时计算")["session_id"]
+    now = [0.0]
+    monkeypatch.setattr(ai_agent, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def tool(name, args, cancel):
+        if name == "run_factor_wind_tunnel":
+            now[0] = 298.0
+            return {"ok": True, "status": "PASS"}
+        now[0] = 318.0
+        return {"ok": ic_ok, "results": [{"holding_days": 1}] if ic_ok else []}
+
+    monkeypatch.setattr(ai_agent, "_execute", tool)
+    response = _tool_response([("run_factor_wind_tunnel", {"factor_id": "existing_factor"})])
+    register_transport(session_id, httpx.MockTransport(lambda req: response))
+    try:
+        result = run_agent_round(session_id, "重跑", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+    assert result["status"] == ("completed" if ic_ok else "failed")
+    assert ("IC 研究已完成" in result["content"]) is ic_ok
+    assert get_session(session_id)["active_factor_id"] == "existing_factor"
+
+
+def test_background_phase_follows_real_round_and_clears_on_completion(db, monkeypatch):
+    key = create_session("工作阶段")["session_id"]
+    phases = []
+
+    def chat(self, messages, cancel):
+        phases.append(ai_agent.session_phase(key))
+        if len(phases) == 1:
+            return {
+                "tool_calls": [
+                    {
+                        "id": "wind",
+                        "function": {
+                            "name": "run_factor_wind_tunnel",
+                            "arguments": {"factor_id": "existing_factor"},
+                        },
+                    }
+                ]
+            }
+        return {"content": "完成"}
+
+    def execute(name, args, cancel):
+        phases.append(ai_agent.session_phase(key))
+        if name == "run_factor_wind_tunnel":
+            return {"status": "PASS", "ok": True}
+        return {"ok": True, "results": [{"holding_days": 1}]}
+
+    monkeypatch.setattr(ai_agent.AIChatClient, "chat", chat)
+    monkeypatch.setattr(ai_agent, "_execute", execute)
+    ai_agent.start_agent_round(key, "运行风洞", _config())
+    thread = ai_agent._ROUND_THREADS.get(key)
+    if thread:
+        thread.join(timeout=5)
+    assert not ai_agent.session_phase(key)
+    assert phases == ["思考中", "风洞校验中", "计算 IC 中", "思考中"]
+    assert get_session(key)["status"] == "completed"

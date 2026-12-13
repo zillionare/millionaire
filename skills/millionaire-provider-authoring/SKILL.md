@@ -1,6 +1,6 @@
 ---
 name: millionaire-provider-authoring
-description: Write a Millionaire dataset provider, pass the data wind tunnel, register it and sync it without weakening any gate.
+description: Author historical dataset providers and data-only realtime quote mappings for millionaire.
 ---
 
 # Millionaire provider authoring
@@ -9,6 +9,70 @@ Use this skill when an AI agent is asked to connect a new data source (an open
 library, a public API, a local file) to Millionaire as a **dataset provider**.
 The CLI is the source of truth; the Web data-source page reads the same
 registry.
+
+## Identify the requested feed before creating a file
+
+- Intraday **live quotes**, opening snapshots for paper trading, or replacing
+  the optional Tencent 30-day demo are **not** historical datasets. Do not
+  create a `bars:1d` or `bars:30m` provider for these. The demo expiry is a
+  product limit, not evidence that the upstream service is shutting down.
+  Do not change the trial record or promise permanent access.
+- For realtime, use **AI工坊 → ＋ 创建会话 → 实时行情源**. The workshop accepts
+  data only (`write_quote_plan`, `check_quote_schema`), never executable Python.
+  Use the existing authorized Tushare or trial-limited Tencent adapters, or map
+  a public HTTPS GET JSON snapshot list using redacted field and unit examples.
+  No credentials, host selection, shell, or activation in model tools. Do not
+  ask the user to review code. See `docs/quote-extensions.md` for the contract.
+- Start from the user's goal. For “my quotes expire in 30 days, keep my
+  simulation running” do not ask for a provider, URL or mapping. Use
+  `write_quote_plan` with `{"source":"auto"}`, then `check_quote_schema`.
+  Local selection prefers recent, credential-matched snapshot and price-band
+  checks. Report the candidate and whether it shares the demo's upstream.
+  Honor exclusions: for another upstream than the demo, exclude `qt_text` via
+  `{"source":"auto","exclude":["qt_text"]}`. If no option fits, ask what
+  other service they have access to, not for technical implementation details.
+- For explicit personal Tencent requests use `{"source":"qt_text"}`. The app
+  supplies the address, decoder and sample set. Never require a JSON proxy,
+  code review or field questionnaire. Respect prior user confirmation; never
+  infer permission from reachability. The user confirms rights before starting
+  observation. Requests are minute-batched, up to 100 symbols. Respect refusals
+  and rate limits. Only custom JSON requires a user-supplied endpoint.
+- A schema pass is not live evidence. Schedule a separate trading day via the
+  UI, without publishing to paper accounts. Require at least 10 distinct SH/SZ
+  securities across both markets (default 6 each). Optional BJ names do not
+  count toward the minimum. Check the 09:25 opening print,
+  eight windows, 15:00 close and cumulative totals against independent raw
+  daily bars and price bands. Missing evidence is not PASS. Only the user can
+  select the verified version for the next startup. Do not suggest copying a
+  trial or manual Python installation as part of this workflow.
+- For user-submitted one-day differences, compare realtime vs unadjusted
+  reference values by symbol and field. Check units, cumulative totals, field
+  mapping and timestamps. Do not discard outliers or relax tolerances to pass.
+  Recheck the schema after a fix and require a new day of observation.
+- If the user needs both, separate the deliverables and confirm which to do
+  first. If a source is ambiguous, ask which consumers need the data.
+
+## Historical request contract
+
+Use `quantide.data.datasets.ports` and `quantide.data.datasets.schema` as
+the contract. Never insert placeholders, deliberate import errors or network
+probes into a plugin to discover fields. Import must only define the provider;
+perform authorized reads in `read(request)`.
+
+- Dataset IDs: `calendar`, `security_list`, `bars:1d`, `bars:30m`, `st_status`,
+  `limit_price`, `adj_factor`, `security_history`. For bars explicitly set
+  `DatasetCapability(dataset="bars:1d", markets=("SH", "SZ"), interval="1d")`
+  or the corresponding `bars:30m` / `30m` pair.
+- `DatasetRequest(dataset, markets=(), assets=(), start=None, end=None,
+  interval=None)` can request one market without an asset filter. `assets=()`
+  does **not** mean zero securities. Honor the real declared date range and
+  market; do not substitute today's snapshot, a hard-coded ticker or checker
+  data. Always qualify symbols, e.g. `600000.SH` and `000001.SZ`.
+- Use `schema_for(dataset).required_columns()`, `.optional_columns`,
+  `.primary_key` and `empty_frame(dataset).schema`. If the upstream mapping
+  or permission is unknown, ask for the contract instead of guessing.
+- When zero rows match, first verify the requested feed, market, date range
+  and identifier format. Do not repeat identical checks without new evidence.
 
 ## Non-negotiable discipline
 

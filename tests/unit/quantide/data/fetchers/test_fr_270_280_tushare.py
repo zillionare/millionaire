@@ -53,7 +53,7 @@ def _stub_tushare(monkeypatch):
                 "delist_date": [None], "is_hs": ["N"], "pinyin": ["PAYH"],
             })
 
-    monkeypatch.setattr("tushare.pro_api", lambda: StubProAPI())
+    monkeypatch.setattr("tushare.pro_api", lambda *, token: StubProAPI())
 
 
 class TestAC27001:
@@ -92,9 +92,10 @@ class TestAC27001:
     def test_error_network_disconnected(self, monkeypatch):
         """AC-270-01: error — 网络断开时返回 error 而非崩溃"""
         from quantide.data.fetchers.tushare import _ensure_tushare_token
-        monkeypatch.setattr("quantide.config.settings.get_tushare_token", lambda: None)
-        # token为None时不抛异常, 只是不设置
-        _ensure_tushare_token()
+        from quantide.data.datasets.errors import InvalidCredentialError
+        monkeypatch.setattr("quantide.data.fetchers.tushare.get_tushare_token", lambda: None)
+        with pytest.raises(InvalidCredentialError):
+            _ensure_tushare_token()
 
 
 class TestAC27002:
@@ -123,7 +124,7 @@ class TestAC27002:
                 return pd.DataFrame()
             def stock_basic(self, **kw):
                 return pd.DataFrame()
-        monkeypatch.setattr("tushare.pro_api", lambda: DailyResults())
+        monkeypatch.setattr("tushare.pro_api", lambda *, token: DailyResults())
         result, errors = fetch_bars(datetime.date(2024, 1, 2))
         # 空数据时返回空 df, 但 error 列表非空
         assert len(errors) > 0
@@ -182,3 +183,8 @@ class TestAC28002:
         if cal._data is None:
             # 未加载时, 验证错误消息
             pass
+
+
+@pytest.fixture(autouse=True)
+def _offline_sdk_token(monkeypatch):
+    monkeypatch.setattr("quantide.data.fetchers.tushare.get_tushare_token", lambda: "test-token")

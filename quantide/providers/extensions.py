@@ -57,10 +57,10 @@ def publish_quotes(quotes: dict[str, dict[str, Any]], limits: dict[str, Any] | N
     """Publish normalized snapshots to the same hub used by paper matching and charts."""
     if not isinstance(quotes, dict):
         raise TypeError("quotes must map exchange-qualified symbols to snapshot dictionaries")
-    if quotes:
-        msg_hub.publish(Topics.QUOTES_ALL.value, quotes)
     if limits:
         msg_hub.publish(Topics.STOCK_LIMIT.value, limits)
+    if quotes:
+        msg_hub.publish(Topics.QUOTES_ALL.value, quotes)
 
 
 def load_quote_provider() -> QuotePublisher | None:

@@ -9,6 +9,7 @@ editing the file (or a test rewriting it) yields the new class.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import inspect
 import sys
@@ -42,18 +43,48 @@ def _candidate_classes(module: object, module_name: str) -> list[type]:
     ]
 
 
-def _import(path: Path, module_name: str) -> object:
+def _import(path: Path, module_name: str, expected: str = "") -> object:
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
         raise StrategySourceError(f"无法创建模块 spec：{path}")
+    source = path.read_bytes()
+    digest = hashlib.sha256(source).hexdigest()
+    if expected and expected != digest:
+        raise StrategySourceError("策略文件在验证期间发生变化，请重新运行风洞。")
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     try:
-        spec.loader.exec_module(module)
+        # Compile the exact checked bytes; fast same-size edits can reuse a stale pyc.
+        exec(compile(source, str(path), "exec", dont_inherit=True), vars(module))
+        vars(module)["_loaded_digest"] = digest
     except BaseException:
         sys.modules.pop(module_name, None)
         raise
     return module
+
+
+def replay_source(strategy_class: type) -> tuple[str, str]:
+    """Snapshot the generated module identity before spawning the replay worker."""
+    if not strategy_class.__module__.startswith("quantide_user_strategy_"):
+        return ("", "")
+    module = sys.modules[strategy_class.__module__]
+    if getattr(module, strategy_class.__name__, None) is not strategy_class:
+        raise StrategySourceError("策略已重新加载，请重新运行风洞。")
+    return str(Path(inspect.getfile(strategy_class)).resolve()), vars(module)["_loaded_digest"]
+
+
+def restore_replay_source(qualified: str, source: tuple[str, str]) -> None:
+    """Spawn does not inherit the parent's dynamically registered strategy module."""
+    filename, digest = source
+    if not filename:
+        return
+    module_name, _, name = qualified.rpartition(".")
+    path = Path(filename)
+    if not digest or module_name != f"quantide_user_strategy_{path.stem}":
+        raise StrategySourceError("策略模块与来源不一致。")
+    module = _import(path, module_name, digest)
+    if [cls.__name__ for cls in _candidate_classes(module, module_name)] != [name]:
+        raise StrategySourceError("策略类与来源不一致。")
 
 
 def load_strategy_source(path: Path, strategy_id: str) -> type:

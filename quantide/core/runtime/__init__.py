@@ -1,6 +1,6 @@
 """运行时基础模块导出."""
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from quantide.core.runtime.adapter_registry import AdapterRegistry, AdapterSpec
 from quantide.core.runtime.clock_bridge import BacktestClockAdapter, SystemClockAdapter
@@ -8,6 +8,9 @@ from quantide.core.runtime.gateway_broker import GatewayBrokerAdapter
 from quantide.core.runtime.gateway_client import GatewayClient
 from quantide.core.runtime.port_broker import PortBackedBroker
 from quantide.core.runtime.registration import register_port_backed_broker
+
+if TYPE_CHECKING:
+    from quantide.core.runtime.modes import RuntimeBootstrap, RuntimeContext, RuntimeMode
 
 __all__ = [
     "AdapterSpec",

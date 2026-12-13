@@ -328,10 +328,14 @@ def offline_market(
     time, so replacing module attributes would only patch some readers.  The
     singletons themselves are connected instead, which every reader sees.
     """
+    from quantide.data.opening_factors import offline_replay
+
     restore = _connect_market(daily, minutes, calendar_path, stock_path, scratch)
+    token = offline_replay.set(True)
     try:
         yield
     finally:
+        offline_replay.reset(token)
         restore()
 
 

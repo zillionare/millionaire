@@ -8,7 +8,7 @@ import polars as pl
 from quantide.core.enums import BidType, BrokerKind, OrderSide, OrderStatus
 from quantide.core.order_values import coerce_order_side, coerce_order_status
 from quantide.core.ports import BrokerPort, CancelAck, ExecutionResult
-from quantide.data.models import Asset, Order, Position
+from quantide.data.models import Asset, Order, Position, Trade
 
 
 class PortBackedBroker:
@@ -190,9 +190,27 @@ class PortBackedBroker:
     ) -> None:
         self._port.record(key, value, dt=dt, extra=extra)
 
-    def set_clock(self, now: datetime.datetime) -> None:
+    @property
+    def on_day_close(self) -> Any:
+        """Only advertise settlement if this port supports it."""
+        return getattr(self._port, "on_day_close", None)
+
+    @property
+    def supports_idempotent_orders(self) -> bool:
+        return getattr(self._port, "supports_idempotent_orders", False) is True
+
+    def find_order_by_client_id(self, identity: str) -> Order | None:
+        lookup = getattr(self._port, "find_order_by_client_id", None)
+        if not callable(lookup):
+            raise RuntimeError("Broker does not support idempotent lookup")
+        return cast(Order | None, lookup(identity))
+
+    def query_trades(self, order_id: str | None = None) -> list[Trade]:
+        return self._port.query_trades(order_id)
+
+    def set_clock(self, now: datetime.datetime | None) -> None:
         """设置底层 broker 时钟 (paper/live 策略循环用)."""
-        broker = getattr(self._port, "_broker", None)
+        broker = getattr(self._port, "_broker", self._port)
         if broker is not None and hasattr(broker, "set_clock"):
             broker.set_clock(now)
 

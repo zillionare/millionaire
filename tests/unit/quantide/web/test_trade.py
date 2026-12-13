@@ -1699,6 +1699,10 @@ class TestLoginRoutes:
         assert 'id="trade-lightning-panel"' not in text
         assert "闪电单" not in text
         assert 'class="trade-paper-quotes"' in text
+        assert "手动补单" in text and "避免重复下单" in text
+        assert 'href="/tracking/sim_demo"' in text and "影子运行对照" in text
+        assert "净值对照 →" not in text and "信号对照 →" not in text
+        assert "/tracking/sim_demo?view=signals" not in text
         assert set(re.findall(r'<button\b[^>]*data-ref-key="([^"]+)"', text)) == {
             "current",
             "close",

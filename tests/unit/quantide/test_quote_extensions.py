@@ -70,9 +70,10 @@ def create_publisher(*, publish, subscribed_symbols):
     bootstrap._start_embedded_publisher(AdapterRegistry())
     publisher = modes._quote_publisher
     assert publisher.started
+    # A quote may trigger matching synchronously: publish its price bands first.
     assert events == [
-        (Topics.QUOTES_ALL.value, {"000001.SZ": {"price": 10.5}}),
         (Topics.STOCK_LIMIT.value, {"000001.SZ": {"up_limit": 11.0, "down_limit": 9.0}}),
+        (Topics.QUOTES_ALL.value, {"000001.SZ": {"price": 10.5}}),
     ]
     publisher.stop()
     assert not publisher.started

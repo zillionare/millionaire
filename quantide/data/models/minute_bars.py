@@ -21,9 +21,46 @@ from quantide.core.ports.data_fetcher import STANDARD_BAR_COLUMNS
 from quantide.data.helper import qfq_adjustment
 from quantide.data.models.calendar import calendar
 from quantide.data.models.daily_bars import daily_bars
+from quantide.data.opening_factors import opening_factors
 from quantide.data.stores.minute_bars import MinuteBarsStore
 
 MINUTE_BAR_COLUMNS = list(STANDARD_BAR_COLUMNS)
+
+
+def _opening_reference(
+    aux: pl.DataFrame | pl.LazyFrame | None, raw: pl.DataFrame, day: datetime.date
+) -> pl.DataFrame | pl.LazyFrame | None:
+    """Supply the latest minute session's references before the daily bar exists."""
+    factors = opening_factors.read(day)
+    if not factors:
+        return aux
+    assets = set(raw.filter(pl.col("date").dt.date() == day)["asset"].unique()) & factors.keys()
+    if isinstance(aux, pl.DataFrame) and not aux.is_empty():
+        assets.difference_update(aux.filter(pl.col("date").cast(pl.Date) == day)["asset"])
+    if not assets:
+        return aux
+    from quantide.data import get_limit_price_store
+
+    try:
+        limits = get_limit_price_store().limits_map(day, list(assets))
+    except Exception:
+        limits = {}
+    refs = pl.DataFrame(
+        [
+            dict(
+                date=day,
+                asset=a,
+                adjust=factors[a],
+                is_st=False,
+                down_limit=limits.get(a, (0.0, 0.0))[0],
+                up_limit=limits.get(a, (0.0, 0.0))[1],
+            )
+            for a in assets
+        ]
+    )
+    if not isinstance(aux, pl.DataFrame) or aux.is_empty():
+        return refs
+    return pl.concat([aux.select(refs.columns), refs], how="vertical_relaxed")
 
 
 def _join_daily_reference_bars(
@@ -120,7 +157,8 @@ class MinuteBars:
         aux = daily_bars.get_bars_in_range(
             start_date, end_date, assets=assets, adjust=None, eager_mode=True
         )
-        merged = _join_daily_reference_bars(aux, raw)
+        refs = _opening_reference(aux, raw, end_date)
+        merged = _join_daily_reference_bars(refs, raw).sort(["asset", "date"])
 
         # 缺少当日日线辅助字段时（如分钟库比日线多一天），复权因子向前/
         # 向后填充，避免 qfq 基准被 fill_null(1.0) 错置成 1.0。
@@ -138,18 +176,6 @@ class MinuteBars:
         )
 
         if adjust in ("qfq", "hfq"):
-            # 涨跌停价也按同一比例调整，保证与复权后的 close 可比
-            # （qfq 用最后因子、hfq 用首个因子）。
-            base = (
-                pl.col("adjust").last().over("asset")
-                if adjust == "qfq"
-                else pl.col("adjust").first().over("asset")
-            )
-            ratio = pl.col("adjust") / base
-            merged = merged.with_columns(
-                (pl.col("up_limit") * ratio).alias("up_limit"),
-                (pl.col("down_limit") * ratio).alias("down_limit"),
-            )
             if adjust == "qfq":
                 merged = qfq_adjustment(merged, eager_mode=True)
             else:

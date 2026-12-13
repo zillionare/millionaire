@@ -224,20 +224,29 @@ class ParquetStorage(PartitionOperations):
         df = self._dates.to_frame("date")
         write_parquet(df, self._dates_file_path())
 
-    def _storage_signature(self) -> str:
-        """Fingerprint every committed partition; detect additions, changes and deletions."""
+    def _storage_stats(self) -> Iterable[tuple[Path, int, int]]:
         paths = (
             sorted(self._store_path.rglob("*.parquet"))
             if self._partition_by is not None
             else [self._store_path]
         )
-        digest = hashlib.sha256()
         for path in paths:
             try:
                 stat = path.stat()
             except FileNotFoundError:
                 continue
-            digest.update(f"{path}:{stat.st_size}:{stat.st_mtime_ns}\n".encode())
+            yield path, stat.st_size, stat.st_mtime_ns
+
+    @property
+    def storage_bytes(self) -> int:
+        """Return file bytes; unlike size this is not a count of market rows."""
+        return sum(size for _, size, _ in self._storage_stats())
+
+    def _storage_signature(self) -> str:
+        """Fingerprint every committed partition; detect additions, changes and deletions."""
+        digest = hashlib.sha256()
+        for path, size, mtime in self._storage_stats():
+            digest.update(f"{path}:{size}:{mtime}\n".encode())
         return digest.hexdigest()
 
     def _cached_dates(self, signature: str) -> bool:

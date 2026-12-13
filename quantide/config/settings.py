@@ -35,6 +35,7 @@ def _runtime_connection_fields(
     return gateway_scheme, gateway_port, runtime_mode
 
 
+DEFAULT_EPOCH = datetime.date(2015, 1, 1)
 DEFAULT_TIMEZONE = ZoneInfo("Asia/Shanghai")
 _LAST_APP_STATE_LOAD_ERROR: tuple[type[BaseException], str] | None = None
 
@@ -240,7 +241,7 @@ class Settings:
             livequote_mode=str(getattr(state, "livequote_mode", "") or "none").strip().lower(),
             data_source=str(getattr(state, "data_source", "") or "tushare").strip().lower()
             or "tushare",
-            epoch=_as_date(getattr(state, "epoch", None), datetime.date(2005, 1, 1)),
+            epoch=_as_date(getattr(state, "epoch", None), DEFAULT_EPOCH),
             timezone=timezone,
             cheat_on_close_lead_minutes=_normalize_cheat_on_close_lead_minutes(
                 getattr(state, "cheat_on_close_lead_minutes", None)

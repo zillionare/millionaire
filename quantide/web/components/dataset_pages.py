@@ -22,7 +22,10 @@ from quantide.web.template_assets import render_asset
 from quantide.web.theme import PRIMARY_COLOR
 
 
-def DatasetTabs(base_path: str, active_tab: str, tabs: Sequence[tuple[str, str]]) -> Any:
+def DatasetTabs(
+    base_path: str, active_tab: str, tabs: Sequence[tuple[str, str]], *, leaf: bool = False
+) -> Any:
+    path = base_path if leaf else base_path.rstrip("/") + "/"
     tab_items = []
     for tab_id, label in tabs:
         is_active = active_tab == tab_id
@@ -36,7 +39,14 @@ def DatasetTabs(base_path: str, active_tab: str, tabs: Sequence[tuple[str, str]]
                 "hover:border-gray-300"
             )
 
-        tab_items.append(A(label, href=f"{base_path}?tab={tab_id}", cls=cls))
+        tab_items.append(
+            A(
+                label,
+                href=f"{path}?tab={tab_id}",
+                cls=cls,
+                aria_current="page" if is_active else None,
+            )
+        )
 
     return Div(Div(*tab_items, cls="flex space-x-2"), cls="border-b border-gray-200 mb-6")
 
@@ -49,8 +59,10 @@ def DatasetPage(
     active_tab: str,
     tabs: Sequence[tuple[str, str]],
     content: Any,
+    *,
+    leaf: bool = False,
 ) -> Any:
-    layout = MainLayout()
+    layout = MainLayout(title=title)
     layout.set_sidebar_active(base_path)
     layout.set_main_block(
         Div(
@@ -62,9 +74,9 @@ def DatasetPage(
                 ),
                 cls="mb-8",
             ),
-            DatasetTabs(base_path, active_tab, tabs),
+            DatasetTabs(base_path, active_tab, tabs, leaf=leaf),
             content,
-            cls="p-8",
+            cls="p-4 md:p-8",
         )
     )
     return layout.render(request)

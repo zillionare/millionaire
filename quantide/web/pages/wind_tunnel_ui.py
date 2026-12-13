@@ -8,6 +8,22 @@ from fasthtml.common import A, Details, Div, Form, P, Span, Summary, Table, Tbod
 from fasthtml.common import Button as ActionButton
 
 from quantide.service.factor_audit import WindTunnelBadgeView
+from quantide.service.factor_qualification import release_qualified
+
+_OFFICIAL = (
+    "内置因子已在发布前用固定样本通过风洞验证。"
+    "风洞检查计算是否可靠，不评价收益；历史表现请看统计检验报告。"
+)
+
+
+def _official_only(view: WindTunnelBadgeView) -> bool:
+    return (
+        view.target_kind == "factor"
+        and view.badge_status == "UNVERIFIED"
+        and not view.run_id
+        and release_qualified(view.target_id, view.source_hash)
+    )
+
 
 _TONES = {
     "PASS": ("bg-emerald-50 text-emerald-700 border-emerald-200", "风洞 通过"),
@@ -34,13 +50,18 @@ def wind_tunnel_badge(
     """Render the badge with a stable identifier for page tests."""
     tone, label = _TONES.get(view.badge_status, _TONES["UNVERIFIED"])
     text = label if not compact else label.replace("风洞 ", "")
+    tooltip = view.message or view.first_difference_summary or label
+    if _official_only(view):
+        tone, text, tooltip = _TONES["PASS"][0], "风洞 · 官方已验证", _OFFICIAL
+    elif view.target_kind == "factor" and not compact:
+        text = label.replace("风洞 ", "本地风洞 · ")
     content = Span(
         text,
         cls=(
-            f"inline-flex items-center rounded-full border px-2.5 py-0.5 "
+            f"inline-flex items-center whitespace-nowrap rounded-full border px-2.5 py-0.5 "
             f"text-xs font-semibold {tone}"
         ),
-        title=view.message or view.first_difference_summary or label,
+        title=tooltip,
     )
     if href:
         return A(
@@ -106,6 +127,13 @@ def wind_tunnel_card(
     title: str = "风洞体检详情",
 ) -> Any:
     """Render the foldable evidence card with checks and export entries."""
+    if _official_only(view):
+        return Details(
+            Summary(wind_tunnel_badge(view), cls="cursor-pointer"),
+            P(_OFFICIAL, cls="mt-2 text-sm text-gray-600"),
+            P(f"因子版本：{view.source_hash}", cls="mt-1 text-xs text-gray-500"),
+            cls="mt-4 rounded-xl border border-gray-200 bg-white p-4",
+        )
     actions: list[Any] = []
     if run_url:
         actions.append(
@@ -115,7 +143,7 @@ def wind_tunnel_card(
                 action=run_url,
             )
         )
-    if export_url:
+    if export_url and view.run_id:
         actions.extend(
             [
                 A("导出 JSON", href=f"{export_url}?format=json", cls="text-sm text-[#e41815]"),

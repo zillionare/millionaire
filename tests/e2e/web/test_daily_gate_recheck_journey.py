@@ -139,11 +139,13 @@ def test_nondefault_web_backtest_deploys_qualified_builtin_and_refuses_tamper(
         while_running = client.get(f"/strategy/backtest/{portfolio_id}/gate/status")
         assert while_running.status_code == 200
         assert 'hx-trigger="every 1s"' in while_running.text
-        assert "回测完成后可重检" in while_running.text
+        assert "回测进行中" in while_running.text
+        choices = client.get("/strategy/DualMAStrategy/verification")
+        assert f"/{portfolio_id}/gate/check" not in choices.text
         run_obj.status = "finished"
         after_finish = client.get(f"/strategy/backtest/{portfolio_id}/gate/status")
         assert after_finish.status_code == 200
-        assert "在本地行情上重检" in after_finish.text
+        assert "返回策略列表查看风洞验证" in after_finish.text
         assert 'hx-trigger="every 1s"' not in after_finish.text
 
         # 2. The finished built-in is deploy-eligible on qualification, with no local PASS.
@@ -152,7 +154,12 @@ def test_nondefault_web_backtest_deploys_qualified_builtin_and_refuses_tamper(
         assert 'data-status="PASS"' in report_page.text
         assert "可以转入仿真" in report_page.text
         assert "PASS · 通过" not in report_page.text
-        assert f'action="/strategy/backtest/{portfolio_id}/gate/check"' in report_page.text
+        assert "/gate/check" not in report_page.text
+        assert 'href="/strategy/#qualification-DualMAStrategy"' in report_page.text
+        assert 'hx-get="/strategy/DualMAStrategy/verification"' not in client.get("/strategy/").text
+        choices = client.get("/strategy/DualMAStrategy/verification")
+        assert f'action="/strategy/backtest/{portfolio_id}/gate/check"' not in choices.text
+        assert "官方已验证" in choices.text
 
         # 3. Deploy modal prefills the persisted initial_cash & fee.
         modal = client.get(f"/strategy/backtest/{portfolio_id}/deploy/paper/modal")

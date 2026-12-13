@@ -23,6 +23,7 @@ from monsterui.all import (
 
 from quantide.config.features import supports_live_trading
 from quantide.config.paths import normalize_data_home, normalize_factor_dir, normalize_strategy_dir
+from quantide.config.settings import DEFAULT_EPOCH
 from quantide.web.pages.ai_config_views import ai_wizard_card
 from quantide.web.pages.wizard_components import (
     FormLabel,
@@ -542,7 +543,7 @@ def _tushare_source_section(values: dict[str, Any]) -> Any:
             required=False,
             tooltip=(
                 "选配。填写后 Tushare 将作为主要数据源，并在下一步检测日线及 30 分钟权限；"
-                "留空则直接由内置 BaoStock 提供沪深日线与 30 分钟线。"
+                "留空由 BaoStock 提供沪深历史行情；仿真另需 Tushare 盘前因子（3000 积分）。"
             ),
         ),
         cls="mb-5 rounded-lg border border-gray-200 bg-white p-4",
@@ -587,7 +588,7 @@ def _advanced_epoch_section(epoch: str) -> Any:
 
     return Details(
         Summary(
-            "高级设置：系统数据起始日（默认 2005-01-01，一般无需修改）",
+            f"高级设置：系统数据起始日（默认 {DEFAULT_EPOCH}，一般无需修改）",
             cls="cursor-pointer text-xs font-medium text-gray-600 hover:text-gray-900 select-none",
         ),
         Div(
@@ -596,7 +597,7 @@ def _advanced_epoch_section(epoch: str) -> Any:
                 Input(
                     name=DATA_INIT_FORM_FIELDS["epoch"],
                     value=epoch,
-                    placeholder="2005-01-01",
+                    placeholder=DEFAULT_EPOCH.isoformat(),
                     required=True,
                     cls="uk-input",
                 ),

@@ -52,6 +52,7 @@ from quantide.service.strategy_market import (
     restrict_to_covered_assets,
     sample_root,
 )
+from quantide.service.strategy_sources import replay_source, restore_replay_source
 
 DEFAULT_TIMEOUT_SECONDS = 900.0
 DEFAULT_MEMORY_BYTES = 4 * 1024**3
@@ -75,6 +76,7 @@ class EngineRequest:
     market_source: str = "sample"
     #: The digest the materialised local market must still reproduce.
     expected_digest: str = ""
+    user_source: tuple[str, str] = ("", "")
 
     @property
     def start_date(self) -> dt.date:
@@ -95,6 +97,7 @@ class EngineRequest:
             "cutoff": self.cutoff,
             "market_source": self.market_source,
             "expected_digest": self.expected_digest,
+            "user_source": self.user_source,
         }
 
     def config(self) -> dict[str, Any]:
@@ -685,7 +688,9 @@ def _replay_run(
 
 
 def _child(payload: dict[str, Any]) -> dict[str, Any]:
-    return run_backtest(EngineRequest(**payload)).as_dict()
+    request = EngineRequest(**payload)
+    restore_replay_source(request.strategy_class, request.user_source)
+    return run_backtest(request).as_dict()
 
 
 def execute(request: EngineRequest) -> BacktestEvidence:
@@ -894,6 +899,7 @@ def build_bundle(
     )
     request = EngineRequest(
         strategy_class=f"{strategy_class.__module__}.{strategy_class.__name__}",
+        user_source=replay_source(strategy_class),
         config_json=json.dumps(config or {}, sort_keys=True, default=str),
         start=window_start.isoformat(),
         end=window_end.isoformat(),
@@ -942,6 +948,7 @@ def build_local_bundle(
     write_local_market(frames, Path(directory))
     request = EngineRequest(
         strategy_class=f"{strategy_class.__module__}.{strategy_class.__name__}",
+        user_source=replay_source(strategy_class),
         config_json=json.dumps(config or {}, sort_keys=True, default=str),
         start=window_start.isoformat(),
         end=window_end.isoformat(),

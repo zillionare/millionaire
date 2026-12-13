@@ -319,7 +319,7 @@ def overview_row(meta: FactorDefinition, view: TrackingView) -> Any:
                             else "font-medium text-gray-900 hover:text-[#e41815] hover:underline"
                         ),
                     ),
-                    wind_tunnel_badge(wind_badge, href=f"/factors/{meta.factor_id}?tab=report"),
+                    wind_tunnel_badge(wind_badge, compact=False),
                     Div(meta.factor_id, cls="mt-0.5 font-mono text-xs text-gray-500"),
                     (
                         P(
@@ -387,6 +387,7 @@ def overview_row(meta: FactorDefinition, view: TrackingView) -> Any:
 
 def metric_guide() -> Details:
     definitions = [
+        ("风洞", "检查因子实现是否可靠。官方验证使用固定样本，与本地收益统计分开。"),
         ("分组", "因子所属的研究分组，用于筛选同类因子，不参与评分。"),
         ("RankIC", "每日因子排名与未来收益排名的相关系数均值；绝对值越大信号越强。"),
         (

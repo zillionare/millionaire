@@ -48,7 +48,45 @@ def _get_paper_deploy_availability(req: Request) -> tuple[bool, str]:
         return False, "运行时未初始化，无法转仿真"
     if runtime.market_data is None:
         return False, "行情源未初始化，无法转仿真"
+    from quantide.service.market_data_hub import MarketDataHub
+    from quantide.service.preopen import require_source
+
+    try:
+        require_source(runtime.market_data)
+    except ValueError as exc:
+        return False, str(exc)
+    if isinstance(runtime.market_data, MarketDataHub):
+        if not runtime.market_data.is_running:
+            return False, "行情订阅服务未启动，无法转仿真"
     return True, ""
+
+
+def _paper_feed_notice(req: Request, deployed: Any) -> str:
+    """Report feed readiness separately from strategy admission, including external feeds."""
+    from quantide.core.market_time import market_today
+    from quantide.service.market_data_hub import MarketDataHub
+    from quantide.service.paper_support import exchange_naive
+
+    hub = _get_market_data(req)
+    if not isinstance(hub, MarketDataHub):
+        return ""
+    symbols = list(getattr(deployed, "symbols", []) or [])
+    quotes = hub.snapshot(symbols)
+    specs = getattr(_get_runtime(req), "adapters", None)
+    if (
+        not quotes
+        and specs
+        and not any(s.capability == "quote_publisher" for s in specs.list_specs())
+    ):
+        return "；未检测到实时行情源，请配置发布者或检查外部推送"
+    if not symbols or set(symbols) - set(hub.subscribed_symbols()):
+        return "；行情订阅尚未覆盖策略标的，请检查订阅"
+    ready = {
+        s
+        for s, q in quotes.items()
+        if (stamp := exchange_naive(q.ts)) and stamp.date() == market_today()
+    }
+    return "" if ready == set(symbols) else "；已订阅，等待当日行情（休市期间无新报价）"
 
 
 def _get_live_deploy_availability(req: Request) -> tuple[bool, str]:

@@ -72,6 +72,7 @@ def _set_limits(broker, asset: str = AC_ASSET, down: float = AC_DOWN_LIMIT, up: 
 @pytest.fixture
 def paper_broker_with_limits(paper_broker):
     """paper_broker + 设置 AC_ASSET 涨跌停 [9.0, 11.0]."""
+    paper_broker.set_clock(AC_TEST_DATE)
     _set_limits(paper_broker)
     return paper_broker
 

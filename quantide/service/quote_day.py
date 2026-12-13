@@ -1,0 +1,207 @@
+"""Forward-only quote evidence and independent raw daily reconciliation."""
+
+from __future__ import annotations
+
+import datetime as dt
+import math
+from typing import Any
+
+from quantide.data.datasets.example_pool import EXAMPLE_POOL_30M
+from quantide.providers.workshop import SYMBOL, QuoteError, Row, advances, snapshot
+
+CLOSE = dt.time(15)
+AUCTION = dt.time(9, 25)
+DEFAULT_SYMBOLS = [
+    symbol
+    for market in (".SH", ".SZ")
+    for symbol in [s for s in EXAMPLE_POOL_30M if s.endswith(market)][:6]
+]
+SAMPLE_RULE = "沪深两市都要有，合计至少 10 只不同证券。北交所可另选，总数不超过 100 只。"
+TOLERANCE = {
+    "open": 0.0001,
+    "high": 0.0001,
+    "low": 0.0001,
+    "close": 0.0001,
+    "volume": 0.01,
+    "amount": 0.01,
+    "up_limit": 0.0001,
+    "down_limit": 0.0001,
+}
+_LABELS = {
+    "open": "开盘价",
+    "high": "最高价",
+    "low": "最低价",
+    "close": "收盘价",
+    "volume": "成交量（手）",
+    "amount": "成交额（千元）",
+    "up_limit": "涨停价",
+    "down_limit": "跌停价",
+}
+
+
+def sample_issue(symbols: list[str]) -> str:
+    if not all(isinstance(s, str) and SYMBOL.fullmatch(s) for s in symbols):
+        return "请填写带 .SH、.SZ 或 .BJ 的六位证券代码，用逗号分隔。"
+    required = {s for s in symbols if s.endswith((".SH", ".SZ"))}
+    if len(required) < 10 or len({s[-2:] for s in required}) != 2 or len(symbols) > 100:
+        return SAMPLE_RULE
+    return ""
+
+
+def _seconds(stamp: dt.datetime) -> int:
+    return (stamp.hour * 60 + stamp.minute) * 60 + stamp.second
+
+
+def _elapsed(stamp: dt.datetime) -> int:
+    seconds = _seconds(stamp)
+    if stamp.time() >= dt.time(13):
+        seconds -= 90 * 60
+    return max(seconds, 570 * 60)
+
+
+def _slot(stamp: dt.datetime) -> int:
+    """Auction is not a continuous-session slot. Use right-closed 30-minute windows."""
+    if stamp.time() < dt.time(9, 30):
+        return 0
+    start = 570 if stamp.hour < 12 else 780
+    offset = 0 if start == 570 else 4
+    return offset + 1 + max(0, (_seconds(stamp) - start * 60 - 1) // 1800)
+
+
+def accumulate(state: Row, row: Row, received: dt.datetime) -> None:
+    """Retain session OHLC and cumulative endpoints; never add successive totals."""
+    if row == state["assets"].get(row.get("asset"), {}).get("last"):
+        return
+    row = snapshot(row, received)
+    if row["asset"] not in state["symbols"] or state["day"] != received.date().isoformat():
+        raise QuoteError("证券或交易日与观察任务不一致。")
+    evidence = state["assets"].setdefault(row["asset"], {"count": 0, "slots": [], "gap": 0})
+    previous = evidence.get("last", {})
+    if not advances(previous, row):
+        return
+    stamp = dt.datetime.fromisoformat(row["ts"])
+    if previous:
+        elapsed = _elapsed(stamp) - _elapsed(dt.datetime.fromisoformat(previous["ts"]))
+        evidence["gap"] = max(evidence["gap"], elapsed)
+    else:
+        evidence["first"] = row["ts"]
+        evidence["auction"] = received.time() < dt.time(9, 30)
+        evidence["bar"] = {"open": row["open"], "high": row["high"], "low": row["low"]}
+    slot = _slot(stamp)
+    if slot and slot not in evidence["slots"]:
+        evidence["slots"].append(slot)
+    bar = evidence["bar"]
+    bar.update(
+        high=max(bar["high"], row["high"]),
+        low=min(bar["low"], row["low"]),
+        close=row["price"],
+        volume=row["volume"],
+        amount=row["amount"],
+    )
+    evidence["count"] += 1
+    evidence["last"] = row
+
+
+def coverage_issue(asset: Row) -> str:
+    if not asset or not asset.get("auction"):
+        return "缺少 09:25–09:30 开盘确认，可能停牌或未成交"
+    if dt.datetime.fromisoformat(asset["last"]["ts"]).time() != CLOSE:
+        return "缺少 15:00 收盘快照"
+    if asset["slots"] != list(range(1, 9)) or asset["gap"] > 180:
+        return "连续交易时段未覆盖八个窗口，或相邻有效快照间隔超过 180 秒"
+    return ""
+
+
+def history(day: dt.date, symbols: list[str]) -> dict[str, Row]:
+    """Read only local, unadjusted daily rows. No request to the candidate or backfill."""
+    from quantide.data.models.daily_bars import daily_bars
+
+    frame = daily_bars.get_bars_in_range(day, day, assets=symbols, adjust=None, eager_mode=True)
+    result: dict[str, Row] = {}
+    for row in frame.iter_rows(named=True):
+        asset = row["asset"]
+        if str(row["date"])[:10] != day.isoformat() or asset not in symbols:
+            continue
+        result[asset] = {} if asset in result else row
+    return result
+
+
+def _valid(value: Any) -> bool:
+    return type(value) in (float, int) and math.isfinite(value) and value > 0
+
+
+def _differences(evidence: Row, reference: Row) -> Row:
+    actual = {**evidence["last"], **evidence["bar"]}
+    return {
+        key: [actual[key], reference[key]]
+        for key, tol in TOLERANCE.items()
+        if abs(actual[key] - reference[key]) > tol + 1e-9
+    }
+
+
+def _difference_pair(key: str, values: list[float], localized: bool) -> str:
+    if not isinstance(values, list) or len(values) != 2 or not all(map(_valid, values)):
+        raise QuoteError("对照数据损坏，请重新观察。")
+    actual, expected = values
+    return f"{_LABELS[key] if localized else key} {actual}/{expected}"
+
+
+def difference_lines(state: Row, *, localized: bool = False) -> list[str]:
+    """Render only the checked sample and numerical pairs, never the endpoint or raw payload."""
+    lines = []
+    for symbol in state["symbols"]:
+        fields = state["differences"].get(symbol, {})
+        pairs = [_difference_pair(k, fields[k], localized) for k in TOLERANCE if k in fields]
+        if pairs:
+            lines.append(f"{symbol}：" + "，".join(pairs))
+    return lines
+
+
+def feedback_text(state: Row) -> str:
+    lines = difference_lines(state)
+    if not lines:
+        raise QuoteError("没有可发送的样本差异。")
+    day = dt.date.fromisoformat(state["day"])
+    return "\n".join(
+        [
+            f"请分析 {day} 一日观察的差异：抽取 {len(state['symbols'])} 只证券，"
+            f"{len(lines)} 只与历史日线不一致，{len(state['unverified'])} 只尚无法核实。",
+            f"以下各项为实时合成值/历史未复权值。价格单位元，容差 {TOLERANCE['close']}；"
+            f"volume 单位手、amount 单位千元，容差均为 {TOLERANCE['volume']}。",
+            *lines,
+        ]
+    )
+
+
+def reconcile(state: Row, references: dict[str, Row]) -> tuple[str, str]:
+    """Only complete traded samples can prove agreement or disagreement."""
+    state["differences"] = {}
+    state["unverified"] = {}
+    if issue := sample_issue(state["symbols"]):
+        return "INCONCLUSIVE", issue
+    incomplete: dict[str, str] = {}
+    waiting = []
+    for symbol in state["symbols"]:
+        evidence = state["assets"].get(symbol, {})
+        row = references.get(symbol, {})
+        if issue := coverage_issue(evidence):
+            incomplete[symbol] = issue
+        elif row.get("price_status") == "suspended":
+            incomplete[symbol] = "历史记录为停牌，无法核实"
+        elif row.get("price_status", "ok") != "ok" or not all(
+            _valid(row.get(k)) for k in TOLERANCE
+        ):
+            waiting.append(symbol)
+        elif diff := _differences(evidence, row):
+            state["differences"][symbol] = diff
+    state["unverified"] = {**incomplete, **dict.fromkeys(waiting, "历史数据不完整")}
+    if state["differences"]:
+        summary = f"{len(state['differences'])} 只证券与历史日线不一致"
+        if state["unverified"]:
+            summary += f"，{len(state['unverified'])} 只尚无法核实"
+        return "FAIL", summary + "。"
+    if incomplete:
+        return "INCONCLUSIVE", f"{len(incomplete)} 只证券无法核实，请查看采样明细。"
+    if waiting:
+        return "WAITING", "等待完整的未复权日线和涨跌停价：" + "、".join(waiting)
+    return "PASS", "观察样本与未复权日线的开、高、低、收、成交量、成交额和涨跌停价一致。"

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import datetime
 from enum import StrEnum
+from typing import Any
 
 
 class OrderExecutionMode(StrEnum):
@@ -30,3 +32,17 @@ BROKER_ORDER_METHODS = frozenset(
         "trade_target_pct",
     }
 )
+
+
+def stamp_submit_time(
+    args: tuple[Any, ...], kwargs: dict[str, Any], submit_now: datetime.datetime
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """Carry the verified submit instant into the broker's ``order_time``.
+
+    All order methods take ``order_time`` as their fourth positional argument;
+    strategies may pass it either way, so both shapes are handled.
+    """
+    if len(args) > 3:
+        kwargs = {key: value for key, value in kwargs.items() if key != "order_time"}
+        return (*args[:3], submit_now, *args[4:]), kwargs
+    return args, {**kwargs, "order_time": submit_now}

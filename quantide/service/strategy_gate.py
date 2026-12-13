@@ -61,8 +61,8 @@ from quantide.service.strategy_wind_tunnel import (
 
 PRODUCTION_DATA_GAP = (
     "工作台只跑离线样本，样本结论不能授权实际行情；"
-    "请使用回测报告中的风洞重检或 millionaire strategy check --backtest <id> "
-    "在本地行情上重检后再转入仿真。"
+    "请使用策略列表中的风洞验证或 millionaire strategy check --backtest <id> "
+    "完成验证后再转入仿真。"
 )
 LOCAL_REPLAY_GAP = "该周期的本地行情重放尚未接入；只能使用离线样本证据，不能授权仿真。"
 #: Intervals whose local market can be signed and replayed in an isolated child.

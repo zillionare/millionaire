@@ -10,9 +10,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from fasthtml.common import Div, P, Span
+from fasthtml.common import A, Button, Div, Form, P, Span
+from starlette.requests import Request
 
 from quantide.service.strategy_qualification import QualificationVerdict, qualification_label
+from quantide.web.pages.strategy_routes import rt
 
 _TONES = {
     "RELEASE_QUALIFIED": "bg-emerald-50 text-emerald-700 border-emerald-200",
@@ -91,7 +93,155 @@ def qualification_cell(name: str, strategy_class: Any) -> Any:
         return Span(
             "无法验证", title="请检查策略和因子文件后重新扫描。", cls="text-xs text-amber-700"
         )
-    return qualification_badge(verdict, target_id=name)
+    label = {"UNVERIFIED": "验证", "STALE": "重新验证", "FAIL": "重新验证"}.get(verdict.status)
+    return Div(
+        qualification_badge(verdict, target_id=name),
+        Button(
+            label,
+            type="button",
+            title="选择已完成的回测，验证当前策略代码和所选因子",
+            cls="q-btn q-btn--sm q-btn--ghost",
+            hx_get=f"/strategy/{name}/verification",
+            hx_target="#modal-container",
+        )
+        if label
+        else None,
+        id=f"qualification-{name}",
+        cls="strategy-actions flex items-center gap-1",
+    )
+
+
+def _verification_choice(run: Any, cls: type, default_identity: str) -> Any:
+    pid = run.portfolio_id
+    path = f"/strategy/backtest/{pid}/gate/check"
+    current = _qualification_for_class(cls, run.config)
+    if current.qualified:
+        return Div(
+            A(
+                f"{run.start_date} ～ {run.end_date}",
+                href=f"/strategy/backtest/{pid}",
+                cls="text-sm",
+            ),
+            qualification_badge(current, target_id=pid),
+            cls="flex items-center justify-between gap-2 py-3 border-b",
+        )
+    same = current.fingerprint == default_identity
+    return Form(
+        Div(
+            A(
+                f"{run.start_date} ～ {run.end_date}",
+                href=f"/strategy/backtest/{pid}",
+                cls="text-sm underline",
+            ),
+            P(
+                f"{pid[:8]} · {run.interval} · "
+                + ("与列表验证范围一致" if same else "因子不同，仅验证本次组合"),
+                cls="text-xs text-gray-500",
+            ),
+        ),
+        Button("开始验证", type="submit", cls="q-btn q-btn--sm"),
+        method="post",
+        action=path,
+        hx_post=f"{path}?view=list",
+        hx_target="#verification-choices",
+        hx_disabled_elt="#verification-choices button",
+        cls="flex items-center justify-between gap-2 py-3 border-b",
+    )
+
+
+def _verification_choices(name: str, cls: type) -> list[Any]:
+    from quantide.core.enums import BrokerKind
+    from quantide.data.sqlite import db
+    from quantide.service.strategy_runtime import strategy_runtime_manager
+
+    history = db.get_portfolios_by_strategy(name)
+    if history.is_empty():
+        return []
+    identity = _qualification_for_class(cls, None).fingerprint
+    choices = []
+    for row in history.sort("start", descending=True).iter_rows(named=True):
+        if row.get("kind") not in (BrokerKind.BACKTEST, BrokerKind.BACKTEST.value):
+            continue
+        run = strategy_runtime_manager.get_backtest_run_or_resolve(row["portfolio_id"])
+        if run and run.strategy_name == name and run.status == "finished":
+            choices.append(_verification_choice(run, cls, identity))
+    return choices
+
+
+@rt("/{name}/verification")
+def verification_dialog(req: Request, name: str) -> Any:
+    """Let the user explicitly choose which completed run supplies the replay inputs."""
+    from quantide.service.discovery import strategy_loader
+    from quantide.web.pages.strategy_format import (
+        _strategy_dialog_modal,
+        _strategy_display_name,
+        strategy_close_button,
+    )
+
+    cls = strategy_loader.load_from_cache().get(name)
+    if cls is None:
+        return P("未找到策略，请刷新策略列表。", role="alert")
+    choices = _verification_choices(name, cls)
+    return _strategy_dialog_modal(
+        f"风洞验证 · {_strategy_display_name(name, cls)}",
+        Div(
+            P(
+                "选择一次已完成的回测，使用其参数、因子和本地行情验证当前策略。不会启动仿真。"
+                if choices
+                else "还没有成功完成的回测。请先运行回测，再回到策略列表验证。",
+                cls="text-sm text-gray-600 mb-2",
+            ),
+            *choices,
+            Button(
+                "运行回测",
+                type="button",
+                cls="q-btn q-btn--sm mt-3",
+                hx_get=f"/strategy/{name}/backtest/modal",
+                hx_target="#modal-container",
+            ),
+            id="verification-choices",
+        ),
+        strategy_close_button(cls="q-btn q-btn--ghost"),
+        modal_id="strategy-verification-modal",
+        width_cls="max-w-2xl",
+    )
+
+
+def verification_progress(portfolio_id: str, job: Any) -> Any:
+    """Poll one submitted run and refresh the list's default qualification separately."""
+    from quantide.service.discovery import strategy_loader
+    from quantide.service.strategy_gate_jobs import ACTIVE_JOB_STATUSES
+    from quantide.service.strategy_runtime import strategy_runtime_manager
+    from quantide.web.pages.strategy_report_views import _gate_job_status_line
+
+    if job is None:
+        return P("验证任务已结束或服务已重启，请刷新策略列表查看。", role="status")
+    if job.status in ACTIVE_JOB_STATUSES:
+        return Div(
+            _gate_job_status_line(job, ""),
+            role="status",
+            hx_get=f"/strategy/backtest/{portfolio_id}/gate/status?view=list",
+            hx_trigger="every 1s",
+            hx_swap="outerHTML",
+        )
+    result = Div(
+        _gate_job_status_line(job, ""),
+        A(
+            "查看回测报告",
+            href=f"/strategy/backtest/{portfolio_id}#strategy_gate",
+            cls="text-sm underline",
+        ),
+        role="status",
+    )
+    run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
+    if run is None:
+        return result
+    cls = strategy_loader.load_from_cache().get(run.strategy_name)
+    if cls is None:
+        return result
+    cell = qualification_cell(run.strategy_name, cls)
+    cell.attrs["hx-swap-oob"] = "outerHTML"
+    return result, cell
 
 
 def strategy_qualification_card(name: str, strategy_class: Any, config: Any) -> Any:

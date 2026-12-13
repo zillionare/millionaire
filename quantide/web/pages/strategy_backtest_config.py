@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Mapping
 from typing import Any, cast
+from urllib.parse import urlencode
 
 import arrow
 from fasthtml.common import *
@@ -351,8 +352,8 @@ def backtest_date_defaults_and_hint(interval: str) -> tuple[str, str, Any | None
     hint = fh.P(
         f"本地已有数据：{local_range[0]} ～ {local_range[1]}（同步入口：",
         fh.A(
-            "数据同步 → 沪深 30 分钟线" if minute else "行情数据 → 手动补全",
-            href=_MINUTE_SYNC_URL if minute else "/data/market?tab=update",
+            "数据同步 → 沪深 30 分钟线" if minute else "日线完整性 → 手动补全",
+            href=_MINUTE_SYNC_URL if minute else "/data/market/?tab=update",
             cls="text-blue-600 underline hover:text-blue-700",
         ),
         "）。",
@@ -430,7 +431,7 @@ def market_update_href(start: str | None, end: str | None) -> str:
         params.append(f"start_date={start}")
     if end:
         params.append(f"end_date={end}")
-    return f"/data/market?{'&'.join(params)}"
+    return f"/data/market/?{'&'.join(params)}"
 
 
 def _requested_window(form: Mapping[str, object]) -> tuple[str, str, str]:
@@ -451,6 +452,7 @@ def _minute_gap_parts(error: Exception, form: Mapping[str, object]) -> tuple[Any
     if len(symbols) > 5:
         target += f"等 {len(symbols)} 只股票"
     summary = f"{span}，{target}缺少回测所需的 30 分钟行情。"
+    check = urlencode(dict(start_date=req_start, end_date=req_end, assets=",".join(symbols)))
     body = fh.Div(
         fh.P(summary, cls="text-sm text-red-700 font-medium mb-2 break-words"),
         fh.P(
@@ -462,6 +464,7 @@ def _minute_gap_parts(error: Exception, form: Mapping[str, object]) -> tuple[Any
             "本次会下载全部沪深股票最近一年的可用分钟线，不改变自动同步范围。",
             cls="text-xs text-gray-500",
         ),
+        fh.A("检查 30 分钟线完整性", href=f"/data/market/minute30?{check}", cls="q-btn q-btn--sm"),
         _technical_details(
             error,
             "日线手动补全不能补 30 分钟线。暂不支持指定任意区间或只补单个标的。"
@@ -496,7 +499,7 @@ def _daily_gap_parts(error: Exception, form: Mapping[str, object]) -> tuple[Any,
     body = fh.Div(
         fh.P(summary, cls="text-sm text-red-700 font-medium mb-2"),
         fh.P(
-            "日期可以不变。请前往「行情数据 → 手动补全」，确认日期并同步，完成后重试回测。",
+            "日期可以不变。请前往「日线完整性 → 手动补全」，确认日期并同步，完成后重试回测。",
             cls="text-sm text-gray-600 mb-2",
         ),
         _technical_details(
@@ -612,7 +615,7 @@ def maybe_backtest_range_confirm_modal(
         fh.P(
             "也可以前往「数据同步」补齐沪深 30 分钟线，最多补齐最近一年。"
             if minute
-            else "也可以保持日期不变，先去「行情数据 → 手动补全」同步这段历史日线后再运行；"
+            else "也可以保持日期不变，先去「日线完整性 → 手动补全」同步这段历史日线后再运行；"
             "若缺口属于不可补全（停牌或数据源未提供），系统会保持缺失而不会补造数据。",
             cls="text-sm text-gray-500",
         ),

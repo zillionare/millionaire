@@ -1,7 +1,7 @@
 ---
 name: millionaire-factor-mining
 description: Build, wind-tunnel-check, study and compare external factors for the Millionaire community edition without bypassing audit gates.
-skill_version: 0.6.0
+skill_version: 0.6.1
 plugin_api_version: 1
 ---
 

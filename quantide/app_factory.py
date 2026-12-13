@@ -34,7 +34,7 @@ from quantide.config.paths import (
 )
 from quantide.config.settings import get_data_home
 from quantide.core.errors import BaseTradeError
-from quantide.core.runtime import RuntimeBootstrap
+from quantide.core.runtime import RuntimeBootstrap, RuntimeContext
 from quantide.data import init_data
 from quantide.data.schema_guard import StorageInspection, StorageState
 from quantide.data.sqlite import db
@@ -398,7 +398,7 @@ def _mounted_page_apps() -> tuple[FastHTML, ...]:
     )
 
 
-def _attach_runtime_to_app_states(runtime: RuntimeBootstrap) -> None:
+def _attach_runtime_to_app_states(runtime: RuntimeContext) -> None:
     """Attach the effective runtime to all mounted app states."""
     for mounted_app in _mounted_page_apps():
         mounted_app.state.runtime = runtime
@@ -755,22 +755,22 @@ def _create_app_impl(
             Mount("/api/v1/search", _SURFACES.search_router),
             Route(
                 "/data/calendar",
-                lambda req: RedirectResponse("/data/calendar/", status_code=303),
+                lambda req: _redirect_preserving_query(req, "/data/calendar/"),
                 methods=["GET"],
             ),
             Route(
                 "/data/market",
-                lambda req: RedirectResponse("/data/market/", status_code=303),
+                lambda req: _redirect_preserving_query(req, "/data/market/"),
                 methods=["GET"],
             ),
             Route(
                 "/data/stocks",
-                lambda req: RedirectResponse("/data/stocks/", status_code=303),
+                lambda req: _redirect_preserving_query(req, "/data/stocks/"),
                 methods=["GET"],
             ),
             Route(
                 "/data/db",
-                lambda req: RedirectResponse("/data/db/", status_code=303),
+                lambda req: _redirect_preserving_query(req, "/data/db/"),
                 methods=["GET"],
             ),
             Mount("/data/calendar", _SURFACES.data_calendar_app),
@@ -789,7 +789,7 @@ def _create_app_impl(
             ),
             Route(
                 "/system/market",
-                lambda req: RedirectResponse("/system/market/", status_code=303),
+                lambda req: _redirect_preserving_query(req, "/system/market/"),
                 methods=["GET"],
             ),
             Mount("/system/calendar", _SURFACES.system_calendar_app),

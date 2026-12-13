@@ -139,7 +139,7 @@ def test_daily_gap_modal_prefills_the_requested_range_for_market_update() -> Non
     )
 
     assert (
-        'href="/data/market?tab=update&amp;start_date=2024-01-01&amp;end_date=2026-12-08"' in html
+        'href="/data/market/?tab=update&amp;start_date=2024-01-01&amp;end_date=2026-12-08"' in html
     )
     assert "前往行情数据补全" in html
     assert "前往数据同步" not in html
@@ -154,7 +154,7 @@ def test_daily_gap_modal_ignores_unparseable_dates_in_the_link() -> None:
         {"start_date": "not-a-date", "end_date": "2026-12-08", "interval": "1d"},
     )
 
-    assert href == "/data/market?tab=update&end_date=2026-12-08"
+    assert href == "/data/market/?tab=update&end_date=2026-12-08"
     assert "not-a-date" not in to_xml(body)
 
 
@@ -199,7 +199,7 @@ def test_daily_gap_modal_names_the_missing_symbol_from_readiness() -> None:
     )
 
     assert "000001.SZ" in to_xml(body)
-    assert href == "/data/market?tab=update&start_date=2026-09-01&end_date=2026-11-20"
+    assert href == "/data/market/?tab=update&start_date=2026-09-01&end_date=2026-11-20"
 
 
 def test_real_minute_validation_error_is_classified_as_minute_gap() -> None:
@@ -272,10 +272,10 @@ def test_range_confirm_modal_spells_out_the_keep_dates_option() -> None:
 
 
 def test_market_update_href_omits_empty_bounds() -> None:
-    assert config.market_update_href(None, None) == "/data/market?tab=update"
+    assert config.market_update_href(None, None) == "/data/market/?tab=update"
     assert (
         config.market_update_href("2026-09-01", "2026-11-20")
-        == "/data/market?tab=update&start_date=2026-09-01&end_date=2026-11-20"
+        == "/data/market/?tab=update&start_date=2026-09-01&end_date=2026-11-20"
     )
 
 

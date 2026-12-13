@@ -10,6 +10,8 @@ def test_tracking_page_renders_empty_state():
         response = session.client.get("/tracking/unknown-account")
         fragment = session.client.get("/tracking/unknown-account", headers={"HX-Request": "true"})
         signals = session.client.get("/tracking/unknown-account?view=signals")
+    for page in (response, fragment, signals):
+        assert "查看只读示例" not in page.text and "demo=1" not in page.text
     assert response.status_code == 200
     assert response.text.count("<head>") == 1
     assert "/static/vendor/franken-ui-2.0.0-core.min.css" in response.text
@@ -151,3 +153,39 @@ def test_tracking_page_renders_30m_bars_and_gaps(tmp_path, monkeypatch):
     assert "2026-10-27T10:30:00+08:00" in html
     assert "实际缺失 1 个" in html
     assert "实际缺失" in html.split("实际净值", 1)[-1]
+
+
+def test_persisted_daily_comparison_uses_preview_tables_without_demo_links(tmp_path, monkeypatch):
+    """Feed identical rows through storage and preview and compare the rendered components."""
+    from lxml import html
+
+    from quantide.service.strategy_signals import store_for
+    from quantide.service.strategy_tracking import TrackingStore
+    from quantide.web.pages import tracking, tracking_demo
+
+    with system_settings_e2e_session() as session:
+        store = TrackingStore(tmp_path / "accounts.db")
+        monkeypatch.setattr(tracking, "tracking_store", store)
+        account = dict(runtime_id="paper:sample", portfolio_id="sample")
+        store.ensure_run(**account)
+        for row in tracking_demo.demo_daily_rows():
+            store.save_daily(
+                **account,
+                day=row["date"],
+                nav=row["nav"],
+                cash=row["nav"],
+                market_value=0,
+                positions=[],
+                source=row["source"],
+                model_hash=row["model_hash"],
+            )
+        for signal in tracking_demo.demo_signals():
+            store_for(store.path).record(**{**signal.as_dict(), **account})
+        for view, path in [("nav", "//main//table"), ("signals", '//*[@id="shadow-signals"]')]:
+            url = "/tracking/sample?view=" + view
+            stored = session.client.get(url).text
+            preview = session.client.get(url + "&demo=1").text
+            assert "查看只读示例" not in stored and "demo=1" not in stored
+            actual = html.fromstring(stored).xpath(path)[0]
+            sample = html.fromstring(preview).xpath(path)[0]
+            assert html.tostring(actual, with_tail=False) == html.tostring(sample, with_tail=False)

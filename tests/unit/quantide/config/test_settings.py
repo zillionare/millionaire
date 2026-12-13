@@ -93,8 +93,18 @@ def test_get_settings_uses_defaults_when_db_is_unavailable(monkeypatch):
     assert settings.livequote_mode == "gateway"
     assert settings.runtime_mode == "paper"
     assert settings.data_source == "tushare"
-    assert settings.epoch == datetime.date(2005, 1, 1)
+    assert settings.epoch == datetime.date(2015, 1, 1)
     assert settings.timezone == DEFAULT_TIMEZONE
+
+
+def test_epoch_defaults_and_saved_override(db):
+    from quantide.web.pages.wizard_state import DATA_INIT_DEFAULTS
+
+    assert AppState().epoch == datetime.date(2015, 1, 1)
+    assert DATA_INIT_DEFAULTS["epoch"] == "2015-01-01"
+    saved = AppState(epoch=datetime.date(2005, 1, 1))
+    db["app_state"].upsert(saved.to_dict(), pk="id")
+    assert get_settings().epoch == saved.epoch
 
 
 def test_app_state_defaults_bind_localhost():

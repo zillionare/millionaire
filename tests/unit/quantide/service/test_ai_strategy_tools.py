@@ -176,6 +176,10 @@ def test_wind_tunnel_runs_the_real_engine_for_a_workshop_strategy(workbench):
     checks = {item["check_id"]: item["status"] for item in result["checks"]}
     assert set(checks) == {"S1.contract", "S2.smoke", "S3.future", "S4.account", "S5.determinism"}
     assert checks["S1.contract"] == "PASS"
+    assert checks["S2.smoke"] == "INCONCLUSIVE", result["diagnostics"]
+    assert "零成交" in str(result["diagnostics"])
+    assert all(checks[key] == "PASS" for key in ("S3.future", "S4.account", "S5.determinism"))
+    assert "ModuleNotFoundError" not in str(result)
     assert result["paper_eligible"] is (result["status"] == "PASS")
 
 

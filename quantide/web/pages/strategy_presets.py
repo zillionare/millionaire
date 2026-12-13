@@ -4,7 +4,7 @@ The page keeps two kinds of rows in one table:
 
 * read-only built-in examples, which carry an ``示例`` badge and can only be
   copied into a user combination;
-* user combinations, which can be deleted.
+* user combinations, which can be edited and deleted.
 
 Creating a combination uses a two-step wizard: factors first (must be
 non-empty), then the generated-but-editable ID and the display name.  The
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import math
 import secrets
 from typing import Any
 
@@ -28,6 +29,7 @@ from fasthtml.common import (
     Div,
     Form,
     Input,
+    Label,
     NotStr,
     Option,
     P,
@@ -47,14 +49,16 @@ from starlette.responses import RedirectResponse
 from quantide.service.factor_presets import (
     DEFAULT_STRATEGY_ID,
     EXAMPLE_PRESETS,
+    FactorPreset,
     copy_example_preset,
     create_factor_combination,
     delete_preset,
     example_presets,
     list_presets,
-    load_preset,
+    preset_updated_at,
     save_preset,
     strategy_interval,
+    update_factor_combination,
 )
 from quantide.service.research_backtest import AblationStudySpec, run_ablation
 from quantide.web.components.factor_picker import factor_picker
@@ -90,6 +94,7 @@ _WIZARD_SCRIPT = """
     var root = comboRoot();
     if (!root) { return; }
     root.hidden = true;
+    if (root.hasAttribute('data-editing')) { location.replace('/strategy/presets'); }
   };
   window.factorCombinationNext = function () {
     var root = comboRoot();
@@ -105,8 +110,8 @@ _WIZARD_SCRIPT = """
         pad(stamp.getDate()) + '_' + pad(stamp.getHours()) + pad(stamp.getMinutes()) +
         pad(stamp.getSeconds());
     }
-    if (nameInput) { nameInput.focus(); }
     showStep(2);
+    if (nameInput) { nameInput.focus(); }
   };
   window.factorCombinationSubmit = function (form) {
     var root = form && form.closest
@@ -126,6 +131,30 @@ _WIZARD_SCRIPT = """
     if (submit) { submit.disabled = true; submit.textContent = '保存中...'; }
     return true;
   };
+  function syncComparison(form) {
+    var select = form.elements.baseline;
+    var strategy = select.selectedOptions[0].dataset.strategy;
+    var count = 0;
+    var available = 0;
+    var boxes = form.querySelectorAll('input[name="variant"]');
+    boxes.forEach(function (box) {
+      var excluded = box.value === select.value || box.dataset.strategy !== strategy;
+      box.parentElement.hidden = excluded;
+      if (excluded) { box.checked = false; }
+      else { available++; }
+      if (box.checked) { count++; }
+    });
+    boxes.forEach(function (box) {
+      box.disabled = box.parentElement.hidden || (!box.checked && count >= 5);
+    });
+    form.querySelector('button[type="submit"]').disabled = !count;
+    form.querySelector('[data-no-peers]').hidden = available !== 0;
+  }
+  var comparison = document.getElementById('combo-compare');
+  if (comparison) {
+    comparison.addEventListener('change', function () { syncComparison(comparison); });
+    syncComparison(comparison);
+  }
   if (!window.__qFactorCombinationBound) {
     window.__qFactorCombinationBound = true;
     // 点击半透明遮罩背景关闭；点击卡片内部不关闭。
@@ -146,6 +175,19 @@ _WIZARD_SCRIPT = """
 
 _DIALOG_STYLE = """
 <style>
+  .combo-table th, .combo-table td:nth-child(n+3) { white-space: nowrap; }
+  .combo-table td:nth-child(-n+2) { overflow-wrap: anywhere; white-space: normal; }
+  .combo-table th:first-child { width: 24%; }
+  .combo-table th:nth-child(2) { width: 31%; }
+  .combo-table td:nth-child(2) { min-width: 10rem; }
+  .combo-table td:first-child { min-width: 9rem; }
+  .combo-table form, .combo-table button, #combo-compare button { width: auto; margin: 0; }
+  .combo-table .strategy-actions { display: flex; align-items: center; gap: 4px; }
+  #combo-compare [hidden] { display: none !important; }
+  #combo-compare label { margin: 0; font-size: 14px; }
+  #combo-compare .q-input { margin: 4px 0 0; }
+  #combo-compare select.q-input { max-width: 100%; width: 26rem; display: block; }
+  #combo-compare button:disabled { cursor: not-allowed; opacity: .55; }
   /* 普通 Div 遮罩没有原生弹窗的 hidden 语义：``.q-modal-overlay`` 与按钮的
      display 规则都会覆盖 UA 的 [hidden]，这里统一强制隐藏。 */
   #factor-combination-dialog[hidden],
@@ -173,7 +215,7 @@ def _layout(title: str) -> MainLayout:
     layout.header_active = "策略"
     layout.sidebar_menu = [
         {"title": "策略列表", "url": "/strategy"},
-        {"title": "因子组合与消融", "url": "/strategy/presets", "active": True},
+        {"title": "因子组合与对比", "url": "/strategy/presets", "active": True},
     ]
     return layout
 
@@ -190,10 +232,10 @@ def _delete_form(preset_id: str) -> Any:
 
 def _example_actions(example_id: str) -> Any:
     return Form(
-        Button("复制为我的组合", type="submit", cls="q-btn q-btn--sm"),
+        Button("复制", type="submit", cls="q-btn q-btn--sm q-btn--ghost"),
         method="post",
         action=f"/strategy/presets/examples/{example_id}/save",
-        cls="inline-block",
+        cls="strategy-actions",
     )
 
 
@@ -212,7 +254,7 @@ def _example_rows() -> list[Any]:
                             "text-[11px] text-gray-600"
                         ),
                     ),
-                    P(example.description, cls="mt-1 text-xs text-gray-500"),
+                    title=example.description,
                     cls="px-3 py-2",
                 ),
                 Td(str(len(example.features)), cls="px-3 py-2 text-right"),
@@ -225,24 +267,43 @@ def _example_rows() -> list[Any]:
     return rows
 
 
-def _user_rows() -> list[Any]:
+def _user_rows(presets: list[FactorPreset]) -> list[Any]:
     rows: list[Any] = []
-    for preset in list_presets():
+    for preset in presets:
+        updated = preset_updated_at(preset)
+        period = {"1d": "日线", "30m": "30 分钟", "1M": "月线"}.get(
+            preset.bar_interval, preset.bar_interval
+        )
         rows.append(
             Tr(
                 Td(preset.preset_id, cls="px-3 py-2 font-mono text-xs"),
                 Td(preset.name, cls="px-3 py-2"),
                 Td(str(len(preset.features)), cls="px-3 py-2 text-right"),
-                Td(preset.bar_interval, cls="px-3 py-2 text-xs"),
-                Td(preset.updated_at, cls="px-3 py-2 text-xs text-gray-500"),
-                Td(_delete_form(preset.preset_id), cls="px-3 py-2"),
+                Td(period, cls="px-3 py-2 text-xs"),
+                Td(
+                    updated.date().isoformat() if updated else "—",
+                    title=preset.updated_at.replace("T", " "),
+                    cls="px-3 py-2 text-xs text-gray-500",
+                ),
+                Td(
+                    Div(
+                        A(
+                            "编辑",
+                            href=f"/strategy/presets?edit={preset.preset_id}",
+                            cls="q-btn q-btn--sm q-btn--ghost",
+                        ),
+                        _delete_form(preset.preset_id),
+                        cls="strategy-actions",
+                    ),
+                    cls="px-3 py-2",
+                ),
             )
         )
     return rows
 
 
-def _combination_table() -> Any:
-    rows = [*_example_rows(), *_user_rows()]
+def _combination_table(presets: list[FactorPreset]) -> Any:
+    rows = [*_example_rows(), *_user_rows(presets)]
     body = (
         Tbody(*rows)
         if rows
@@ -260,11 +321,11 @@ def _combination_table() -> Any:
             )
         ),
         body,
-        cls="w-full text-left text-sm",
+        cls="combo-table w-full text-left text-sm",
     )
 
 
-def _new_combination_dialog() -> Any:
+def _new_combination_dialog(edit: FactorPreset | None = None) -> Any:
     """Two-step wizard: pick factors, then confirm the ID and display name.
 
     Uses the same ``.q-modal-overlay`` + ``.q-modal`` structure as the other
@@ -272,9 +333,10 @@ def _new_combination_dialog() -> Any:
     ``min-width/min-height: 100%`` flex row, which splits the wizard into two
     side-by-side columns floating on a translucent backdrop.
     """
-    interval = strategy_interval(DEFAULT_STRATEGY_ID)
+    interval = edit.bar_interval if edit else strategy_interval(DEFAULT_STRATEGY_ID)
+    title = f"编辑因子组合：{edit.name}" if edit else "新建因子组合"
     header = Div(
-        H3("新建因子组合", cls="text-base font-semibold"),
+        H3(title, cls="text-base font-semibold"),
         Span("第 1 / 2 步：选择因子", data_combo_step="1", cls="ml-2 text-xs text-gray-500"),
         Span(
             "第 2 / 2 步：命名与确认",
@@ -291,10 +353,14 @@ def _new_combination_dialog() -> Any:
                 Div(
                     Div(
                         P(
-                            "组合只保存因子清单；回测时使用的训练标签取自回测向导第二步。",
+                            "修改因子后，下一步可更改名称。保存不会改变已有的回测结果。"
+                            if edit
+                            else "至少选择一个因子。回测时再选择训练标签。",
                             cls="mb-2 text-xs text-gray-500",
                         ),
-                        factor_picker(interval, field="features"),
+                        factor_picker(
+                            interval, field="features", selected=edit.features if edit else ()
+                        ),
                         data_combo_step="1",
                         cls="combo-dialog__body",
                     ),
@@ -303,6 +369,8 @@ def _new_combination_dialog() -> Any:
                             Span("组合 ID", cls="text-sm font-medium text-gray-600 w-24 shrink-0"),
                             Input(
                                 name="preset_id",
+                                value=edit.preset_id if edit else "",
+                                readonly=bool(edit),
                                 placeholder="自动生成，可编辑",
                                 pattern="[a-z0-9][a-z0-9_-]{1,63}",
                                 cls="q-input w-full font-mono",
@@ -310,13 +378,18 @@ def _new_combination_dialog() -> Any:
                             cls="flex items-center gap-2 mb-2",
                         ),
                         P(
-                            "小写字母、数字、下划线或短横线，不能与内置示例重名。",
+                            "编辑时组合 ID 保持不变。"
+                            if edit
+                            else "小写字母、数字、下划线或短横线，不能与内置示例重名。",
                             cls="ml-[6.5rem] mb-3 text-xs text-gray-500",
                         ),
                         Div(
                             Span("显示名称", cls="text-sm font-medium text-gray-600 w-24 shrink-0"),
                             Input(
-                                name="name", placeholder="例如：动量与反转", cls="q-input w-full"
+                                name="name",
+                                placeholder="例如：动量与反转",
+                                cls="q-input w-full",
+                                value=edit.name if edit else "",
                             ),
                             cls="flex items-center gap-2 mb-2",
                         ),
@@ -343,33 +416,37 @@ def _new_combination_dialog() -> Any:
                         Button(
                             "下一步：命名",
                             type="button",
-                            cls="q-btn q-btn--outline-brand",
+                            cls="q-btn",
                             onclick="factorCombinationNext()",
                             data_combo_show="1",
                         ),
                         Button(
                             "保存组合",
                             type="submit",
-                            cls="q-btn q-btn--primary",
+                            cls="q-btn",
                             data_combo_show="2",
                             hidden=True,
                         ),
                         cls="combo-dialog__footer",
                     ),
                 ),
+                Input(type="hidden", name="revision", value=edit.compute_hash()) if edit else None,
                 cls="combo-dialog__form",
                 method="post",
-                action="/strategy/presets/create",
+                action=f"/strategy/presets/{edit.preset_id}/update"
+                if edit
+                else "/strategy/presets/create",
                 onsubmit="return factorCombinationSubmit(this)",
             ),
             cls="q-modal max-w-3xl",
         ),
         id="factor-combination-dialog",
         cls="q-modal-overlay",
-        hidden=True,
+        hidden=not edit,
+        data_editing="1" if edit else None,
         role="dialog",
         aria_modal="true",
-        aria_label="新建因子组合",
+        aria_label=title,
         data_q_self_managed="1",
     )
 
@@ -383,48 +460,70 @@ def _error_banner(message: str) -> Any:
     )
 
 
-def _ablation_form() -> Any:
-    presets = list_presets()
-    options = [Option(preset.preset_id, value=preset.preset_id) for preset in presets]
-    variant_boxes = [
-        Span(
-            Input(type="checkbox", name="variant", value=preset.preset_id),
-            Span(f" {preset.preset_id}", cls="ml-1"),
-            cls="mr-3 inline-flex items-center text-sm",
-        )
-        for preset in presets
-    ]
+def _ablation_form(presets: list[FactorPreset]) -> Any:
     from quantide.service.data_coverage import default_backtest_date_window
 
-    default_start, default_end, _ = default_backtest_date_window("1d")
+    choices = [
+        (f"example:{item.preset_id}", f"{item.name}（示例）", DEFAULT_STRATEGY_ID)
+        for item in example_presets()
+    ] + [(item.preset_id, f"{item.name} · {item.preset_id}", item.strategy_id) for item in presets]
+    options = [Option(name, value=key, data_strategy=strategy) for key, name, strategy in choices]
+    boxes = [
+        Label(
+            Input(type="checkbox", name="variant", value=key, data_strategy=strategy),
+            Span(name, cls="break-all"),
+            cls="inline-flex items-center gap-1",
+            hidden=i == 0,
+        )
+        for i, (key, name, strategy) in enumerate(choices)
+    ]
+    start, end, _ = default_backtest_date_window("1d")
     return Div(
-        H2("一键消融对比", cls="text-lg font-semibold"),
+        H2("组合回测对比", cls="text-lg font-semibold"),
         P(
-            "Baseline 与 Variants 强制使用同一区间、本金、费用、历史数据规则与随机种子。",
-            cls="text-xs text-gray-500",
+            "想知道某个因子有没有帮助？复制一个示例，只去掉这个因子并保存。"
+            "选择原示例作为基准，勾选副本，用相同的日期、本金和费用回测，比较年化收益和最大回撤。",
+            cls="mt-1 text-sm text-gray-500",
         ),
         Form(
-            Div(
-                Span("Baseline", cls="text-sm text-gray-500 mr-2"),
-                Select(*options, name="baseline", cls="q-input"),
-                cls="flex items-center gap-2",
+            Label("基准组合", Select(*options, name="baseline", cls="q-input")),
+            P("对比组合（选 1 至 5 个）", cls="text-sm mt-4"),
+            Div(*boxes, cls="flex flex-wrap gap-3 mt-1"),
+            P(
+                "没有使用相同策略的其他组合，请换一个基准组合。",
+                data_no_peers="1",
+                hidden=True,
+                cls="text-sm text-gray-500",
             ),
-            Div(*variant_boxes, cls="mt-2"),
             Div(
-                Input(name="start", type="date", value=default_start, cls="q-input"),
-                Input(name="end", type="date", value=default_end, cls="q-input"),
-                Input(name="principal", type="number", value="1000000", cls="q-input"),
-                Button("运行消融对比", type="submit", cls="q-btn q-btn--primary"),
-                cls="mt-2 flex flex-wrap items-center gap-2",
+                Label(
+                    "开始日期",
+                    Input(name="start", type="date", value=start, required=True, cls="q-input"),
+                ),
+                Label(
+                    "结束日期",
+                    Input(name="end", type="date", value=end, required=True, cls="q-input"),
+                ),
+                Label(
+                    "初始本金（元）",
+                    Input(
+                        name="principal",
+                        type="number",
+                        min="0.01",
+                        step="0.01",
+                        value="1000000",
+                        required=True,
+                        cls="q-input",
+                    ),
+                ),
+                Button("运行对比回测", type="submit", cls="q-btn", disabled=True),
+                cls="mt-4 flex flex-wrap items-end gap-3",
             ),
+            id="combo-compare",
             method="post",
             action="/strategy/presets/ablation/run",
-            cls="mt-2",
-        ),
-        P(
-            "严格源周期消融（AC-6004）需独立工作子进程，暂只支持 CLI："
-            "Web 常驻进程会替换全局行情/日历单例，当前入口不执行该模式。",
-            cls="mt-2 text-xs text-amber-700",
+            onsubmit="var b=this.querySelector('button'); b.disabled=true;b.textContent='回测中…';",
+            cls="mt-4",
         ),
         cls="rounded-xl border border-gray-100 bg-white p-4 shadow-sm",
     )
@@ -434,32 +533,37 @@ def _ablation_form() -> Any:
 def preset_index(req: Request, session: SessionData) -> Any:
     query = getattr(req, "query_params", {}) or {}
     error = str(query.get("error") or "")
-    layout = _layout("因子组合")
+    presets = list_presets()
+    edit_id = query.get("edit")
+    edit = next((item for item in presets if item.preset_id == edit_id), None)
+    if edit_id and not edit:
+        error = "未找到可编辑的组合，请刷新后重试。"
+    layout = _layout("因子组合与对比")
     layout.set_main_block(
         lambda: Div(
             Div(
                 Div(
-                    H1("因子组合与消融对比", cls="text-2xl font-bold"),
+                    H1("因子组合与对比", cls="text-2xl font-bold"),
                     P(
-                        "组合保存后仍会在每次加载时逐项校验因子存在、周期和风洞准入状态。",
+                        "示例只读。点击「复制」会保存一份副本，打开后可增删因子、修改名称，不影响原示例。",
                         cls="mt-1 text-sm text-gray-500",
                     ),
                 ),
                 Button(
                     "新建因子组合",
                     type="button",
-                    cls="q-btn q-btn--primary",
+                    cls="q-btn",
                     onclick="openFactorCombination()",
                 ),
                 cls="flex items-start justify-between gap-4",
             ),
             _error_banner(error),
             Div(
-                _combination_table(),
-                cls="mt-4 rounded-xl border border-gray-100 bg-white p-4 shadow-sm",
+                _combination_table(presets),
+                cls="mt-4 overflow-x-auto rounded-xl border border-gray-100 bg-white p-4 shadow-sm",
             ),
-            Div(_ablation_form(), cls="mt-4"),
-            _new_combination_dialog(),
+            Div(_ablation_form(presets), cls="mt-4"),
+            _new_combination_dialog(edit),
             Script(_WIZARD_SCRIPT),
             NotStr(_DIALOG_STYLE),
             cls="max-w-6xl mx-auto py-8",
@@ -512,8 +616,24 @@ async def preset_save(req: Request) -> Any:
 @rt("/presets/examples/{preset_id}/save", methods=["POST"])
 def preset_example_save(preset_id: str) -> RedirectResponse:
     try:
-        copy_example_preset(preset_id)
+        copied = copy_example_preset(preset_id)
     except (KeyError, ValueError) as exc:
+        return _redirect_error(str(exc))
+    return RedirectResponse(f"/strategy/presets?edit={copied.preset_id}", status_code=303)
+
+
+@rt("/presets/{preset_id}/update", methods=["POST"])
+async def preset_update(req: Request, preset_id: str) -> RedirectResponse:
+    form = await req.form()
+    try:
+        await asyncio.to_thread(
+            update_factor_combination,
+            preset_id,
+            str(form.get("name") or ""),
+            _combination_form_features(form),
+            str(form.get("revision") or ""),
+        )
+    except (KeyError, ValueError, TimeoutError) as exc:
         return _redirect_error(str(exc))
     return RedirectResponse("/strategy/presets", status_code=303)
 
@@ -526,56 +646,87 @@ def preset_delete(req: Request, preset_id: str) -> RedirectResponse:
     return RedirectResponse("/strategy/presets", status_code=303)
 
 
+def _metric(value: Any, suffix: str = "") -> str:
+    if not isinstance(value, (int, float)) or not math.isfinite(value):
+        return "—"
+    if suffix == "pp":
+        return f"{value * 100:+.2f} 个百分点"
+    return f"{value:.2%}" if suffix == "%" else f"{value:,.2f}"
+
+
 def _ablation_result_view(report: dict[str, Any]) -> Any:
+    spec = report["spec"]
+    baseline = report["baseline"]
+    base_key = spec["baseline_preset_id"]
+    names = report.get("preset_names", {})
+    items = [{**baseline, **baseline.get("metrics", {})}, *report["variants"]]
+    keys = [base_key, *spec["variant_preset_ids"]]
     rows = []
-    for item in report.get("variants") or []:
+    for key, item in zip(keys, items, strict=True):
         rows.append(
             Tr(
-                Td(str(item.get("preset_id") or "")),
-                Td(f"{(item.get('annual_return') or 0) * 100:.2f}%"),
-                Td(f"{(item.get('annual_excess') or 0) * 100:.2f}%"),
-                Td(f"{(item.get('max_drawdown') or 0) * 100:.2f}%"),
-                Td(str(item.get("sharpe") or "—")),
-                Td(str(item.get("calmar") or "—")),
-                Td(f"{item.get('turnover') or 0:.2f}"),
-                Td(f"{item.get('total_fees') or 0:.2f}"),
+                Td(("基准：" if key == base_key else "") + names.get(key, key), title=key),
+                Td(_metric(item.get("annual_return"), "%")),
+                Td(_metric(item.get("annual_excess"), "pp")),
+                Td(_metric(item.get("max_drawdown"), "%")),
+                Td(_metric(item.get("sharpe"))),
+                Td(_metric(item.get("calmar"))),
+                Td(_metric(item.get("turnover"))),
+                Td(_metric(item.get("total_fees"))),
             )
         )
     return Div(
-        H2("消融对比结果", cls="text-lg font-semibold"),
+        H2("组合回测对比结果", cls="text-lg font-semibold"),
         P(
-            f"Baseline: {report['spec']['baseline_preset_id']} · "
-            f"{report['spec']['start']} ~ {report['spec']['end']}",
+            f"{spec['start']} 至 {spec['end']} · 初始本金 {_metric(spec['principal'])} 元",
             cls="text-xs text-gray-500",
         ),
         Table(
             Thead(
                 Tr(
-                    Th("Variant"),
-                    Th("年化"),
-                    Th("年化超额"),
-                    Th("最大回撤"),
-                    Th("Sharpe"),
-                    Th("Calmar"),
-                    Th("换手"),
-                    Th("费用"),
+                    *(
+                        Th(label)
+                        for label in (
+                            "组合",
+                            "年化收益",
+                            "较基准年化收益",
+                            "最大回撤",
+                            "夏普比率",
+                            "卡玛比率",
+                            "换手",
+                            "费用（元）",
+                        )
+                    )
                 )
             ),
             Tbody(*rows),
-            cls="mt-2 w-full text-sm",
+            cls="mt-2 w-full text-sm whitespace-nowrap",
         ),
-        cls="mt-4 rounded-xl border border-gray-100 bg-white p-4 shadow-sm",
+        cls="mt-4 overflow-x-auto rounded-xl border border-gray-100 bg-white p-4 shadow-sm",
+    )
+
+
+def _comparison_spec(form: Any) -> AblationStudySpec:
+    try:
+        start = dt.date.fromisoformat(str(form.get("start")))
+        end = dt.date.fromisoformat(str(form.get("end")))
+        principal = float(str(form.get("principal", "1000000")))
+    except ValueError as exc:
+        raise ValueError("请输入有效的开始日期、结束日期和初始本金。") from exc
+    if not math.isfinite(principal) or principal <= 0:
+        raise ValueError("初始本金必须大于零。")
+    return AblationStudySpec(
+        baseline_preset_id=str(form.get("baseline") or ""),
+        variant_preset_ids=tuple(str(value) for value in form.getlist("variant")),
+        start=start,
+        end=end,
+        principal=principal,
     )
 
 
 @rt("/presets/ablation/run", methods=["POST"])
 async def preset_ablation_run(req: Request) -> Any:
     form = await req.form()
-    baseline = str(form.get("baseline") or "")
-    variants = tuple(str(value) for value in form.getlist("variant"))
-    start = dt.date.fromisoformat(str(form.get("start")))
-    end = dt.date.fromisoformat(str(form.get("end")))
-    principal = float(str(form.get("principal") or 1_000_000))
     removed_interval = str(form.get("remove_source_interval") or "").strip()
     if removed_interval:
         # AC-6004: the strict contract swaps process-wide market/calendar/strategy
@@ -590,19 +741,11 @@ async def preset_ablation_run(req: Request) -> Any:
             "3) 回传 JSON 报告并验证快照摘要。请使用 CLI："
             "millionaire backtest run --ablation-vs <baseline> --remove-source-interval 1d。"
         )
-    spec = AblationStudySpec(
-        baseline_preset_id=baseline,
-        variant_preset_ids=variants[:5],
-        start=start,
-        end=end,
-        principal=principal,
-        strategy_id=load_preset(baseline).strategy_id,
-    )
     try:
-        report = await asyncio.to_thread(run_ablation, spec)
-    except ValueError as exc:
+        report = await asyncio.to_thread(run_ablation, _comparison_spec(form))
+    except (ValueError, KeyError, FileNotFoundError, RuntimeError) as exc:
         return _redirect_error(str(exc))
-    layout = _layout("消融对比")
+    layout = _layout("组合回测对比")
     layout.set_main_block(
         lambda: Div(
             A("← 返回因子组合", href="/strategy/presets", cls="text-gray-500"),

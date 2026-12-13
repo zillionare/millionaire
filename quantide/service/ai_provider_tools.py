@@ -1,4 +1,4 @@
-"""Strict four-tool sandbox for the data-provider AI workshop.
+"""Strict five-tool sandbox for the data-provider AI workshop.
 
 The tools mirror the provider CLI: write one plugin file into ``provider_dir``,
 run the data wind tunnel, register only a current ``PASS`` and sync the sample

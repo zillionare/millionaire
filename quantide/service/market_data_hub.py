@@ -55,6 +55,7 @@ snapshot = market_data_hub.snapshot(["600519.SH"])
 from __future__ import annotations
 
 import datetime
+import math
 import threading
 from collections.abc import AsyncIterator
 from typing import Any, cast
@@ -92,7 +93,7 @@ def parse_snapshot(symbol: str, payload: dict[str, Any]) -> QuoteSnapshot | None
         QuoteSnapshot | None: 解析失败或无价格时返回 None。
     """
     price = _to_float(payload.get(FIELD_PRICE))
-    if price is None or price <= 0:
+    if price is None or not math.isfinite(price) or price <= 0:
         return None
     ts = _to_datetime(payload.get(FIELD_TS))
     return QuoteSnapshot(
@@ -116,7 +117,9 @@ def _to_datetime(value: Any) -> datetime.datetime | None:
     if isinstance(value, datetime.datetime):
         return value
     if isinstance(value, (int, float)):
-        return datetime.datetime.fromtimestamp(float(value))
+        from quantide.service.paper_support import quote_moment
+
+        return quote_moment({"ts": value})
     text = str(value).strip()
     for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
         try:
@@ -129,6 +132,16 @@ def _to_datetime(value: Any) -> datetime.datetime | None:
         return None
 
 
+def _epoch_ms(stamp: datetime.datetime | None) -> float | None:
+    from quantide.config.settings import DEFAULT_TIMEZONE
+
+    if stamp is None:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=DEFAULT_TIMEZONE)
+    return stamp.timestamp() * 1000
+
+
 class MarketDataHub:
     """行情订阅中心（订阅者侧）。
 
@@ -139,8 +152,11 @@ class MarketDataHub:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._snapshots: dict[str, QuoteSnapshot] = {}
+        self.preopen: Any = None
+        self._limits_day: datetime.date | None = None
         self._limits: dict[str, tuple[float, float]] = {}
         self._subscribed: set[str] = set()
+        self._interests: dict[object, set[str]] = {}
         self._running = False
         self._stream_queue: Any = None
         self._stream_loop: Any = None
@@ -166,6 +182,7 @@ class MarketDataHub:
             except Exception:  # pragma: no cover - 退订失败忽略
                 pass
         self._running = False
+        self.preopen = None
         if self._stream_queue is not None:
             try:
                 self._stream_queue.put_nowait(_STREAM_STOP)
@@ -183,7 +200,15 @@ class MarketDataHub:
     def subscribed_symbols(self) -> list[str]:
         """Expose the active universe to opt-in quote publishers."""
         with self._lock:
-            return sorted(self._subscribed)
+            return sorted(self._subscribed.union(*self._interests.values()))
+
+    def set_interest(self, owner: object, symbols: set[str]) -> None:
+        """Replace one consumer's demand without limiting other full-feed consumers."""
+        with self._lock:
+            if symbols:
+                self._interests[owner] = symbols.copy()
+            else:
+                self._interests.pop(owner, None)
 
     def subscribe(self, symbols: list[str]) -> None:
         """订阅标的（仅用于过滤，收到全量推送时按此过滤）。"""
@@ -205,8 +230,9 @@ class MarketDataHub:
             return
         updates: dict[str, QuoteSnapshot] = {}
         with self._lock:
+            allowed = self._subscribed.union(*self._interests.values())
             for symbol, raw in payload.items():
-                if self._subscribed and symbol not in self._subscribed:
+                if self._subscribed and symbol not in allowed:
                     continue
                 if not isinstance(raw, dict):
                     continue
@@ -223,6 +249,10 @@ class MarketDataHub:
         if not payload:
             return
         with self._lock:
+            day = market_now().date()
+            if self._limits_day != day:
+                self._limits.clear()
+                self._limits_day = day
             for symbol, raw in payload.items():
                 if not isinstance(raw, dict):
                     continue
@@ -273,6 +303,8 @@ class MarketDataHub:
     def get_limits(self, symbol: str) -> tuple[float, float]:
         """返回标的的涨跌停价（未推送时返回 (0, 0)）。"""
         with self._lock:
+            if self._limits_day != market_now().date():
+                return 0.0, 0.0
             return self._limits.get(str(symbol), (0.0, 0.0))
 
     def get_price_limits(self, symbol: str) -> tuple[float, float]:
@@ -291,12 +323,14 @@ class MarketDataHub:
         return {
             "price": snapshot.price,
             "lastPrice": snapshot.price,
+            "prev_close": snapshot.prev_close,
             "open": snapshot.open,
             "high": snapshot.high,
             "low": snapshot.low,
             "volume": snapshot.volume,
             "amount": snapshot.amount,
-            "time": snapshot.ts.timestamp() * 1000 if snapshot.ts else None,
+            "ts": snapshot.ts,
+            "time": _epoch_ms(snapshot.ts),
         }
 
     def get_daily_bar(self, symbol: str) -> dict[str, Any] | None:
@@ -308,6 +342,7 @@ class MarketDataHub:
             "asset": str(symbol),
             "frame": "1d",
             "dt": (snapshot.ts or market_now()).date(),
+            "prev_close": snapshot.prev_close,
             "open": snapshot.open,
             "high": snapshot.high,
             "low": snapshot.low,

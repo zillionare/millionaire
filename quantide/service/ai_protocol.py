@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
 import httpx
@@ -358,6 +359,22 @@ def model_ids(payload: object) -> list[str]:
     return identifiers
 
 
+def tool_call_parts(call: dict[str, Any]) -> tuple[str, str, dict[str, Any], str]:
+    function = call.get("function") if isinstance(call, dict) else None
+    if not isinstance(function, dict):
+        return "", "", {}, "missing function"
+    name = str(function.get("name") or "")
+    call_id = str(call.get("id") or "")
+    raw = function.get("arguments") or "{}"
+    try:
+        arguments = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return name, call_id, {}, "arguments must be a JSON object"
+    if not isinstance(arguments, dict):
+        return name, call_id, {}, "arguments must be a JSON object"
+    return name, call_id, arguments, ""
+
+
 __all__ = [
     "DetectedProtocol",
     "PROTOCOLS",
@@ -377,5 +394,6 @@ __all__ = [
     "responses_payload",
     "responses_url",
     "select_model",
+    "tool_call_parts",
     "unsupported_protocol",
 ]

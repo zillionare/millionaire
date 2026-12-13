@@ -28,6 +28,7 @@ def sidebar_component(
     enable_fragment_navigation: bool = False,
     hx_swap_oob: bool = False,
     search_placeholder: str | None = None,
+    content: Any = None,
 ) -> Any:
     """渲染侧边栏一级菜单。
 
@@ -54,6 +55,8 @@ def sidebar_component(
     }
     if hx_swap_oob:
         aside_attrs["hx_swap_oob"] = "true"
+    if content is not None:
+        return Aside(content, **aside_attrs)
 
     search = None
     if search_placeholder:

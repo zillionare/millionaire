@@ -171,7 +171,7 @@ def test_next_open_shadow_queues_then_fills_at_target_open(
         def get_bars_in_range(start, end=None, assets=None, adjust=None, eager_mode=True):
             return pl.DataFrame(
                 {
-                    "date": [datetime.date(2026, 10, 28)],
+                    "date": [start],
                     "asset": ["000001.SZ"],
                     "open": [20.0],
                     "high": [20.5],
@@ -222,8 +222,9 @@ def test_next_open_shadow_queues_then_fills_at_target_open(
     assert len(pending) == 1
     assert pending[0]["status"] == "pending"
 
-    assert manager._process_shadow_intents(runtime, datetime.date(2026, 10, 28)) == 1
-    assert store.list_next_open_intents(runtime_id="paper:p1:shadow") == []
+    target = datetime.date(2026, 10, 28)
+    assert manager._run_shadow(runtime, target) is not None
+    assert store.list_next_open_intents(runtime_id="paper:p1:shadow",target_date=target) == []
     state = store.get_shadow_state("paper:p1")
     assert state is not None and state["cash"] < 100000.0
     rows = store.list_daily(runtime_id="paper:p1", source="dry_run")
@@ -329,6 +330,7 @@ async def test_attach_after_0925_in_active_loop_executes_next_open_once(tmp_path
 
     day = datetime.date(2026, 10, 28)
     now_after_open = datetime.datetime(2026, 10, 28, 10, 15, 0)
+    monkeypatch.setattr(module, "market_now", lambda: now_after_open)
     monkeypatch.setattr(
         module,
         "datetime",
@@ -344,7 +346,7 @@ async def test_attach_after_0925_in_active_loop_executes_next_open_once(tmp_path
         cash=100000.0,
         positions={},
         supports_idempotent_orders=True,
-        buy_amount=AsyncMock(return_value=ExecutionResult.empty()),
+        buy_amount=AsyncMock(return_value=ExecutionResult(qt_oid="accepted")),
     )
     runtime = SimpleNamespace(
         runtime_id="paper:p1:s1",
@@ -484,7 +486,7 @@ def test_run_next_open_cron_sync_path_drains_intents(tmp_path, monkeypatch):
     day = datetime.date(2026, 10, 28)
     broker = SimpleNamespace(
         supports_idempotent_orders=True,
-        buy_amount=AsyncMock(return_value=ExecutionResult.empty()),
+        buy_amount=AsyncMock(return_value=ExecutionResult(qt_oid="accepted")),
     )
     runtime = SimpleNamespace(
         runtime_id="paper:p1:cron",
@@ -581,7 +583,6 @@ def test_shadow_records_failed_signal_when_strategy_class_missing_or_load_fails(
 
     monkeypatch.setattr(discovery_mod.strategy_loader, "load_from_cache", _raise_load)
     assert mgr._run_shadow(runtime, day) is None
-    assert mgr._process_shadow_intents(runtime, day) == 0
     assert broker_built == []
 
     signal = store_for(store.path).get(
@@ -593,7 +594,6 @@ def test_shadow_records_failed_signal_when_strategy_class_missing_or_load_fails(
 
     monkeypatch.setattr(discovery_mod.strategy_loader, "load_from_cache", lambda: {})
     assert mgr._run_shadow(runtime, day) is None
-    assert mgr._process_shadow_intents(runtime, day) == 0
     monkeypatch.setattr(mgr, "_trading_day", lambda: day)
     mgr.run_morning(runtime.runtime_id)
     assert broker_built == []

@@ -14,6 +14,7 @@ from quantide.data.models.calendar import calendar
 from quantide.service.background import start_background
 from quantide.service.model_store import model_store
 from quantide.service.shadow_broker import ShadowBroker
+from quantide.service.shadow_daily import DailyReplay
 from quantide.service.shadow_intraday import first_slot_at_or_after, intraday_shadow_runner
 from quantide.service.shadow_support import build_shadow_strategy, position_snapshots
 from quantide.service.strategy_signals import (
@@ -69,26 +70,6 @@ def _record_signal(
         bar_interval=interval,
         store=store,
     )
-
-
-def _replay_previous_shadow_session(
-    self: StrategyTaskManager,
-    run: dict[str, Any],
-    last: str,
-    previous: datetime.date,
-    runtime: StrategyRuntime,
-    runtime_id: str,
-) -> None:
-    """Replay a missed previous session before evaluating the morning strategy."""
-    if run.get("dry_run_enabled", True) and last < previous.isoformat():
-        shadow = None
-        if self._can_replay(runtime, previous):
-            shadow = self._run_shadow(runtime, previous)
-        if shadow is None:
-            gaps = list(run.get("gap_dates") or [])
-            if previous.isoformat() not in gaps:
-                gaps.append(previous.isoformat())
-            tracking_store.update_run(runtime_id, gap_dates=gaps)
 
 
 _EOD_HOUR = 18
@@ -246,7 +227,7 @@ class StrategyTaskManager:
         self._next_open_attached.add(runtime_id)
         # A process may restart after the 09:25 trigger. Reconcile durable
         # orders once at attach time; never invokes the strategy.
-        now = datetime.datetime.now()
+        now = market_now()
         if now.time() >= datetime.time(9, 25):
             self.run_next_open(runtime_id, now)
 
@@ -259,6 +240,8 @@ class StrategyTaskManager:
         if runtime_id in self._attached:
             return
         interval, start_slot = self._interval_and_slot(runtime)
+        if interval not in {"1d", "30m"}:
+            return
         plan = _attach_execution_plan(runtime)
         tracking_store.ensure_run(
             runtime_id,
@@ -336,7 +319,7 @@ class StrategyTaskManager:
         return strategy_runtime_manager.get_runtime(runtime_id)
 
     def _trading_day(self, now: datetime.datetime | None = None) -> datetime.date | None:
-        now = now or datetime.datetime.now()
+        now = now or market_now()
         try:
             if not calendar.is_trade_day(now):
                 return None
@@ -365,7 +348,15 @@ class StrategyTaskManager:
         if broker is None:
             return
         try:
+            from quantide.service.session_factors import record_factor_gap
+            from quantide.service.sim_broker import PaperBroker
+
             asset = broker.asset
+            port = getattr(broker, "port", broker)
+            for stamp, missing in getattr(port, "factor_gaps", {}).items():
+                record_factor_gap(tracking_store, runtime.portfolio_id, stamp, missing)
+            if isinstance(port, PaperBroker) and not port.factors_ready(set()):
+                return
             positions = position_snapshots(broker)
         except Exception as exc:
             logger.warning("实际账户快照失败 {}: {}", runtime.runtime_id, exc)
@@ -406,6 +397,7 @@ class StrategyTaskManager:
             logger.warning("日线 shadow 拒绝执行 {} {}: {}", runtime.runtime_id, day, exc)
             _record_signal(runtime, None, day, source=SHADOW, interval="1d", error=str(exc))
             return None
+        replay = DailyReplay(runtime, day, tracking_store)
         state = tracking_store.get_shadow_state(runtime.runtime_id) or {}
         broker = ShadowBroker(
             portfolio_id=runtime.portfolio_id,
@@ -417,7 +409,8 @@ class StrategyTaskManager:
             portfolio_name=f"{runtime.portfolio_id}-dry-run",
             strategy_cls=strategy_cls,
         )
-        broker.settle_t1()
+        if not replay.execute_open(broker):
+            return None
 
         strategy = build_shadow_strategy(runtime, broker, day, config)
         if strategy is None:
@@ -433,6 +426,7 @@ class StrategyTaskManager:
                     portfolio_id=runtime.portfolio_id,
                     strategy_id=f"{getattr(runtime, 'strategy_id', '')}:shadow",
                     signal_date=day,
+                    store=replay,
                 )
             asyncio.run(strategy.on_bar(self._shadow_decision_moment(plan, day)))
             if getattr(strategy, "_data_missing", False):
@@ -448,100 +442,32 @@ class StrategyTaskManager:
 
         _record_signal(runtime, strategy, day, source=SHADOW, interval="1d")
 
-        positions = position_snapshots(broker)
-        tracking_store.save_shadow_state(
-            runtime.runtime_id,
-            runtime.portfolio_id,
-            cash=broker.cash,
-            positions=positions,
-        )
-        nav = broker.total_assets
-        tracking_store.save_daily(
-            runtime_id=runtime.runtime_id,
-            portfolio_id=runtime.portfolio_id,
-            day=day,
-            source="dry_run",
-            nav=nav,
-            cash=broker.cash,
-            market_value=nav - broker.cash,
-            positions=positions,
-            trades=broker.trades,
-            model_hash=_model_hash(strategy),
-        )
-        return {
-            "nav": nav,
-            "cash": broker.cash,
-            "positions": positions,
-            "trades": list(broker.trades),
-            "model_hash": _model_hash(strategy),
-        }
+        return replay.commit(broker, _model_hash(strategy))
 
-    def _process_shadow_intents(self, runtime: StrategyRuntime, day: datetime.date) -> int:
-        """Drain shadow next-open intents against the target day's open."""
-        shadow_runtime_id = f"{runtime.runtime_id}:shadow"
-        rows = tracking_store.list_next_open_intents(runtime_id=shadow_runtime_id, target_date=day)
-        if not rows:
-            return 0
-        config = dict(runtime.config or {})
-        try:
-            strategy_cls = _runtime_strategy_class(runtime)
-        except Exception as exc:
-            logger.warning("shadow next_open 拒绝执行 {} {}: {}", runtime.runtime_id, day, exc)
-            _record_signal(runtime, None, day, source=SHADOW, interval="1d", error=str(exc))
-            return 0
-        state = tracking_store.get_shadow_state(runtime.runtime_id) or {}
-        broker = ShadowBroker(
-            portfolio_id=runtime.portfolio_id,
-            principal=float(getattr(runtime, "principal", 0) or 0),
-            config=config,
-            trade_date=day,
-            cash=float(state.get("cash") or 0),
-            positions=list(state.get("positions") or []),
-            portfolio_name=f"{runtime.portfolio_id}-dry-run",
-            strategy_cls=strategy_cls,
-        )
-        broker.settle_t1()
-        order_time = datetime.datetime.combine(day, datetime.time(9, 25))
-        for row in rows:
-            try:
-                kwargs = dict(row.get("kwargs") or {})
-                kwargs["order_time"] = order_time
-                method = getattr(broker, str(row["method"]))
-                asyncio.run(method(*(row.get("args") or []), **kwargs))
-                tracking_store.mark_next_open_intent(row["intent_id"], status="processed")
-            except Exception as exc:
-                tracking_store.mark_next_open_intent(
-                    row["intent_id"], status="failed", error=str(exc)
-                )
-                logger.warning("shadow next_open intent 执行失败 {}: {}", row["intent_id"], exc)
-        positions = [
-            {
-                "asset": asset,
-                "shares": float(pos.shares),
-                "avail": float(pos.avail),
-                "price": float(pos.price),
-                "mv": float(pos.mv),
-            }
-            for asset, pos in broker.positions.items()
-        ]
-        tracking_store.save_shadow_state(
-            runtime.runtime_id,
-            runtime.portfolio_id,
-            cash=broker.cash,
-            positions=positions,
-        )
-        tracking_store.save_daily(
-            runtime_id=runtime.runtime_id,
-            portfolio_id=runtime.portfolio_id,
-            day=day,
-            source="dry_run",
-            nav=broker.total_assets,
-            cash=broker.cash,
-            market_value=broker.total_assets - broker.cash,
-            positions=positions,
-            trades=broker.trades,
-        )
-        return len(rows)
+    def _replay_through(self, runtime: StrategyRuntime, end: datetime.date) -> None:
+        """Never advance over missing days or evaluate today's historical open at 08:30."""
+        rid = runtime.runtime_id
+        run = tracking_store.get_run(rid) or {}
+        if not run.get("dry_run_enabled", True) or not run.get("start_date"):
+            return
+        last = run.get("last_tracking_date")
+        start = datetime.date.fromisoformat(last or run["start_date"])
+        if last:
+            start += datetime.timedelta(days=1)
+        while start <= end:
+            if start == end or calendar.is_trade_day(start):
+                if not self._can_replay(runtime, start) or self._run_shadow(runtime, start) is None:
+                    self._record_daily_gap(rid, start)
+                    return
+            start += datetime.timedelta(days=1)
+
+    @staticmethod
+    def _record_daily_gap(rid: str, start: datetime.date) -> None:
+        current = tracking_store.get_run(rid) or {}
+        gaps = set(current.get("gap_dates") or [])
+        if (current.get("last_tracking_date") or "") < start.isoformat():
+            gaps.add(start.isoformat())
+            tracking_store.update_run(rid, gap_dates=sorted(gaps))
 
     def _ensure_model(self, runtime: StrategyRuntime, day: datetime.date) -> None:
         try:
@@ -593,28 +519,11 @@ class StrategyTaskManager:
             self._ensure_model(runtime, day)
             tracking_store.update_run(runtime_id, bar_interval="30m")
             return
-        run = tracking_store.get_run(runtime_id) or {}
-        shadow = None
-        if run.get("dry_run_enabled", True):
-            shadow = self._run_shadow(runtime, day)
+        if str(getattr(runtime, "interval", "1d")) != "1d":
+            return
         self._actual_snapshot(runtime, day)
+        self._replay_through(runtime, day)
         self._ensure_model(runtime, day)
-        gaps = list(run.get("gap_dates") or [])
-        if run.get("dry_run_enabled", True) and shadow is None:
-            if day.isoformat() not in gaps:
-                gaps.append(day.isoformat())
-        try:
-            fill_timing = _execution_plan(runtime).variant
-        except Exception as exc:
-            logger.warning("EOD shadow 策略类加载失败 {} {}: {}", runtime_id, day, exc)
-            _record_signal(runtime, None, day, source=SHADOW, interval="1d", error=str(exc))
-            fill_timing = str(run.get("fill_timing") or "next_open")
-        tracking_store.update_run(
-            runtime_id,
-            last_tracking_date=day.isoformat(),
-            fill_timing=fill_timing,
-            gap_dates=gaps,
-        )
 
     def run_morning(self, runtime_id: str) -> None:
         runtime = self._runtime(runtime_id)
@@ -631,21 +540,13 @@ class StrategyTaskManager:
                 previous = day - datetime.timedelta(days=1)
             self._ensure_model_effective_today(runtime, day, previous)
             return
-        try:
-            plan = _execution_plan(runtime)
-        except Exception as exc:
-            logger.warning("早盘 shadow 拒绝执行 {} {}: {}", runtime_id, day, exc)
-            _record_signal(runtime, None, day, source=SHADOW, interval="1d", error=str(exc))
+        if str(getattr(runtime, "interval", "1d")) != "1d":
             return
-        if plan.queued and str(getattr(runtime, "interval", "1d")) == "1d":
-            self._process_shadow_intents(runtime, day)
-        run = tracking_store.get_run(runtime_id) or {}
-        last = str(run.get("last_tracking_date") or "")
         try:
             previous = calendar.day_shift(day, -1)
         except Exception:
             previous = day - datetime.timedelta(days=1)
-        _replay_previous_shadow_session(self, run, last, previous, runtime, runtime_id)
+        self._replay_through(runtime, previous)
         self._ensure_model_effective_today(runtime, day, previous)
 
     def run_30m(self, runtime_id: str, now: datetime.datetime | None = None) -> None:

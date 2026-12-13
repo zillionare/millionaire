@@ -4,17 +4,17 @@ from __future__ import annotations
 
 from typing import Any
 
-from fasthtml.common import H3, Div, Span
+from fasthtml.common import H3, Div, Span, Table, Tbody, Td, Th, Tr
 
 
 def _build_status_badge(status: str) -> Span:
     if status == "ok":
-        return Span("✅ 完整", cls="text-green-600 font-medium")
+        return Span("已加载", cls="text-green-600 font-medium")
     if status == "empty":
-        return Span("⚠️ 空数据", cls="text-gray-500 font-medium")
+        return Span("空数据", cls="text-gray-500 font-medium")
     if status == "error":
-        return Span("❌ 错误", cls="text-red-600 font-medium")
-    return Span("⚪ 未知", cls="text-gray-500 font-medium")
+        return Span("错误", cls="text-red-600 font-medium")
+    return Span("未知", cls="text-gray-500 font-medium")
 
 
 def data_status() -> dict[str, Any]:
@@ -42,7 +42,7 @@ def data_status() -> dict[str, Any]:
     try:
         from quantide.data.models.stocks import stock_list
 
-        if stock_list._data is not None:
+        if stock_list._data is not None and stock_list.size:
             total = stock_list.size
             status["stock_list"] = {
                 "status": "ok",
@@ -57,7 +57,7 @@ def data_status() -> dict[str, Any]:
     try:
         from quantide.data.models.calendar import calendar
 
-        if calendar._data is not None:
+        if calendar._data is not None and len(calendar._data):
             total = len(calendar._data)
             last_date = calendar.last_trade_date()
             status["calendar"] = {
@@ -84,15 +84,16 @@ def build_data_status_card(status: dict[str, Any]) -> Div:
     for name, key, icon in items:
         item = status.get(key, {"status": "unknown", "message": "", "count": 0})
         rows.append(
-            Div(
-                Div(
-                    Span(icon, cls="text-xl mr-2"),
-                    Span(name, cls="font-medium text-gray-900"),
-                    cls="flex items-center",
+            Tr(
+                Th(
+                    Span(icon, cls="text-xl mr-2", aria_hidden="true"),
+                    name,
+                    scope="row",
+                    cls="py-3 font-medium text-left whitespace-nowrap",
                 ),
-                _build_status_badge(item["status"]),
-                Span(item["message"], cls="text-sm text-gray-500 ml-4"),
-                cls="flex items-center justify-between py-3 border-b border-gray-100 last:border-0",
+                Td(_build_status_badge(item["status"]), cls="px-4 py-3 whitespace-nowrap"),
+                Td(item["message"], cls="py-3 text-sm text-gray-500 break-words text-right"),
+                cls="border-b border-gray-100 last:border-0",
             )
         )
     return Div(
@@ -100,7 +101,14 @@ def build_data_status_card(status: dict[str, Any]) -> Div:
             H3("数据状态", cls="text-lg font-semibold text-gray-900 mb-3"),
             cls="border-b pb-2 mb-4",
         ),
-        *rows,
+        Div(
+            Table(
+                Tbody(*rows),
+                aria_label="数据状态",
+                cls="w-full table-fixed min-w-[420px]",
+            ),
+            cls="overflow-x-auto",
+        ),
         cls="p-6 bg-white rounded-lg shadow mb-6",
     )
 

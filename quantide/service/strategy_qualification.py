@@ -216,7 +216,7 @@ def _report_verdict(
             qualified=False,
             source="none",
             fingerprint=fingerprint,
-            reason=("请在回测报告中点击「在本地行情上重检」，验证策略和所用的自定义因子。"),
+            reason=("请在策略列表的「风洞验证」列点击「验证」，选择一次已完成的回测。"),
             origin=origin.kind,
             external_factors=external,
         )
@@ -228,7 +228,7 @@ def _report_verdict(
             qualified=False,
             source="report",
             fingerprint=fingerprint,
-            reason="策略或自定义因子已变化，请在回测报告中重新进行风洞验证。",
+            reason="框架、策略或自定义因子已变化，请在策略列表点击「重新验证」。",
             origin=origin.kind,
             external_factors=external,
         )

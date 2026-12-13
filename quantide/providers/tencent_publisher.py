@@ -136,7 +136,6 @@ class TencentPublisher:
             return 0
         if not snapshot:
             return 0
-        now = market_now()
         payload: dict[str, dict[str, Any]] = {}
         limits: dict[str, dict[str, float]] = {}
         for symbol, quote in snapshot.items():
@@ -152,7 +151,7 @@ class TencentPublisher:
                 "volume": quote.get("volume"),
                 "amount": quote.get("amount"),
                 "prev_close": quote.get("prev_close"),
-                "ts": quote.get("ts") or now,
+                "ts": quote.get("ts"),
             }
             up = quote.get("up_limit")
             down = quote.get("down_limit")
@@ -164,10 +163,10 @@ class TencentPublisher:
                     "up_limit": float(up),
                     "down_limit": float(down),
                 }
-        if payload:
-            msg_hub.publish(Topics.QUOTES_ALL.value, payload)
         if limits:
             msg_hub.publish(Topics.STOCK_LIMIT.value, limits)
+        if payload:
+            msg_hub.publish(Topics.QUOTES_ALL.value, payload)
         return len(payload)
 
     # ------------------------------------------------------------------

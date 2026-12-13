@@ -291,7 +291,12 @@ class DailyBars(ParquetStorage):
             return 0.0, 0.0
 
         row = df.row(0, named=True)
-        return row.get("down_limit", 0.0), row.get("up_limit", 0.0)
+        stamp = row.get("date")
+        if isinstance(stamp, datetime.datetime):
+            stamp = stamp.date()
+        if stamp != dt:
+            return 0.0, 0.0
+        return row.get("down_limit") or 0.0, row.get("up_limit") or 0.0
 
     def get_close_adjust_factor(
         self, assets: list[str], start: datetime.date, end: datetime.date

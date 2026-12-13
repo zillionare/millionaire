@@ -89,7 +89,7 @@ def pro_handle(monkeypatch):
         def __getattr__(self, name):
             return lambda **kw: handle.call(name, **kw)
 
-    monkeypatch.setattr(tushare_module.ts, "pro_api", lambda: _Pro())
+    monkeypatch.setattr(tushare_module.ts, "pro_api", lambda *, token: _Pro())
     monkeypatch.setattr(
         tushare_module, "get_tushare_token", lambda: "fake-token-for-tests"
     )

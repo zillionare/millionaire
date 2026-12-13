@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import datetime
+import math
 from collections.abc import Callable
 from typing import Any, cast
 
@@ -27,12 +28,22 @@ from quantide.core.bar_schema import (
 )
 from quantide.core.enums import FrameType
 from quantide.data.models.calendar import calendar
+from quantide.data.opening_factors import opening_factors
 from quantide.service.bar_access import (
     history_end,
     history_source,
     previous_session,
     provider_history,
 )
+
+
+def _daily_signal_prices(frame: pl.DataFrame) -> pl.DataFrame:
+    """Single-symbol indicator history; range consumers still select raw or adjusted."""
+    from quantide.data.helper import qfq_adjustment
+
+    if frame is None or frame.is_empty() or not {"adjust", "asset"} <= set(frame.columns):
+        return frame
+    return qfq_adjustment(frame)
 
 
 def _snapshot_from_port(
@@ -51,6 +62,7 @@ def _snapshot_from_port(
                 field: getattr(snap, field, None)
                 for field in (
                     "price",
+                    "prev_close",
                     "open",
                     "high",
                     "low",
@@ -207,7 +219,7 @@ class HistBarView:
         if ft is not FrameType.DAY:
             raise NotImplementedError(f"BarView 不支持的历史周期: {frame_type}")
         end_date = self._resolve_end_date(end_dt)
-        return self._fetch_completed(asset, count, end_date, ft.value)
+        return _daily_signal_prices(self._fetch_completed(asset, count, end_date, ft.value))
 
     def get_bars_range(
         self,
@@ -320,7 +332,7 @@ class LiveBarView(HistBarView):
         """除权日盘中把历史复权价换算到今日基准的比例。
 
         交易所当天的昨收价已按除权除息调整，因此
-        ``prev_close / 上一交易日原始收盘`` 就是今日因子相对昨日因子的比例。
+        ``prev_close / 上一交易日原始收盘`` 近似昨日因子 / 今日因子（仅行情兼容）。
         非除权日两者相等，返回 1.0。
         """
         snapshot = self._snapshot_for(asset)
@@ -331,7 +343,7 @@ class LiveBarView(HistBarView):
         if not prev_close or not raw_prev:
             return 1.0
         ratio = float(prev_close) / float(raw_prev)
-        if ratio <= 0 or abs(ratio - 1.0) <= 0.0002:
+        if not math.isfinite(ratio) or ratio <= 0 or abs(ratio - 1.0) <= 0.0002:
             return 1.0
         return ratio
 
@@ -344,7 +356,11 @@ class LiveBarView(HistBarView):
         """把 ``day`` 之前的历史价格/量换算到今日复权基准（仅除权日生效）。"""
         if frame is None or frame.is_empty() or "date" not in frame.columns:
             return frame
-        ratio = self._today_basis_ratio(asset, day)
+        factor = opening_factors.read(day).get(asset)
+        if factor and "adjust" in frame.columns:
+            ratio = float(frame["adjust"][-1]) / factor
+        else:
+            ratio = self._today_basis_ratio(asset, day)
         if ratio == 1.0:
             return frame
         mask = (pl.col("date").dt.date() < day) & (pl.col("asset") == asset)
@@ -388,7 +404,7 @@ class LiveBarView(HistBarView):
             "close": price,
             "volume": snapshot.get("volume") or 0,
             "amount": snapshot.get("amount") or 0,
-            "adjust": 1.0,
+            "adjust": opening_factors.read(self._today()).get(asset, 1.0),
             "is_st": bool(self._is_st(asset)),
             "up_limit": up_limit,
             "down_limit": down_limit,
@@ -415,6 +431,25 @@ class LiveBarView(HistBarView):
         provider = history_source(self._market_data, self._bars)
         frame = provider_history(provider, asset, count, end_date, frame_type)
         return cast(pl.DataFrame, frame) if frame is not None else pl.DataFrame()
+
+    def _align_forming_factors(
+        self, completed: pl.DataFrame, forming: pl.DataFrame, today: datetime.date
+    ) -> pl.DataFrame:
+        factors = opening_factors.read(today)
+        anchors = {
+            r["asset"]: r
+            for r in completed.sort("date").group_by("asset").last().iter_rows(named=True)
+        }
+        values = []
+        for asset in forming["asset"]:
+            prior = anchors.get(asset, {})
+            factor = float(prior.get("adjust") or 1.0)
+            if asset in factors:
+                factor = factors[asset]
+            elif prior and prior["date"] != today:
+                factor /= self._today_basis_ratio(asset, today)
+            values.append(factor)
+        return forming.with_columns(pl.Series("adjust", values))
 
     def _inject_forming(
         self,
@@ -448,6 +483,8 @@ class LiveBarView(HistBarView):
             completed = completed.filter(pl.col("date") < today)
             return completed
         forming = forming.with_columns(pl.col("date").cast(pl.Date))
+        if "adjust" in completed.columns and not completed.is_empty():
+            forming = self._align_forming_factors(completed, forming, today)
         if "prev_close" in forming.columns:
             forming = forming.drop("prev_close")
         missing = [col for col in completed.columns if col not in forming.columns]
@@ -482,7 +519,7 @@ class LiveBarView(HistBarView):
         is_st = self._is_st(asset)
         today = pl.DataFrame(rows).with_columns(
             pl.col("date").cast(pl.Datetime("ms")),
-            pl.lit(1.0).alias("adjust"),
+            pl.lit(opening_factors.read(end_dt.date()).get(asset, 1.0)).alias("adjust"),
             pl.lit(is_st).alias("is_st"),
             pl.lit(up_limit).alias("up_limit"),
             pl.lit(down_limit).alias("down_limit"),
@@ -509,7 +546,7 @@ class LiveBarView(HistBarView):
         down_limit, up_limit = self._limits(asset)
         row = {
             **row,
-            "adjust": 1.0,
+            "adjust": opening_factors.read(self._today()).get(asset, 1.0),
             "is_st": self._is_st(asset),
             "up_limit": up_limit,
             "down_limit": down_limit,
@@ -579,7 +616,7 @@ class LiveBarView(HistBarView):
             end_date = self._prev_trade_date(end_date)
         completed = self._fetch_completed(asset, count, end_date, ft.value)
         completed = self._inject_forming(completed, end_dt, [asset], include_forming_bar)
-        return completed
+        return _daily_signal_prices(completed)
 
     def get_bars_range(
         self,
@@ -596,7 +633,7 @@ class LiveBarView(HistBarView):
         completed = cast(
             pl.DataFrame | None,
             self._bars.get_bars_in_range(
-                start_date, end_date, assets=assets, adjust=adjust, eager_mode=True
+                start_date, end_date, assets=assets, adjust=None, eager_mode=True
             ),
         )
         if completed is None or completed.is_empty():
@@ -614,4 +651,10 @@ class LiveBarView(HistBarView):
             assets or completed["asset"].unique().to_list(),
             include_forming_bar,
         )
-        return completed.sort(["date", "asset"])
+        completed = completed.sort(["date", "asset"])
+        if adjust in ("qfq", "hfq") and "adjust" in completed.columns:
+            from quantide.data.helper import hfq_adjustment, qfq_adjustment
+
+            transform = qfq_adjustment if adjust == "qfq" else hfq_adjustment
+            return transform(completed)
+        return completed

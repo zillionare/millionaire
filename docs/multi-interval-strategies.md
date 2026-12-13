@@ -40,7 +40,7 @@ Millionaire 内置三个周期的 LightGBM 策略，并共用确定性 LightGBM 
 | 日线 | 每 5 个交易日 | 45 个交易日 |
 | 月线 | 每 12 个月 | 60 个月 |
 
-以上默认参数可在策略配置或 CLI/Python 预设中覆盖（Web「因子组合与消融」页保存纯因子清单）。LightGBM 以确定性参数运行（单线程、固定种子），保证相同输入逐位可复现。
+以上默认参数可在策略配置或 CLI/Python 预设中覆盖（Web「因子组合与对比」页保存纯因子清单）。LightGBM 以确定性参数运行（单线程、固定种子），保证相同输入逐位可复现。
 
 ## 预设驱动
 
@@ -56,7 +56,7 @@ millionaire backtest run --strategy my_breakout --start 2024-01-01 --end 2024-12
 millionaire strategy check --backtest <portfolio_id> --json
 ```
 
-注意：`strategy check <策略名>` 当前面向内置策略类名；自定义用户策略请先跑完回测后用 `strategy check --backtest <portfolio_id>`，或在 Web 回测报告页点「在本地行情上重检」/ Web AI 策略工坊中校验。部署放行本身由实现资格与合法性决定，官方内置且只用内置因子无需本地重跑；用户策略只需一次结构身份匹配的 `PASS`，之后更换合法区间/本金/费用无需重跑。模板：`lightgbm_1d`、`lightgbm_30m`、`lightgbm_1m`、`monthly_ma`、`rule_30m`、`rule_rotation`。
+注意：`strategy check <策略名>` 当前面向内置策略类名；自定义用户策略请先跑完回测后用 `strategy check --backtest <portfolio_id>`，或在 Web 策略列表的「风洞验证」列选择一次已完成的回测验证/ Web AI 策略工坊中校验。部署放行本身由实现资格与合法性决定，官方内置且只用内置因子无需本地重跑；用户策略只需一次结构身份匹配的 `PASS`，之后更换合法区间/本金/费用无需重跑。模板：`lightgbm_1d`、`lightgbm_30m`、`lightgbm_1m`、`monthly_ma`、`rule_30m`、`rule_rotation`。
 
 ## 当前实现状态
 

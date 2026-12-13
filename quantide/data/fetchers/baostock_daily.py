@@ -11,6 +11,7 @@ from loguru import logger
 
 from quantide.core.bar_schema import OHLCV_COLUMNS
 from quantide.core.ports.data_fetcher import ErrorRecord
+from quantide.data.baostock_factors import baostock_events
 from quantide.data.fetchers.baostock_minute import BaostockMinuteFetcher
 from quantide.data.fetchers.capabilities import SOURCE_CAPABILITIES, require_source_asset
 
@@ -197,7 +198,7 @@ class BaostockDailyFetcher(BaostockMinuteFetcher):
         factor_column = (
             "backAdjustFactor" if "backAdjustFactor" in frame.columns else "adjustFactor"
         )
-        frame["adjust"] = pd.to_numeric(frame[factor_column], errors="coerce").fillna(1.0)
+        frame["adjust"] = pd.to_numeric(frame[factor_column], errors="coerce")
         frame["date"] = pd.to_datetime(frame["date"]).astype("datetime64[ms]")
         return frame[list(columns)].dropna(subset=["date", "asset"]), errors
 
@@ -218,15 +219,15 @@ class BaostockDailyFetcher(BaostockMinuteFetcher):
     ) -> tuple[pd.DataFrame, ErrorRecord]:
         if phase_callback:
             phase_callback("bars")
-        bars, errors = self.fetch_bars(dates)
+        requested = _date_list(dates)
+        bars, errors = self.fetch_bars(requested)
         if bars.empty:
             return _empty(_DAILY_COLUMNS), errors
         if phase_callback:
             phase_callback("adjust")
-        adjust, adjust_errors = self.fetch_adjust_factor(dates)
+        adjust, adjust_errors = self.fetch_adjust_factor(requested)
         errors.extend(adjust_errors)
-        merged = bars.merge(adjust, on=["date", "asset"], how="left")
-        merged["adjust"] = merged["adjust"].fillna(1.0)
+        merged = baostock_events.expand(bars, adjust)
         merged["is_st"] = merged.get("is_st", False)
         merged["up_limit"] = pd.NA
         merged["down_limit"] = pd.NA

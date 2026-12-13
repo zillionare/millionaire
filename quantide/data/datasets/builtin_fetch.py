@@ -50,8 +50,7 @@ def _pro() -> Any:
     token = str(get_tushare_token() or "").strip()
     if not token:
         raise InvalidCredentialError("未配置 Tushare token")
-    ts.set_token(token)
-    return ts.pro_api()
+    return ts.pro_api(token=token)
 
 
 def _per_asset(assets: tuple[str, ...], call: Callable[[str], Any]) -> pl.DataFrame:

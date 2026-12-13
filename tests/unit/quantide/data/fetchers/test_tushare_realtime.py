@@ -72,3 +72,33 @@ def test_previous_days_limit_response_is_not_cached_or_published():
     fetcher = TushareRealtimeFetcher(client)
     assert fetcher.fetch_quote_snapshot(["000001.SZ"], NOW) == {}
     assert fetcher._day is None
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_clients_never_write_global_token_file(monkeypatch, tmp_path, existing):
+    from quantide.data.datasets import builtin_fetch
+    from quantide.data.fetchers import tushare
+    from quantide.config import settings
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    path = tmp_path / "tk.csv"
+    if existing:
+        path.write_bytes(b"other-app")
+    calls = []
+
+    def build(*, token, **kwargs):
+        calls.append(token)
+        return SimpleNamespace(index_basic=lambda **kw: None)
+
+    monkeypatch.setattr(tushare.ts, "pro_api", build)
+    for value in ("offline-1", "offline-2"):
+        monkeypatch.setattr(tushare, "get_tushare_token", lambda token=value: token)
+        monkeypatch.setattr(settings, "get_tushare_token", lambda token=value: token)
+        tushare.get_sector_info()
+        builtin_fetch._pro()
+        if existing:
+            assert path.read_bytes() == b"other-app"
+        else:
+            assert not path.exists()
+    assert calls == ["offline-1", "offline-1", "offline-2", "offline-2"]

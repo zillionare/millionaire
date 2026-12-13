@@ -1,4 +1,4 @@
-"""Workbench profiles: one session kernel, three artifact kinds.
+"""Workbench profiles: one session kernel, four artifact kinds.
 
 A session's ``artifact_kind`` selects a template, a tool set and a repair policy.
 Everything else — rounds, cancellation, the three-round repair cap, evidence
@@ -17,19 +17,21 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from quantide.service import ai_factor_tools, ai_provider_tools, ai_strategy_tools
+from quantide.service import ai_factor_tools, ai_provider_tools, ai_quote_tools, ai_strategy_tools
 from quantide.service.ai_cards import tool_card
+from quantide.service.ai_provider_context import provider_contract
 from quantide.service.ai_studio_store import ARTIFACT_KINDS
 from quantide.service.ai_tool_support import AIToolError
 
-ArtifactKind = Literal["factor", "data_provider", "strategy"]
+ArtifactKind = Literal["factor", "data_provider", "quote_provider", "strategy"]
 
 FACTOR_PROMPT = """你是 Millionaire 的 A 股因子研究助手。你必须遵守：
 1. 只通过提供的白名单工具工作，绝不要求或模拟 Shell、任意路径文件读写。
 2. 新因子必须先用 write_factor_plugin 写入 factor_dir，再调用 run_factor_wind_tunnel。
 3. 风洞返回 FAIL 或 INCONCLUSIVE 时，读取 diagnostics/first_difference 修正代码并重检；
    若 diagnostics 标记为执行/数据预算不足（resource_budget），不得改写正确代码，
-   应直接向用户报告预算或窗口限制并停止自动重试；禁止修改风洞阈值、禁止跳过失败项。
+   应报告限制并停止本轮自动重试。后续用户明确要求重试，可按当前预算原样重新运行一次。
+   禁止修改风洞阈值、禁止跳过失败项。
 4. 只有当前指纹风洞 PASS 后，才可调用 run_factor_ic_study 或保存因子组合。
 5. 因子计算必须按 asset 分组（例如 .over("asset")），禁止 shift(-n)、reverse、
    全样本未来均值/排名等未来函数。
@@ -96,7 +98,7 @@ PROVIDER_PROMPT = """你是 Millionaire 的 A 股数据源接入助手。你必�
    绝不要求用户把 token 写进代码、日志或对话。
 7. 用简洁中文向不会编程的用户解释进度和结论，不夸大覆盖范围。
 
-写代码时必须套用以下模板（导入路径与字段名不可改动）：
+以下是完整 CSV 示例，换接口时必须替换 read、环境变量声明与能力，不能保留无关依赖：
 
 ```python
 from __future__ import annotations
@@ -112,13 +114,30 @@ from quantide.data.datasets.schema import empty_frame
 
 
 def read(request: DatasetRequest) -> pl.DataFrame:
-    frame = empty_frame(request.dataset)
-    # TODO: 把数据源映射成 request.dataset 的标准列。
-    return frame
+    # 示例仅面向用户授权的 CSV，列为 date、asset、is_st，状态未知时拒绝猜测。
+    import datetime
+    import os
+    frame = pl.read_csv(os.environ["ST_CSV"], try_parse_dates=True)
+    if request.markets:
+        frame = frame.filter(pl.col("asset").str.split(".").list.last().is_in(request.markets))
+    if request.assets:
+        frame = frame.filter(pl.col("asset").is_in(request.assets))
+    if request.start:
+        frame = frame.filter(pl.col("date") >= datetime.date.fromisoformat(request.start))
+    if request.end:
+        frame = frame.filter(pl.col("date") <= datetime.date.fromisoformat(request.end))
+    if frame.is_empty():
+        return empty_frame(request.dataset)
+    if frame["is_st"].null_count():
+        raise ValueError("请根据上游说明标注缺失状态")
+    return frame.select(
+        "date", "asset", pl.col("is_st").cast(pl.Boolean), pl.lit("ok").alias("status")
+    )
 
 
 PROVIDER_PLUGIN = ProviderPlugin(
     provider_id="my_source",
+    env_requirements=("ST_CSV",),
     display_name="我的数据源",
     version="0.1.0",
     capabilities=(
@@ -188,7 +207,9 @@ class MyStrategy(BaseStrategy):
 ```
 
 硬性防错准则：
-- STRATEGY_ID 必须是 PascalCase 类名，且与文件名（snake_case）对应。
+- STRATEGY_ID 必须是 PascalCase 类名。工具的 strategy_id 始终用文件名（snake_case，无 .py）。
+- 旧报告若为 ModuleNotFoundError: quantide_user_strategy_...，先原样重跑，不要另写 v2/v3。
+- 请勿为了样本内产生交易擅改用户的交易规则。
 - BAR_INTERVAL 只能是 "1d" / "30m" / "1M"，与 REQUIRED_DATASETS 一致。
 - 30 分钟策略在每个已闭合槽位决策一次；forming bar 绝不触发决策。
 - 当日买入的仓位当日不可卖（T+1），卖出只卖成交时点可卖的数量。
@@ -221,6 +242,8 @@ class WorkbenchProfile:
         return _card_for(self.kind, name, result, arguments)
 
     def active_id(self, result: dict[str, Any], arguments: dict[str, Any]) -> str:
+        if self.kind == "strategy" and arguments.get("strategy_id"):
+            return str(arguments["strategy_id"])
         return str(result.get(self.id_argument) or arguments.get(self.id_argument) or "")
 
     def run(self, name: str, arguments: dict[str, Any], cancel: Any) -> dict[str, Any]:
@@ -238,6 +261,8 @@ def _factor_card(name: str, result: dict[str, Any], arguments: dict[str, Any]) -
 
 #: Card title and the fields each provider tool contributes, per tool name.
 _PROVIDER_CARDS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "write_quote_plan": ("mapping", "生成实时行情方案", ("recommendation",)),
+    "check_quote_schema": ("wind_tunnel", "离线样例格式校验", ()),
     "write_provider_plugin": ("generate", "生成数据源代码", ()),
     "run_provider_wind_tunnel": ("wind_tunnel", "数据风洞体检", ("coverage",)),
     "register_provider": ("register", "注册数据源", ("registered",)),
@@ -247,7 +272,7 @@ _PROVIDER_CARDS: dict[str, tuple[str, str, tuple[str, ...]]] = {
 
 
 def _provider_card(name: str, result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
-    provider_id = arguments.get("provider_id") or result.get("provider_id")
+    provider_id = result.get("provider_id") or arguments.get("provider_id")
     spec = _PROVIDER_CARDS.get(name)
     if spec is None:
         return _card(name, "done" if result.get("ok") else "failed", name, result=result)
@@ -317,6 +342,7 @@ def _strategy_card(name: str, result: dict[str, Any], arguments: dict[str, Any])
 _CARD_BUILDERS = {
     "factor": _factor_card,
     "data_provider": _provider_card,
+    "quote_provider": _provider_card,
     "strategy": _strategy_card,
 }
 
@@ -375,7 +401,7 @@ PROFILES: dict[str, WorkbenchProfile] = {
     "data_provider": _profile(
         "data_provider",
         title="AI 数据源工坊",
-        prompt=PROVIDER_PROMPT,
+        prompt=PROVIDER_PROMPT + "\n" + provider_contract(),
         module=ai_provider_tools,
         write_tool="write_provider_plugin",
         wind_tool="run_provider_wind_tunnel",
@@ -389,6 +415,17 @@ PROFILES: dict[str, WorkbenchProfile] = {
                 "sync_provider_sample",
             }
         ),
+    ),
+    "quote_provider": _profile(
+        "quote_provider",
+        title="AI 实时行情工坊",
+        prompt=ai_quote_tools.PROMPT,
+        module=ai_quote_tools,
+        write_tool="write_quote_plan",
+        wind_tool="check_quote_schema",
+        id_argument="provider_id",
+        directory_hint="quote_drafts",
+        smoke_gated=frozenset({"check_quote_schema"}),
     ),
     "strategy": _profile(
         "strategy",

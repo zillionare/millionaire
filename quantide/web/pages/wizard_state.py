@@ -16,6 +16,7 @@ from quantide.config.paths import (
     normalize_factor_dir,
     normalize_strategy_dir,
 )
+from quantide.config.settings import DEFAULT_EPOCH
 from quantide.core.init_wizard_steps import WIZARD_FINAL_STEP
 from quantide.web.application import fast_app
 from quantide.web.theme import AppTheme
@@ -188,7 +189,7 @@ GATEWAY_DEFAULTS = {
 
 
 DATA_INIT_DEFAULTS = {
-    DATA_INIT_FORM_FIELDS["epoch"]: "2005-01-01",
+    DATA_INIT_FORM_FIELDS["epoch"]: DEFAULT_EPOCH.isoformat(),
     DATA_INIT_FORM_FIELDS["data_source"]: "tushare",
     DATA_INIT_FORM_FIELDS["tushare_token"]: "",
     DATA_INIT_FORM_FIELDS["history_years"]: 1,

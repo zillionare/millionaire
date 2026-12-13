@@ -400,7 +400,7 @@ class DataSyncService:
     def _sync_calendar(self, params: SyncParams) -> None:
         """同步交易日历。
 
-        必须从配置的 epoch（默认 2005）拉取完整日历再一次性保存；
+        必须从配置的 epoch（默认 2015）拉取完整日历再一次性保存；
         如果按本次同步的 ``start_date`` 拉取并覆盖，会把历史日历截断，
         导致 ``day_shift`` 在回测起始日附近算出错误的上一交易日。
         """

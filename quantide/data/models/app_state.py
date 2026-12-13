@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from quantide.config.settings import Settings
 
 from quantide.config.features import supports_live_trading
+from quantide.config.settings import DEFAULT_EPOCH
 from quantide.core.init_wizard_steps import WIZARD_FINAL_STEP
 from quantide.data.models.base import Entity
 
@@ -190,7 +191,7 @@ class AppState(Entity):
     """邮件服务器"""
 
     # ========== 数据初始化 ==========
-    epoch: datetime.date = field(default_factory=lambda: datetime.date(2005, 1, 1))
+    epoch: datetime.date = DEFAULT_EPOCH
     """数据起始日期"""
 
     data_source: str = "tushare"

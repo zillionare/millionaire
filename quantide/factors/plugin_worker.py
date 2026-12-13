@@ -25,7 +25,16 @@ def _plugin_payload(plugin: FactorPlugin) -> dict[str, Any]:
 
 
 def _load_verified(path: str, expected_source_hash: str) -> FactorPlugin:
-    plugin = _load_plugin(Path(path))
+    if path.startswith("builtin:"):
+        from quantide.factors.minute_factors import MINUTE_FACTOR_PLUGINS
+
+        name = path.removeprefix("builtin:")
+        entry = next((p for p in MINUTE_FACTOR_PLUGINS if p.factor_id == name), None)
+        if entry is None or not expected_source_hash:
+            raise PluginContractError("unknown or unversioned built-in factor")
+        plugin = entry
+    else:
+        plugin = _load_plugin(Path(path))
     if expected_source_hash and plugin.source_hash != expected_source_hash:
         raise PluginContractError("plugin source changed before computation")
     return plugin

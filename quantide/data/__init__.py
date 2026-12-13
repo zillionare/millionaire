@@ -1,11 +1,13 @@
 from pathlib import Path
 
 from quantide.config.paths import get_app_db_path, normalize_data_home
+from quantide.data.baostock_factors import baostock_events
 from quantide.data.models.calendar import calendar
 from quantide.data.models.daily_bars import daily_bars
 from quantide.data.models.daily_basic import daily_basic
 from quantide.data.models.minute_bars import minute_bars
 from quantide.data.models.stocks import stock_list
+from quantide.data.opening_factors import opening_factors
 from quantide.data.sqlite import db
 from quantide.data.stores.index_bars import IndexBarsStore
 from quantide.data.stores.index_weight import IndexWeightStore
@@ -89,6 +91,8 @@ def init_data(
         home = get_data_home()
     home_dir = Path(normalize_data_home(home))
     home_dir.mkdir(parents=True, exist_ok=True)
+    opening_factors.connect(home_dir / "data/preopen/tushare")
+    baostock_events.path = home_dir / "data/baostock/adjust_events.sqlite"
     calendar_path = home_dir / "data/calendar.parquet"
     stocklist_path = home_dir / "data/stock_list.parquet"
     daily_bars_path = home_dir / "data/bars/daily"

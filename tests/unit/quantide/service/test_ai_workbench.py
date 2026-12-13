@@ -357,3 +357,65 @@ def test_cancel_stops_a_provider_round_before_the_next_tool(studio_db, monkeypat
 
     assert result["status"] == "cancelled"
     assert get_session(session_id)["status"] == "cancelled"
+
+
+def test_tencent_demo_request_is_not_a_history_plugin(studio_db, monkeypatch):
+    from quantide.service.ai_studio_store import append_message
+    from quantide.data.datasets.schema import SCHEMAS
+
+    session_id = _session("data_provider")
+    executor = _Scripted([{"ok": True}])
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    monkeypatch.setattr(
+        ai_agent.AIChatClient, "chat", lambda *a, **kw: pytest.fail("model request")
+    )
+    for prompt in [
+        "现在使用的腾讯数据源会在30天后关闭，请复制成为自己的数据源",
+        "这是 millionaire 的限制，腾讯数据源只是试用，服务仍然有效",
+        "请根据上一次风洞失败的 first_difference 和诊断，继续修复当前因子",
+    ]:
+        result = run_agent_round(session_id, prompt, _config())
+        assert result["status"] == "completed"
+        assert (
+            "实时行情源会话" in result["content"] and "对照历史日线" in result["content"]
+        )
+    assert not executor.calls and not list((studio_db / "providers").glob("*.py"))
+    append_message(session_id, "user", "改为接入本地历史日线 CSV")
+    from quantide.service.ai_provider_context import realtime_request
+
+    assert not realtime_request(list_messages(session_id))
+    prompt = PROFILES["data_provider"].prompt
+    assert "assets=()" in prompt and 'interval="30m"' in prompt and "600000.SH" in prompt
+    for name, schema in SCHEMAS.items():
+        assert name in prompt and all(field in prompt for field in schema.required_columns())
+
+
+def test_provider_zero_evidence_stops_without_rewriting(studio_db, monkeypatch):
+    session_id = _session("data_provider")
+    executor = _Scripted([{"status": "INCONCLUSIVE", "coverage": {"rows_compared": 0}}])
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    response = _tool_response([("run_provider_wind_tunnel", {"provider_id": "local_daily"})])
+    register_transport(session_id, httpx.MockTransport(lambda request: response))
+    try:
+        result = run_agent_round(session_id, "检查我的历史日线", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+    assert len(executor.calls) == 1 and result["status"] == "failed"
+    assert "没有可比的历史样本" in result["content"] and "因子" not in result["content"]
+
+
+def test_legacy_strategy_retries_resolve_original_stem(studio_db, monkeypatch):
+    from quantide.service.ai_studio_store import append_message, update_session
+    from quantide.service.ai_round_context import round_messages
+    key = _session("strategy")
+    stem = "weekly_dual_ma_strategy_v3"
+    name = "WeeklyDualMaStrategyV3"
+    monkeypatch.setattr("quantide.config.settings.get_strategy_dir",lambda:str(studio_db))
+    (studio_db / f"{stem}.py").write_text("# original-version", encoding="utf-8")
+    append_message(key,"assistant","failed",step_cards=[
+        {"stage":"generate","strategy_id":stem,"smoke_check":{"class_name":name}},
+        {"stage":"wind_tunnel","strategy_id":name,"status_text":"FAIL"}])
+    update_session(key,status="failed",active_factor_id=name)
+    system = round_messages(key,"继续")[0]["content"]
+    assert "original-version" in system and stem in system
+    assert PROFILES["strategy"].active_id({"strategy_id":name},{"strategy_id":stem}) == stem

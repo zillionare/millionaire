@@ -51,7 +51,7 @@ class _Pro:
 
 
 def _patch_pro(monkeypatch: pytest.MonkeyPatch, handler: Callable[..., pd.DataFrame]):
-    monkeypatch.setattr(tushare_module.ts, "pro_api", lambda: _Pro(handler))
+    monkeypatch.setattr(tushare_module.ts, "pro_api", lambda *, token: _Pro(handler))
     monkeypatch.setattr(tushare_module, "get_tushare_token", lambda: "token")
 
 

@@ -114,7 +114,7 @@ def _realtime_default(report: Any, selected: str) -> str:
     state = init_wizard.get_state()
     if selected == "tushare" and ready:
         return selected
-    if selected == "none":
+    if selected in {"none", "workshop"}:
         return selected
     if ready:
         return "tushare"
@@ -144,7 +144,7 @@ def RealtimeSetup() -> Any:
     ready = bool(report.get("realtime_ready"))
     stored, damaged = _realtime_choice()
     selected = _realtime_default(report, stored)
-    if ready:
+    if ready and selected != "workshop":
         return Div(
             P("您的 Tushare 账号已有实时行情权限，无须额外配置。请点击下一步继续。"),
             cls="w-full",
@@ -159,7 +159,11 @@ def RealtimeSetup() -> Any:
     )
     return Div(
         notice,
-        P(intro, cls="mb-4"),
+        P(intro, cls="mb-4") if not ready else None,
+        _realtime_option("workshop", "保留已验证的 AI 工坊行情源", selected=True)
+        if selected == "workshop"
+        else None,
+        _realtime_option("tushare", "Tushare 实时快照", selected=False) if ready else None,
         Div(
             _realtime_option(
                 "none",
@@ -196,6 +200,7 @@ def HistoryConfirmation(state: Any) -> Any:
         "tushare": "Tushare 实时快照（每分钟更新）",
         "tencent": "腾讯财经 30 天演示",
         "extension": "自定义实时行情扩展",
+        "workshop": "AI 工坊实时行情源",
         "none": "暂不启用，仅研究回测",
     }
     history_source = str(state.get("data_source") or "baostock")

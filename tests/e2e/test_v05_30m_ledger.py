@@ -213,7 +213,7 @@ def _assert_models(models: Path, actual_bars: list[dict[str, object]], observati
     assert latest == {"generation": "B", "asset": _ASSET}
 
 
-def test_two_day_ledger_matches_real_actual_and_frozen_oracle(tmp_path: Path) -> None:
+def test_two_day_ledger_matches_real_actual_and_frozen_oracle(tmp_path: Path, monkeypatch) -> None:
     db = tmp_path / "ledger.db"
     models = tmp_path / "models"
     actual_observed = tmp_path / "actual.jsonl"
@@ -263,6 +263,18 @@ def test_two_day_ledger_matches_real_actual_and_frozen_oracle(tmp_path: Path) ->
     _assert_models(models, actual_before, shadow_observed)
     actual_after = store.list_bars("paper:p1", "p1", source="actual", bar_interval="30m")
     assert actual_after == actual_before
+    from fasthtml.common import to_xml
+    from quantide.web.pages import tracking
+
+    monkeypatch.setattr(tracking, "tracking_store", store)
+    html = to_xml(tracking._intraday_section("p1", store.get_run("paper:p1")))
+    model_hash = actual_before[0]["model_hash"]
+    assert model_hash and html.count(f"模型 {model_hash[:12]}") == 32
+    for slot in _SLOTS:
+        assert html.count(f">{slot.isoformat(sep=' ')}</td>") == 1
+    assert html.count(f"{_ASSET} 买入 100") == 4
+    assert html.count(f"{_ASSET} 卖出 100") == 4
+    assert "实际缺失" not in html
 
 
 def test_missing_actual_fact_is_explicit_in_tracking_output(tmp_path: Path, monkeypatch) -> None:

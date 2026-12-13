@@ -1010,7 +1010,8 @@ def test_extract_symbols_handles_list_and_dict():
 
 
 def test_extract_symbols_returns_empty_for_unknown_shape():
-    syms = strategy_runtime_manager._extract_symbols({"universe": "x"})
+    assert strategy_runtime_manager._extract_symbols({"universe": ["600519.SH"]}) == ["600519.SH"]
+    syms = strategy_runtime_manager._extract_symbols({"unknown": "x"})
     assert syms == []
 
 

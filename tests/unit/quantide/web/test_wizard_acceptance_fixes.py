@@ -159,7 +159,7 @@ def test_backtest_date_defaults_align_to_local_daily_bars_and_error_links_to_mar
     fields_html = "".join(to_xml(node) for node in _base_backtest_fields("1d", {}))
     assert 'value="2025-12-08"' in fields_html
     assert 'value="2026-12-07"' in fields_html
-    assert "/data/market?tab=update" in fields_html
+    assert "/data/market/?tab=update" in fields_html
 
     modal_html = to_xml(
         _backtest_error_modal(
@@ -169,7 +169,7 @@ def test_backtest_date_defaults_align_to_local_daily_bars_and_error_links_to_mar
     )
     assert "超出本地已有数据范围" in modal_html
     assert "2025-12-08 ～ 2026-12-07" in modal_html
-    assert "/data/market?tab=update&amp;start_date=2024-01-01&amp;end_date=2026-12-08" in modal_html
+    assert "/data/market/?tab=update&amp;start_date=2024-01-01&amp;end_date=2026-12-08" in modal_html
     assert "missing_window:bars:1d[SZ]" in modal_html
 
 

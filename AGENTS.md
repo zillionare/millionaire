@@ -24,6 +24,12 @@
   independent of the background service; quitting a UI must leave its service
   process running. Ubuntu desktops retain the window controller.
 
+## Web interface
+
+- Follow `docs/ui.md`. Use `q-btn q-btn--sm q-btn--ghost` for secondary
+  table actions, not bare buttons, underlined button text or colored fills.
+  Do not show a redundant action for an already satisfied status.
+
 ## Output locations
 
 - Never generate runtime data, temporary files, builds, reports, logs, screenshots,

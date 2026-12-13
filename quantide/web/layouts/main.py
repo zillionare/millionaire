@@ -162,6 +162,16 @@ SYSTEM_MAINTENANCE_MENU = [
         "icon": "shield",
         "children": [
             {
+                "title": "日线完整性",
+                "url": "/data/market",
+                "icon_path": "M5 4h14v16H5zM8 12l3 3 5-6",
+            },
+            {
+                "title": "30 分钟线完整性",
+                "url": "/data/market/minute30",
+                "icon_path": "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18M12 7v5l3 2",
+            },
+            {
                 "title": "风险事件中心",
                 "url": "/system/risk-events",
                 ("icon_path"): (
@@ -295,6 +305,8 @@ SIDEBAR_MENUS: dict[str, list[dict[str, Any]]] = {
 STATIC_HEADER_ITEMS: list[dict[str, object]] = [
     {"title": "因子", "url": "/factors", "boost": True},
     {"title": "策略", "url": "/strategy", "boost": True},
+    # Full navigation loads the workshop's own Markdown and code rendering assets.
+    {"title": "AI工坊", "url": "/factors/studio/"},
     {"title": "系统维护", "url": "/system"},
     {"title": "实盘", "url": "/trade/live/"},
 ]
@@ -309,6 +321,10 @@ def _paper_quotes_configured(source: str | None = None) -> bool:
             return False
         if source == "tushare":
             return True
+        if source == "workshop":
+            from quantide.providers.quote_plan import selected_feed
+
+            return selected_feed().plan["source"] != "tencent" or trial_status().enabled
         if source == "extension":
             return quote_provider_enabled()
         return (not source and quote_provider_enabled()) or trial_status().enabled
@@ -413,6 +429,7 @@ class MainLayout(BaseLayout):
         self.header_active = ""
         self.header_menu = _without_live_items(copy.deepcopy(HEADER_MENU))
         self.sidebar_menu: list[dict[str, Any]] | None = None
+        self.sidebar_content: Any = None
         self.sidebar_search: str | None = None
         self._sidebar_active_url: str = "/"
         self._main_block_override: Any = None
@@ -441,6 +458,8 @@ class MainLayout(BaseLayout):
         url = str(self._sidebar_active_url or "").strip()
         title = str(self.title or "")
 
+        if url.startswith("/factors/studio"):
+            return "AI工坊"
         if url.startswith("/factors"):
             return "因子"
         if url.startswith("/data") or url.startswith("/system"):
@@ -573,6 +592,7 @@ class MainLayout(BaseLayout):
             enable_fragment_navigation=fragment_navigation_enabled,
             hx_swap_oob=hx_swap_oob,
             search_placeholder=self.sidebar_search,
+            content=self.sidebar_content,
         )
 
     def _build_header(self, req: Request | None, *, hx_swap_oob: bool = False) -> Any:

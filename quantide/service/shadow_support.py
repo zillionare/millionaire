@@ -33,8 +33,16 @@ def config_symbols(
     return []
 
 
+def quote_symbols(config: Mapping[str, Any] | None) -> list[str]:
+    """Include ML candidate pools in realtime demand, not in historical eligibility checks."""
+    values = config or {}
+    symbols = config_symbols(values, include_universe=True)
+    pool = config_symbols({"symbols": values.get("pool")})
+    return list(dict.fromkeys([*symbols, *pool]))
+
+
 def runtime_symbols(runtime: StrategyRuntime) -> list[str]:
-    return list(runtime.symbols) if runtime.symbols else config_symbols(runtime.config)
+    return list(runtime.symbols) if runtime.symbols else quote_symbols(runtime.config)
 
 
 def position_snapshots(broker: Any) -> list[dict[str, Any]]:

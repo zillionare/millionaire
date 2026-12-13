@@ -75,6 +75,7 @@ class ShadowBroker:
         #: an admitted paper instance must read the same contract; when absent
         #: the public resolver stays authoritative.
         self._execution_plan = execution_plan
+        self.missing_factors: set[str] = set()
         self._positions = self._load_positions(portfolio_id, trade_date, positions)
         self._price_cache: dict[str, float] = {}
         self._open_cache: dict[str, float] = {}
@@ -123,6 +124,15 @@ class ShadowBroker:
     # ------------------------------------------------------------------
     # 账户/数据接口
     # ------------------------------------------------------------------
+    def adjust_session(self, previous: datetime.date | None) -> set[str]:
+        """Mirror the daily factor convention before settling the new session."""
+        from quantide.service.session_factors import apply_factors
+
+        if not previous:
+            return set()
+        self.missing_factors = apply_factors(self._positions, previous, self._trade_date)
+        return self.missing_factors
+
     def settle_t1(self) -> None:
         for position in self._positions.values():
             position.avail = position.shares
@@ -232,6 +242,26 @@ class ShadowBroker:
         self._price_cache[asset] = float(row.get("close") or 0)
         return self._price_cache[asset]
 
+    def has_daily_bar(self) -> bool:
+        """Require a persisted target session even if the shadow account is still empty."""
+        try:
+            frame = daily_bars.get_bars_in_range(
+                self._trade_date, self._trade_date, assets=None, adjust=None, eager_mode=True
+            )
+            if isinstance(frame, pl.LazyFrame):
+                frame = frame.collect()
+            if frame is None or frame.is_empty():
+                return False
+            return bool(
+                frame.filter(
+                    (pl.col("date").cast(pl.Date) == self._trade_date)
+                    & (pl.col("close") > 0)
+                    & (pl.col("open") > 0)
+                ).height
+            )
+        except Exception:
+            return False
+
     def _cache_daily_price(self, asset: str) -> float:
         price = 0.0
         try:
@@ -246,6 +276,11 @@ class ShadowBroker:
                 frame = frame.collect()
             if frame is not None and not frame.is_empty():
                 row = frame.row(0, named=True)
+                if (
+                    str(row.get("date"))[:10] != self._trade_date.isoformat()
+                    or row.get("asset") != asset
+                ):
+                    return 0.0
                 price = float(row.get("close") or 0)
                 self._cache_limits(row)
         except Exception:
@@ -299,9 +334,26 @@ class ShadowBroker:
                 return 0.0
             if side == OrderSide.SELL and limit_price > reference:
                 return 0.0
-            return float(limit_price)
-        direction = 1.0 if side == OrderSide.BUY else -1.0
-        return round(reference * (1.0 + self._slippage * direction), 4)
+        return self._slipped_price(reference, side, limit_price, down_limit, up_limit)
+
+    def _slipped_price(
+        self,
+        reference: float,
+        side: OrderSide,
+        limit_price: float,
+        down_limit: float,
+        up_limit: float,
+    ) -> float:
+        from quantide.service.fill_pricing import slipped_fill_price
+
+        price = slipped_fill_price(reference, side, self._slippage)
+        if side == OrderSide.BUY:
+            if up_limit > 0 and price > up_limit:
+                return 0.0
+            return min(price, limit_price) if limit_price > 0 else price
+        if down_limit > 0 and price < down_limit:
+            return 0.0
+        return max(price, limit_price)
 
     def _sell_shares(self, shares: float) -> int:
         """Return the requested sell quantity; only buys are lot-rounded."""

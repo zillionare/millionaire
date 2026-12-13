@@ -434,10 +434,11 @@ def list_presets(*, validate: bool = False) -> list[FactorPreset]:
 
 def delete_preset(preset_id: str) -> bool:
     path = _path(preset_id)
-    if not path.exists():
-        return False
-    path.unlink()
-    return True
+    with FileLock(str(path) + ".lock", timeout=30):
+        if not path.exists():
+            return False
+        path.unlink()
+        return True
 
 
 def clone_preset(source_id: str, target_id: str, name: str | None = None) -> FactorPreset:
@@ -559,9 +560,42 @@ def create_factor_combination(
     with FileLock(str(path) + ".lock", timeout=30):
         if path.exists():
             raise ValueError(f"组合 ID 已存在: {preset_id}")
-        with atomic_path(path) as temporary:
-            temporary.write_text(json.dumps(preset.as_dict(), ensure_ascii=False), encoding="utf-8")
+        _write_combination(path, preset)
     return preset
+
+
+def _write_combination(path: Path, preset: FactorPreset) -> None:
+    """Caller holds the file lock across the compare and the atomic write."""
+    with atomic_path(path) as temporary:
+        payload = json.dumps(preset.as_dict(), ensure_ascii=False, allow_nan=False)
+        temporary.write_text(payload, encoding="utf-8")
+
+
+def update_factor_combination(
+    preset_id: str, name: str, features: list[str], expected_hash: str
+) -> FactorPreset:
+    """Change only the display name and selection, preserving CLI settings and order."""
+    path = _path(preset_id)
+    if any(item.preset_id == preset_id for item in EXAMPLE_PRESETS):
+        raise ValueError("内置示例只读，请先复制。")
+    if not name.strip():
+        raise ValueError("请输入组合显示名")
+    with FileLock(str(path) + ".lock", timeout=30):
+        current = load_preset(preset_id, validate=False)
+        if current.preset_id != preset_id or current.compute_hash() != expected_hash:
+            raise ValueError("组合已被修改，请重新打开后再编辑。")
+        # Checkbox order follows the picker tabs, not the saved training column order.
+        kept = [key for key in current.features if key in features]
+        updated = validate_preset(
+            replace(
+                current,
+                name=name.strip(),
+                features=tuple(dict.fromkeys(kept + features)),
+                updated_at=market_now().isoformat(),
+            )
+        )
+        _write_combination(path, updated)
+        return updated
 
 
 def resolve_preset_selection(selection: str) -> FactorPreset:
@@ -648,5 +682,6 @@ __all__ = [
     "save_example_preset",
     "save_preset",
     "strategy_interval",
+    "update_factor_combination",
     "validate_preset",
 ]

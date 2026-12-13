@@ -314,8 +314,8 @@ def _stk_mins_check_permission(report: dict[str, Any]) -> bool | None:
     return None
 
 
-def cached_tushare_minute_permission(token: str) -> bool | None:
-    """Return cached Tushare ``stk_mins`` permission for ``token``, or ``None`` if unknown/stale."""
+def _cached_tushare_report(token: str) -> dict[str, Any] | None:
+    """Read fresh evidence for this credential only; never probe in a consumer."""
     normalized = str(token or "").strip()
     if not normalized:
         return None
@@ -334,9 +334,28 @@ def cached_tushare_minute_permission(token: str) -> bool | None:
         age = (datetime.datetime.now(datetime.UTC) - checked).total_seconds()
         if not (0 <= age < CACHE_SECONDS):
             return None
-        return _stk_mins_check_permission(report)
+        return report
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def cached_tushare_minute_permission(token: str) -> bool | None:
+    """Return cached Tushare ``stk_mins`` permission for ``token``, or ``None`` if unknown/stale."""
+    return _stk_mins_check_permission(_cached_tushare_report(token) or {})
+
+
+def cached_quote_access(token: str) -> bool:
+    """Require evidence for both snapshots and price bands; not proof of today's coverage."""
+    report = _cached_tushare_report(token) or {}
+    checks = report.get("checks")
+    if not isinstance(checks, list):
+        return False
+    passed = {
+        str(item.get("endpoint"))
+        for item in checks
+        if isinstance(item, dict) and item.get("status") == "ok"
+    }
+    return {"rt_k", "stk_limit"} <= passed
 
 
 def _minute_trial_denied_row(label: str, passed: int, total: int) -> dict[str, Any]:

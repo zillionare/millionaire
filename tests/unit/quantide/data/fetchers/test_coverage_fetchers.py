@@ -24,7 +24,7 @@ def test_calendar_calls_tushare_at_sdk_boundary(monkeypatch):
                 {"cal_date": ["20240102"], "pretrade_date": ["20240101"], "is_open": [1]}
             )
 
-    monkeypatch.setattr("tushare.pro_api", lambda: SimpleNamespace(trade_cal=trade_cal))
+    monkeypatch.setattr("tushare.pro_api", lambda *, token: SimpleNamespace(trade_cal=trade_cal))
 
     result = fetch_calendar(dt.date(2024, 1, 2))
 
@@ -42,7 +42,7 @@ def test_bars_collects_a_failed_batch_and_keeps_successful_data(monkeypatch):
             {"trade_date": [trade_date], "ts_code": ["000001.SZ"], "open": [10], "high": [11], "low": [9], "close": [10.5], "vol": [100], "amount": [1000]}
         )
 
-    monkeypatch.setattr("tushare.pro_api", lambda: SimpleNamespace(daily=daily))
+    monkeypatch.setattr("tushare.pro_api", lambda *, token: SimpleNamespace(daily=daily))
 
     frame, errors = fetch_bars([dt.date(2024, 1, 2), dt.date(2024, 1, 3)])
 
@@ -67,7 +67,7 @@ def test_bars_ext_join_keeps_all_consumable_market_columns(monkeypatch):
         return method
 
     pro = SimpleNamespace(**{name: response_for(name) for name in ("daily", "adj_factor", "stk_limit", "stock_st")})
-    monkeypatch.setattr("tushare.pro_api", lambda: pro)
+    monkeypatch.setattr("tushare.pro_api", lambda *, token: pro)
 
     frame, errors = fetch_bars_ext(dt.date(2024, 1, 3))
 
@@ -89,3 +89,8 @@ def test_registry_exposes_default_unknown_and_replacement_behavior():
     assert registry.get() is replacement
     with pytest.raises(KeyError, match="not found"):
         registry.get("missing")
+
+
+@pytest.fixture(autouse=True)
+def _offline_sdk_token(monkeypatch):
+    monkeypatch.setattr("quantide.data.fetchers.tushare.get_tushare_token", lambda: "test-token")

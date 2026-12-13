@@ -1,0 +1,81 @@
+"""Public dataset contract and realtime handoff for provider authoring."""
+
+from typing import Any
+
+from quantide.data.datasets.schema import SCHEMAS, STATUS_VALUES
+from quantide.service.ai_quote_selection import replacement_request
+
+REALTIME_GUIDANCE = """你说的是**实时行情**。历史数据插件不能为仿真账户提供实时报价。
+
+30 天期限只适用于 millionaire 内置演示。接替演示不需要修改试用期。
+
+请新建**实时行情源会话**，可以直接说“演示到期后我还想继续跑仿真，帮我找个替代方案”。
+不必指定供应商，也不要发送密钥。
+工坊会自动检查字段，独立观察一个交易日后对照历史日线。验证通过才可选择使用。"""
+
+
+def realtime_request(messages: list[dict[str, Any]]) -> bool:
+    """Route unambiguous quote requests, including continuations of a trial question."""
+    for row in reversed(messages):
+        if row.get("role") != "user":
+            continue
+        text = "".join(str(row.get("content") or "").lower().split())
+        if replacement_request(text):
+            return True
+        if any(
+            x in text
+            for x in ("历史", "日线", "bars:", "30分钟线", "交易日历", "证券列表", "csv", *SCHEMAS)
+        ):
+            return False
+        if "腾讯" in text and any(x in text for x in ("30天", "试用", "演示", "到期", "30日后")):
+            return True
+        if any(
+            x in text
+            for x in (
+                "实时行情",
+                "实时数据源",
+                "实时快照",
+                "盘中快照",
+                "实时报价",
+                "quote-provider",
+                "rt_k",
+            )
+        ):
+            return True
+        # Unrelated follow-ups are not an instruction to repeat the handoff.
+        if not any(word in text for word in ("继续", "重试", "再试", "修复", "试用", "到期")):
+            return False
+    return False
+
+
+def no_comparable_rows(kind: str, result: dict[str, Any]) -> bool:
+    return (
+        kind == "data_provider"
+        and result.get("status") == "INCONCLUSIVE"
+        and (result.get("coverage") or {}).get("rows_compared") == 0
+    )
+
+
+def provider_contract() -> str:
+    """Derive names, keys and dtypes from the same declarations as the checker."""
+    lines = [
+        "先区分历史数据集和实时行情。腾讯 30 天演示、盘中快照和仿真报价走实时扩展，",
+        "不能用历史 Provider 代替，也不能延长试用。仅实时需求不调用工具，说明",
+        "转到实时行情源会话；混合需求拆开做。内部接口只允许用 ports、schema、errors。",
+        "禁止用占位代码、主动抛异常或导入时请求网络来探查接口；缺少上游字段说明应询问用户。",
+        "DatasetRequest(dataset, markets=(), assets=(), start=None, end=None, interval=None)。",
+        "风洞按声明逐市场请求；assets=() 表示未指定证券，不是零只。起止日期可为空，",
+        "使用声明的真实覆盖范围。证券必须带后缀，如 600000.SH、000001.SZ、920001.BJ。",
+        "比对行数为零时，核实市场、时间范围和证券格式；仍无可比数据则说明原因，不要反复试写。",
+        'DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d")；',
+        'bars:30m 必须用 interval="30m"，date 是上海时间的收盘时刻。价格用原始未复权价。',
+        "schema_for(dataset).required_columns() 是方法；可用 empty_frame(dataset).schema。",
+        "仅支持以下数据集，? 表示可选列；状态取值：" + ", ".join(sorted(STATUS_VALUES)),
+    ]
+    for name, schema in SCHEMAS.items():
+        columns = ", ".join(
+            f"{col}{'?' if col in schema.optional_columns else ''}:{dtype}"
+            for col, dtype in schema.columns.items()
+        )
+        lines.append(f"{name} 主键 {','.join(schema.primary_key)} | {columns}")
+    return "\n".join(lines)

@@ -1,6 +1,7 @@
 """Paper quote matching and atomic execution persistence."""
 
 import datetime
+import math
 import time
 from _thread import RLock
 from copy import deepcopy
@@ -17,7 +18,9 @@ from quantide.core.ports.broker import ExecutionResult
 from quantide.data.models import Asset, Order, Position, Trade
 from quantide.data.sqlite import db
 from quantide.service.fill_pricing import clamp_fill_to_limit, slipped_fill_price
+from quantide.service.paper_open import opening_quote
 from quantide.service.paper_support import exchange_naive, order_reservation, quote_moment
+from quantide.service.paper_volume import VolumeWindow
 
 
 class PaperMatching:
@@ -26,6 +29,10 @@ class PaperMatching:
     if TYPE_CHECKING:
         _lock: RLock
         _closed: bool
+        _volume_windows: dict[str, VolumeWindow]
+
+        def _refresh_quote_symbols(self) -> None: ...
+
         _cash: float
         _principal: float
         _commission: float
@@ -46,6 +53,7 @@ class PaperMatching:
         def _get_today(self) -> datetime.date: ...
         def _now(self) -> datetime.datetime: ...
         def _settle_previous_sessions(self) -> None: ...
+        def factors_ready(self, symbols: set[str]) -> bool: ...
         def _on_limit_update(self, data: dict[str, Any]) -> None: ...
         def _get_price_limits(self, asset: str) -> tuple[float, float]: ...
         def _in_auction(self, now: datetime.datetime | None = None) -> bool: ...
@@ -72,6 +80,8 @@ class PaperMatching:
                 if self._closed:
                     return
                 self._settle_previous_sessions()
+                if not self.factors_ready(set(self._active_orders)):
+                    return
                 self._update_positions_market_value(data)
 
                 if not self._active_orders:
@@ -88,6 +98,7 @@ class PaperMatching:
 
                 if traded_assets:
                     self._persist_updates(traded_assets)
+                    self._refresh_quote_symbols()
         except Exception as e:
             logger.exception(e)
 
@@ -119,7 +130,7 @@ class PaperMatching:
                 value = float(price)
             except (TypeError, ValueError):
                 continue
-            if value <= 0:
+            if not math.isfinite(value) or value <= 0:
                 continue
             item = dict(raw)
             item["lastPrice"] = value
@@ -145,6 +156,23 @@ class PaperMatching:
                     pos.mv = pos.shares * last_price
                     pos.profit = pos.mv - (pos.shares * pos.price)
 
+    def _match_opening_order(self, order: Order) -> None:
+        """Match only this deferred order, never replay the open into the whole queue."""
+        quote = opening_quote(order.asset)
+        if quote is None:
+            return
+        capacity = self._volume_windows[order.asset].capacity(quote, opening=True)
+        _, trade = self._try_match(order, quote, capacity, exchange_naive(order.tm))
+        if trade is None:
+            return
+        self._handle_trade_execution(order, trade, order.asset, quote, set())
+        if order.filled >= order.shares:
+            queue = self._active_orders[order.asset]
+            queue.remove(order)
+            if not queue:
+                del self._active_orders[order.asset]
+            self._handle_order_completion(order)
+
     def _match_orders_for_asset(
         self,
         asset: str,
@@ -154,12 +182,9 @@ class PaperMatching:
     ) -> None:
         """撮合指定资产的订单。"""
         orders = self._active_orders[asset]
-        # 初始化剩余成交量
-        # 如果 quote 中没有 volume 字段，则假设成交量无限大
-        remaining_shares = float("inf")
-        if "volume" in quote:
-            remaining_shares = quote["volume"] * 100
-
+        if quote.get("volume") == 0:
+            return
+        remaining_shares = self._volume_windows[asset].capacity(quote)
         remaining_orders = []
         for order in orders:
             if remaining_shares <= 0:
@@ -195,6 +220,8 @@ class PaperMatching:
     ) -> None:
         """处理单次成交逻辑。"""
         before = (self._cash, deepcopy(self._positions), order.filled, order.status)
+        window = self._volume_windows[asset]
+        extra, available = order.extra, window.available
         try:
             order.filled += trade.shares
             order.status = (
@@ -206,9 +233,11 @@ class PaperMatching:
                 pos.mv = pos.shares * quote["lastPrice"]
                 pos.profit = pos.mv - pos.shares * pos.price
             snapshot = self._account_snapshot()
+            window.allocate(order, quote, trade.shares)
             db.save_paper_execution(order, trade, snapshot, self.positions)
         except BaseException:
             self._cash, self._positions, order.filled, order.status = before
+            order.extra, window.available = extra, available
             raise
         self._order_trades[order.qtoid].append(trade)
         traded_assets.add(asset)
@@ -235,8 +264,9 @@ class PaperMatching:
 
     def _account_snapshot(self) -> Asset:
         today = self._get_today()
-        for position in self._positions.values():
-            position.dt = today
+        if not getattr(self, "_strict_factors", False):
+            for position in self._positions.values():
+                position.dt = today
         market_value = sum(position.mv for position in self._positions.values())
         return Asset(
             portfolio_id=self.portfolio_id,
@@ -291,6 +321,9 @@ class PaperMatching:
         # same clamp the backtest applies, so the two ends persist one price.
         match_price = clamp_fill_to_limit(order, match_price, order.side)
         matched = min(order.shares - order.filled, available_shares_limit)
+        if order.side == OrderSide.SELL:
+            pos = self._positions.get(order.asset)
+            matched = min(matched, pos.avail, pos.shares) if pos else 0.0
         if matched <= 0:
             return 0.0, None
         fee = self._calculate_fee(match_price * matched, order.side)
@@ -472,11 +505,11 @@ class PaperMatching:
                 )
                 self._positions[trade.asset] = pos
         else:
+            position = self._positions.get(trade.asset)
+            if position is None or trade.shares > min(position.avail, position.shares):
+                raise ValueError("Sell exceeds available position")
             self._cash += trade.amount - trade.fee
-            if trade.asset in self._positions:
-                pos = self._positions[trade.asset]
-                pos.shares -= trade.shares
-                pos.avail -= trade.shares  # Reduce avail immediately
-
-                if pos.shares <= 0:
-                    del self._positions[trade.asset]
+            position.shares -= trade.shares
+            position.avail -= trade.shares
+            if position.shares <= 0:
+                del self._positions[trade.asset]
