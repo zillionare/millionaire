@@ -511,8 +511,7 @@ def _wind_followup(
         return _fail_state(
             state,
             "风洞因执行/数据预算不足未完成，这次没有取得可判断因子对错的证据，"
-            "已停止本轮且不消耗自动修复轮次。请调大插件预算或缩小窗口后重试，"
-            "不要为了通过预算而改写正确的因子代码。",
+            "已停止本轮且不消耗自动修复轮次。请按卡片中的提示调整相应预算或缩小窗口后重试。",
         )
     budget_checks = [str(item) for item in result.get("budget_checks") or [] if item]
     if budget_checks:

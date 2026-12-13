@@ -349,7 +349,9 @@ def _validated_sidecar_path(reported: Any, expected: str) -> str:
     return expected
 
 
-def _read_result(path: str, *, expected_sidecar: str | None = None) -> tuple[bool, Any]:
+def _read_result(
+    path: str, *, expected_sidecar: str | None = None, frame_limit: int = 0
+) -> tuple[bool, Any]:
     """Read a worker result from JSON (and its sidecar), never unpickling."""
     raw = _read_bounded_regular_file(path, _MAX_RESULT_BYTES, "worker result")
     envelope = json.loads(raw.decode("utf-8"))
@@ -363,17 +365,19 @@ def _read_result(path: str, *, expected_sidecar: str | None = None) -> tuple[boo
     sidecar_target = expected_sidecar if expected_sidecar is not None else f"{path}.data"
     if kind == "frame":
         sidecar = _validated_sidecar_path(envelope.get("data"), sidecar_target)
-        return True, _read_frame_sidecar(sidecar)
+        # Only the parent can grant a larger allowance for a known input panel.
+        limit = max(_MAX_RESULT_BYTES, min(frame_limit, 512 * 1024 * 1024))
+        return True, _read_frame_sidecar(sidecar, limit)
     if kind == "bytes":
         sidecar = _validated_sidecar_path(envelope.get("data"), sidecar_target)
         return True, _read_bounded_regular_file(sidecar, _MAX_RESULT_BYTES, "worker bytes sidecar")
     raise ResultNotReadable(f"unknown worker result kind: {kind!r}")
 
 
-def _read_frame_sidecar(path: str) -> Any:
+def _read_frame_sidecar(path: str, limit: int) -> Any:
     import polars as pl
 
-    raw = _read_bounded_regular_file(path, _MAX_RESULT_BYTES, "worker frame sidecar")
+    raw = _read_bounded_regular_file(path, limit, "worker frame sidecar")
     return pl.read_ipc(io.BytesIO(raw), memory_map=False)
 
 
@@ -522,12 +526,16 @@ def _memory_outcome(
     return None, 0
 
 
-def _ready_result(process: BaseProcess, result_path: str) -> ProcessOutcome | None:
+def _ready_result(
+    process: BaseProcess, result_path: str, frame_limit: int
+) -> ProcessOutcome | None:
     if not os.path.exists(result_path):
         return None
     try:
-        ok, payload = _read_result(result_path, expected_sidecar=f"{result_path}.data")
-    except (EOFError, OSError, ValueError, ResultTooLarge, ResultNotReadable):
+        ok, payload = _read_result(result_path, frame_limit=frame_limit)
+    except ResultTooLarge as exc:
+        return ProcessOutcome(FAILED, error=str(exc))
+    except (EOFError, OSError, ValueError, ResultNotReadable):
         if process.is_alive():
             return None
         return ProcessOutcome(FAILED, error="worker result was not readable")
@@ -544,6 +552,7 @@ def _await_result(
     deadline: float | None,
     cancel: threading.Event | None,
     memory_bytes: int | None,
+    frame_limit: int,
 ) -> ProcessOutcome:
     rss_failures = 0
     while True:
@@ -553,7 +562,7 @@ def _await_result(
         memory_outcome, rss_failures = _memory_outcome(process.pid, memory_bytes, rss_failures)
         if memory_outcome is not None:
             return memory_outcome
-        ready = _ready_result(process, result_path)
+        ready = _ready_result(process, result_path, frame_limit)
         if ready is not None:
             return ready
         if not process.is_alive():
@@ -567,6 +576,7 @@ def run_isolated(
     timeout: float | None = None,
     memory_bytes: int | None = None,
     cancel: threading.Event | None = None,
+    frame_limit: int = 0,
     kwargs: dict[str, Any] | None = None,
 ) -> ProcessOutcome:
     """Run one picklable target in a child process and terminate it on budget expiry."""
@@ -583,7 +593,7 @@ def run_isolated(
     job = _windows_job(process.pid) if process.pid is not None else None
     deadline = None if timeout is None else time.monotonic() + timeout
     try:
-        return _await_result(process, result_path, deadline, cancel, memory_bytes)
+        return _await_result(process, result_path, deadline, cancel, memory_bytes, frame_limit)
     finally:
         _terminate(process, owned_group_hint)
         _close_windows_job(job)

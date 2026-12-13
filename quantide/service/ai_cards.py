@@ -48,6 +48,8 @@ def study_card(result: dict[str, Any], arguments: dict[str, Any]) -> dict[str, A
         universe=result.get("universe"),
         data_cutoff=result.get("data_cutoff"),
         message=result.get("message"),
+        code=result.get("code"),
+        resource=result.get("resource"),
     )
 
 

@@ -69,6 +69,18 @@ def test_frame_digest_ignores_a_retained_all_valid_bitmap() -> None:
     assert frame_digest(prefix) == frame_digest(fresh)
 
 
+def test_frame_digest_hashes_the_same_ipc_bytes_through_a_stream() -> None:
+    """Streaming the hash must keep digests stable for persisted reports."""
+    import hashlib
+    import io
+
+    frame = _frame()
+    canonical = frame.gather(pl.arange(frame.height, eager=True))
+    buffer = io.BytesIO()
+    canonical.write_ipc(buffer, compression="uncompressed")
+    assert frame_digest(frame) == hashlib.sha256(buffer.getvalue()).hexdigest()
+
+
 def test_perturbation_only_changes_future_rows() -> None:
     frame = _frame()
     cutoff = dt.date(2024, 1, 3)
@@ -265,6 +277,30 @@ def test_perturbation_without_input_change_is_inconclusive() -> None:
     assert "did not change any input value" in check.message
 
 
+def test_future_positions_scatter_and_gather_exactly_the_future_rows() -> None:
+    """The UInt32 position path must match the list-based row contract.
+
+    Multi-million-row panels scatter replacements and count changed cells at
+    these positions; a Series index keeps that from being rebuilt per column.
+    """
+    from quantide.audit.future import _changed_cells, _future_positions, _future_rows
+
+    frame = _intraday_frame()
+    cutoff = dt.datetime(2024, 1, 2, 10, 0)
+    rows = _future_rows(frame, cutoff, "available_at")
+    positions = _future_positions(frame, cutoff, "available_at")
+    assert rows == [1, 3]
+    assert positions.to_list() == rows
+    assert positions.dtype == pl.UInt32
+
+    perturbed = perturb_frame(frame, cutoff, "zero")
+    assert perturbed["x"].to_list() == [1.0, 0.0, 3.0, 0.0]
+    assert _changed_cells(frame, perturbed, positions, ["x", "price"]) == 4
+    # Scalar fallback dtypes (nanoseconds, tz-aware) still agree.
+    nanoseconds = frame.with_columns(pl.col("available_at").cast(pl.Datetime("ns")))
+    assert _future_positions(nanoseconds, cutoff, "available_at").to_list() == rows
+
+
 def test_random_perturbation_varies_values_per_row() -> None:
     cutoff = dt.date(2024, 1, 3)
     first = perturb_frame(_frame(), cutoff, "random", seed=5)
@@ -338,9 +374,7 @@ def test_naive_datetimes_keep_the_wall_clock_against_an_aware_cutoff() -> None:
     assert perturbed["available_at"].to_list() == frame["available_at"].to_list()
 
     # The full audit (including the ``_before_cutoff`` prefix) must complete.
-    good = future_invariance_check(
-        "future", _good_pipeline, frame, cutoff, modes=("zero",)
-    )
+    good = future_invariance_check("future", _good_pipeline, frame, cutoff, modes=("zero",))
     assert good.status is AuditStatus.PASS
     bad = future_invariance_check("future", _bad_pipeline, frame, cutoff, modes=("zero",))
     assert bad.status is AuditStatus.FAIL
@@ -379,7 +413,7 @@ def test_aware_datetime_columns_compare_instants_and_keep_wall_clock_fallbacks()
     # A naive cutoff adopts the column's zone without moving the wall clock.
     assert _future_rows(aware, dt.datetime(2024, 1, 2, 10, 0), "available_at") == [1, 3]
     # An aware cutoff in another zone compares the same instant.
-    utc_cutoff = dt.datetime(2024, 1, 2, 2, 0, tzinfo=dt.timezone.utc)
+    utc_cutoff = dt.datetime(2024, 1, 2, 2, 0, tzinfo=dt.UTC)
     assert _future_rows(aware, utc_cutoff, "available_at") == [1, 3]
     assert _future_rows(
         aware,
@@ -387,9 +421,7 @@ def test_aware_datetime_columns_compare_instants_and_keep_wall_clock_fallbacks()
         "available_at",
     ) == [1, 3]
 
-    check = future_invariance_check(
-        "future", _good_pipeline, aware, utc_cutoff, modes=("zero",)
-    )
+    check = future_invariance_check("future", _good_pipeline, aware, utc_cutoff, modes=("zero",))
     assert check.status is AuditStatus.PASS
 
     # The prefix filter keeps the same wall clock for a naive cutoff and the
@@ -405,9 +437,9 @@ def test_nanosecond_datetimes_keep_the_historical_microsecond_cutoff() -> None:
 
     base = dt.datetime(2024, 1, 2, 10, 0)
     start = pl.Series("x", [base]).cast(pl.Datetime("ns")).dt.epoch("ns")[0]
-    series = pl.Series(
-        "available_at", [start, start + 1, start + 1_000], dtype=pl.Int64
-    ).cast(pl.Datetime("ns"))
+    series = pl.Series("available_at", [start, start + 1, start + 1_000], dtype=pl.Int64).cast(
+        pl.Datetime("ns")
+    )
     # Python datetime conversion truncates to microseconds, so +1ns is equal to
     # the cutoff; only +1us is future.  The vector path must not change this.
     assert _future_rows(pl.DataFrame({"available_at": series}), base, "available_at") == [2]
@@ -439,11 +471,7 @@ def test_future_rows_matches_the_scalar_contract_across_datetime_precisions() ->
     cutoff = dt.date(2024, 1, 2)
     day_ns = 86_400_000_000_000
     for unit, divisor in (("ms", 1_000_000), ("us", 1_000), ("ns", 1)):
-        epoch = (
-            pl.Series("x", [dt.datetime(2024, 1, 2)])
-            .cast(pl.Datetime(unit))
-            .dt.epoch(unit)[0]
-        )
+        epoch = pl.Series("x", [dt.datetime(2024, 1, 2)]).cast(pl.Datetime(unit)).dt.epoch(unit)[0]
         last = day_ns // divisor - 1
         # Midnight, the last tick of the day, and the first tick after it.
         offsets = [0, last, last + 1, last + 2]
@@ -480,18 +508,10 @@ def test_first_difference_reports_earliest_row_then_column() -> None:
     from quantide.audit.future import _first_difference
 
     d1, d2 = dt.date(2024, 1, 2), dt.date(2024, 1, 3)
-    expected = pl.DataFrame(
-        {"date": [d1, d2], "asset": ["a", "b"], "x": [1.0, 2.0], "y": [10, 20]}
-    )
+    expected = pl.DataFrame({"date": [d1, d2], "asset": ["a", "b"], "x": [1.0, 2.0], "y": [10, 20]})
     actual = expected.with_columns(
-        pl.when(pl.int_range(0, pl.len()) == 0)
-        .then(pl.lit(5.0))
-        .otherwise(pl.col("x"))
-        .alias("x"),
-        pl.when(pl.int_range(0, pl.len()) == 1)
-        .then(pl.lit(99))
-        .otherwise(pl.col("y"))
-        .alias("y"),
+        pl.when(pl.int_range(0, pl.len()) == 0).then(pl.lit(5.0)).otherwise(pl.col("x")).alias("x"),
+        pl.when(pl.int_range(0, pl.len()) == 1).then(pl.lit(99)).otherwise(pl.col("y")).alias("y"),
     )
     difference = _first_difference(expected, actual, "date")
     assert difference["row"] == 0

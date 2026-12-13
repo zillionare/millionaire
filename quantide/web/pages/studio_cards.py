@@ -124,6 +124,8 @@ def orthogonality(item: dict[str, Any]) -> Any:
     ortho = item.get("orthogonality") or {}
     if not ortho:
         return None
+    if item.get("stage") == "wind_tunnel" and item.get("status_text") != "PASS":
+        return P("风洞尚未通过，暂未计算相关性。", cls="mt-1 text-xs text-gray-600")
     peer = ortho.get("nearest_peer_id") or "—"
     corr = number(ortho.get("max_abs_rank_corr"), 3)
     warning = " · 高共线性" if ortho.get("high_collinearity") else ""
@@ -410,6 +412,49 @@ def study_universe(item: dict[str, Any], index: int = 0) -> Any:
     )
 
 
+#: Settings page anchor where the plugin memory ceiling is persisted.
+FACTOR_BUDGET_HREF = "/system/factor-budget/#factor-plugin-memory"
+
+
+def _budget_link() -> Any:
+    """Return the one link that points at the persisted memory ceiling."""
+    return A(
+        "调整因子插件内存上限 →",
+        href=FACTOR_BUDGET_HREF,
+        cls="ml-1 underline hover:text-gray-900",
+    )
+
+
+def _memory_budget_limited(item: dict[str, Any]) -> bool:
+    """Return whether this card stopped on the child memory ceiling, not the formula."""
+    resource = str(item.get("resource") or "")
+    if resource.startswith("memory") and str(item.get("code") or "") == "resource_budget":
+        return True
+    for diagnostic in item.get("diagnostics") or []:
+        details = diagnostic.get("details") if isinstance(diagnostic, dict) else None
+        if not isinstance(details, dict) or details.get("category") != "resource_budget":
+            continue
+        if str(details.get("resource") or "").startswith("memory"):
+            return True
+    return False
+
+
+def budget_note(item: dict[str, Any]) -> Any:
+    """Link a memory-budget shortfall to the setting that causes it.
+
+    A budget shortfall says nothing about the formula, so the note must not read
+    like a defect finding.  It points at the persisted ceiling instead of asking
+    the author to change correct code.
+    """
+    if not _memory_budget_limited(item):
+        return None
+    return P(
+        "本次未完成是插件内存预算不足，不是公式错误。",
+        _budget_link(),
+        cls="mt-1 text-xs text-amber-800",
+    )
+
+
 def smoke_check_note(item: dict[str, Any]) -> Any:
     """Surface a failed write-time smoke check next to the generated code."""
     smoke = item.get("smoke_check")
@@ -417,6 +462,12 @@ def smoke_check_note(item: dict[str, Any]) -> Any:
         return None
     stage = str(smoke.get("stage") or "")
     message = str(smoke.get("message") or "")
+    if stage == "memory":
+        return P(
+            f"烟雾预检未通过（{stage}）：{message}。这是内存预算不足，不是代码缺陷。",
+            _budget_link(),
+            cls="mt-1 text-xs text-amber-800",
+        )
     return P(
         f"烟雾预检未通过（{stage}）：{message}",
         cls="mt-1 text-xs text-gray-600",
@@ -476,15 +527,9 @@ def card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) 
         children.append(difference_note(item))
         children.append(orthogonality(item))
         children.append(coverage_note(item))
-        for diagnostic in item.get("diagnostics") or []:
-            children.append(
-                P(
-                    f"{diagnostic.get('code')}: {diagnostic.get('message')}",
-                    cls="mt-1 text-xs text-gray-600",
-                )
-            )
     if stage in {"register", "sync", "backtest"}:
         children.append(detail_rows(item))
+    if stage in {"wind_tunnel", "repair", "register", "sync", "backtest"}:
         for diagnostic in item.get("diagnostics") or []:
             children.append(
                 P(
@@ -497,6 +542,8 @@ def card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) 
         children.append(ic_missing(item))
         children.append(ic_table(item))
         children.append(orthogonality(item))
+    if stage in {"wind_tunnel", "repair", "study"}:
+        children.append(budget_note(item))
     if stage == "preset":
         children.append(preset_section(item))
     children.append(card_actions(item, session_id, factor_id))

@@ -28,7 +28,9 @@ from quantide.service.ai_tool_support import (
 from quantide.service.process_runner import run_isolated
 
 _FACTOR_ID = ARTIFACT_ID
-_WINDOWS_BUDGET = 120.0
+# Includes market loading, cold/warm perturbations and the peer comparison.
+# The individual plugin worker timeout still bounds each execution.
+_WIND_BUDGET = 300.0
 _STUDY_BUDGET = 150.0
 
 
@@ -405,7 +407,7 @@ def run_factor_wind_tunnel(
     result = _run_process(
         _wind_tunnel_worker,
         _wind_payload(factor_id, args),
-        timeout=_WINDOWS_BUDGET,
+        timeout=_WIND_BUDGET,
         cancel=cancel,
     )
     if not isinstance(result, dict):

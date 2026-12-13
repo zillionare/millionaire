@@ -32,7 +32,6 @@ _DIRECTIONS = {"positive", "negative", "nonlinear"}
 _OhlcColumn = Literal["open", "high", "low", "close"]
 _OHLC_COLUMNS: tuple[_OhlcColumn, ...] = ("open", "high", "low", "close")
 _DEFAULT_PLUGIN_TIMEOUT = 15.0
-_DEFAULT_PLUGIN_MEMORY_MB = 512
 _MARKET_COLUMNS = (frozenset(STANDARD_BAR_COLUMNS) - {"asset", "date"}) | {"available_at"}
 
 
@@ -179,7 +178,20 @@ _CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], PluginDiscovery]] = {}
 
 
 def _plugin_budget() -> tuple[float, int | None]:
-    """Return configurable timeout and real child RSS budget for plugin workers."""
+    """Return configurable timeout and real child RSS budget for plugin workers.
+
+    The memory ceiling comes from
+    :func:`quantide.config.factor_plugin_budget.effective_factor_plugin_memory_mb`,
+    which prefers an explicit ``QUANTIDE_FACTOR_PLUGIN_MEMORY_MB`` environment
+    value over the persisted system setting and its 4096 MiB default.  The
+    service environment stays authoritative so operators can raise the budget
+    for one run without editing the profile.
+    """
+    from quantide.config.factor_plugin_budget import (
+        DEFAULT_FACTOR_PLUGIN_MEMORY_MB,
+        effective_factor_plugin_memory_mb,
+    )
+
     try:
         timeout = max(
             0.1,
@@ -188,11 +200,9 @@ def _plugin_budget() -> tuple[float, int | None]:
     except ValueError:
         timeout = _DEFAULT_PLUGIN_TIMEOUT
     try:
-        memory_mb = int(
-            os.environ.get("QUANTIDE_FACTOR_PLUGIN_MEMORY_MB", _DEFAULT_PLUGIN_MEMORY_MB)
-        )
-    except ValueError:
-        memory_mb = _DEFAULT_PLUGIN_MEMORY_MB
+        memory_mb = effective_factor_plugin_memory_mb()
+    except Exception:  # config home unavailable: keep the documented default
+        memory_mb = DEFAULT_FACTOR_PLUGIN_MEMORY_MB
     return timeout, (memory_mb * 1024 * 1024 if memory_mb > 0 else None)
 
 
@@ -255,11 +265,11 @@ def _frame_input_enabled(payload: pl.DataFrame) -> bool:
 def _streamed_outcome(
     path: Path,
     source_hash: str,
-    payload: pl.DataFrame,
+    payloads: list[pl.DataFrame],
     timeout: float,
     memory_bytes: int | None,
 ) -> Any:
-    """Run one plugin through the file-based worker input path."""
+    """Run one plugin, optionally warming it before the final input."""
     import tempfile
 
     from quantide.factors.plugin_worker import (
@@ -270,7 +280,9 @@ def _streamed_outcome(
     from quantide.service.process_runner import run_isolated
 
     with tempfile.TemporaryDirectory(prefix="plugin-ipc-", dir=payload_directory()) as directory:
-        paths = spool_payloads(directory, [payload])
+        paths = spool_payloads(directory, payloads)
+        # Per row: asset string view, timestamp, value and IPC validity/alignment.
+        # Only the final panel produces a result, even in a warm audit.
         return run_isolated(
             compute_streamed,
             str(path),
@@ -278,6 +290,7 @@ def _streamed_outcome(
             paths,
             timeout=timeout,
             memory_bytes=memory_bytes,
+            frame_limit=payloads[-1].height * 40 + 65536,
         )
 
 
@@ -341,7 +354,7 @@ def _remote_compute(
     )
     timeout, memory_bytes = _plugin_budget()
     if _frame_input_enabled(payload):
-        outcome = _streamed_outcome(path, source_hash, payload, timeout, memory_bytes)
+        outcome = _streamed_outcome(path, source_hash, [payload], timeout, memory_bytes)
     else:
         outcome = run_isolated(
             compute_once,

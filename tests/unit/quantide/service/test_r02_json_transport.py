@@ -143,9 +143,7 @@ def test_oversized_result_is_a_structured_failure(tmp_path, monkeypatch) -> None
 
 def test_pickle_module_is_not_used_for_results() -> None:
     """The transport must not import pickle at all (R-02)."""
-    source = (
-        __import__("pathlib").Path(process_runner.__file__).read_text(encoding="utf-8")
-    )
+    source = __import__("pathlib").Path(process_runner.__file__).read_text(encoding="utf-8")
     assert "import pickle" not in source
     assert "pickle.load" not in source
     assert "pickle.dump" not in source
@@ -207,11 +205,18 @@ def test_parent_rejects_symlink_and_fifo_sidecars(tmp_path) -> None:
 
 def test_parent_enforces_sidecar_size_limit_before_reading(tmp_path, monkeypatch) -> None:
     """N-7: oversized binary/frame sidecars must fail with ResultTooLarge."""
-    monkeypatch.setattr(process_runner, "_MAX_RESULT_BYTES", 32)
+    monkeypatch.setattr(process_runner, "_MAX_RESULT_BYTES", 512)
     path = tmp_path / "big.result"
-    _write_result(str(path), True, b"x" * 100)
-    with pytest.raises(process_runner.ResultTooLarge):
+    _write_result(str(path), True, b"x" * 1024)
+    with pytest.raises(process_runner.ResultTooLarge, match="bytes sidecar"):
+        _read_result(str(path), frame_limit=4096)
+
+    frame = pl.DataFrame({"factor": range(128)})
+    _write_result(str(path), True, frame)
+    with pytest.raises(process_runner.ResultTooLarge, match="frame sidecar"):
         _read_result(str(path))
+    ok, result = _read_result(str(path), frame_limit=4096)
+    assert ok and result.equals(frame)
 
 
 def test_dataframe_sidecar_disables_memory_map(tmp_path, monkeypatch) -> None:

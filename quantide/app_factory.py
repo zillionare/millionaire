@@ -282,6 +282,11 @@ _WEB_SURFACES: tuple[tuple[str, str, str], ...] = (
     ("system_calendar_app", "quantide.web.pages.system.calendar", "system_calendar_app"),
     ("system_datasource_app", "quantide.web.pages.system.datasource", "system_datasource_app"),
     ("system_directories_app", "quantide.web.pages.system.directories", "system_directories_app"),
+    (
+        "system_factor_budget_app",
+        "quantide.web.pages.system.factor_budget",
+        "system_factor_budget_app",
+    ),
     ("system_gateway_app", "quantide.web.pages.system.gateway", "system_gateway_app"),
     ("system_jobs_app", "quantide.web.pages.system.jobs", "system_jobs_app"),
     ("system_market_app", "quantide.web.pages.system.market", "system_market_app"),
@@ -381,6 +386,7 @@ def _mounted_page_apps() -> tuple[FastHTML, ...]:
         surfaces.system_calendar_app,
         surfaces.system_datasource_app,
         surfaces.system_directories_app,
+        surfaces.system_factor_budget_app,
         surfaces.system_gateway_app,
         surfaces.system_jobs_app,
         surfaces.system_market_app,
@@ -825,6 +831,12 @@ def _create_app_impl(
                 methods=["GET"],
             ),
             Mount("/system/directories", _SURFACES.system_directories_app),
+            Route(
+                "/system/factor-budget",
+                lambda req: RedirectResponse("/system/factor-budget/", status_code=303),
+                methods=["GET"],
+            ),
+            Mount("/system/factor-budget", _SURFACES.system_factor_budget_app),
             Route(
                 "/system/ai",
                 lambda req: RedirectResponse("/system/ai/", status_code=303),
