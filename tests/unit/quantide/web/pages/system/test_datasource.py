@@ -47,7 +47,7 @@ class TestDatasourcePage:
         assert "Tushare" in resp.text
 
     def test_datasource_has_no_data_status(self, client):
-        """数据状态已迁到「数据维护 → 行情数据」"""
+        """数据状态由运行时监控页展示。"""
         resp = client.get("/system/datasource/", follow_redirects=True)
         assert "数据状态" not in resp.text
         assert "最近同步记录" not in resp.text
@@ -64,9 +64,12 @@ class TestDatasourcePage:
         assert "离线体验数据包" not in resp.text
         assert "用户风控扩展" not in resp.text
 
-    def test_market_page_shows_data_status(self, client):
-        resp = client.get("/system/market/", follow_redirects=True)
-        assert "数据状态" in resp.text
+    def test_data_status_is_on_monitor_not_history(self, client):
+        market = client.get("/system/market/", follow_redirects=True)
+        assert "数据查询" in market.text and ">数据状态</h3>" not in market.text
+        monitor = client.get("/system/runtime-monitor/", follow_redirects=True)
+        assert monitor.status_code == 200
+        assert ">数据状态</h3>" in monitor.text and "日线数据" in monitor.text
 
     def test_jobs_page_has_manual_full_sync(self, client):
         resp = client.get("/system/jobs/", follow_redirects=True)

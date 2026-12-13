@@ -94,6 +94,59 @@ class TestMarketPage:
         assert ">跌停价</th>" not in text
         assert ">ST</th>" not in text
 
+    def test_minute_history_keeps_closed_times_and_query_on_next_page(self, client, monkeypatch):
+        from quantide.web.pages.system import market
+
+        day = datetime.date(2026, 12, 11)
+        now = datetime.datetime.combine(day, datetime.time(10, 10))
+        calls = []
+
+        class LocalBars:
+            end = day
+
+            def get(self, *, assets, start, end, eager_mode):
+                calls.append((assets, start, end))
+                return pl.DataFrame(
+                    {
+                        "asset": ["600519.SH"] * 26,
+                        "date": [
+                            datetime.datetime.combine(
+                                day - datetime.timedelta(days=i), datetime.time(hour, minute)
+                            )
+                            for i in range(3, 0, -1)
+                            for hour, minute in (
+                                (10, 0),
+                                (10, 30),
+                                (11, 0),
+                                (11, 30),
+                                (13, 30),
+                                (14, 0),
+                                (14, 30),
+                                (15, 0),
+                            )
+                        ]
+                        + [now.replace(minute=0), now.replace(minute=30)],
+                        "open": 10.0,
+                        "close": 10.1,
+                        "volume": 500,
+                    }
+                )
+
+        monkeypatch.setattr(market, "get_minute_bars_store", LocalBars)
+        monkeypatch.setattr(market, "market_now", lambda: now)
+        monkeypatch.setattr(market, "_load_asset_names", lambda: {"600519.SH": "贵州茅台"})
+        query = "interval=30m&code=600519&start_date=2026-12-08&end_date=2026-12-11"
+        url = f"/system/market/?{query}&show_turnover=1&show_st=1&adjust=qfq"
+        first = html.unescape(client.get(url).text)
+        assert calls == [(["600519.SH"], datetime.date(2026, 12, 8), day)]
+        assert "2026-12-11 10:00" in first and "2026-12-11 10:30" not in first
+        assert "本段涨跌幅" in first and "+1.00%" in first and "共 25 条" in first
+        assert "成交量" in first and "复权因子" not in first and "显示ST" not in first
+        assert 'name="interval" value="30m"' in first
+        assert "page=2&per_page=20&interval=30m&show_turnover=1" in first
+        second = client.get(url + "&page=2").text
+        assert "2026-12-08 10:00" in second and "2026-12-11 10:00" not in second
+
     def test_market_optional_columns_toggle_and_preserve_query(self, client):
         """开启可选项后显示隐藏按钮、列和保留状态的查询链接。"""
         resp = client.get(

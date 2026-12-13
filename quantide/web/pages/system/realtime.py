@@ -25,14 +25,16 @@ from fasthtml.common import (
 from starlette.requests import Request
 
 from quantide.config.paths import get_app_config_dir
+from quantide.config.realtime_source import realtime_source
 from quantide.config.settings import get_timezone
+from quantide.core.market_time import market_now
 from quantide.core.market_values import datetime_or_none, float_or_none
 from quantide.data.models.calendar import calendar
 from quantide.data.models.stocks import stock_list
 from quantide.service.quote_monitor import quote_monitor, select_snapshot_rows
 from quantide.web.application import fast_app
 from quantide.web.components.navigation import SystemBreadcrumb
-from quantide.web.layouts.main import MainLayout
+from quantide.web.layouts.main import MainLayout, _paper_quotes_configured
 from quantide.web.session_data import SessionData
 from quantide.web.theme import AppTheme
 
@@ -46,7 +48,7 @@ def _breadcrumb() -> Div:
 
 
 def _is_session(now: datetime.datetime) -> bool:
-    if not calendar.is_trade_day(now):
+    if calendar.day_frames is None or not calendar.is_trade_day(now):
         return False
     tm = now.time()
     return datetime.time(9, 30) <= tm <= datetime.time(11, 30) or (
@@ -212,10 +214,13 @@ def _rows_for_content(
 
 
 def _render_rows(
-    now: datetime.datetime, rows: list[dict[str, Any]], as_of: datetime.datetime
+    now: datetime.datetime, rows: list[dict[str, Any]], as_of: datetime.datetime, notice: str = ""
 ) -> list[Any]:
     if not rows:
-        if _is_session(now):
+        if notice:
+            title = "暂无可显示的行情"
+            hint = "启用实时行情后可在交易时段查看最新报价。"
+        elif _is_session(now):
             title = "尚未收到行情"
             hint = "行情数据尚未到达，请稍后刷新。"
         else:
@@ -264,9 +269,48 @@ def _data_health(now: datetime.datetime) -> list[Any]:
     return items
 
 
+def _source_notice() -> str:
+    """Explain disabled sources without contacting a provider on page refresh."""
+    try:
+        source = realtime_source()
+        if not _paper_quotes_configured(source):
+            if source == "tencent":
+                return "腾讯实时行情演示未启用或已到期。请检查演示期限或改用其他实时行情源。"
+            if source == "extension":
+                return "自定义实时行情扩展尚未启用，请检查扩展配置。"
+            return (
+                "未启用实时行情。可在初始化向导中选择具备 rt_k 权限的 Tushare 账号、"
+                "腾讯 30 天演示，或使用自定义行情扩展。历史行情查询不受影响。"
+            )
+        if source == "tushare":
+            from quantide.service.data_source_access import load_access_report
+            from quantide.service.init_wizard import init_wizard
+
+            state = init_wizard.get_state()
+            if not str(state.tushare_token or "").strip():
+                return "已选择 Tushare 实时行情，但未配置 Token。请检查数据源设置。"
+            report = load_access_report(state)
+            if report and report.get("realtime_ready") is False:
+                return "最近一次检查未确认 Tushare 实时快照可用，请在交易时段核对 rt_k 权限。"
+    except (OSError, ValueError, AttributeError):
+        return "无法读取实时行情配置，请检查数据源设置。"
+    return ""
+
+
+def _quote_status(
+    now: datetime.datetime, last_received: datetime.datetime | None, notice: str, has_rows: bool
+) -> Div:
+    if notice:
+        hint = "仅显示已有缓存" if has_rows else "请检查实时行情配置"
+        return _status_card("行情状态", "未就绪", hint)
+    freshness, tone, hint = _freshness(now, last_received)
+    return _status_card("行情状态", freshness, hint, tone)
+
+
 def _render_content(now: datetime.datetime, query: str) -> Div:
     session = _is_session(now)
     status = quote_monitor.status()
+    notice = _source_notice() if not status.get("last_received_at") else ""
     rows, snapshot_captured_at = _rows_for_content(now, query)
     if session:
         last_received = status.get("last_received_at")
@@ -276,7 +320,6 @@ def _render_content(now: datetime.datetime, query: str) -> Div:
         last_received = snapshot_captured_at or status.get("last_received_at")
         last_hint = "休市快照缓存时间"
         as_of = snapshot_captured_at or last_received or now
-    freshness, tone, hint = _freshness(now, last_received)
     last_text = (
         last_received.strftime("%H:%M:%S") if isinstance(last_received, datetime.datetime) else "—"
     )
@@ -288,8 +331,11 @@ def _render_content(now: datetime.datetime, query: str) -> Div:
     panel_url = "/system/realtime/panel"
     return Div(
         H2("实时行情", cls="text-lg font-semibold text-gray-900"),
+        Div(notice, role="status", cls="mt-4 rounded-lg bg-amber-50 p-4 text-sm text-amber-900")
+        if notice
+        else None,
         Div(
-            _status_card("行情状态", freshness, hint, tone),
+            _quote_status(now, last_received, notice, bool(rows)),
             _status_card("最后更新", last_text, last_hint),
             _status_card(
                 "覆盖标的",
@@ -301,7 +347,7 @@ def _render_content(now: datetime.datetime, query: str) -> Div:
             ),
             _status_card("最新批次", last_batch, "接收时间"),
             _status_card(
-                "行情源",
+                "行情监视器",
                 "运行中" if status["started"] else "未启动",
                 "监视器订阅状态",
                 "green" if status["started"] else "red",
@@ -382,7 +428,7 @@ def _render_content(now: datetime.datetime, query: str) -> Div:
                             cls="border-b border-gray-100",
                         )
                     ),
-                    Tbody(*_render_rows(now, rows, as_of)),
+                    Tbody(*_render_rows(now, rows, as_of, notice)),
                     cls="w-full text-sm",
                 ),
                 cls="overflow-x-auto",
@@ -400,7 +446,7 @@ def _render_content(now: datetime.datetime, query: str) -> Div:
                 "hx_trigger": _POLL,
                 "hx_swap": "outerHTML",
             }
-            if session
+            if session and not notice
             else {}
         ),
         id="realtime-panel",
@@ -416,7 +462,7 @@ def index(req: Request, session: SessionData) -> Any:
             _breadcrumb(),
             Div(
                 _render_content(
-                    datetime.datetime.now(),
+                    market_now(),
                     req.query_params.get("q", ""),
                 ),
                 cls="max-w-[1400px] mx-auto w-full",
@@ -430,6 +476,6 @@ def index(req: Request, session: SessionData) -> Any:
 @rt("/panel")
 def panel(req: Request) -> Any:
     return _render_content(
-        datetime.datetime.now(),
+        market_now(),
         req.query_params.get("q", ""),
     )

@@ -66,7 +66,7 @@ HOME_MENU = [
 
 SYSTEM_MAINTENANCE_MENU = [
     {
-        "title": "数据维护",
+        "title": "数据查询",
         "icon": "database",
         "children": [
             {
@@ -300,10 +300,11 @@ STATIC_HEADER_ITEMS: list[dict[str, object]] = [
 ]
 
 
-def _paper_quotes_configured() -> bool:
+def _paper_quotes_configured(source: str | None = None) -> bool:
     """Read the effective source without loading a provider or starting a feed."""
     try:
-        source = realtime_source()
+        if source is None:
+            source = realtime_source()
         if source == "none":
             return False
         if source == "tushare":

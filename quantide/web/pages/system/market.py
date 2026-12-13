@@ -6,9 +6,10 @@ import asyncio
 import datetime
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any, cast
+from typing import Any
 from urllib.parse import urlencode
 
+import polars as pl
 from fasthtml.common import *
 from fasthtml.common import (
     A,
@@ -32,10 +33,11 @@ from monsterui.all import (
 )
 from starlette.requests import Request
 
+from quantide.core.market_time import market_now, market_today
+from quantide.data import get_minute_bars_store
 from quantide.data.models.daily_bars import daily_bars
 from quantide.data.models.stocks import stock_list
 from quantide.web.application import fast_app
-from quantide.web.components.data_status import build_data_status_card, data_status
 from quantide.web.components.data_tables import (
     DatasetPagination,
     DatasetTable,
@@ -67,20 +69,29 @@ class _MarketView:
     show_turnover: bool = False
     show_limits: bool = False
     show_st: bool = False
+    interval: str = "1d"
+
+    @property
+    def intraday(self) -> bool:
+        return self.interval == "30m"
 
     @classmethod
     def from_request(cls, req: Request) -> _MarketView:
         query = req.query_params
+        intraday = query.get("interval") == "30m"
+        page = query.get("page", "1")
+        size = query.get("per_page", "20")
         return cls(
-            code=query.get("code", ""),
+            interval="30m" if intraday else "1d",
+            code=query.get("code", "").strip().upper(),
             start_date=query.get("start_date", ""),
             end_date=query.get("end_date", ""),
-            adjust=query.get("adjust") or "none",
-            page=int(query.get("page") or 1),
-            per_page=int(query.get("per_page") or 20),
+            adjust="qfq" if not intraday and query.get("adjust") == "qfq" else "none",
+            page=max(1, int(page)) if page.isdecimal() and len(page) <= 8 else 1,
+            per_page=int(size) if size in {"20", "50", "100"} else 20,
             show_turnover=_parse_flag(query.get("show_turnover", "")),
-            show_limits=_parse_flag(query.get("show_limits", "")),
-            show_st=_parse_flag(query.get("show_st", "")),
+            show_limits=not intraday and _parse_flag(query.get("show_limits", "")),
+            show_st=not intraday and _parse_flag(query.get("show_st", "")),
         )
 
     @property
@@ -96,6 +107,8 @@ class _MarketView:
             "page": str(self.page if page is None else page),
             "per_page": str(self.per_page if per_page is None else per_page),
         }
+        if self.intraday:
+            params["interval"] = self.interval
         for name in ("show_turnover", "show_limits", "show_st"):
             if getattr(self, name):
                 params[name] = "1"
@@ -148,10 +161,31 @@ def _hidden_inputs(state: _MarketView) -> list[Any]:
         TextInput(type="hidden", name="adjust", value=state.adjust),
         TextInput(type="hidden", name="per_page", value=str(state.per_page)),
     ]
+    if state.intraday:
+        inputs.append(TextInput(type="hidden", name="interval", value="30m"))
     for name in ("show_turnover", "show_limits", "show_st"):
         if getattr(state, name):
             inputs.append(TextInput(type="hidden", name=name, value="1"))
     return inputs
+
+
+def _interval_tabs(state: _MarketView) -> Div:
+    return Div(
+        *(
+            A(
+                label,
+                href=replace(state, interval=interval, page=1).url(),
+                cls=_state_button_class(state.interval == interval),
+                aria_current="page" if state.interval == interval else None,
+            )
+            for interval, label in (("1d", "日线"), ("30m", "30 分钟线"))
+        ),
+        Span(
+            "本地未复权行情 · 时间为每根 K 线的收盘时刻" if state.intraday else "本地历史日线",
+            cls="text-xs text-gray-500",
+        ),
+        cls="mb-4 flex flex-wrap items-center gap-2",
+    )
 
 
 def _filter_row(state: _MarketView) -> Div:
@@ -198,14 +232,98 @@ def _filter_row(state: _MarketView) -> Div:
             cls="flex flex-wrap items-center gap-2",
         ),
         Div(
-            _adjust_toggle(state),
+            None if state.intraday else _adjust_toggle(state),
             _toggle_button(state, "显示成交", "隐藏成交", "show_turnover"),
-            _toggle_button(state, "显示涨跌停", "隐藏涨跌停", "show_limits"),
-            _toggle_button(state, "显示ST", "隐藏ST", "show_st"),
+            None
+            if state.intraday
+            else _toggle_button(state, "显示涨跌停", "隐藏涨跌停", "show_limits"),
+            None if state.intraday else _toggle_button(state, "显示ST", "隐藏ST", "show_st"),
             cls="ml-auto flex flex-wrap items-center justify-end gap-2",
         ),
         cls="mb-4 flex flex-wrap items-center gap-2",
     )
+
+
+def _asset_code(code: str) -> str:
+    """Accept an exact six-digit stock code or an exchange-qualified identifier."""
+    if len(code) == 6 and code.isascii() and code.isdecimal():
+        matches = [asset for asset in _load_asset_names() if _display_asset(asset) == code]
+        if len(matches) == 1:
+            return matches[0]
+    return code
+
+
+class _InvalidRange(ValueError):
+    """An invalid history filter that can be explained to the user."""
+
+
+def _date_range(state: _MarketView, latest: datetime.date) -> tuple[datetime.date, datetime.date]:
+    try:
+        end = datetime.date.fromisoformat(state.end_date) if state.end_date else latest
+        if state.start_date:
+            start = datetime.date.fromisoformat(state.start_date)
+            if not state.code and not state.end_date:
+                end = start
+        else:
+            start = end - datetime.timedelta(days=30) if state.code else end
+    except (ValueError, OverflowError) as exc:
+        raise _InvalidRange("请填写有效的日期。") from exc
+    if start > end:
+        raise _InvalidRange("起始日期不能晚于结束日期。")
+    if not state.code and start != end:
+        raise _InvalidRange("查询多个交易日时，请填写证券代码；不填代码时可查询单日全市场。")
+    return start, end
+
+
+def _minute_data(state: _MarketView) -> tuple[list[dict[str, Any]], int]:
+    """Read only stored 30-minute bars, never initiating a download or a live query."""
+    store = get_minute_bars_store()
+    if store.end is None:
+        return [], 0
+    now = market_now()
+    start, end = _date_range(state, min(store.end, now.date()))
+    assets = [_asset_code(state.code)] if state.code else None
+    frame = store.get(assets=assets, start=start, end=end, eager_mode=True)
+    if not isinstance(frame, pl.DataFrame) or frame.is_empty():
+        return [], 0
+    return _page_rows(frame.filter(pl.col("date") <= now), state)
+
+
+def _daily_data(state: _MarketView) -> tuple[list[dict[str, Any]], int]:
+    adjustment = state.adjust if state.adjust == "qfq" else None
+    if not state.code and not state.start_date and not state.end_date:
+        frame = daily_bars.get_bars(
+            1, end=market_now(), assets=None, adjust=adjustment, eager_mode=True
+        )
+    else:
+        start, end = _date_range(state, market_today())
+        frame = daily_bars.get_bars_in_range(
+            start=start,
+            end=end,
+            assets=[_asset_code(state.code)] if state.code else None,
+            adjust=adjustment,
+            eager_mode=True,
+        )
+    if frame is None or frame.is_empty():
+        return [], 0
+    return _page_rows(frame, state)
+
+
+def _page_rows(frame: pl.DataFrame, state: _MarketView) -> tuple[list[dict[str, Any]], int]:
+    ordered = frame.sort(["date", "asset"], descending=[True, False])
+    offset = (state.page - 1) * state.per_page
+    return ordered.slice(offset, state.per_page).to_dicts(), ordered.height
+
+
+def _query_market(state: _MarketView) -> tuple[list[dict[str, Any]], int, str]:
+    try:
+        data, total = _minute_data(state) if state.intraday else _daily_data(state)
+    except _InvalidRange as exc:
+        return [], 0, str(exc)
+    except Exception as exc:
+        logger.warning("读取本地历史行情失败：{}", exc)
+        return [], 0, "暂时无法读取本地行情，请在运行时监控中检查数据状态。"
+    return data, total, ""
 
 
 def _get_market_data(
@@ -216,61 +334,10 @@ def _get_market_data(
     page: int = 1,
     per_page: int = 20,
 ) -> tuple[list[dict[str, Any]], int]:
-    """获取行情数据"""
-    try:
-        if not code and not start_date and not end_date:
-            df = daily_bars.get_bars(
-                1,
-                end=datetime.datetime.now(),
-                assets=None,
-                adjust=None,
-                eager_mode=True,
-            )
-            if df is None or len(df) == 0:
-                return [], 0
-
-            data = cast(list[dict[str, Any]], df.sort("asset").to_pandas().to_dict("records"))
-            total = len(data)
-            start_idx = (page - 1) * per_page
-            end_idx = min(start_idx + per_page, total)
-            return data[start_idx:end_idx], total
-
-        if not start_date:
-            start_date = (datetime.datetime.now() - datetime.timedelta(days=30)).strftime(
-                "%Y-%m-%d"
-            )
-        if not end_date:
-            end_date = datetime.datetime.now().strftime("%Y-%m-%d")
-
-        start_dt = datetime.datetime.strptime(start_date, "%Y-%m-%d").date()
-        end_dt = datetime.datetime.strptime(end_date, "%Y-%m-%d").date()
-
-        if not code:
-            return [], 0
-
-        df = daily_bars.get_bars_in_range(
-            start=start_dt,
-            end=end_dt,
-            assets=[code],
-            adjust=adjust if adjust != "none" else None,
-            eager_mode=True,
-        )
-
-        if df is None or len(df) == 0:
-            return [], 0
-
-        data = cast(list[dict[str, Any]], df.to_pandas().to_dict("records"))
-        total = len(data)
-
-        start_idx = (page - 1) * per_page
-        end_idx = min(start_idx + per_page, total)
-        page_data = data[start_idx:end_idx]
-
-        return page_data, total
-
-    except Exception as e:
-        logger.error(f"获取行情数据失败: {e}")
-        return [], 0
+    """Return daily rows for callers of the original query interface."""
+    state = _MarketView(code, start_date, end_date, adjust, page, per_page)
+    data, total, _ = _query_market(state)
+    return data, total
 
 
 def _load_asset_names() -> dict[str, str]:
@@ -287,27 +354,25 @@ def _load_asset_names() -> dict[str, str]:
         return {}
 
 
+def _change_cell(row: Mapping[str, Any], intraday: bool) -> Any:
+    base = row.get("open") if intraday else row.get("pre_close", row.get("open"))
+    close = row.get("close")
+    if not base or not close:
+        return Td("-", cls="px-4 py-2 text-sm text-gray-500")
+    change = (close - base) / base * 100
+    tone = "text-red-500" if change > 0 else ("text-green-500" if change < 0 else "text-gray-500")
+    return Td(Span(f"{change:+.2f}%", cls=tone), cls="px-4 py-2 text-sm")
+
+
 def _market_row(
     row: Mapping[str, Any],
     asset_names: Mapping[str, str],
     state: _MarketView,
 ) -> Any:
     """Render one row with its display values and optional columns."""
-    trade_date = str(row.get("date", "")).split(" ")[0] if row.get("date") else "-"
+    timestamp = str(row.get("date") or "-").replace("T", " ")
+    trade_date = timestamp[:16] if state.intraday else timestamp[:10]
     is_st = "是" if row.get("is_st") else "否"
-
-    pre_close = row.get("pre_close", row.get("open", 0))
-    cur_close = row.get("close", 0)
-    if pre_close and cur_close and pre_close != 0:
-        change = cur_close - pre_close
-        change_pct = (change / pre_close) * 100
-        change_cls = (
-            "text-red-500" if change > 0 else ("text-green-500" if change < 0 else "text-gray-500")
-        )
-        change_str = f"{change_pct:+.2f}%"
-    else:
-        change_cls = "text-gray-500"
-        change_str = "-"
 
     cells = []
     if state.show_identity:
@@ -325,7 +390,7 @@ def _market_row(
             Td(_market_number(row, "high", ".2f"), cls="px-4 py-2 text-sm text-gray-900"),
             Td(_market_number(row, "low", ".2f"), cls="px-4 py-2 text-sm text-gray-900"),
             Td(_market_number(row, "close", ".2f"), cls="px-4 py-2 text-sm text-gray-900"),
-            Td(Span(change_str, cls=change_cls), cls="px-4 py-2 text-sm"),
+            _change_cell(row, state.intraday),
         ]
     )
     if state.show_turnover:
@@ -342,7 +407,10 @@ def _market_row(
                 Td(_market_number(row, "down_limit", ".2f"), cls="px-4 py-2 text-sm text-gray-500"),
             ]
         )
-    cells.append(Td(_market_number(row, "adjust", ".4f"), cls="px-4 py-2 text-sm text-gray-500"))
+    if not state.intraday:
+        cells.append(
+            Td(_market_number(row, "adjust", ".4f"), cls="px-4 py-2 text-sm text-gray-500")
+        )
     if state.show_st:
         cells.append(Td(is_st, cls="px-4 py-2 text-sm text-gray-500"))
     return Tr(*cells, cls="hover:bg-gray-50")
@@ -352,18 +420,19 @@ def _build_market_table(data: list[dict[str, Any]], total: int, state: _MarketVi
     """构建行情数据表格"""
     asset_names = _load_asset_names() if state.show_identity else {}
     headers = (["证券代码", "证券名称"] if state.show_identity else []) + [
-        "日期",
+        "收盘时间" if state.intraday else "日期",
         "开盘",
         "最高",
         "最低",
         "收盘",
-        "涨跌",
+        "本段涨跌幅" if state.intraday else "涨跌",
     ]
     if state.show_turnover:
         headers.extend(["成交量", "成交额"])
     if state.show_limits:
         headers.extend(["涨停价", "跌停价"])
-    headers.append("复权因子")
+    if not state.intraday:
+        headers.append("复权因子")
     if state.show_st:
         headers.append("ST")
 
@@ -403,6 +472,23 @@ def _build_market_table(data: list[dict[str, Any]], total: int, state: _MarketVi
     )
 
 
+def _market_result(data: list[dict[str, Any]], total: int, state: _MarketView, error: str) -> Any:
+    if error:
+        return Div(
+            Div(error, role="alert", cls="mb-4 card p-4 text-sm text-amber-800"),
+            _build_market_table([], 0, state),
+        )
+    if not data and total:
+        return A("该页已无记录，返回第一页", href=state.url(page=1), cls="q-btn")
+    if state.intraday and not data:
+        return Div(
+            Span("本地暂无符合条件的已收盘 30 分钟线。请检查证券和日期，或到数据同步页补齐。"),
+            A("前往数据同步", href="/system/jobs/#minute30-sync", cls="q-btn q-btn--sm"),
+            cls="card p-6 flex flex-wrap items-center gap-3 text-sm text-gray-600",
+        )
+    return _build_market_table(data, total, state)
+
+
 @rt("/")
 async def index(req: Request) -> Any:
     """行情数据页面"""
@@ -412,14 +498,7 @@ async def index(req: Request) -> Any:
         f"start_date='{state.start_date}', end_date='{state.end_date}'"
     )
 
-    data, total = _get_market_data(
-        state.code,
-        state.start_date,
-        state.end_date,
-        state.adjust,
-        state.page,
-        state.per_page,
-    )
+    data, total, error = await asyncio.to_thread(_query_market, state)
 
     layout = MainLayout(title="行情数据")
     layout.set_sidebar_active("/system/market")
@@ -433,10 +512,10 @@ async def index(req: Request) -> Any:
             ),
             cls="mb-6",
         ),
-        build_data_status_card(data_status()),
+        _interval_tabs(state),
         _filter_row(state),
-        Div(_build_market_table(data, total, state), id="market-content"),
-        cls="p-8",
+        Div(_market_result(data, total, state, error), id="market-content"),
+        cls="space-y-4",
     )
 
     layout.set_main_block(page_content)
@@ -460,15 +539,8 @@ async def sync_market(req: Request) -> Any:
             pass
 
         state = replace(_MarketView.from_request(req), page=1, per_page=20)
-        data, total = _get_market_data(
-            state.code,
-            state.start_date,
-            state.end_date,
-            state.adjust,
-            state.page,
-            state.per_page,
-        )
-        return _build_market_table(data, total, state)
+        data, total, error = await asyncio.to_thread(_query_market, state)
+        return _market_result(data, total, state, error)
     except Exception as e:
         logger.error(f"同步行情数据失败: {e}")
         return Div(

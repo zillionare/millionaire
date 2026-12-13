@@ -9,6 +9,7 @@ from starlette.requests import Request
 
 from quantide.service.strategy_runtime import strategy_runtime_manager
 from quantide.web.application import fast_app
+from quantide.web.components.data_status import build_data_status_card, data_status
 from quantide.web.components.navigation import SystemBreadcrumb
 from quantide.web.layouts.main import MainLayout
 from quantide.web.pages.system.runtime_support import (
@@ -38,6 +39,7 @@ def index(req: Request, session: SessionData) -> Any:
                 action_base_path="/system/runtime-monitor",
                 target_selector="#runtime-monitor",
             ),
+            build_data_status_card(data_status()),
             cls="space-y-6 max-w-[1400px] mx-auto w-full",
         )
     )

@@ -65,10 +65,23 @@ def test_realtime_content_renders_quotes(monkeypatch):
 def test_realtime_content_empty_state(monkeypatch):
     monkeypatch.setattr(realtime, "_is_session", lambda current: True)
     monkeypatch.setattr(realtime, "quote_monitor", _FakeQuotes(rows=[], last=None))
+    monkeypatch.setattr(realtime, "_source_notice", lambda: "")
     html = to_xml(realtime._render_content(datetime.datetime(2024, 1, 3, 10, 0), ""))
-    assert "尚未收到行情" in html
+    assert "尚未收到行情" in html and "every 3s" in html
     assert "QUANTIDE_QUOTE_PUBLISHER" not in html
     assert "查看风险事件" not in html
+
+
+def test_disabled_source_explains_missing_quotes_without_polling(monkeypatch):
+    monkeypatch.setattr(realtime, "realtime_source", lambda: "none")
+    monkeypatch.setattr(realtime, "quote_monitor", _FakeQuotes())
+    for session in (True, False):
+        monkeypatch.setattr(realtime, "_is_session", lambda current, active=session: active)
+        monkeypatch.setattr(realtime, "_latest_snapshot_rows", lambda query: ([], None))
+        html = to_xml(realtime._render_content(datetime.datetime(2024, 1, 3, 10), ""))
+        assert "未启用实时行情" in html and "历史行情查询不受影响" in html
+        assert "每分钟" not in html and "every 3s" not in html
+        assert "请稍后刷新" not in html and "中断" not in html
 
 
 def test_realtime_filter_survives_polling(monkeypatch):
