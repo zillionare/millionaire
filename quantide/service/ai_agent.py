@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import json
 import queue
 import threading
 import time
@@ -15,6 +14,7 @@ from typing import Any, cast
 import httpx
 from loguru import logger
 
+from quantide.service import source_references
 from quantide.service.ai_assistant import (
     AIAssistantConfig,
     load_ai_assistant_config,
@@ -47,7 +47,7 @@ from quantide.service.ai_provider_context import (
     no_comparable_rows,
     realtime_request,
 )
-from quantide.service.ai_quote_selection import offline_fallback, request_limits
+from quantide.service.ai_quote_selection import quote_arguments, replacement_pending
 from quantide.service.ai_round_context import round_messages as _round_messages
 from quantide.service.ai_studio_store import (
     append_message,
@@ -402,7 +402,7 @@ def _record_tool(
         lambda: append_message(
             session_id,
             "tool",
-            json.dumps(result, ensure_ascii=False, default=str)[:12000],
+            source_references.saved_trace(result),
             step_cards=cards[-1:],
         ),
     )
@@ -416,6 +416,9 @@ class _RoundState:
     messages: list[dict[str, Any]]
     cards: list[dict[str, Any]]
     active_factor_id: str = ""
+    references: source_references.ReferenceDesk = field(
+        default_factory=source_references.ReferenceDesk
+    )
     used_steps: int = 0
     repair_rounds: int = 0
     model_rounds: int = 0
@@ -456,9 +459,10 @@ def _working(state: _RoundState, name: str, arguments: dict[str, Any]) -> dict[s
         if _ACTIVE.get(state.session_id) is state.cancel:
             _PHASE[state.session_id] = phase_name(name)
     try:
+        if name in source_references.TOOLS:
+            return state.references.run(name, arguments)
         if state.profile.kind == "quote_provider":
-            key = state.active_factor_id or "quote_" + state.session_id
-            arguments = {**arguments, "provider_id": key, "limits": request_limits(state.messages)}
+            arguments = quote_arguments(state, arguments)
         return _execute(name, arguments, state.cancel)
     finally:
         with _ACTIVE_LOCK:
@@ -754,15 +758,10 @@ def _consume_message(state: _RoundState, message: dict[str, Any]) -> dict[str, A
     tool_calls = message.get("tool_calls") or []
     state.messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
     if not isinstance(tool_calls, list) or not tool_calls:
-        if state.profile.kind == "quote_provider" and offline_fallback(state):
-            call = {"name": "write_quote_plan", "arguments": {"plan": '{"source":"auto"}'}}
-            terminal = _run_tool_call(state, {"id": "local_auto", "function": call})
-            if terminal is not None:
-                return terminal
-            result = state.cards[-1]
-            if state.smoke_failed:
-                return _fail_state(state, result.get("message") or "未能生成替代方案。")
-            content = result["recommendation"] + "样例已通过，尚未实测。请点「安排一日观察」。"
+        if state.profile.kind == "quote_provider" and replacement_pending(state):
+            if state.references.retry(state.messages):
+                return None
+            return _fail_state(state, "尚未完成行情接入验证。请重试，或说明其他可用的行情服务。")
         return _finish_state(state, "completed", content or "本轮没有新的工具动作，已结束。")
     return _handle_calls(state, tool_calls)
 

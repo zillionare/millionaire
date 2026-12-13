@@ -8,6 +8,7 @@ import json
 import re
 from typing import Any
 
+from quantide.providers import quote_wire
 from quantide.providers.workshop import NUMBERS, QuoteError, Row, read_batch, snapshot
 
 FIELDS = ("asset", "ts", *NUMBERS)
@@ -17,6 +18,7 @@ UNITS = {
 }
 NAMES = {
     "json": "自有 HTTPS 行情",
+    "wire": "AI 实时行情方案",
     "qt_text": "腾讯财经实时行情",
     "tushare": "Tushare 实时快照",
     "tencent": "腾讯财经演示",
@@ -64,7 +66,11 @@ def _contract(raw: Row) -> Row:
 def contract(raw: Any) -> Row:
     """Validate declarations and shrink examples to the required scalar inputs."""
     if not isinstance(raw, dict) or raw.get("source") not in NAMES:
-        raise QuoteError("请选择自有 JSON 或腾讯格式文本行情、Tushare 或腾讯演示。")
+        raise QuoteError("请根据资料编写 wire 行情声明，或选择已配置的服务。")
+    if raw["source"] == "wire":
+        return quote_wire.validate(raw)
+    if raw["source"] == "tushare" and set(raw) == {"source", "evidence"}:
+        return raw
     if raw["source"] != "json":
         if set(raw) != {"source"}:
             raise QuoteError("已内置字段契约，只传 source。")
@@ -90,7 +96,7 @@ def contract(raw: Any) -> Row:
 
 
 def normalize(plan: Row, raw: Row) -> Row:
-    if plan["source"] != "json":
+    if plan["source"] not in {"json", "wire"}:
         return raw
     try:
         values = {key: raw[name] for key, name in plan["fields"].items()}
@@ -113,6 +119,9 @@ def normalize(plan: Row, raw: Row) -> Row:
 
 def verify(plan: Row) -> None:
     """Only sample schema and semantics; never treat this as live evidence."""
+    if plan["source"] == "wire":
+        quote_wire.verify(plan)
+        return
     if plan["source"] == "qt_text":
         from quantide.providers.qt_text import example
 
@@ -147,6 +156,7 @@ class Feed:
         self.plan = plan
         self.endpoint = validate_endpoint(plan, endpoint)
         self.client: Any = None
+        self._wire = quote_wire.WireFeed(plan) if plan["source"] == "wire" else None
         self._text = None
         if plan["source"] == "qt_text":
             from quantide.providers.qt_text import TextFeed
@@ -163,6 +173,8 @@ class Feed:
         return TencentDataFetcher()
 
     def fetch(self, symbols: list[str]) -> list[Row]:
+        if self._wire is not None:
+            return self._wire.fetch(symbols)
         if self._text is not None:
             return self._text.fetch(symbols)
         if self.plan["source"] == "json":

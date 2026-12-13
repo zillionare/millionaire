@@ -14,6 +14,7 @@ from quantide.core.atomic_files import read_json_dict
 from quantide.providers.qt_text import DEFAULT_ENDPOINT
 from quantide.providers.quote_plan import NAMES, parse_plan
 from quantide.providers.quote_plan import digest as fingerprint
+from quantide.providers.quote_wire import ORIGINS, origin
 from quantide.service.ai_quote_tools import draft_path
 from quantide.service.ai_studio_store import append_message, get_session
 from quantide.service.ai_tool_support import AIToolError
@@ -107,7 +108,7 @@ def _form(
             " 我确认有权使用此行情源",
             cls="text-xs text-gray-600",
         )
-        if source == "qt_text"
+        if source in {"qt_text", "wire"}
         else None,
         Input(type="hidden", name="run_id", value=run_id),
         Button(title, type="submit", cls="q-btn q-btn--sm q-btn--ghost", style="width:auto"),
@@ -164,7 +165,13 @@ def _sample_details(state: dict[str, Any]) -> Any:
 
 
 def _mismatch(session: dict[str, Any], digest: str, state: dict[str, Any]) -> Any:
-    if state.get("status") != "FAIL" or not state.get("differences"):
+    if state.get("status") != "FAIL":
+        return None
+    if state.get("protocol_failed") and not session["phase"].endswith("中"):
+        return _form(
+            session["session_id"], digest, "analyze", "发送给 AI 分析", run_id=state["run_id"]
+        )
+    if not state.get("differences"):
         return None
     return Div(
         Details(
@@ -225,13 +232,21 @@ def saved_quote_menu() -> Any:
     )
 
 
-def _plan_offer(session: dict[str, Any]) -> Any:
-    if session["phase"].endswith("中") or not session["messages"]:
+def _research_info(plan: dict[str, Any]) -> Any:
+    if plan["source"] != "wire":
         return None
+    evidence = plan["evidence"]
+    service = ORIGINS[origin(plan["endpoint"])]
     return Div(
-        P("没有指定行情源？可以根据本机的权限检查记录生成方案。此操作不会联网或切换行情。"),
-        _form(session["session_id"], "", "prepare_auto", "自动生成替代方案"),
-        cls="mt-3 text-sm",
+        P(f"行情将从{service}获取。观察只发送样本证券代码。"),
+        Details(
+            Summary("参考资料", cls="cursor-pointer"),
+            P(evidence["title"]),
+            P(evidence["reference"], cls="break-all"),
+            P("资料只供设计参考，实际结果以一日观察为准。"),
+            id="quote-references",
+            cls="mt-1 text-xs text-gray-600",
+        ),
     )
 
 
@@ -241,7 +256,7 @@ def quote_panel(session: dict[str, Any]) -> tuple[str, Any]:
     key = session["session_id"]
     path = draft_path(session.get("active_factor_id") or "quote_" + key)
     if not path.is_file():
-        return "", _plan_offer(session)
+        return "", None
     source = path.read_text(encoding="utf-8")
     digest = fingerprint(source)
     if read_json_dict(path.with_suffix(".schema.json")).get("fingerprint") != digest:
@@ -256,6 +271,7 @@ def quote_panel(session: dict[str, Any]) -> tuple[str, Any]:
         P("已自动配置。与内置演示使用同一家数据服务，需单独确认使用权限。")
         if plan["source"] == "qt_text" and not state
         else None,
+        _research_info(plan),
         _progress(state, running),
         _mismatch(session, digest, state),
         P(

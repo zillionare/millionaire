@@ -565,6 +565,8 @@ def card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) 
     if stage == "understand":
         request = request_content(str(item.get("request") or ""))
         children.append(Div(request, cls="mt-1 text-sm text-gray-600"))
+    if stage == "reference":
+        children.append(P(item.get("message", ""), cls="mt-1 text-xs text-gray-600"))
     if stage == "generate":
         children.append(smoke_check_note(item, index))
         children.append(code_block(item, index))

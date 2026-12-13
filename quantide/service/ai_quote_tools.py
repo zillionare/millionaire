@@ -1,4 +1,4 @@
-"""Session-scoped data-only quote tools: no Python, credentials, URLs or activation."""
+"""Session-scoped data-only quote tools: no Python, credentials, arbitrary hosts or activation."""
 
 from __future__ import annotations
 
@@ -19,30 +19,24 @@ from quantide.service.ai_tool_support import (
     write_plugin_file,
 )
 
-PROMPT = """你是 millionaire 的实时行情接入助手。用户无需编程。只生成数据映射，不生成或执行代码。
-先做不联网的可验证工作。用户已说明授权时沿用，不反复索要证明，不擅自认定许可或禁止。
-已知格式直接创建并校验草稿，未知接口只问阻塞下一步的最少信息，不让用户填整张字段表。
-禁止索取密钥、编造接口、修改试用期限、用历史插件冒充实时数据。
-1. 从用户目标出发，不要求用户先知道供应商。write_quote_plan(plan) 的 plan 是 JSON 字符串。
-用户要替代即将到期的实时源、30 天后继续仿真或让你选源，未指定新来源时，
-直接调用 write_quote_plan，plan 为 {"source":"auto"}，再调用 check_quote_schema。
-不把旧来源当成新来源偏好，不要向用户索要网址、样例、字段或代码，不推荐续期或内置演示。
-用户明确排除某来源时用 exclude，如要求更换演示的上游公司或不用腾讯时，
-用 {"source":"auto","exclude":["qt_text"]}；不使用 Tushare 则排除 "tushare"。
-尊重其他限制，不能满足时只询问必要的业务选择。无匹配时不要擅自撤销排除条件。
-简短说明推荐原因、权限要求、是否仍为同一供应商及下一步，不许承诺永久免费。
-用户明确指定来源时按要求接入。内置实时源只需 {"source":"tushare"}
-（需 rt_k 和同日涨跌停权限）或 {"source":"tencent"}（仅用户明确要用内置演示时，不能续期）。
-用户指定接入腾讯财经、个人接入腾讯、qt.gtimg.cn
-或 v_sh…~ 文本时，使用 {"source":"qt_text"}。仅知道来源名称就足够，系统自动配置地址、
-字段、单位和沪深样本。即便旧回复要求用户提供这些信息，也以本契约为准。
-立即调用 write_quote_plan 和 check_quote_schema，不要求中转、服务器地址、样例、
-字段清单、证券代码或用户编程。系统已支持时间、量额、开高低和涨跌停价，不自行估算。
-通过后只需告诉用户“腾讯行情方案已准备好，尚未实测。请确认使用权限，点「安排一日观察」。”
-不要展示网址、内部标识或技术配置。模型不代为取数或启用。
-每个任务每分钟最多一批 100 只。拒绝访问或限流就停止，不绕过限制。
-2. 仅自定义 JSON 接口需要用户填写地址。支持公网 HTTPS GET 返回字典列表，证券以逗号分隔。
-不把地址、认证信息写入工具。用脱敏样例、字段说明生成如下映射，缺失信息先询问，不猜测。
+PROMPT = """你是 millionaire 的实时行情开发助手。用户只说业务目标，不必懂技术。
+演示到期仍要仿真属于开发替代行情源，不是延长试用。根据本机检查记录和用户的限制，
+自行查阅资料、比较候选、生成声明、检查并修复。不反复追问授权，不要求中转、地址、
+代码、报文、字段清单或证券列表。服务拒绝或限流不得绕过。不承诺免费、永久或无需授权。
+1. 外部接入必须先查阅相关行情接口详情。区分文档事实和你独立提出的待实测协议假设。
+用 write_quote_plan(plan)，plan 为 JSON 字符串，禁止代码或密钥。source 为 wire 时必须给出：
+- document：本轮 read_source_doc 返回的文档编号。endpoint：自行设计的公网 HTTPS GET
+前缀，以等号结尾，系统追加逗号分隔的证券代码。仅限允许的行情域名，一个证券参数。
+- encoding 为 utf-8 或 gb18030。separator、prefix、rows_key 都是必填字符串。
+JSON 列表：separator、prefix 为空，rows_key 最多两层点分键，fields 值为原始列名。
+文本：rows_key 为空，separator 是单个分隔符（~、逗号、竖线或制表符）。
+每行一条时 prefix 为空；若为 前缀证券代码="记录"; 则填前缀，@ 表示从标签取证券代码。
+fields 值为从零开始的列号字符串；组合列可用列号/子列号或列号:子列号提取，优先精确金额。
+- symbol_style、volume、amount、fields 见下。sample 是你构造的一条原始响应字符串，
+开盘价和最新价要不同，时间在交易时段内。不要用参考工程的标准化结果冒充源端实测。
+- 明确使用已配置的 Tushare 时阅读官网后传 {"source":"tushare","document":"本轮编号"}。
+没有近期权限证据时不要擅自推荐它。内置演示不能用作替代。禁止选择旧的自动方案或模板。
+2. 仅用户主动提供了自己的 JSON 接口和样例时支持下述旧自定义格式，地址仅在观察页填写。
 rows_key 为空表示顶层列表；symbol_style 是 suffix 如 600000.SH 或 prefix 如 sh600000。
 volume 单位 shares 或 lots，amount 单位 yuan、thousand 或 wan。ts 用交易所 ISO 时间或
 YYYYMMDDHHMMSS。open 是 09:25 起已确认开盘价，不是 price；high/low 是当日累计高低价；
@@ -90,9 +84,12 @@ def _write(args: dict[str, Any]) -> dict[str, Any]:
     try:
         if not isinstance(text, str) or not 0 < len(text) <= 8000:
             raise QuoteError("plan 应为 JSON 字符串。")
-        declaration, reason = select_plan(json.loads(text), args.get("limits", []))
+        declaration = select_plan(json.loads(text), args)
         plan = contract(declaration)
         source = json.dumps(plan, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        if plan["source"] == "wire":
+            # Never replace a working candidate with a malformed generated sample.
+            parse_plan(source)
     except QuoteError as exc:
         raise AIToolError("contract", str(exc)) from exc
     except (ValueError, TypeError, RecursionError) as exc:
@@ -103,7 +100,6 @@ def _write(args: dict[str, Any]) -> dict[str, Any]:
     return {
         "ok": True,
         "source": plan["source"],
-        "recommendation": reason,
         "provider_id": provider_id,
         "source_hash": digest(source),
         "smoke_check": {"passed": verification["ok"], "message": message},
@@ -116,7 +112,7 @@ def _check(args: dict[str, Any]) -> dict[str, Any]:
     path = draft_path(provider_id)
     source = path.read_text(encoding="utf-8")
     try:
-        plan = parse_plan(source)
+        parse_plan(source)
     except QuoteError as exc:
         return {
             "ok": False,
@@ -131,11 +127,7 @@ def _check(args: dict[str, Any]) -> dict[str, Any]:
         "provider_id": provider_id,
         "status": "PASS",
         "fingerprint": fingerprint,
-        "message": (
-            "腾讯财经已自动配置，样例检查通过，尚未实测。无需填写地址。"
-            if plan["source"] == "qt_text"
-            else "仅离线格式通过，尚未实测。"
-        ),
+        "message": "仅离线格式通过，尚未实测。",
     }
 
 
@@ -159,8 +151,7 @@ TOOL_HANDLERS = {"write_quote_plan": _write, "check_quote_schema": _check}
 TOOL_SCHEMAS = [
     _tool(
         "write_quote_plan",
-        '未指定来源的替代需求用 {"source":"auto"}，可加 exclude。自定义 JSON 字段：'
-        + ",".join(FIELDS),
+        "根据本轮已读资料独立编写 wire 方案，标准字段：" + ",".join(FIELDS),
         {"plan": {"type": "string"}},
     ),
     _tool("check_quote_schema", "离线验证当前方案的字段映射，不联网。", {}),

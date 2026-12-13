@@ -25,25 +25,19 @@ def replacement_request(message: str) -> bool:
     return change and (live or (trial and ("行情" in text or "仿真" in text)))
 
 
-def offline_fallback(state: Any) -> bool:
-    """Prepare a simple first draft when a model would otherwise ask for setup details."""
-    from quantide.service.ai_quote_tools import draft_path
-
-    if state.used_steps or state.active_factor_id:
+def replacement_pending(state: Any) -> bool:
+    """Never substitute a packaged adapter when the model has not done the work."""
+    text = str(state.cards[0].get("request", ""))
+    if not replacement_request(text) or any(w in text for w in ("暂不", "先别", "只想了解")):
         return False
-    prompts = [str(m["content"]) for m in state.messages if m["role"] == "user"]
-    if len(prompts) != 1 or not replacement_request(prompts[0]):
-        return False
-    text = prompts[0].lower()
-    # Named/custom services, questions and constraints belong to the model, not this fallback.
-    qualifiers = ("？", "?", "只想", "不要", "暂不", "指定", "接口", "用我的", "仅限", "先别")
-    if any(w in text for w in qualifiers):
-        return False
-    if any(w in text for w in ("tushare", "腾讯", "新浪", "东方财富", "https:", "json")):
-        return False
-    if not any(w in text for w in ("帮", "写", "需要", "开发", "生成", "想继续", "找个")):
-        return False
-    return not draft_path("quote_" + state.session_id).exists()
+    return (
+        not any(
+            c.get("stage") == "mapping" and c.get("smoke_check", {}).get("passed")
+            for c in state.cards
+            if c.get("smoke_check")
+        )
+        or state.smoke_failed
+    )
 
 
 def _current_source() -> str:
@@ -62,7 +56,7 @@ def request_limits(messages: list[dict[str, Any]]) -> list[str]:
     latest = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
     text = "".join(str(latest).lower().split())
     current = _current_source()
-    limits = {"tencent", current} - {"", "json"} if replacement_request(text) else set()
+    limits = {"tencent", current} - {"", "json", "wire"} if replacement_request(text) else set()
     if any(w in text for w in ("换一家", "换家供应商", "不同供应商", "换供应商", "不同上游")):
         if current in {"tencent", "qt_text"} or any(w in text for w in ("演示", "30天", "腾讯")):
             limits.update(("tencent", "qt_text"))
@@ -74,40 +68,63 @@ def request_limits(messages: list[dict[str, Any]]) -> list[str]:
     return sorted(limits)
 
 
-def _candidates() -> dict[str, str]:
-    """Ordered by evidence. A decoder is a candidate, not a grant of data access."""
+def choice_context() -> str:
+    """Supply local constraints, not predetermined answers or credentials."""
+    from quantide.providers.quote_wire import ORIGINS
     from quantide.service.data_source_access import cached_quote_access
 
-    options = {}
-    if cached_quote_access(settings.get_tushare_token()):
-        options["tushare"] = "本机账号最近通过了实时快照和涨跌停数据检查。"
-    options["qt_text"] = "与内置演示使用同一家数据服务，须单独确认使用权限。"
-    return options
+    evidence = "近期检查通过" if cached_quote_access(settings.get_tushare_token()) else "未确认"
+    current = NAMES.get(_current_source(), "未识别")
+    return (
+        f"\n当前配置：{current}。Tushare 快照及涨跌停权限：{evidence}。"
+        f"受限 HTTPS 目标域名（不代表字段或授权）：{', '.join(ORIGINS)}。"
+    )
 
 
-def choice_context() -> str:
-    """Do not pass reports, tokens, account identifiers or URLs to the model."""
-    entries = [f"{key}：{NAMES[key]}。{note}" for key, note in _candidates().items()]
-    entries.insert(0, "当前配置：" + NAMES.get(_current_source(), "未识别"))
-    return "\n本机可自动配置的非演示候选，按推荐顺序（未列出不等于无权限）：\n" + "\n".join(entries)
+def _require_tushare(evidence: dict[str, Any], limits: list[str]) -> None:
+    from quantide.service.data_source_access import cached_quote_access
+
+    if evidence["project"] != "tushare" or evidence["title"] != "实时日线":
+        raise QuoteError("请先阅读官方 A 股实时日线说明。")
+    if "tencent" in limits and not cached_quote_access(settings.get_tushare_token()):
+        raise QuoteError("近期未确认该账号实时权限，请寻找其他方案。")
 
 
-def select_plan(request: Any, limits: list[str]) -> tuple[Any, str]:
-    """Resolve 'auto' once, before fingerprinting. Never switch feeds during observation."""
+def select_plan(request: Any, args: dict[str, Any]) -> Any:
+    """Bind an authored declaration to real evidence, never to model-supplied receipts."""
+    from quantide.providers.quote_wire import ORIGINS, origin
+
     if not isinstance(request, dict):
-        return request, ""
-    if request.get("source") in limits:
-        raise QuoteError("该来源不符合用户要求。请按用户限制选择其他来源，不能用演示替代演示。")
-    if request.get("source") != "auto":
-        return request, ""
-    excluded = request.get("exclude", [])
-    if (
-        set(request) - {"source", "exclude"}
-        or not isinstance(excluded, list)
-        or not all(isinstance(item, str) and item in NAMES for item in excluded)
-    ):
-        raise QuoteError("自动方案只接受来源排除列表，不接受网址、代码或密钥。")
-    for key, reason in _candidates().items():
-        if key not in excluded and key not in limits:
-            return {"source": key}, f"推荐{NAMES[key]}。{reason}"
-    raise QuoteError("没有符合要求的自动方案。请问你还有其他可用的行情服务吗？")
+        raise QuoteError("方案必须是数据声明。")
+    source = request.get("source")
+    limits = args.get("limits", [])
+    if source in limits or source in ("auto", "qt_text", "tencent"):
+        raise QuoteError("不提供预制替代方案。请查阅资料，按用户限制自行编写行情映射。")
+    if source not in {"wire", "tushare"}:
+        if source == "json" and "tencent" in limits:
+            raise QuoteError("替代任务不能要求用户填服务器地址，请使用 wire。")
+        return request
+    from quantide.service.source_references import ReferenceDesk
+
+    desk = args.get("desk")
+    if not isinstance(desk, ReferenceDesk) or "evidence" in request:
+        raise QuoteError("请在本轮自行查阅数据源资料，不能指定查阅记录。")
+    evidence = desk.receipt(str(request.pop("document", "")))
+    if source == "tushare":
+        _require_tushare(evidence, limits)
+        return {**request, "evidence": evidence}
+    vendor = ORIGINS[origin(str(request.get("endpoint", "")))]
+    desk.require_snapshot(evidence, vendor)
+    if "qt_text" in limits and vendor == "腾讯财经":
+        raise QuoteError("用户已排除此供应商，请选择其他服务。")
+    return {**request, "evidence": evidence}
+
+
+def quote_arguments(state: Any, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Override the model's session identifier, restrictions and reference desk."""
+    return dict(
+        arguments,
+        provider_id=state.active_factor_id or "quote_" + state.session_id,
+        limits=request_limits(state.messages),
+        desk=state.references,
+    )

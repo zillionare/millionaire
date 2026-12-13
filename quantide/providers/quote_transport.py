@@ -15,6 +15,13 @@ _MAX_BYTES = 2 * 1024**2
 
 
 def validate_endpoint(plan: Row, url: str) -> str:
+    if plan["source"] == "wire":
+        from quantide.providers.quote_wire import origin
+
+        if url != plan["endpoint"]:
+            raise QuoteError("观察目标与已校验的方案不同。")
+        origin(url)
+        return url
     if plan["source"] not in {"json", "qt_text"}:
         if url:
             raise QuoteError("内置接口不需要填写地址。")

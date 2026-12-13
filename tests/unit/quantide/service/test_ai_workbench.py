@@ -102,6 +102,8 @@ def test_every_profile_exposes_only_its_own_tool_set():
         "save_preset_and_run_ablation",
     }
     assert names["data_provider"] == {
+        "search_source_docs",
+        "read_source_doc",
         "write_provider_plugin",
         "run_provider_wind_tunnel",
         "register_provider",

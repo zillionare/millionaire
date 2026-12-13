@@ -466,7 +466,12 @@ def test_realtime_session_end_to_end_with_isolated_schema(db, profile):
     assert get_session(sid)["active_factor_id"] == "quote_" + sid
     assert tools.draft_path("quote_" + sid).is_file()
     assert not tools.draft_path("unrelated").exists()
-    assert set(PROFILES["quote_provider"].handlers) == {"write_quote_plan", "check_quote_schema"}
+    assert set(PROFILES["quote_provider"].handlers) == {
+        "write_quote_plan",
+        "check_quote_schema",
+        "search_source_docs",
+        "read_source_doc",
+    }
     assert not (profile / "extensions").exists()
 
 
@@ -555,10 +560,11 @@ def test_user_text_feed_offline_example_and_full_day_across_markets(profile, mon
     from quantide.config.tencent_trial import trial_status
 
     previous = trial_status()
-    result = tools.execute_tool(
-        "write_quote_plan", {"provider_id": ID, "plan": '{"source":"qt_text"}'}
-    )
-    assert result["smoke_check"]["passed"] and qt_text.example()["amount"] == 100.51
+    # Existing pre-harness drafts remain readable, but cannot be minted by a new tool call.
+    tools.draft_path(ID).write_text('{"source":"qt_text"}')
+    check = tools.execute_tool("check_quote_schema", {"provider_id": ID})
+    result = {"source_hash": check["fingerprint"]}
+    assert check["ok"] and qt_text.example()["amount"] == 100.51
     source = tools.draft_path(ID).read_text()
     controller = obs.Observation()
     with pytest.raises(workshop.QuoteError, match="确认有权"):
@@ -656,44 +662,14 @@ def test_text_feed_rejects_invalid_data_and_does_not_retry_on_refusal(monkeypatc
     assert not feed.batch([SYMBOLS[0]]) and get.call_count == 2
 
 
-def test_quote_agent_has_explicit_text_capability_after_prior_refusal(db, profile):
-    import json
-    from quantide.service.ai_studio_store import append_message
-
-    sid = create_session(artifact_kind="quote_provider")["session_id"]
-    append_message(sid, "user", "准备自己接入腾讯财经")
-    append_message(sid, "assistant", "只支持 JSON，请先自建中转。")
-    requests = []
-    responses = [
-        _tool_response(
-            [("write_quote_plan", {"plan": '{"source":"qt_text"}'}), ("check_quote_schema", {})]
-        ),
-        _text_response("离线通过"),
-    ]
-
-    def send(request):
-        requests.append(json.loads(request.content))
-        return responses.pop(0)
-
-    ai_agent.register_transport(sid, httpx.MockTransport(send))
-    try:
-        result = ai_agent.run_agent_round(sid, "确认有授权，可以爬取", _config())
-    finally:
-        ai_agent._TRANSPORTS.pop(sid, None)
-    prompt = requests[0]["messages"][0]["content"]
-    assert "qt_text" in prompt and "不要求中转" in prompt and "不反复" in prompt
-    assert result["status"] == "completed" and result["cards"][-1]["status_text"] == "PASS"
-    assert json.loads(tools.draft_path("quote_" + sid).read_text()) == {"source": "qt_text"}
-
-
 @pytest.mark.parametrize(
     ("snapshot", "bands", "age", "token", "expected"),
     [
-        ("ok", "ok", 0, "mock-credential", "tushare"),
-        ("ok", "denied", 0, "mock-credential", "qt_text"),
-        ("denied", "ok", 0, "mock-credential", "qt_text"),
-        ("ok", "ok", 901, "mock-credential", "qt_text"),
-        ("ok", "ok", 0, "different-token", "qt_text"),
+        ("ok", "ok", 0, "mock-credential", "近期检查通过"),
+        ("ok", "denied", 0, "mock-credential", "未确认"),
+        ("denied", "ok", 0, "mock-credential", "未确认"),
+        ("ok", "ok", 901, "mock-credential", "未确认"),
+        ("ok", "ok", 0, "different-token", "未确认"),
     ],
 )
 def test_auto_replacement_uses_local_evidence_not_the_trial(
@@ -721,12 +697,7 @@ def test_auto_replacement_uses_local_evidence_not_the_trial(
         },
     )
     key = create_session(artifact_kind="quote_provider")["session_id"]
-    responses = [
-        _tool_response(
-            [("write_quote_plan", {"plan": '{"source":"auto"}'}), ("check_quote_schema", {})]
-        ),
-        _text_response("已生成，尚未实测。"),
-    ]
+    responses = [_text_response("请提供网址。"), _text_response("已完成。")]
     payloads = []
 
     def send(request):
@@ -738,14 +709,15 @@ def test_auto_replacement_uses_local_evidence_not_the_trial(
         result = ai_agent.run_agent_round(key, "30天后实时行情要到期，帮我写个替代品", _config())
     finally:
         ai_agent._TRANSPORTS.pop(key, None)
-    assert result["status"] == "completed" and result["cards"][-1]["status_text"] == "PASS"
+    assert result["status"] == "failed" and "服务器" not in result["content"]
     prompt = json.loads(payloads[0])["messages"][0]["content"]
-    assert "未指定新来源" in prompt and "当前配置：腾讯财经演示" in prompt
-    assert "推荐" + plans.NAMES[expected] in payloads[-1]
+    assert "当前配置：腾讯财经演示" in prompt and "search_source_docs" in prompt
+    assert "快照及涨跌停权限：" + expected in prompt
+    assert "系统检查" in payloads[-1]
     for private in [token, "private-probe-detail", token_fingerprint("mock-credential")]:
         assert all(private not in body for body in payloads)
     path = tools.draft_path("quote_" + key)
-    assert json.loads(path.read_text()) == {"source": expected}
+    assert not path.exists()
     assert realtime_source() == "tencent" and trial_status() == before
 
 
@@ -776,27 +748,3 @@ def test_replacement_respects_user_exclusions_and_refuses_demo_or_untrusted_opti
         assert not result["ok"] and not tools.draft_path(ID).exists()
     with pytest.raises(workshop.QuoteError):
         plans.parse_plan('{"source":"auto"}')
-
-
-def test_plain_goal_still_gets_local_draft_when_model_only_asks_for_address(
-    db, profile, monkeypatch
-):
-    from quantide.service.ai_studio_store import list_messages
-
-    monkeypatch.setattr(
-        ai_agent.AIChatClient, "chat", lambda *a, **kwargs: {"content": "请提供服务器地址。"}
-    )
-    key = create_session(artifact_kind="quote_provider")["session_id"]
-    goal = "现在的实时数据源 30 天后过期，帮我写一个替代品"
-    result = ai_agent.run_agent_round(key, goal, _config())
-    assert result["status"] == "completed" and "安排一日观察" in result["content"]
-    assert "服务器地址" not in result["content"] and "同一家" in result["content"]
-    path = tools.draft_path("quote_" + key)
-    assert tools.checked_source(path, plans.digest(path.read_text())) == path.read_text()
-    assert len([msg for msg in list_messages(key) if msg["role"] == "tool"]) == 1
-    assert not realtime_source() and not obs.report(path, path.read_text())
-    ai_agent.run_agent_round(key, goal, _config())
-    assert len([msg for msg in list_messages(key) if msg["role"] == "tool"]) == 1
-    key = create_session(artifact_kind="quote_provider")["session_id"]
-    ai_agent.run_agent_round(key, "实时行情到期后需要替代吗？先别开发", _config())
-    assert not tools.draft_path("quote_" + key).exists()

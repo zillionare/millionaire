@@ -118,6 +118,19 @@ def _artifact_label(profile: _ContextProfile | None) -> str:
     }.get(profile.kind, "因子")
 
 
+def _quote_context(source: str) -> str:
+    """Do not promote remote titles or user destinations into system instructions."""
+    try:
+        plan = json.loads(source)
+    except ValueError:
+        return "当前方案不可读取。"
+    if not isinstance(plan, dict):
+        return "当前方案不可读取。"
+    for key in ("endpoint", "evidence"):
+        plan.pop(key, None)
+    return json.dumps(plan, ensure_ascii=False)
+
+
 def round_context(session: dict[str, Any] | None, *, profile: _ContextProfile | None = None) -> str:
     """Render the active plugin source and last wind-tunnel diagnosis."""
     if not session:
@@ -143,7 +156,7 @@ def round_context(session: dict[str, Any] | None, *, profile: _ContextProfile | 
     if profile and profile.kind == "quote_provider":
         from quantide.service.quote_observation import observation_context
 
-        parts.extend([observation_context(factor_id), f"当前方案：{source}"])
+        parts.extend([observation_context(factor_id), f"当前方案：{_quote_context(source)}"])
         source = ""
         if diagnosis and diagnosis.get("status") == "PASS":
             diagnosis = None

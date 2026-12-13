@@ -202,7 +202,7 @@ def test_step_snapshots_follow_the_respective_request_before_ai_answer():
             assert "理解需求" not in text[text.index("追加说明") :]
 
 
-def test_old_tencent_request_can_prepare_text_mapping_without_a_model_or_network(monkeypatch):
+def test_old_tencent_request_cannot_bypass_research(monkeypatch):
     from quantide.providers import quote_transport
     from quantide.config.tencent_trial import trial_status
 
@@ -217,21 +217,11 @@ def test_old_tencent_request_can_prepare_text_mapping_without_a_model_or_network
         before = trial_status()
         http = Mock(side_effect=AssertionError("offline only"))
         monkeypatch.setattr(quote_transport, "_get", http)
-        assert "自动生成替代方案" in client.get(url + "/panel").text
-        page = client.post(url + "/observation", data={"action": "prepare_text"})
-        assert "自动生成替代方案" not in page.text and "安排一日观察" in page.text
-        assert "qt.gtimg.cn" not in page.text and 'name="authorized"' in page.text
-        assert "qt_text" in ai_quote_tools.draft_path("quote_" + key).read_text()
-        digest = lxml.html.fromstring(page.text).xpath('//input[@name="fingerprint"]/@value')[0]
-        page = client.post(
-            url + "/observation",
-            data={
-                "action": "start",
-                "fingerprint": digest,
-                "endpoint": "https://quotes.example.org/q=",
-            },
-        )
-        assert "请先确认有权" in page.text
+        assert "自动生成替代方案" not in client.get(url + "/panel").text
+        for old in ("prepare_text", "prepare_auto"):
+            page = client.post(url + "/observation", data={"action": old})
+            assert "请刷新会话" in page.text and "安排一日观察" not in page.text
+            assert not ai_quote_tools.draft_path("quote_" + key).exists()
         assert trial_status() == before and not http.called
 
 
@@ -257,7 +247,11 @@ def test_unnamed_replacement_from_default_composer_and_existing_session(monkeypa
         append_message(key, "user", text)
         append_message(key, "assistant", "请告诉我供应商")
         route = f"{STUDIO}sessions/{key}/observation"
-        page = client.post(route, data={"action": "prepare_auto"})
+        from tests.unit.quantide.service.test_source_harness import write_wire
+
+        write_wire(monkeypatch, "quote_" + key)
+        page = client.get(f"{STUDIO}sessions/{key}/panel")
+        assert "参考资料" in page.text and "腾讯财经" in page.text
         dom = lxml.html.fromstring(page.text)
         assert "安排一日观察" in page.text and "沪深各 6 只" in page.text
         assert not dom.xpath('//input[@name="endpoint" and @required]')

@@ -13,14 +13,11 @@ from quantide.core.market_time import market_now
 from quantide.providers.quote_plan import NAMES, Feed, binding, parse_plan
 from quantide.providers.quote_plan import digest as fingerprint
 from quantide.providers.workshop import QuoteError, Row, polling_time
-from quantide.service.ai_quote_selection import request_limits
-from quantide.service.ai_quote_tools import checked_source, draft_path, draft_root, execute_tool
+from quantide.service.ai_quote_tools import checked_source, draft_path, draft_root
 from quantide.service.ai_studio_store import (
     create_session,
     get_session,
-    list_messages,
     quote_sessions,
-    update_session,
 )
 from quantide.service.quote_day import (
     AUCTION,
@@ -54,20 +51,6 @@ def _session_key(session_id: str) -> str:
     if not session or session["artifact_kind"] != "quote_provider":
         raise ValueError("行情会话不存在。")
     return str(session.get("active_factor_id") or "quote_" + session_id)
-
-
-def _prepare(session_id: str, key: str, action: str) -> None:
-    """Recover a conversation that never received a tool call. Never overwrite a draft."""
-    from quantide.service.ai_agent import is_session_running
-
-    if is_session_running(session_id) or draft_path(key).exists():
-        raise QuoteError("AI 正在工作或已有行情方案，请刷新会话。")
-    plan = '{"source":"qt_text"}' if action == "prepare_text" else '{"source":"auto"}'
-    args = {"provider_id": key, "plan": plan, "limits": request_limits(list_messages(session_id))}
-    result = execute_tool("write_quote_plan", args)
-    if not result.get("smoke_check", {}).get("passed"):
-        raise QuoteError(result.get("message") or "行情方案格式检查未通过。")
-    update_session(session_id, active_factor_id=key)
 
 
 def _next_day(now: dt.datetime) -> dt.date:
@@ -135,6 +118,8 @@ def _tick(state: Row, feed: Feed, stop: threading.Event, now: dt.datetime) -> No
     try:
         rows = feed.batch(state["symbols"])
     except QuoteError:
+        if feed.plan["source"] == "wire":
+            state["protocol_failed"] = True
         raise
     except Exception:
         rows = []
@@ -169,12 +154,12 @@ def _new_state(digest: str, symbols: str, endpoint: str) -> Row:
 def _new_feed(source: str, endpoint: str, authorized: bool) -> Feed:
     """Resolve defaults only on start. Resume and activation use the exact tested address."""
     plan = parse_plan(source)
-    if plan["source"] == "qt_text":
+    if plan["source"] in {"qt_text", "wire"}:
         from quantide.providers.qt_text import DEFAULT_ENDPOINT
 
         if not authorized:
             raise QuoteError("请先确认有权使用此行情源。")
-        endpoint = endpoint or DEFAULT_ENDPOINT
+        endpoint = endpoint or plan.get("endpoint", DEFAULT_ENDPOINT)
     feed = Feed(plan, endpoint)
     _check_access(feed)
     return feed
@@ -241,9 +226,9 @@ class Observation:
     ) -> None:
         with self._lock:
             key = _session_key(session_id)
-            if action in {"prepare_text", "prepare_auto"}:
-                _prepare(session_id, key, action)
-            elif action == "analyze":
+            if action.startswith("prepare_"):
+                raise QuoteError("请刷新会话，让 AI 查阅资料后生成方案。")
+            if action == "analyze":
                 self.analyze(session_id, digest, run_id)
             else:
                 self.request(key, digest, action, symbols, endpoint, run_id, authorized=authorized)
@@ -264,11 +249,16 @@ class Observation:
                 not run_id
                 or state.get("run_id") != run_id
                 or state.get("status") != "FAIL"
-                or not state.get("differences")
+                or not (state.get("differences") or state.get("protocol_failed"))
             ):
                 raise QuoteError("本次观察没有可发送的样本差异，请刷新会话。")
             _bound_feed(source, state)
-            start_agent_round(session_id, feedback_text(state), config, require_idle=True)
+            text = (
+                "请根据本次观察的行情读取错误核对资料、修正方案并重新检查样例。"
+                if state.get("protocol_failed")
+                else feedback_text(state)
+            )
+            start_agent_round(session_id, text, config, require_idle=True)
 
     def request(
         self,

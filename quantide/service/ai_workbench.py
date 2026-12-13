@@ -17,7 +17,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from quantide.service import ai_factor_tools, ai_provider_tools, ai_quote_tools, ai_strategy_tools
+from quantide.service import (
+    ai_factor_tools,
+    ai_provider_tools,
+    ai_quote_tools,
+    ai_strategy_tools,
+    source_references,
+)
 from quantide.service.ai_cards import tool_card
 from quantide.service.ai_provider_context import provider_contract
 from quantide.service.ai_studio_store import ARTIFACT_KINDS
@@ -83,7 +89,7 @@ FACTOR_PLUGIN = FactorPlugin(
 """
 
 PROVIDER_PROMPT = """你是 Millionaire 的 A 股数据源接入助手。你必须遵守：
-1. 只通过提供的五个白名单工具工作，绝不要求或模拟 Shell、任意路径文件读写、
+1. 只通过提供的白名单工具工作，绝不要求或模拟 Shell、任意路径文件读写、
    任意 URL 抓取。
 2. 新数据源必须先用 write_provider_plugin 写入 provider_dir 直接子级，再调用
    run_provider_wind_tunnel；通过 smoke_check 不等于通过风洞。
@@ -261,7 +267,9 @@ def _factor_card(name: str, result: dict[str, Any], arguments: dict[str, Any]) -
 
 #: Card title and the fields each provider tool contributes, per tool name.
 _PROVIDER_CARDS: dict[str, tuple[str, str, tuple[str, ...]]] = {
-    "write_quote_plan": ("mapping", "生成实时行情方案", ("recommendation",)),
+    "search_source_docs": ("reference", "检索数据源资料", ()),
+    "read_source_doc": ("reference", "查阅接口说明", ("reference", "digest")),
+    "write_quote_plan": ("mapping", "生成实时行情方案", ()),
     "check_quote_schema": ("wind_tunnel", "离线样例格式校验", ()),
     "write_provider_plugin": ("generate", "生成数据源代码", ()),
     "run_provider_wind_tunnel": ("wind_tunnel", "数据风洞体检", ("coverage",)),
@@ -367,12 +375,13 @@ def _profile(
     followup_tool: str = "",
     execute: Any = None,
 ) -> WorkbenchProfile:
+    research = kind in {"data_provider", "quote_provider"}
     return WorkbenchProfile(
         kind=kind,
         title=title,
-        prompt=prompt,
-        schemas=list(module.TOOL_SCHEMAS),
-        handlers=dict(module.TOOL_HANDLERS),
+        prompt=prompt + (source_references.INSTRUCTIONS if research else ""),
+        schemas=list(module.TOOL_SCHEMAS) + (source_references.SCHEMAS if research else []),
+        handlers={**module.TOOL_HANDLERS, **(source_references.TOOLS if research else {})},
         execute=module.execute_tool if execute is None else execute,
         write_tool=write_tool,
         wind_tool=wind_tool,

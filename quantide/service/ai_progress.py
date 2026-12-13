@@ -22,6 +22,8 @@ def phase_name(tool: str) -> str:
     if tool.startswith("write_"):
         return "写入并预检中"
     return {
+        "search_source_docs": "查找资料中",
+        "read_source_doc": "阅读文档中",
         "check_quote_schema": "校验行情格式中",
         "run_factor_ic_study": "计算 IC 中",
         "run_strategy_backtest": "回测中",
