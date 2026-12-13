@@ -15,6 +15,8 @@ from quantide.web.layouts.main import _build_paper_entry
 @pytest.fixture(autouse=True)
 def private_edition_navigation_cases(monkeypatch):
     monkeypatch.setattr(layout_main, "supports_live_trading", lambda: True)
+    monkeypatch.setattr(layout_main, "realtime_source", lambda: "tushare")
+
 
 def test_paper_entry_uses_singleton_when_request_missing():
     """页面 render() 不传 req 时，仍从单例注册表读取仿真账户。"""
@@ -44,9 +46,7 @@ def test_system_maintenance_menu_has_accounts_entry():
     from quantide.web.layouts.main import SYSTEM_MAINTENANCE_MENU
 
     urls = {
-        child["url"]
-        for group in SYSTEM_MAINTENANCE_MENU
-        for child in group.get("children", [])
+        child["url"] for group in SYSTEM_MAINTENANCE_MENU for child in group.get("children", [])
     }
     assert "/system/accounts" in urls
     assert "/system/realtime" in urls

@@ -15,7 +15,10 @@ from starlette.requests import Request
 
 from quantide.config.branding import get_branding
 from quantide.config.features import supports_live_trading
+from quantide.config.realtime_source import realtime_source
+from quantide.config.tencent_trial import trial_status
 from quantide.core.enums import BrokerKind
+from quantide.providers.extensions import quote_provider_enabled
 from quantide.service.init_wizard import init_wizard
 from quantide.service.registry import BrokerRegistry
 from quantide.service.strategy_runtime import strategy_runtime_manager
@@ -117,12 +120,17 @@ SYSTEM_MAINTENANCE_MENU = [
                 ),
             },
             {
+                "title": "因子插件预算",
+                "url": "/system/factor-budget",
+                "icon_path": "M12 3l7 3v6c0 4.418-3.134 7.166-7 9-3.866-1.834-7-4.582-7-9V6l7-3z",
+            },
+            {
                 "title": "AI 助手",
                 "url": "/system/ai",
                 "icon_path": "M12 3l2.1 5.1L19 10l-4.9 1.9L12 17l-2.1-5.1L5 10l4.9-1.9z",
             },
             {
-                "title": "定时任务",
+                "title": "数据同步",
                 "url": "/system/jobs",
                 "icon_path": "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z",
             },
@@ -292,20 +300,33 @@ STATIC_HEADER_ITEMS: list[dict[str, object]] = [
 ]
 
 
-def _build_paper_entry(req: object | None = None) -> dict[str, object]:
-    """根据仿真账户数量生成 sidebar 仿真入口的菜单项。
+def _paper_quotes_configured() -> bool:
+    """Read the effective source without loading a provider or starting a feed."""
+    try:
+        source = realtime_source()
+        if source == "none":
+            return False
+        if source == "tushare":
+            return True
+        if source == "extension":
+            return quote_provider_enabled()
+        return (not source and quote_provider_enabled()) or trial_status().enabled
+    except (OSError, ValueError, AttributeError):
+        return False
 
-    - 0 账户：`disabled`，文案 "未配置仿真账户"，`title` 提示
-    - 1 账户：单按钮，跳 `/trade/paper/?account_id=<id>`
-    - 2+ 账户：带 `children` 列表，浏览器原生 `<details>` 渲染下拉
-    """
-    sims: list[dict[str, Any]] = []
-    reg = None
-    if req is not None:
-        reg = getattr(req, "scope", {}).get("registry")
+
+def _build_paper_entry(req: object | None = None) -> dict[str, object]:
+    """Quotes enable the entry; the account count only determines its destination."""
+    entry: dict[str, object] = {"title": "仿真", "label_override": "交易(仿真)"}
+    if not _paper_quotes_configured():
+        return {
+            **entry,
+            "url": "",
+            "disabled": True,
+            "title_attr": "未配置实时数据源，无法运行仿真交易",
+        }
+    reg = getattr(req, "scope", {}).get("registry")
     if reg is None:
-        # BrokerRegistry 是单例；大多数页面 render() 不传 req，仍应读取
-        # bootstrap 时注册的账户，避免导航一直显示“未配置仿真账户”。
         reg = BrokerRegistry()
     try:
         sims = list(reg.list_by_kind(BrokerKind.SIMULATION) or [])
@@ -313,18 +334,11 @@ def _build_paper_entry(req: object | None = None) -> dict[str, object]:
         sims = []
 
     if not sims:
-        return {
-            "title": "仿真",
-            "url": "#",
-            "disabled": True,
-            "title_attr": "请先在 init wizard 中添加仿真账户",
-            "label_override": "未配置仿真账户",
-        }
-
+        return {**entry, "url": "/trade/paper/"}
     if len(sims) == 1:
         only = sims[0]
         return {
-            "title": "仿真",
+            **entry,
             "url": f"/trade/paper/?account_id={only.get('id', '')}",
         }
 
@@ -335,11 +349,7 @@ def _build_paper_entry(req: object | None = None) -> dict[str, object]:
         }
         for s in sims
     ]
-    return {
-        "title": "仿真",
-        "url": "#",
-        "children": children,
-    }
+    return {**entry, "url": "#", "children": children}
 
 
 def build_header_menu(trade_enabled: bool, req: object | None = None) -> list[dict[str, object]]:
@@ -610,6 +620,9 @@ class MainLayout(BaseLayout):
                     ),
                     self._build_main_container(),
                     cls=f"flex {self.content_max_width} mx-auto w-full flex-1",
+                    data_trade_layout=(
+                        "true" if self._sidebar_active_url.startswith("/trade") else None
+                    ),
                 ),
                 cls="flex flex-col min-h-screen",
             ),

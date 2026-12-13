@@ -4,9 +4,7 @@ import asyncio
 from typing import Any
 
 from fasthtml.common import *
-from fasthtml.common import (
-    Div,
-)
+from fasthtml.common import Div, Span
 from monsterui.all import *
 from starlette.requests import Request
 
@@ -86,13 +84,15 @@ def _get_live_accounts(req: Request) -> list[dict[str, Any]]:
 
 def _render_deploy_result(message: str, is_error: bool = False) -> Any:
     """渲染策略投放结果提示。"""
-    base_cls = "mt-3 rounded-lg px-3 py-2 text-sm"
-    cls = (
-        f"{base_cls} border border-red-200 bg-red-50 text-red-600"
-        if is_error
-        else f"{base_cls} border border-green-200 bg-green-50 text-green-600"
+    color = "border-red-200 text-red-700" if is_error else "border-emerald-200 text-emerald-800"
+    return Div(
+        Span("!" if is_error else "✓", aria_hidden="true", cls="font-semibold"),
+        Span(message, cls="min-w-0 break-all"),
+        role="alert" if is_error else "status",
+        id="deploy-result",
+        cls=f"mt-3 flex items-start gap-2 rounded-md border bg-white px-3 py-2 text-sm {color}",
+        hx_swap_oob="true",
     )
-    return Div(message, id="deploy-result", cls=cls, hx_swap_oob="true")
 
 
 def _load_backtest_run_config(portfolio_id: str) -> tuple[dict[str, Any], dict[str, Any] | None]:

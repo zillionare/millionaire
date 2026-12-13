@@ -2,23 +2,8 @@
 
 from typing import Any
 
-from fasthtml.common import *
-from fasthtml.common import (
-    A,
-    Div,
-    Thead,
-    Tr,
-)
-from monsterui.all import *
-from monsterui.all import (
-    H3,
-    Button,
-    Table,
-    Tbody,
-    Td,
-    Th,
-    UkIcon,
-)
+from fasthtml.common import H3, A, Button, Div, Table, Tbody, Td, Th, Thead, Tr
+from monsterui.all import UkIcon
 
 from quantide.core.enums import OrderSide, OrderStatus
 from quantide.data.models import Order, Position
@@ -45,10 +30,7 @@ def _position_row(p: Any) -> Any:
             Button(
                 "卖出",
                 type="button",
-                cls=(
-                    "position-sell-btn uk-button uk-button-small "
-                    "bg-green-600 text-white hover:bg-green-700"
-                ),
+                cls="position-sell-btn q-btn q-btn--sm q-btn--sell",
             )
         ),
         cls="trade-position-row cursor-pointer",
@@ -82,25 +64,28 @@ def PositionTable(positions: list[Position], hx_swap_oob: bool = False) -> Any:
 
     return Div(
         Div(
-            H3("持仓明细", cls="text-lg font-semibold text-gray-900 dark:text-white"),
+            H3("持仓明细", cls="text-base font-semibold"),
             Button(
                 UkIcon("refresh-cw", size=16),
                 " 刷新",
-                cls="uk-button uk-button-primary uk-button-small",
-                style="background-color: #d32f2f;",
+                type="button",
+                cls="q-btn q-btn--sm gap-1",
                 hx_get="/trade/positions",
                 hx_target="#position-table",
                 hx_swap="outerHTML",
             ),
-            cls="flex items-center justify-between mb-4 px-6 pt-4",
+            cls="flex items-center justify-between px-4 py-3",
         ),
-        Table(
-            Thead(Tr(*[Th(h, cls="text-xs font-bold bg-gray-50") for h in headers])),
-            Tbody(*rows),
-            cls="uk-table uk-table-divider uk-table-small uk-table-hover",
+        Div(
+            Table(
+                Thead(Tr(*(Th(h) for h in headers))),
+                Tbody(*rows),
+                cls="q-table whitespace-nowrap tabular-nums",
+            ),
+            cls="overflow-x-auto",
         ),
         id="position-table",
-        cls="bg-white dark:bg-gray-800 rounded-lg shadow mb-6 overflow-hidden",
+        cls="card overflow-hidden",
         hx_get="/trade/positions",
         hx_trigger="every 3s [document.visibilityState === 'visible']",
         hx_swap="outerHTML",
@@ -147,7 +132,8 @@ def _today_order_row(o: Any) -> Any:
         Td(
             Button(
                 "撤单",
-                cls="uk-button uk-button-small uk-button-default",
+                type="button",
+                cls="q-btn q-btn--sm",
                 hx_post=f"/trade/cancel/{o.qtoid}",
                 hx_target="#trade-toast-slot",
                 hx_confirm="确定要撤单吗？",
@@ -178,25 +164,28 @@ def TodayOrdersTable(orders: list[Order], hx_swap_oob: bool = False) -> Any:
 
     return Div(
         Div(
-            H3("当日委托", cls="text-lg font-semibold text-gray-900 dark:text-white"),
+            H3("当日委托", cls="text-base font-semibold"),
             Button(
                 UkIcon("refresh-cw", size=16),
                 " 刷新",
-                cls="uk-button uk-button-primary uk-button-small",
-                style="background-color: #d32f2f;",
+                type="button",
+                cls="q-btn q-btn--sm gap-1",
                 hx_get="/trade/orders",
                 hx_target="#today-orders",
                 hx_swap="outerHTML",
             ),
-            cls="flex items-center justify-between mb-4 px-6 pt-4",
+            cls="flex items-center justify-between px-4 py-3",
         ),
-        Table(
-            Thead(Tr(*[Th(h, cls="text-xs font-bold bg-gray-50") for h in headers])),
-            Tbody(*rows),
-            cls="uk-table uk-table-divider uk-table-small uk-table-hover",
+        Div(
+            Table(
+                Thead(Tr(*(Th(h) for h in headers))),
+                Tbody(*rows),
+                cls="q-table whitespace-nowrap tabular-nums",
+            ),
+            cls="overflow-x-auto",
         ),
         id="today-orders",
-        cls="bg-white dark:bg-gray-800 rounded-lg shadow overflow-hidden",
+        cls="card overflow-hidden",
         **({"hx_swap_oob": "true"} if hx_swap_oob else {}),
     )
 

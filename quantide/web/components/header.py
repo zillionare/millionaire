@@ -94,7 +94,7 @@ def _nav_link(
         }
     return A(
         display_text,
-        href=url,
+        href=None if item.get("disabled") else url,
         cls=(
             "inline-flex h-16 items-center px-4 text-sm font-medium transition "
             + (active_cls if is_active else inactive_cls)
@@ -108,7 +108,22 @@ def _build_nav_links(
     nav_items: Sequence[tuple[str, str] | Mapping[str, Any]], active_title: str
 ) -> list[Any]:
     """Build header links in the configured order."""
-    return [_nav_link(index, item, active_title) for index, item in enumerate(nav_items or [])]
+    return [
+        paper_nav_link(item, active_title)
+        if isinstance(item, dict) and item.get("title") == "仿真"
+        else _nav_link(index, item, active_title)
+        for index, item in enumerate(nav_items or [])
+    ]
+
+
+def paper_nav_link(item: Mapping[str, Any], active_title: str, *, refresh: bool = False) -> Any:
+    """Keep the same swap target when a single account becomes a dropdown."""
+    return Div(
+        _nav_link(-1, item, active_title),
+        id="paper-nav-entry",
+        cls="inline-flex items-center",
+        hx_swap_oob="true" if refresh else None,
+    )
 
 
 def _build_alert_button(
@@ -414,7 +429,7 @@ def header_component(
                     cls="mt-4 block text-lg font-semibold text-gray-900 text-center",
                 ),
                 Span(
-                    "当前尚未启用 gateway，因此还不能进入实盘或仿真交易。请先完成交易网关配置。",
+                    "实盘交易需要先启用交易网关。",
                     cls="mt-2 block text-sm leading-6 text-gray-600 text-center",
                 ),
                 Div(
@@ -444,7 +459,9 @@ def header_component(
             id="gateway-required-modal",
             cls="fixed inset-0 z-[60] hidden items-center justify-center bg-black/40 px-4",
             onclick="if(event.target===this){closeGatewayRequiredModal()}",
-        ),
+        )
+        if any(_normalize_nav_item(item).get("requires_gateway") for item in nav_items or [])
+        else None,
         Div(id="global-reset-password-modal-container"),
         _header_script(),
         id="layout-header",

@@ -5,20 +5,18 @@ from typing import Any
 
 from fasthtml.common import *
 from fasthtml.common import (
+    Button,
     Div,
+    Input,
+    Label,
     P,
-    Span,
     Th,
     Thead,
     Tr,
-    to_xml,
-)
-from monsterui.all import *
-from monsterui.all import (
-    Button,
-    Input,
 )
 from starlette.requests import Request
+
+from quantide.web.layouts.response import render_layout
 
 
 def _get_active_account(req: Request) -> tuple[str, str] | None:
@@ -41,42 +39,45 @@ def DateRangePicker(start_date: str = "", end_date: str = "") -> Any:
 
     return Div(
         Div(
-            Span("开始日期", cls="text-sm text-gray-600 mr-2"),
+            Label("开始日期", cls="q-label", **{"for": "history-start-date"}),
             Input(
                 type="date",
                 name="start_date",
+                id="history-start-date",
                 value=start_date,
-                cls="px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-red-500",
+                cls="q-input",
             ),
-            cls="flex items-center",
+            cls="flex min-w-0 flex-1 flex-col sm:flex-none",
         ),
         Div(
-            Span("结束日期", cls="text-sm text-gray-600 mr-2"),
+            Label("结束日期", cls="q-label", **{"for": "history-end-date"}),
             Input(
                 type="date",
                 name="end_date",
+                id="history-end-date",
                 value=end_date,
-                cls="px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-red-500",
+                cls="q-input",
             ),
-            cls="flex items-center ml-4",
+            cls="flex min-w-0 flex-1 flex-col sm:flex-none sm:ml-3",
         ),
         Button(
             "查询",
             type="submit",
-            cls="ml-4 px-4 py-2 bg-[#e41815] text-white rounded-lg hover:bg-[#c91412]",
+            cls="q-btn sm:ml-3",
         ),
-        cls="flex items-center mb-6",
+        cls="flex flex-col gap-3 mb-6 sm:flex-row sm:flex-wrap sm:items-end sm:gap-0",
     )
 
 
-def UnselectedHistory(layout: Any) -> Any:
+def UnselectedHistory(layout: Any, request: Request) -> Any:
     """Render the common empty state before an account has been selected."""
-    from starlette.responses import HTMLResponse
-
     layout.set_main_block(
-        lambda: Div(P("请先选择活动账户", cls="text-gray-500 text-center py-8"), cls="p-6")
+        lambda: Div(
+            P("请先选择活动账户", cls="text-center py-8 text-gray-500"),
+            cls="card card--padded m-6",
+        )
     )
-    return HTMLResponse(to_xml(layout.render()))
+    return render_layout(request, layout)
 
 
 def HistoryTableHeader(labels: Any, left_columns: Any = 4) -> Any:
@@ -84,16 +85,16 @@ def HistoryTableHeader(labels: Any, left_columns: Any = 4) -> Any:
     return Thead(
         Tr(
             *[
-                Th(
-                    label,
-                    cls="pb-3 font-medium " + ("text-left" if i < left_columns else "text-right"),
-                )
+                Th(label, cls="text-left" if i < left_columns else "text-right")
                 for i, label in enumerate(labels)
             ],
-            cls="text-sm text-gray-600 border-b",
+            cls="text-sm",
         )
     )
 
 
 def EmptyHistory(message: Any) -> Any:
-    return Div(P(message, cls="text-gray-500 text-center py-8"), cls="bg-white rounded-lg shadow")
+    return Div(
+        P(message, cls="text-center py-8 text-gray-500"),
+        cls="card card--padded",
+    )

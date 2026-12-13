@@ -4,23 +4,16 @@ from typing import Any
 
 from fasthtml.common import *
 from fasthtml.common import (
-    Div,
-    P,
-    Thead,
-    Tr,
-    to_xml,
-)
-from monsterui.all import *
-from monsterui.all import (
     H1,
+    Div,
     Form,
+    P,
     Table,
     Tbody,
     Td,
-    Th,
+    Tr,
 )
 from starlette.requests import Request
-from starlette.responses import HTMLResponse
 
 from quantide.core.enums import BrokerKind
 from quantide.data.sqlite import db
@@ -28,12 +21,14 @@ from quantide.web.components.history_filters import (
     DateRangePicker as DateRangePicker,
 )
 from quantide.web.components.history_filters import (
+    HistoryTableHeader,
     UnselectedHistory,
 )
 from quantide.web.components.history_filters import (
     _get_active_account as _get_active_account,
 )
 from quantide.web.layouts.main import MainLayout
+from quantide.web.layouts.response import render_layout
 from quantide.web.pages.history_common import (
     display_name,
     history_date_range,
@@ -50,55 +45,59 @@ def PositionTable(positions: list[dict[str, Any]]) -> Any:
     """持仓表格"""
     if not positions:
         return Div(
-            P("暂无持仓数据", cls="text-gray-500 text-center py-8"),
-            cls="bg-white rounded-lg shadow",
+            P("暂无持仓数据", cls="text-center py-8 text-gray-500"),
+            cls="card card--padded",
         )
 
     return Div(
         Table(
-            Thead(
-                Tr(
-                    Th("日期", cls="pb-3 font-medium text-left"),
-                    Th("代码", cls="pb-3 font-medium text-left"),
-                    Th("名称", cls="pb-3 font-medium text-left"),
-                    Th("持仓数量", cls="pb-3 font-medium text-right"),
-                    Th("成本价", cls="pb-3 font-medium text-right"),
-                    Th("当前价", cls="pb-3 font-medium text-right"),
-                    Th("市值", cls="pb-3 font-medium text-right"),
-                    Th("盈亏", cls="pb-3 font-medium text-right"),
-                    Th("盈亏率", cls="pb-3 font-medium text-right"),
-                ),
-                cls="text-sm text-gray-600 border-b",
+            HistoryTableHeader(
+                [
+                    "日期",
+                    "代码",
+                    "名称",
+                    "持仓数量",
+                    "成本价",
+                    "当前价",
+                    "市值",
+                    "盈亏",
+                    "盈亏率",
+                ],
+                left_columns=3,
             ),
             Tbody(
                 *[
                     Tr(
-                        Td(pos.get("dt", ""), cls="py-3 text-sm"),
-                        Td(pos.get("asset", ""), cls="py-3 text-sm font-medium"),
-                        Td(pos.get("name", ""), cls="py-3 text-sm text-gray-500"),
-                        Td(f"{pos.get('shares', 0):,}", cls="py-3 text-sm text-right"),
-                        Td(f"{pos.get('cost_price', 0):.2f}", cls="py-3 text-sm text-right"),
-                        Td(f"{pos.get('current_price', 0):.2f}", cls="py-3 text-sm text-right"),
+                        Td(pos.get("dt", ""), cls="whitespace-nowrap"),
+                        Td(pos.get("asset", ""), cls="font-medium whitespace-nowrap"),
+                        Td(pos.get("name", ""), cls="text-gray-500"),
+                        Td(f"{pos.get('shares', 0):,}", cls="text-right whitespace-nowrap"),
+                        Td(f"{pos.get('cost_price', 0):.2f}", cls="text-right whitespace-nowrap"),
+                        Td(
+                            f"{pos.get('current_price', 0):.2f}", cls="text-right whitespace-nowrap"
+                        ),
                         Td(
                             f"{pos.get('market_value', 0) / 10000:.2f}万",
-                            cls="py-3 text-sm text-right",
+                            cls="text-right whitespace-nowrap",
                         ),
                         Td(
                             f"{pos.get('pnl', 0) / 10000:.2f}万",
-                            cls=(f"py-3 text-sm text-right {profit_text(pos.get('pnl', 0))}"),
+                            cls=(f"text-right whitespace-nowrap {profit_text(pos.get('pnl', 0))}"),
                         ),
                         Td(
                             f"{pos.get('pnl_pct', 0) * 100:.2f}%",
-                            cls=(f"py-3 text-sm text-right {profit_text(pos.get('pnl_pct', 0))}"),
+                            cls=(
+                                f"text-right whitespace-nowrap {profit_text(pos.get('pnl_pct', 0))}"
+                            ),
                         ),
                     )
                     for pos in positions
                 ],
                 cls="text-sm",
             ),
-            cls="w-full",
+            cls="q-table",
         ),
-        cls="bg-white rounded-lg shadow overflow-hidden",
+        cls="card overflow-x-auto",
     )
 
 
@@ -108,10 +107,10 @@ def HistoryPositionsPage(
     """历史持仓页面内容"""
     return Div(
         Div(
-            H1("历史持仓", cls="text-2xl font-bold text-gray-900"),
+            H1("历史持仓", cls="page__title"),
             P(
                 f"当前账户: {account_name}" if account_name else "",
-                cls="text-sm text-gray-500 mt-1",
+                cls="page__subtitle",
             ),
             cls="mb-6",
         ),
@@ -122,7 +121,7 @@ def HistoryPositionsPage(
             cls="mb-6",
         ),
         PositionTable(positions),
-        cls="p-6",
+        cls="px-4 py-6 sm:px-6",
     )
 
 
@@ -136,7 +135,7 @@ def history_positions_list(request: Request) -> Any:
     # 获取活动账户
     active = _get_active_account(request)
     if not active:
-        return UnselectedHistory(layout)
+        return UnselectedHistory(layout, request)
 
     kind, account_id = active
 
@@ -164,7 +163,7 @@ def history_positions_list(request: Request) -> Any:
     layout.set_main_block(
         lambda: HistoryPositionsPage(positions, start_date, end_date, account_name)
     )
-    return HTMLResponse(to_xml(layout.render()))
+    return render_layout(request, layout)
 
 
 def _history_position_row(row: Any) -> Any:

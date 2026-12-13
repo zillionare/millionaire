@@ -364,30 +364,16 @@ def _render_panel_tabs(payload: dict[str, Any], tab_urls: dict[str, str] | None)
     tabs: list[Any] = []
     for key in available:
         label = TRADE_KLINE_PANEL_LABELS.get(key, key)
-        if key == active:
-            tabs.append(
-                Span(
-                    label,
-                    cls="px-2 py-1 text-xs font-semibold text-white bg-gray-700 rounded",
-                )
-            )
-            continue
         url = (tab_urls or {}).get(key)
-        if not url:
-            tabs.append(Span(label, cls="px-2 py-1 text-xs text-gray-500"))
-            continue
-        tabs.append(
-            Button(
-                label,
-                type="button",
-                hx_get=url,
-                hx_target="#modal-container",
-                cls=(
-                    "px-2 py-1 text-xs text-gray-600 border border-gray-300 rounded "
-                    "hover:bg-gray-100"
-                ),
+        cls = "q-btn q-btn--sm"
+        if key == active:
+            tabs.append(Span(label, cls=f"{cls} font-semibold underline", aria_current="true"))
+        elif url:
+            tabs.append(
+                Button(label, type="button", hx_get=url, hx_target="#modal-container", cls=cls)
             )
-        )
+        else:
+            tabs.append(Span(label, cls=cls, aria_disabled="true"))
     return Div(*tabs, cls="flex items-center gap-1 mb-2")
 
 

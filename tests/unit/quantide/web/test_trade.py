@@ -1,7 +1,5 @@
-from quantide.web.services import trade_quote_view as trade_quotes
-from tests.web_assets import script_sources
-
 """测试交易模块页面"""
+
 import datetime
 import re
 import tempfile
@@ -26,14 +24,15 @@ from quantide.data.models import Order, Position
 from quantide.data.sqlite import db as _db
 from quantide.service.registry import BrokerRegistry
 from quantide.service.sim_broker import SimulationBroker
+from quantide.web.services import trade_quote_view as trade_quotes
 from tests.e2e.support.auth_fixture import ensure_test_admin
 from tests.e2e.support.system_settings_session import system_settings_e2e_session
+from tests.web_assets import script_sources
 
 
 @pytest.fixture(scope="module")
 def test_app():
     """创建测试应用"""
-
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
         test_db_path = f.name
 
@@ -193,6 +192,7 @@ def test_app():
         yield app
     finally:
         import os
+
         from quantide.core.scheduler import scheduler
         from quantide.service.livequote import live_quote
 
@@ -263,18 +263,15 @@ class TestTradeMain:
             f"expected 200 or 303, got {response.status_code}; body[:500]={response.text[:500]!r}"
         )
 
-    def test_positions_refresh_route_returns_200(self, test_client):
-        """Issue #29 复盘：原 ``hx_get="/trade/positions"`` 按钮没有对应路由。
-
-        现在补齐 ``trade_positions_refresh``，点击按钮应直接 200。
-        """
-        response = test_client.get("/trade/positions", follow_redirects=False)
-        assert response.status_code in (200, 303)
-
-    def test_orders_refresh_route_returns_200(self, test_client):
-        """``hx_get="/trade/orders"`` 按钮对应路由 (Issue #29)."""
-        response = test_client.get("/trade/orders", follow_redirects=False)
-        assert response.status_code in (200, 303)
+    @pytest.mark.parametrize("endpoint", ["positions", "orders"])
+    def test_table_refresh_keeps_neutral_button(self, test_client, endpoint):
+        """After a partial refresh, the next refresh must still target the same table."""
+        url = f"/trade/{endpoint}"
+        response = test_client.get(url, follow_redirects=False)
+        assert response.status_code == 200
+        button = re.search(rf'<button\b[^>]*hx-get="{url}"[^>]*>', response.text)
+        assert button and 'class="q-btn q-btn--sm gap-1"' in button.group()
+        assert "background-color" not in button.group()
 
 
 class TestPositionsOrdersTabs:
@@ -411,9 +408,16 @@ class TestPositionsOrdersTabsHtmx:
         assert response.status_code == 200
         from quantide.web.pages.trade_main import POSITIONS_TABS_PANEL_ID
 
+        assert response.text.count("<head>") == 1
+        assert "/static/vendor/htmx-1.9.12.min.js" in response.text
+        assert "/static/vendor/franken-ui-2.0.0-core.min.css" in response.text
+        assert "请先配置交易网关" not in response.text
         assert f'id="{POSITIONS_TABS_PANEL_ID}"' in response.text
         assert 'hx-get="/trade?tab=orders"' in response.text
         assert 'hx-push-url="true"' in response.text
+        fragment = test_client.get("/trade?tab=orders", headers={"HX-Request": "true"})
+        assert "<head>" not in fragment.text
+        assert f'id="{POSITIONS_TABS_PANEL_ID}"' in fragment.text
 
 
 class TestTodayOrdersTableWithOrders:
@@ -894,11 +898,11 @@ class TestLoginRoutes:
         assert "Millionaire" in response.text
         assert "策略" in response.text
         assert "系统维护" in response.text
-        assert "实盘" in response.text
-        assert "仿真" in response.text
+        assert "交易(仿真)" in response.text
         assert "重设密码" in response.text
-        assert "showGatewayRequiredModal(event)" in response.text
-        assert "gateway-required-modal" in response.text
+        assert 'id="gateway-required-modal"' not in response.text
+        assert "请先配置交易网关" not in response.text
+        assert 'href="/trade/live/"' not in response.text
         assert "/auth/logout" in response.text
 
     def test_root_redirects_to_strategy_list_when_gateway_unavailable(
@@ -1105,7 +1109,7 @@ class TestLoginRoutes:
         assert 'id="price-change-hint"' in text
         assert 'class="relative flex-1"' in text
         assert "pointer-events-none absolute right-1 top-full pt-1 text-right" in text
-        assert 'class="flex items-start mb-6"' in text
+        assert 'class="flex items-start gap-2 mb-6"' in text
         assert "function updatePriceChangeHint()" in text
         assert "function setLimitPlaceholderPrice(value)" in text
         assert "let lastQuickPricePct = null;" in text
@@ -1631,7 +1635,7 @@ class TestLoginRoutes:
 
         assert 'class="trade-position-row cursor-pointer"' in html
         assert "position-sell-btn" in html
-        assert "bg-green-600 text-white hover:bg-green-700" in html
+        assert "position-sell-btn q-btn q-btn--sm q-btn--sell" in html
         assert 'type="button"' in html
         assert 'data-asset="000001.SZ"' in html
         assert 'data-display="平安银行（000001.SZ）"' in html
@@ -1693,7 +1697,17 @@ class TestLoginRoutes:
         assert 'id="reference-price-panel"' in text
         assert "现价" in text
         assert 'id="trade-lightning-panel"' not in text
-        assert "闪电单仅用于实盘；仿真账户保留普通下单，用于补单与测试。" in text
+        assert "闪电单" not in text
+        assert 'class="trade-paper-quotes"' in text
+        assert set(re.findall(r'<button\b[^>]*data-ref-key="([^"]+)"', text)) == {
+            "current",
+            "close",
+            "ma5",
+            "ma10",
+            "ma20",
+            "ma30",
+            "ma60",
+        }
 
     def test_trade_panel_keeps_estimated_shares_width_aligned_with_value_input(self, test_client):
         """验证预估数量展示框与买入金额输入框使用同一宽度布局。"""
@@ -1812,8 +1826,6 @@ class TestLoginRoutes:
 
     def test_trade_live_quote_returns_cached_live_price(self, test_client, monkeypatch):
         """验证 trade live quote 接口优先返回 live quote 当前价。"""
-        from quantide.web.pages import trade_main as trade_page
-
         monkeypatch.setattr(trade_quotes, "_maybe_start_live_quote", lambda: None)
         monkeypatch.setattr(
             trade_quotes.market_data_hub,
@@ -1833,8 +1845,6 @@ class TestLoginRoutes:
         self, test_client, monkeypatch
     ):
         """MarketDataHub 无快照时不把昨收伪装成现价。"""
-        from quantide.web.pages import trade_main as trade_page
-
         monkeypatch.setattr(trade_quotes, "_maybe_start_live_quote", lambda: None)
         monkeypatch.setattr(trade_quotes.market_data_hub, "get_quote", lambda asset: None)
         monkeypatch.setattr(trade_quotes, "_resolve_trade_reference_close", lambda asset: 11.23)
@@ -1904,8 +1914,6 @@ class TestLoginRoutes:
         self, test_client, monkeypatch
     ):
         """验证参考行情接口返回真实统计值，不足窗口时留空。"""
-        from quantide.web.pages import trade_main as trade_page
-
         bars = pl.DataFrame(
             {
                 "date": [
@@ -1938,8 +1946,6 @@ class TestLoginRoutes:
     ):
         """验证本地行情缺失时会回退到 fetcher 数据。"""
         import pandas as pd
-
-        from quantide.web.pages import trade_main as trade_page
 
         monkeypatch.setattr(
             trade_quotes.daily_bars,
@@ -2295,20 +2301,23 @@ class TestPaperEntry:
         )
         return reg
 
-    def test_simulation_disabled_when_no_paper_accounts(self):
+    def test_simulation_disabled_without_quotes_even_with_account(self, monkeypatch):
         from quantide.web.layouts.main import build_header_menu
 
-        req = SimpleNamespace(scope={"registry": self._sim_registry([])})
+        monkeypatch.setattr("quantide.web.layouts.main.realtime_source", lambda: "none")
+        req = SimpleNamespace(scope={"registry": self._sim_registry([{"id": "sim_a"}])})
         menu = build_header_menu(trade_enabled=True, req=req)
         paper = next(item for item in menu if item.get("title") == "仿真")
 
         assert paper.get("disabled") is True
-        assert paper.get("label_override") == "未配置仿真账户"
-        assert paper.get("title_attr") == "请先在 init wizard 中添加仿真账户"
-        assert paper.get("children") in (None, [])
+        assert paper.get("label_override") == "交易(仿真)"
+        assert paper.get("title_attr") == "未配置实时数据源，无法运行仿真交易"
+        assert not paper.get("url") and not paper.get("children")
 
-    def test_simulation_jumps_directly_with_single_paper_account(self):
+    def test_simulation_jumps_directly_with_single_paper_account(self, monkeypatch):
         from quantide.web.layouts.main import build_header_menu
+
+        monkeypatch.setattr("quantide.web.layouts.main.realtime_source", lambda: "tushare")
 
         reg = self._sim_registry([{"id": "sim_a", "name": "仿真A", "status": True}])
         req = SimpleNamespace(scope={"registry": reg})
@@ -2319,8 +2328,10 @@ class TestPaperEntry:
         assert paper.get("disabled") in (None, False)
         assert not paper.get("children")
 
-    def test_simulation_has_dropdown_with_multiple_paper_accounts(self):
+    def test_simulation_has_dropdown_with_multiple_paper_accounts(self, monkeypatch):
         from quantide.web.layouts.main import build_header_menu
+
+        monkeypatch.setattr("quantide.web.layouts.main.realtime_source", lambda: "tushare")
 
         reg = self._sim_registry(
             [
@@ -2343,20 +2354,16 @@ class TestPaperEntry:
         names = {c["title"] for c in children}
         assert names == {"仿真A", "仿真B", "仿真C"}
 
-    def test_simulation_falls_back_to_disabled_when_registry_unavailable(self, monkeypatch):
+    def test_simulation_opens_with_tencent_before_first_account(self, monkeypatch):
         from quantide.web.layouts import main as main_module
-        from quantide.web.layouts.main import build_header_menu
 
-        class _EmptyRegistry:
-            def list_by_kind(self, kind):
-                return []
-
-        monkeypatch.setattr(main_module, "BrokerRegistry", lambda: _EmptyRegistry())
-        req = SimpleNamespace(scope={})
-        menu = build_header_menu(trade_enabled=True, req=req)
+        monkeypatch.setattr(main_module, "realtime_source", lambda: "tencent")
+        monkeypatch.setattr(main_module, "trial_status", lambda: SimpleNamespace(enabled=True))
+        req = SimpleNamespace(scope={"registry": self._sim_registry([])})
+        menu = main_module.build_header_menu(trade_enabled=False, req=req)
         paper = next(item for item in menu if item.get("title") == "仿真")
-
-        assert paper.get("disabled") is True
+        assert paper["url"] == "/trade/paper/"
+        assert not paper.get("disabled")
 
 
 class TestPaperAccountPage:
@@ -2381,7 +2388,7 @@ class TestPaperAccountPage:
         assert response.headers["location"] == ("/trade?account_id=missing_account_xyz_for_test")
 
     def test_paper_entry_redirects_to_trade_with_account_id(self):
-        """paper 页统一重定向到 /trade，并保留 account_id。"""
+        """Paper 页统一重定向到 /trade，并保留 account_id。"""
         from quantide.web.pages import paper as paper_page
 
         def _build_req(account_id=None):

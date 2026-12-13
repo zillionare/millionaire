@@ -727,11 +727,12 @@
                         if (height <= 0) {
                             return;
                         }
-                        const size = (height - gap * 4) / 5;
+                        const available = form.getBoundingClientRect().width;
+                        const size = Math.min((height - gap * 4) / 5, (available - gap * 3) / 4);
                         const width = size * 4 + gap * 3;
                         const sizePx = size.toFixed(2) + 'px';
                         grid.style.width = width.toFixed(2) + 'px';
-                        grid.style.height = height.toFixed(2) + 'px';
+                        grid.style.height = (size * 5 + gap * 4).toFixed(2) + 'px';
                         grid.style.gridTemplateColumns = 'repeat(4, ' + sizePx + ')';
                         grid.style.gridTemplateRows = 'repeat(5, ' + sizePx + ')';
                         grid.style.gap = gap + 'px';

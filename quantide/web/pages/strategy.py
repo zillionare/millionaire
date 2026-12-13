@@ -29,12 +29,12 @@ from fasthtml.common import (
     Thead,
     Tr,
 )
+from fasthtml.common import Button as ActionButton
 from fasthtml.svg import Path as SvgPath
 from monsterui.all import *
 from monsterui.all import (
     H1,
     H3,
-    Button,
     Card,
     CardBody,
     CardHeader,
@@ -53,7 +53,8 @@ from quantide.service.risk_programs import (
 )
 from quantide.service.runner import BacktestRunner
 from quantide.service.strategy_runtime import strategy_runtime_manager
-from quantide.web.layouts.main import MainLayout
+from quantide.web.components.header import paper_nav_link
+from quantide.web.layouts.main import MainLayout, _build_paper_entry
 from quantide.web.pages.strategy_backtest_config import (
     _append_selected_risk_programs as _append_selected_risk_programs,
 )
@@ -466,7 +467,7 @@ def index(req: Request, session: SessionData) -> Any:
                 Th("名称", cls="px-6 py-3 font-medium whitespace-nowrap"),
                 Th("简介", cls="px-6 py-3 font-medium whitespace-nowrap max-w-md"),
                 Th("版本", cls="px-6 py-3 font-medium whitespace-nowrap"),
-                Th("实现资格", cls="px-6 py-3 font-medium whitespace-nowrap"),
+                Th("风洞验证", cls="px-6 py-3 font-medium whitespace-nowrap"),
                 Th("历史回测", cls="px-6 py-3 font-medium whitespace-nowrap"),
                 Th("最新回测", cls="px-6 py-3 font-medium whitespace-nowrap"),
                 cls="text-left text-sm text-gray-600 border-b border-gray-200",
@@ -603,13 +604,10 @@ def strategy_detail(req: Request, session: SessionData, name: str) -> Any:
     cls = strategies[name]
     params = _get_strategy_default_params(cls)
     detail_actions: list[Any] = [
-        Button(
+        ActionButton(
             "运行回测",
             type="button",
-            cls=(
-                "px-4 py-2 bg-[#e41815] text-white rounded-lg hover:bg-[#c91412] "
-                "text-sm font-medium"
-            ),
+            cls="q-btn",
             hx_get=f"/strategy/{name}/backtest/modal",
             hx_target="#modal-container",
             hx_indicator="#global-loading",
@@ -618,10 +616,7 @@ def strategy_detail(req: Request, session: SessionData, name: str) -> Any:
             "参数优化",
             title="在样本内挑选参数并用样本外区间检验",
             href=f"/strategy/{name}/optimize",
-            cls=(
-                "uk-btn px-4 py-2 bg-[#e41815] text-white rounded-lg hover:bg-[#c91412] "
-                "text-sm font-medium inline-block"
-            ),
+            cls="q-btn",
         ),
     ]
 
@@ -811,8 +806,10 @@ async def deploy_backtest_to_paper(req: Request, portfolio_id: str) -> Any:
     if existing_runtime is not None:
         return (
             Div(id="modal-container"),
+            paper_nav_link(_build_paper_entry(req), "策略", refresh=True),
             _render_deploy_result(
-                f"该回测已在仿真中：{existing_runtime.portfolio_id}，策略ID={existing_runtime.strategy_id}",
+                f"该回测已在仿真中 · 账户 {existing_runtime.portfolio_id}"
+                f" · 策略 {existing_runtime.strategy_id}",
                 is_error=False,
             ),
             _build_backtest_action_cell(
@@ -832,8 +829,9 @@ async def deploy_backtest_to_paper(req: Request, portfolio_id: str) -> Any:
         )
         return (
             Div(id="modal-container"),
+            paper_nav_link(_build_paper_entry(req), "策略", refresh=True),
             _render_deploy_result(
-                f"已转入仿真：{runtime.portfolio_id}，策略ID={runtime.strategy_id}"
+                f"已转入仿真 · 账户 {runtime.portfolio_id} · 策略 {runtime.strategy_id}"
                 + (f"；{warning_message}" if warning_message else ""),
                 is_error=False,
             ),

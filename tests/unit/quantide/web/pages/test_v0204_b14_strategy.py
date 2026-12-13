@@ -13,18 +13,17 @@ Target lines:
 
 from __future__ import annotations
 
-from quantide.web.pages import strategy_report_views
-from quantide.web.pages import strategy_log_views
-from quantide.web.pages import strategy_metrics
-from quantide.web.pages import strategy_scanning
-
-
-import datetime as dt
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from quantide.web.pages import strategy as strategy_mod
+from quantide.web.pages import (
+    strategy_log_views,
+    strategy_metrics,
+    strategy_report_views,
+    strategy_scanning,
+)
 from quantide.web.pages.strategy import (
     _config_modal_html,
     backtest_result,
@@ -34,7 +33,6 @@ from quantide.web.pages.strategy import (
     save_scan_config,
     scan_confirm_modal,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helper: build a fake request
@@ -239,7 +237,7 @@ def _monkeypatch_backtest_helpers(
 
 
 def test_backtest_result_metric_positive_branch(monkeypatch):
-    """metrics with positive value -> 'text-red-600' (line 2436)."""
+    """Metrics with positive value -> 'text-red-600' (line 2436)."""
     metrics = {
         "annual_return": 0.25,  # positive -> red
         "sharpe": 1.5,
@@ -252,7 +250,7 @@ def test_backtest_result_metric_positive_branch(monkeypatch):
 
 
 def test_backtest_result_metric_zero_value_branch(monkeypatch):
-    """metrics with zero value -> 'text-gray-700' branch (else case)."""
+    """Metrics with zero value -> 'text-gray-700' branch (else case)."""
     metrics = {
         "annual_return": 0,  # zero -> gray
         "sharpe": 0,
@@ -263,8 +261,7 @@ def test_backtest_result_metric_zero_value_branch(monkeypatch):
 
 
 def test_backtest_result_positions_multi_date_grouping(monkeypatch):
-    """positions with multiple dates -> date group headers inserted
-    (lines 2808-2814)."""
+    """Group positions under a separate header for each trading day."""
     positions_rows = [
         {
             "dt": "2024-01-02",
@@ -345,12 +342,15 @@ async def test_deploy_backtest_to_paper_success(monkeypatch):
     # _get_backtest_deploy_capabilities may inspect registry; stub it.
     monkeypatch.setattr(strategy_mod, "_get_backtest_deploy_capabilities", lambda req: {})
 
+    monkeypatch.setattr("quantide.web.layouts.main.realtime_source", lambda: "tushare")
+    req.scope["registry"].list_by_kind.return_value = [{"id": "paper-pf-1"}]
     out = await deploy_backtest_to_paper(req, "demo-pf")
-    # Should be a tuple (Div, _render_deploy_result, _build_backtest_action_cell).
     assert isinstance(out, tuple)
     text = " ".join(strategy_mod.to_xml(o) if not isinstance(o, str) else o for o in out)
-    assert "已转入仿真" in text
-    assert "paper-pf-1" in text
+    assert "已转入仿真" in text and 'role="status"' in text
+    nav = next(node for node in out if node.attrs.get("id") == "paper-nav-entry")
+    assert nav.attrs["hx-swap-oob"] == "true"
+    assert "/trade/paper/?account_id=paper-pf-1" in strategy_mod.to_xml(nav)
 
 
 # ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ import re
 from typing import Any
 
 from fasthtml.common import *
+from fasthtml.common import Button as QuoteButton
 from fasthtml.common import (
     Div,
     Span,
@@ -171,11 +172,10 @@ def _reference_price_panel() -> Any:
     """渲染参考价格按钮区。"""
     return Div(
         *[
-            Button(
-                Div(label, cls="text-[11px] text-gray-500 dark:text-gray-400 mb-1"),
-                Div(
-                    "",
-                    cls="text-xs font-medium text-gray-700 dark:text-gray-300 min-h-4",
+            QuoteButton(
+                Span(label, cls="text-xs"),
+                Span(
+                    cls="trade-reference-value text-sm font-medium tabular-nums",
                     id=f"ref-{key}",
                 ),
                 type="button",

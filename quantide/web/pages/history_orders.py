@@ -7,17 +7,12 @@ from fasthtml.common import (
     H1,
     Div,
     Form,
-    Tr,
-    to_xml,
-)
-from monsterui.all import *
-from monsterui.all import (
     Table,
     Tbody,
     Td,
+    Tr,
 )
 from starlette.requests import Request
-from starlette.responses import HTMLResponse
 
 from quantide.data.sqlite import db
 from quantide.web.components.history_filters import (
@@ -32,6 +27,7 @@ from quantide.web.components.history_filters import (
     _get_active_account as _get_active_account,
 )
 from quantide.web.layouts.main import MainLayout
+from quantide.web.layouts.response import render_layout
 from quantide.web.pages.history_common import (
     history_date_range,
     history_rows,
@@ -62,20 +58,20 @@ def OrdersTable(orders: list[dict[str, Any]]) -> Any:
             Tbody(
                 *[
                     Tr(
-                        Td(order.get("tm", ""), cls="py-3 text-sm"),
-                        Td(order.get("asset", ""), cls="py-3 text-sm font-medium"),
-                        Td(order.get("name", ""), cls="py-3 text-sm text-gray-500"),
+                        Td(order.get("tm", ""), cls="whitespace-nowrap"),
+                        Td(order.get("asset", ""), cls="font-medium whitespace-nowrap"),
+                        Td(order.get("name", ""), cls="text-gray-500"),
                         Td(
                             order.get("side", ""),
-                            cls=(f"py-3 text-sm {trade_side_text(order.get('side'))}"),
+                            cls=(f"whitespace-nowrap {trade_side_text(order.get('side'))}"),
                         ),
-                        Td(f"{order.get('price', 0):.2f}", cls="py-3 text-sm text-right"),
-                        Td(f"{order.get('shares', 0):,}", cls="py-3 text-sm text-right"),
-                        Td(f"{order.get('filled', 0):,}", cls="py-3 text-sm text-right"),
+                        Td(f"{order.get('price', 0):.2f}", cls="text-right whitespace-nowrap"),
+                        Td(f"{order.get('shares', 0):,}", cls="text-right whitespace-nowrap"),
+                        Td(f"{order.get('filled', 0):,}", cls="text-right whitespace-nowrap"),
                         Td(
                             order.get("status", ""),
                             cls=(
-                                "py-3 text-sm text-center "
+                                "text-center whitespace-nowrap "
                                 f"{status_colors.get(order.get('status', ''), 'text-gray-600')}"
                             ),
                         ),
@@ -84,9 +80,9 @@ def OrdersTable(orders: list[dict[str, Any]]) -> Any:
                 ],
                 cls="text-sm",
             ),
-            cls="w-full",
+            cls="q-table",
         ),
-        cls="bg-white rounded-lg shadow overflow-hidden",
+        cls="card overflow-x-auto",
     )
 
 
@@ -99,7 +95,7 @@ def history_orders_list(request: Request) -> Any:
 
     active = _get_active_account(request)
     if not active:
-        return UnselectedHistory(layout)
+        return UnselectedHistory(layout, request)
 
     kind, account_id = active
 
@@ -120,7 +116,7 @@ def history_orders_list(request: Request) -> Any:
 
     def main_block() -> Any:
         return Div(
-            Div(H1("历史委托", cls="text-2xl font-bold text-gray-900"), cls="mb-6"),
+            Div(H1("历史委托", cls="page__title"), cls="mb-6"),
             Form(
                 DateRangePicker(start_date, end_date),
                 action="/trade/orders/history",
@@ -128,8 +124,8 @@ def history_orders_list(request: Request) -> Any:
                 cls="mb-6",
             ),
             OrdersTable(orders),
-            cls="p-6",
+            cls="px-4 py-6 sm:px-6",
         )
 
     layout.set_main_block(main_block)
-    return HTMLResponse(to_xml(layout.render()))
+    return render_layout(request, layout)

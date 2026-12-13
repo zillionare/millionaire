@@ -82,6 +82,23 @@ def test_strategy_index_page_omits_runtime_and_risk_panels(monkeypatch, db):
     assert "q-input--search" in html
 
 
+def test_strategy_index_shows_monthly_verification_in_plain_language(monkeypatch, db):
+    from bs4 import BeautifulSoup
+
+    from quantide.strategies.example.lightgbm_1m import LightGBM1MStrategy
+
+    name = LightGBM1MStrategy.STRATEGY_ID
+    monkeypatch.setattr(
+        strategy_page.strategy_loader, "load_from_cache", lambda: {name: LightGBM1MStrategy}
+    )
+    page = BeautifulSoup(to_xml(strategy_page.index(None, {"auth": "admin"})), "html.parser")
+    assert "风洞验证" in [th.get_text(strip=True) for th in page.find_all("th")]
+    badge = page.find(id=f"strategy_qualification_badge_{name}")
+    assert badge.get_text(strip=True) == "官方已验证"
+    assert badge["data-status"] == "RELEASE_QUALIFIED"
+    assert "无需在本地重复验证" in badge["title"]
+
+
 def test_scan_config_modal_describes_builtin_examples_and_setting_only(monkeypatch):
     monkeypatch.setattr(
         strategy_page.strategy_loader,
@@ -648,21 +665,26 @@ def test_normalize_backtest_tab_falls_back_to_overview():
 
 def test_backtest_result_defaults_to_overview_only(monkeypatch):
     monkeypatch.setattr(
-        strategy_report_views, "_resolve_backtest_status", lambda portfolio_id: ("finished", "")
+        strategy_report_views, "_resolve_backtest_status", lambda portfolio_id: ("running", "")
     )
     monkeypatch.setattr(strategy_report_views, "_build_metrics_payload", lambda portfolio_id: {})
+    # The first page can precede the first recorded asset. The filter window
+    # must come from the run, not from whichever frames have arrived so far.
+    monkeypatch.setattr(strategy_report_views, "_build_date_axis", lambda _: [])
     monkeypatch.setattr(
-        strategy_report_views, "_build_date_axis", lambda portfolio_id: ["2024-01-02", "2024-01-03"]
+        strategy_report_views.strategy_runtime_manager,
+        "get_backtest_run_or_resolve",
+        lambda _: SimpleNamespace(start_date="2024-01-02", end_date="2024-06-28", status="running"),
     )
     monkeypatch.setattr(
         strategy_report_views,
         "_build_series_payload",
         lambda portfolio_id, date_axis: {
             "date_axis": date_axis,
-            "total": [1.0, 1.1],
-            "benchmark": [1.0, 1.0],
-            "daily_pnl": [0.0, 0.1],
-            "trade_count": [0, 1],
+            "total": [],
+            "benchmark": [],
+            "daily_pnl": [],
+            "trade_count": [],
         },
     )
     monkeypatch.setattr(strategy_metrics, "_build_trade_rows", lambda portfolio_id, limit=200: [])
@@ -682,6 +704,11 @@ def test_backtest_result_defaults_to_overview_only(monkeypatch):
 
     html = to_xml(strategy_page.backtest_result(FakePageRequest(), {"auth": "admin"}, "demo-pf"))
 
+    from bs4 import BeautifulSoup
+
+    page = BeautifulSoup(html, "html.parser")
+    assert page.select_one("#filter_start")["value"] == "2024-01-02"
+    assert page.select_one("#filter_end")["value"] == "2024-06-28"
     assert 'id="overview"' in html
     assert 'id="trades"' not in html
     assert 'id="positions"' not in html
@@ -1838,6 +1865,7 @@ async def test_run_backtest_rejects_unready_datasets_before_launching(monkeypatc
 def test_strategy_table_keeps_headers_and_actions_on_one_line(monkeypatch):
     """表头与简介列：短字段不换行，简介列限制宽度并正常折行。"""
     from fasthtml.common import to_xml
+
     from quantide.web.pages import strategy as strategy_page
 
     rows = strategy_page._build_strategy_rows(
