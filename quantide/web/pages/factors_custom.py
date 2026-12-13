@@ -33,7 +33,14 @@ from fasthtml.common import (
 from quantide.factors.metadata import FactorDefinition
 from quantide.service.factor_study import CustomStudy
 from quantide.service.factor_tracking import HOLDING_CHOICES, TrackingProfile
-from quantide.web.pages.factors_ui import LOOKBACK_LABELS, PRICE_LABELS, fmt_number, fmt_percent
+from quantide.web.pages.factors_ui import (
+    LOOKBACK_LABELS,
+    PRICE_LABELS,
+    fmt_number,
+    fmt_percent,
+    high_minus_low,
+    historical_direction,
+)
 
 
 def _holding_checks(name: str, selected: tuple[int, ...] | list[int], *, prefix: str = "") -> Div:
@@ -106,10 +113,11 @@ def _result_rows(study: CustomStudy) -> list[Any]:
         Tr(
             Td(f"{result.holding_days} 日"),
             Td(fmt_number(result.rank_ic.mean)),
+            Td(historical_direction(result.rank_ic.mean)),
             Td(fmt_number(result.rank_ic.t_naive, 2)),
             Td(str(result.rank_ic.n_days)),
             Td(str(result.diagnostics.n_valid_pairs)),
-            Td(fmt_percent(result.deciles.d1_minus_d10)),
+            Td(fmt_percent(high_minus_low(result.deciles.as_dict()))),
             Td(str(result.diagnostics.as_of_date or "—")),
         )
         for result in study.results
@@ -122,7 +130,16 @@ def _result_table(study: CustomStudy) -> Table:
             Tr(
                 *[
                     Th(label, cls="px-3 py-2 text-left text-xs text-gray-500")
-                    for label in ("持有期", "RankIC", "t", "有效日", "样本", "D1-D10", "评价截至")
+                    for label in (
+                        "持有期",
+                        "RankIC",
+                        "历史预测方向",
+                        "t",
+                        "有效日",
+                        "样本",
+                        "高低组收益差",
+                        "评价截至",
+                    )
                 ]
             )
         ),

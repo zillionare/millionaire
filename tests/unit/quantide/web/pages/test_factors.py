@@ -34,9 +34,7 @@ def synthetic_panel(monkeypatch):
                 }
             )
     panel = pl.DataFrame(rows)
-    monkeypatch.setattr(
-        factor_study, "load_factor_panel", lambda start, end, **_kwargs: panel
-    )
+    monkeypatch.setattr(factor_study, "load_factor_panel", lambda start, end, **_kwargs: panel)
     monkeypatch.setattr(
         factor_study,
         "trading_days",
@@ -70,6 +68,8 @@ def test_factor_index_opens_from_header(client, isolated_tracking) -> None:
     assert "因子总数" in response.text
     assert "多空年化中位数" in response.text
     assert "纯多年化" in response.text
+    assert "历史预测方向" in response.text
+    assert "D1-D10" not in response.text and "sort=d1d10" not in response.text
     assert "当前 28 / 共 28 个因子" in response.text
     assert "还没有因子跟踪结果" in response.text
     assert "每日 18:45 自动更新" in response.text
@@ -189,6 +189,26 @@ def test_factor_overview_row_links_factor_and_shows_annualized_return() -> None:
     assert "+100.80%" in html
     assert factors_overview.annualized_long_short(view) == pytest.approx(0.504)
     assert factors_overview.annualized_long_only(view) == pytest.approx(1.008)
+
+
+def test_negative_ic_and_group_returns_keep_their_own_signs() -> None:
+    from quantide.web.pages import factors, factors_ui
+
+    view = _tracking_view("normal", -0.042)
+    current = view.current
+    primary = current["primary_metrics"]
+    primary["deciles"] = {"d1_minus_d10": 0.007485298442064589}
+    current["horizon_metrics"] = {"5": primary}
+    meta = FACTOR_METADATA["rs_board_5d"]
+    assert "反向" in str(factors._overview_row(meta, view))
+    assert "-37.73%" in str(factors._overview_row(meta, view))
+    assert "-0.75%" in str(factors._metric_cards(current))
+    assert "-0.75%" in str(factors._horizon_rows(current)[0])
+    assert primary["deciles"]["d1_minus_d10"] > 0
+    assert factors_ui.historical_direction(None) == "—"
+    assert factors_ui.historical_direction(0.0) == "接近零"
+    assert factors_ui.historical_direction(0.01) == "正向"
+    assert factors_ui.high_minus_low({}) is None
 
 
 def test_factor_detail_renders_card_and_report_tabs(client, isolated_tracking) -> None:

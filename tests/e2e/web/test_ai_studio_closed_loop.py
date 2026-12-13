@@ -173,7 +173,7 @@ def test_web_studio_repairs_factor_and_runs_preset(monkeypatch) -> None:
             "风洞体检",
             "自动修复第 1 轮",
             "RankIC",
-            "D1-D10",
+            "高低组收益差",
             "最高相关现有因子",
             "加入因子组合做消融回测",
         ):
@@ -364,7 +364,7 @@ def test_web_studio_real_tools_repair_against_local_market() -> None:
 
         panel = session.client.get(f"/factors/studio/sessions/{session_id}/panel")
         assert panel.status_code == 200
-        for text in ("风洞体检", "自动修复第 1 轮", "RankIC", "D1-D10", "最高相关现有因子"):
+        for text in ("风洞体检", "自动修复第 1 轮", "RankIC", "高低组收益差", "最高相关现有因子"):
             assert text in panel.text
 
         preset = session.client.post(

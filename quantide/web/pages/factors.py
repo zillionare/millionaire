@@ -44,7 +44,6 @@ from quantide.factors.metadata import (
     list_factor_definitions,
 )
 from quantide.factors.registry import factor_metadata, feature_groups, plugin_skipped_entries
-from quantide.factors.research import summarize_ic
 from quantide.service.factor_audit import (
     factor_wind_tunnel_badge,
     latest_report_payload,
@@ -100,6 +99,7 @@ from quantide.web.pages.factors_ui import (
 from quantide.web.pages.factors_ui import (
     PRICE_LABELS as _PRICE_LABELS,
 )
+from quantide.web.pages.factors_ui import direction_summary, high_minus_low, historical_direction
 from quantide.web.pages.factors_ui import (
     fmt_number as _fmt_number,
 )
@@ -112,6 +112,7 @@ from quantide.web.pages.factors_ui import (
 from quantide.web.pages.factors_ui import (
     status_badge as _status_badge,
 )
+from quantide.web.pages.factors_ui import yearly_rows as _yearly_rows
 from quantide.web.pages.wind_tunnel_ui import wind_tunnel_badge, wind_tunnel_card
 from quantide.web.theme import ECHARTS_SRC, AppTheme
 
@@ -200,7 +201,7 @@ def _metric_cards(snapshot: dict[str, Any]) -> Div:
         ("普通 t 值", _fmt_number(rank_ic.get("t_naive"), 2)),
         ("有效交易日", str(rank_ic.get("n_days") or 0)),
         ("有效样本", str(diagnostics.get("n_valid_pairs") or 0)),
-        ("D1-D10", _fmt_percent(deciles.get("d1_minus_d10"))),
+        ("高低组收益差", _fmt_percent(high_minus_low(deciles))),
         ("评价截至", str(diagnostics.get("as_of_date") or "—")),
     ]
     return Div(
@@ -353,26 +354,6 @@ def _rolling(values: list[float], window: int = 20) -> list[float | None]:
     return result
 
 
-def _yearly_rows(daily_ic: list[dict[str, Any]]) -> list[Any]:
-    by_year: dict[str, list[float]] = {}
-    for point in daily_ic:
-        day = str(point.get("date") or "")
-        if len(day) >= 4:
-            by_year.setdefault(day[:4], []).append(float(point["ic"]))
-    rows = []
-    for year, values in sorted(by_year.items()):
-        summary = summarize_ic(values)
-        rows.append(
-            Tr(
-                Td(year),
-                Td(_fmt_number(summary.mean)),
-                Td(_fmt_number(summary.t_naive, 2)),
-                Td(str(summary.n_days)),
-            )
-        )
-    return rows
-
-
 def _scaled(value: Any) -> float | None:
     return None if value is None else float(value) * 100
 
@@ -381,19 +362,19 @@ def _chart_script(factor_id: str, snapshot: dict[str, Any]) -> str:
     primary = snapshot.get("primary_metrics") or {}
     daily = primary.get("daily_ic") or []
     dates = [str(point.get("date")) for point in daily]
-    ics = [float(point["ic"]) * 100 for point in daily]
+    ics = [float(point["ic"]) for point in daily]
     rolling = _rolling(ics)
     deciles = (primary.get("deciles") or {}).get("buckets") or []
     horizons = snapshot.get("horizon_metrics") or {}
     cohort = (snapshot.get("common_cohort") or {}).get("per_horizon") or {}
     horizon_labels = [f"{key}日" for key in horizons]
-    horizon_values = [_scaled((cohort.get(str(key)) or {}).get("mean")) for key in horizons]
+    horizon_values = [(cohort.get(str(key)) or {}).get("mean") for key in horizons]
     safe_id = json.dumps(factor_id)
     payload = {
         "dates": dates,
         "ics": ics,
         "rolling": rolling,
-        "deciles": [f"D{bucket.get('bucket')}" for bucket in deciles],
+        "deciles": [f"第 {bucket.get('bucket')} 组" for bucket in deciles],
         "decile_values": [_scaled(bucket.get("mean_forward")) for bucket in deciles],
         "horizon_labels": horizon_labels,
         "horizon_values": horizon_values,
@@ -409,7 +390,8 @@ def _chart_script(factor_id: str, snapshot: dict[str, Any]) -> str:
   if (typeof echarts === 'undefined') return;
   if (icEl && data.dates.length) {{
     var chart = echarts.init(icEl);
-    chart.setOption({{grid:{{left:45,right:20,top:20,bottom:35}},tooltip:{{trigger:'axis'}},
+    chart.setOption({{grid:{{left:45,right:20,top:38,bottom:35}},tooltip:{{trigger:'axis'}},
+      legend:{{data:['RankIC','20日滚动']}},
       xAxis:{{type:'category',data:data.dates}}, yAxis:{{type:'value'}},
       series:[{{name:'RankIC',type:'line',showSymbol:false,data:data.ics}},
               {{name:'20日滚动',type:'line',showSymbol:false,data:data.rolling}}]}});
@@ -418,7 +400,8 @@ def _chart_script(factor_id: str, snapshot: dict[str, Any]) -> str:
   if (decileEl && data.deciles.length) {{
     var chart2 = echarts.init(decileEl);
     chart2.setOption({{grid:{{left:45,right:20,top:20,bottom:35}},tooltip:{{trigger:'axis'}},
-      xAxis:{{type:'category',data:data.deciles}}, yAxis:{{type:'value'}},
+      xAxis:{{type:'category',data:data.deciles}},
+      yAxis:{{type:'value',axisLabel:{{formatter:'{{value}}%'}}}},
       series:[{{name:'平均前瞻收益(%)',type:'bar',data:data.decile_values}}]}});
     window.addEventListener('resize', function(){{chart2.resize();}});
   }}
@@ -426,7 +409,7 @@ def _chart_script(factor_id: str, snapshot: dict[str, Any]) -> str:
     var chart3 = echarts.init(horizonEl);
     chart3.setOption({{grid:{{left:45,right:20,top:20,bottom:35}},tooltip:{{trigger:'axis'}},
       xAxis:{{type:'category',data:data.horizon_labels}}, yAxis:{{type:'value'}},
-      series:[{{name:'RankIC(%)',type:'line',data:data.horizon_values}}]}});
+      series:[{{name:'RankIC',type:'line',data:data.horizon_values}}]}});
     window.addEventListener('resize', function(){{chart3.resize();}});
   }}
 }})();
@@ -478,10 +461,11 @@ def _horizon_rows(current: dict[str, Any]) -> list[Any]:
             Tr(
                 Td(f"{holding} 日"),
                 Td(_fmt_number(rank_ic.get("mean"))),
+                Td(historical_direction(rank_ic.get("mean"))),
                 Td(_fmt_number(rank_ic.get("t_naive"), 2)),
                 Td(str(rank_ic.get("n_days") or 0)),
                 Td(str(diagnostics.get("n_valid_pairs") or 0)),
-                Td(_fmt_percent(deciles.get("d1_minus_d10"))),
+                Td(_fmt_percent(high_minus_low(deciles))),
                 Td(str(diagnostics.get("as_of_date") or "—")),
             )
         )
@@ -514,6 +498,10 @@ def _report_charts(meta: FactorDefinition, cohort: dict[str, Any]) -> Div:
         ),
         Div(
             P("十分位平均前瞻收益", cls="mb-2 text-sm font-medium text-gray-700"),
+            P(
+                "按因子值从低到高分组。第 1 组最低，第 10 组最高；组号不是持有天数。",
+                cls="text-xs text-gray-500",
+            ),
             Div(id=f"factor-decile-{meta.factor_id}", cls="h-64 w-full"),
             cls="rounded-xl border border-gray-100 bg-white p-4 shadow-sm",
         ),
@@ -533,10 +521,11 @@ def _report_details(rows: list[Any], daily: list[dict[str, Any]]) -> Details:
                         for label in (
                             "持有期",
                             "RankIC",
+                            "历史预测方向",
                             "t",
                             "有效日",
                             "样本",
-                            "D1-D10",
+                            "高低组收益差",
                             "评价截至",
                         )
                     ]
@@ -547,7 +536,7 @@ def _report_details(rows: list[Any], daily: list[dict[str, Any]]) -> Details:
         ),
         P("年度 RankIC", cls="mt-4 text-xs font-medium text-gray-500"),
         Table(
-            Thead(Tr(Th("年份"), Th("RankIC"), Th("t"), Th("有效日"))),
+            Thead(Tr(Th("年份"), Th("RankIC"), Th("历史预测方向"), Th("t"), Th("有效日"))),
             Tbody(*_yearly_rows(daily)),
             cls="mt-2 w-full text-sm",
         ),
@@ -560,8 +549,8 @@ def _reading_guide() -> Details:
         Summary("指标怎么读", cls="cursor-pointer text-sm font-medium text-gray-700"),
         P(
             "RankIC 是同日因子排名与未来收益排名的相关性；t 为普通 t 值，"
-            "未调整序列相关和多次选择。D1 是最低组、D10 是最高组；"
-            "持有期结果只使用已成熟的前瞻收益。IC 不等于策略净收益。",
+            "未调整序列相关和多次选择。高低组收益差按第 10 组减第 1 组计算，"
+            "仅使用两组均有数据的日期，未年化。IC 不等于策略净收益。",
             cls="mt-2 text-sm leading-6 text-gray-600",
         ),
         cls="mt-4 rounded-xl border border-gray-100 bg-white p-4 shadow-sm",
@@ -597,6 +586,7 @@ def _report_tab(
             run_url=f"/factors/{meta.factor_id}/audit/run",
             export_url=f"/factors/{meta.factor_id}/audit/export",
         ),
+        direction_summary(meta, current),
         _metric_cards(current),
         Div(
             H2("检验报告", cls="text-lg font-semibold text-gray-900"),

@@ -17,7 +17,13 @@ from quantide.factors.registry import feature_groups
 from quantide.service.factor_audit import factor_wind_tunnel_badge
 from quantide.service.factor_tracking import TrackingView
 from quantide.web.components.data_tables import DatasetTable
-from quantide.web.pages.factors_ui import fmt_number, fmt_percent, fmt_time
+from quantide.web.pages.factors_ui import (
+    fmt_number,
+    fmt_percent,
+    fmt_time,
+    high_minus_low,
+    historical_direction,
+)
 from quantide.web.pages.wind_tunnel_ui import wind_tunnel_badge
 
 _SORTABLE_COLUMNS = {
@@ -26,7 +32,6 @@ _SORTABLE_COLUMNS = {
     "annual_long": "纯多年化",
     "t": "t 值",
     "days": "有效日",
-    "d1d10": "D1-D10",
 }
 _TRADING_DAYS = 252
 
@@ -48,14 +53,8 @@ def annualized_long_short(view: TrackingView) -> float | None:
     deciles, holding_days = _primary_deciles(view)
     if holding_days is None:
         return None
-    d1 = deciles.get("d1_mean_common")
-    d10 = deciles.get("d10_mean_common")
-    spread: float | None
-    if d1 is not None and d10 is not None:
-        spread = float(d10) - float(d1)
-    elif deciles.get("d1_minus_d10") is not None:
-        spread = -float(deciles["d1_minus_d10"])
-    else:
+    spread = high_minus_low(deciles)
+    if spread is None:
         return None
     annualized = spread * _TRADING_DAYS / holding_days
     return annualized if math.isfinite(annualized) else None
@@ -91,8 +90,6 @@ def _sort_value(view: TrackingView, key: str) -> float | None:
         return (primary.get("rank_ic") or {}).get("t_naive")
     if key == "days":
         return (primary.get("rank_ic") or {}).get("n_days")
-    if key == "d1d10":
-        return (primary.get("deciles") or {}).get("d1_minus_d10")
     return None
 
 
@@ -305,7 +302,7 @@ def overview_row(meta: FactorDefinition, view: TrackingView) -> Any:
     primary = current.get("primary_metrics") or {}
     rank_ic = primary.get("rank_ic") or {}
     diagnostics = primary.get("diagnostics") or {}
-    deciles = primary.get("deciles") or {}
+    holding = primary.get("holding_days") or view.profile.primary_holding_days
     annualized = annualized_long_short(view)
     long_only = annualized_long_only(view)
     wind_badge = factor_wind_tunnel_badge(meta.factor_id)
@@ -346,6 +343,9 @@ def overview_row(meta: FactorDefinition, view: TrackingView) -> Any:
             cls="px-4 py-3 text-right font-medium tabular-nums whitespace-nowrap",
         ),
         Td(
+            historical_direction(rank_ic.get("mean")), cls="px-3 py-3 text-center whitespace-nowrap"
+        ),
+        Td(
             fmt_percent(annualized),
             cls=(
                 "px-4 py-3 text-right font-medium tabular-nums whitespace-nowrap "
@@ -368,11 +368,7 @@ def overview_row(meta: FactorDefinition, view: TrackingView) -> Any:
             cls="px-4 py-3 text-right tabular-nums whitespace-nowrap",
         ),
         Td(
-            fmt_percent(deciles.get("d1_minus_d10")),
-            cls="px-4 py-3 text-right tabular-nums whitespace-nowrap",
-        ),
-        Td(
-            f"{view.profile.primary_holding_days} 日",
+            f"{holding} 日",
             cls="px-4 py-3 text-right tabular-nums whitespace-nowrap",
         ),
         Td(
@@ -394,20 +390,21 @@ def metric_guide() -> Details:
         ("分组", "因子所属的研究分组，用于筛选同类因子，不参与评分。"),
         ("RankIC", "每日因子排名与未来收益排名的相关系数均值；绝对值越大信号越强。"),
         (
+            "历史预测方向",
+            "按主持有期的 RankIC 均值判断：正向表示高分股倾向于跑赢，反向则相反。"
+            "四位小数为零时显示接近零。仅描述历史样本。",
+        ),
+        (
             "多空年化",
-            "按 D10-D1 的持有期平均收益线性年化（×252/持有期），用于横向比较，"
+            "按最高组减最低组的持有期平均收益差线性年化（×252/持有期），用于横向比较，"
             "不是可直接交易的组合收益。",
         ),
         (
             "纯多年化",
-            "按 D10 组合的持有期平均收益线性年化；包含市场 beta，不能与多空收益直接比较。",
+            "按因子值最高组的持有期平均收益线性年化；包含市场 beta，不能与多空收益直接比较。",
         ),
         ("t 值", "RankIC 均值的普通 t 值；越大越显著，但未校正自相关和多重检验。"),
         ("有效日", "参与统计的有效交易日数量，过少时结论不稳定。"),
-        (
-            "D1-D10",
-            "D1 减 D10 的持有期平均前瞻收益差，保持原始持有期，未年化；符号与多空年化相反。",
-        ),
         ("持有期", "评价使用的前瞻收益窗口；不同持有期的结果不能直接横向比较。"),
         (
             "数据 / 更新",
@@ -457,11 +454,12 @@ def overview_table(
             description="每日因子排名与未来收益排名的相关系数均值；绝对值越大信号越强。",
             **sort_args,
         ),
+        _header_label("历史预测方向", "主持有期 RankIC 的方向，仅描述历史样本，不代表未来表现。"),
         _sort_header(
             "多空年化",
             "annual",
             description=(
-                "按 D10-D1 的持有期平均收益线性年化；仅用于量级比较，不是可直接交易的组合收益。"
+                "按因子值最高组减最低组的持有期平均收益差线性年化；仅用于量级比较，不是可直接交易的组合收益。"
             ),
             **sort_args,
         ),
@@ -469,7 +467,7 @@ def overview_table(
             "纯多年化",
             "annual_long",
             description=(
-                "按 D10 组合的持有期平均收益线性年化；包含市场 beta，不能与多空收益直接比较。"
+                "按因子值最高组的持有期平均收益线性年化；包含市场 beta，不能与多空收益直接比较。"
             ),
             **sort_args,
         ),
@@ -483,14 +481,6 @@ def overview_table(
             "有效日",
             "days",
             description="参与统计的有效交易日数量。",
-            **sort_args,
-        ),
-        _sort_header(
-            "D1-D10",
-            "d1d10",
-            description=(
-                "D1 减 D10 的持有期平均前瞻收益差，未年化；正数表示最低组跑赢，符号与多空年化相反。"
-            ),
             **sort_args,
         ),
         _header_label("持有期", "当前评价使用的前瞻收益窗口。"),

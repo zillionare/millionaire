@@ -29,6 +29,8 @@ from fasthtml.common import (
 )
 from fasthtml.common import Button as ActionButton
 
+from quantide.web.pages.factors_ui import high_minus_low
+
 
 def number(value: Any, digits: int = 3) -> str:
     try:
@@ -109,12 +111,12 @@ def ic_table(item: dict[str, Any]) -> Any:
                 Td(str(row.get("holding_days") or "—")),
                 Td(number(rank.get("mean"), 4)),
                 Td(number(rank.get("icir"), 3)),
-                Td(percent(deciles.get("d1_minus_d10"))),
+                Td(percent(high_minus_low(deciles))),
                 Td(str(row.get("as_of_date") or "—")),
             )
         )
     return Table(
-        Thead(Tr(Th("持有期"), Th("RankIC"), Th("ICIR"), Th("D1-D10"), Th("截至"))),
+        Thead(Tr(Th("持有期"), Th("RankIC"), Th("ICIR"), Th("高低组收益差"), Th("截至"))),
         Tbody(*body),
         cls="mt-2 w-full text-left text-xs",
     )
