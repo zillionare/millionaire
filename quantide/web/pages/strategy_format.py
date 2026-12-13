@@ -429,10 +429,10 @@ def _coerce_form_value(raw: object) -> str | bool | int | float | None:
         return text
 
 
-def strategy_close_button(label: str = "关闭", **attrs: object) -> Any:
-    return Button(
-        label, type="button", cls="btn btn-ghost", onclick=STRATEGY_MODAL_CLOSE_JS, **attrs
-    )
+def strategy_close_button(
+    label: str = "关闭", *, cls: str = "btn btn-ghost", **attrs: object
+) -> Any:
+    return Button(label, type="button", cls=cls, onclick=STRATEGY_MODAL_CLOSE_JS, **attrs)
 
 
 def strategy_close_footer() -> Any:

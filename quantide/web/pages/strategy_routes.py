@@ -15,6 +15,10 @@ BENCHMARK_ASSET = "000300.SH"
 TRADE_PAIRS_PAGE_SIZE = 50
 
 
+#: One "每日持仓" page holds this many trading days; a day is never split.
+POSITION_DAYS_PAGE_SIZE = 10
+
+
 TRADE_SORT_BUY_TIME = "buy_time"
 
 

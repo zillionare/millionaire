@@ -52,7 +52,9 @@ def _paper_count_for(portfolio_id: str) -> int:
 
 
 def _paper_account_count() -> int:
-    rows = db.query("SELECT portfolio_id FROM portfolios WHERE kind = ?", [BrokerKind.SIMULATION.value])
+    rows = db.query(
+        "SELECT portfolio_id FROM portfolios WHERE kind = ?", [BrokerKind.SIMULATION.value]
+    )
     return len(list(rows)) if rows is not None else 0
 
 
@@ -85,7 +87,9 @@ def test_anonymous_cannot_trigger_gate_recheck(anonymous_initialized_client) -> 
 
 @pytest.mark.e2e
 @pytest.mark.e2e_paper
-def test_nondefault_web_backtest_deploys_qualified_builtin_and_refuses_tamper(paper_session) -> None:
+def test_nondefault_web_backtest_deploys_qualified_builtin_and_refuses_tamper(
+    paper_session,
+) -> None:
     """A release-qualified built-in deploys with no local PASS, across legal changes.
 
     Deploy is gated on implementation qualification + legality, not on an exact-run
@@ -145,7 +149,9 @@ def test_nondefault_web_backtest_deploys_qualified_builtin_and_refuses_tamper(pa
         # 2. The finished built-in is deploy-eligible on qualification, with no local PASS.
         report_page = client.get(redirect_url)
         assert report_page.status_code == 200
-        assert "PASS · 通过" in report_page.text
+        assert 'data-status="PASS"' in report_page.text
+        assert "可以转入仿真" in report_page.text
+        assert "PASS · 通过" not in report_page.text
         assert f'action="/strategy/backtest/{portfolio_id}/gate/check"' in report_page.text
 
         # 3. Deploy modal prefills the persisted initial_cash & fee.

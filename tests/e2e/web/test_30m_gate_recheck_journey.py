@@ -102,17 +102,13 @@ def _edit_minute_close(market_home: Path, delta: float) -> None:
     path = market_home / MINUTE_PART
     frame = pl.read_parquet(path)
     edited = frame.with_columns(
-        pl.when(
-            (pl.col("asset") == ASSET)
-            & (pl.col("date") == dt.datetime(2024, 1, 5, 14, 0))
-        )
+        pl.when((pl.col("asset") == ASSET) & (pl.col("date") == dt.datetime(2024, 1, 5, 14, 0)))
         .then(pl.col("close") + delta)
         .otherwise(pl.col("close"))
         .alias("close")
     )
     assert edited["close"].sum() != frame["close"].sum()
     edited.write_parquet(path)
-
 
 
 @pytest.mark.e2e
@@ -186,7 +182,9 @@ def test_real_30m_backtest_qualifies_once_then_deploys_across_legal_changes(
 
         report_page = client.get(report_url)
         assert report_page.status_code == 200
-        assert "PASS · 通过" in report_page.text
+        assert 'data-status="PASS"' in report_page.text
+        assert "可以转入仿真" in report_page.text
+        assert "PASS · 通过" not in report_page.text
 
         # A legal fee change does NOT require a re-check; it deploys.
         config_tamper = client.post(
@@ -200,9 +198,7 @@ def test_real_30m_backtest_qualifies_once_then_deploys_across_legal_changes(
         assert "已转入仿真" in config_tamper.text
         assert _paper_count_for(portfolio_id) == 1
         assert _paper_account_count() == paper_accounts_before + 1
-        runtime = strategy_runtime_manager.get_active_backtest_deployment(
-            portfolio_id, "paper"
-        )
+        runtime = strategy_runtime_manager.get_active_backtest_deployment(portfolio_id, "paper")
         assert runtime is not None
         assert runtime.interval == "30m"
         assert runtime.config["fill_mode"] == "next_open"

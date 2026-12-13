@@ -17,7 +17,9 @@ from quantide.core.enums import FrameType
 class DataCoverageError(RuntimeError):
     """A requested backtest range cannot be served by the local data contract."""
 
-    def __init__(self, message: str, report: CoverageReport | None = None) -> None:
+    def __init__(
+        self, message: str, report: CoverageReport | MinuteCoverageReport | None = None
+    ) -> None:
         super().__init__(message)
         self.report = report
 
@@ -412,7 +414,7 @@ def validate_minute_backtest_coverage(
     )
     if report is None or report.ok:
         return report
-    raise DataCoverageError(report.message(), None)
+    raise DataCoverageError(report.message(), report)
 
 
 def _coerce_bound_date(value: Any) -> datetime.date | None:

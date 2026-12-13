@@ -8,8 +8,6 @@ from fasthtml.common import *
 from fasthtml.common import (
     A,
     Div,
-    Form,
-    Input,
     P,
     Span,
     Table,
@@ -32,6 +30,7 @@ from quantide.web.components.analysis.trade_kline import (
     build_trade_kline_payload,
     render_trade_kline_chart,
 )
+from quantide.web.components.pagination import PaginationBar
 from quantide.web.pages.strategy_format import (
     _strategy_dialog_modal,
 )
@@ -219,20 +218,25 @@ def _build_trade_pair_table(
 
     table = _trade_pair_detail_table(_sort_header, portfolio_id, rows)
 
-    def _page_link(target: int, label: str, *, disabled: bool = False) -> Any:
-        if disabled:
-            return Span(label, cls="px-2 py-1 text-xs text-gray-300")
+    def _page_url(target: int) -> str:
         extra: dict[str, Any] = {"page": target}
         if sort:
             extra["sort"] = sort
             extra["dir"] = direction
-        return A(
-            label,
-            href=_query(**extra),
-            cls="px-2 py-1 text-xs text-[#e41815] hover:underline",
-        )
+        return _query(**extra)
 
-    pagination = _trade_pair_pagination(page, total_pages, _page_link, sort, direction, total)
+    hidden_fields = [("tab", "trades")]
+    if sort:
+        hidden_fields.extend([("sort", sort), ("dir", direction)])
+    pagination = PaginationBar(
+        page=page,
+        total_pages=total_pages,
+        summary=f"第 {page}/{total_pages} 页 · 共 {total} 笔成交对",
+        url=_page_url,
+        jump_action=f"/strategy/backtest/{portfolio_id}",
+        hidden_fields=hidden_fields,
+        aria_label="成交对分页",
+    )
 
     return Div(table, pagination, cls="mt-2")
 
@@ -346,63 +350,3 @@ def trade_kline_modal(req: Request, portfolio_id: str) -> Any:
         modal_id="trade-kline-modal",
         width_cls="max-w-6xl",
     )
-
-
-def _trade_pair_pagination(
-    page: int,
-    total_pages: int,
-    page_link: Callable[..., Any],
-    sort: str,
-    direction: str,
-    total: int,
-) -> Any:
-    """Render a five-page window and a jump control with the current sorting."""
-    page_links = []
-    start_page = max(1, page - 2)
-    end_page = min(total_pages, start_page + 4)
-    start_page = max(1, end_page - 4)
-    for number in range(start_page, end_page + 1):
-        if number == page:
-            page_links.append(
-                Span(str(number), cls="px-2 py-1 text-xs font-semibold text-gray-900")
-            )
-        else:
-            page_links.append(page_link(number, str(number)))
-
-    jump_form = Form(
-        Input(type="hidden", name="tab", value="trades"),
-        *(
-            [
-                Input(type="hidden", name="sort", value=sort),
-                Input(type="hidden", name="dir", value=direction),
-            ]
-            if sort
-            else []
-        ),
-        Input(
-            type="number",
-            name="page",
-            value=str(page),
-            min="1",
-            max=str(total_pages),
-            cls="input input-bordered input-xs w-16 text-center",
-        ),
-        Button("跳转", type="submit", cls="btn btn-xs ml-1"),
-        cls="flex items-center",
-    )
-
-    pagination = Div(
-        jump_form,
-        Div(
-            page_link(page - 1, "上一页", disabled=page <= 1),
-            *page_links,
-            page_link(page + 1, "下一页", disabled=page >= total_pages),
-            cls="flex items-center gap-1",
-        ),
-        Span(
-            f"第 {page}/{total_pages} 页 · 共 {total} 笔成交对",
-            cls="text-xs text-gray-500 ml-2",
-        ),
-        cls="flex items-center justify-end gap-2 mt-3",
-    )
-    return pagination

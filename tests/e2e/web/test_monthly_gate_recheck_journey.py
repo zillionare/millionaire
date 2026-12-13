@@ -123,14 +123,12 @@ def _tamper_monthly_market(market_home: Path) -> tuple[Path, object]:
     return path, frame
 
 
-def _assert_monthly_intent_ledger(store: MonthlyIntentStore, portfolio_id: str, market_home: Path) -> None:
+def _assert_monthly_intent_ledger(
+    store: MonthlyIntentStore, portfolio_id: str, market_home: Path
+) -> None:
     """Each real backtest intent decides on the true month-end and fills next month."""
-    calendar = pl.read_parquet(market_home / "data/calendar.parquet").filter(
-        pl.col("is_open") == 1
-    )
-    days = sorted(
-        value for value in calendar["date"].to_list() if isinstance(value, dt.date)
-    )
+    calendar = pl.read_parquet(market_home / "data/calendar.parquet").filter(pl.col("is_open") == 1)
+    days = sorted(value for value in calendar["date"].to_list() if isinstance(value, dt.date))
     by_month: dict[tuple[int, int], list[dt.date]] = {}
     for day in days:
         by_month.setdefault((day.year, day.month), []).append(day)
@@ -161,9 +159,7 @@ def _assert_monthly_intent_ledger(store: MonthlyIntentStore, portfolio_id: str, 
 
 def _assert_monthly_open_fills(portfolio_id: str, market_home: Path) -> None:
     trades = db.trades_all(portfolio_id)
-    calendar = pl.read_parquet(market_home / "data/calendar.parquet").filter(
-        pl.col("is_open") == 1
-    )
+    calendar = pl.read_parquet(market_home / "data/calendar.parquet").filter(pl.col("is_open") == 1)
     days = [value for value in calendar["date"].to_list() if isinstance(value, dt.date)]
     first_open = {}
     for day in days:
@@ -205,7 +201,9 @@ def test_real_monthly_backtest_deploys_qualified_builtin_without_local_pass(pape
 
         report_page = client.get(report_url)
         assert report_page.status_code == 200
-        assert "PASS · 通过" in report_page.text
+        assert 'data-status="PASS"' in report_page.text
+        assert "可以转入仿真" in report_page.text
+        assert "PASS · 通过" not in report_page.text
 
         # A legal fee change deploys immediately (no re-check, no exact-run PASS).
         deployed = client.post(
