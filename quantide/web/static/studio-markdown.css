@@ -1,0 +1,158 @@
+/* Studio rich-text styling scoped to AI replies; loaded only on the studio page. */
+
+.studio-markdown__source {
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: transparent;
+  padding: 0;
+}
+
+.studio-markdown__body > :first-child { margin-top: 0; }
+.studio-markdown__body > :last-child { margin-bottom: 0; }
+
+.studio-markdown__body h1,
+.studio-markdown__body h2,
+.studio-markdown__body h3,
+.studio-markdown__body h4 {
+  margin: 1.1em 0 0.5em;
+  font-weight: 600;
+  line-height: 1.3;
+  color: #171717;
+}
+.studio-markdown__body h1 { font-size: 1.35em; }
+.studio-markdown__body h2 { font-size: 1.2em; }
+.studio-markdown__body h3 { font-size: 1.1em; }
+.studio-markdown__body h4 { font-size: 1em; }
+
+.studio-markdown__body p,
+.studio-markdown__body ul,
+.studio-markdown__body ol,
+.studio-markdown__body blockquote,
+.studio-markdown__body .studio-table-scroll {
+  margin: 0.6em 0;
+}
+
+.studio-markdown__body ul,
+.studio-markdown__body ol {
+  padding-left: 1.4em;
+}
+.studio-markdown__body li { margin: 0.2em 0; }
+.studio-markdown__body li > p { margin: 0.2em 0; }
+
+.studio-markdown__body a {
+  color: #b91c1c;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+.studio-markdown__body a[data-blocked-link] {
+  color: #737373;
+  text-decoration: line-through;
+}
+
+.studio-markdown__body blockquote {
+  border-left: 3px solid #d4d4d4;
+  padding: 0.1em 0 0.1em 0.9em;
+  color: #525252;
+}
+
+.studio-markdown__body code {
+  font-family: 'SF Mono', Menlo, Monaco, 'Courier New', monospace;
+  font-size: 0.9em;
+  background: #f5f5f5;
+  border-radius: 4px;
+  padding: 0.1em 0.35em;
+}
+
+.studio-markdown__body pre {
+  margin: 0.7em 0;
+  padding: 0.8em 0.9em;
+  overflow-x: auto;
+  border-radius: 8px;
+  background: #0f172a;
+  color: #e2e8f0;
+  font-size: 0.85em;
+  line-height: 1.5;
+}
+.studio-markdown__body pre code {
+  background: transparent;
+  padding: 0;
+  font-size: inherit;
+  color: inherit;
+  white-space: pre;
+}
+
+.studio-markdown__body table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.92em;
+}
+.studio-markdown__body th,
+.studio-markdown__body td {
+  border: 1px solid #e5e5e5;
+  padding: 0.4em 0.6em;
+  text-align: left;
+  vertical-align: top;
+}
+.studio-markdown__body th { background: #fafafa; font-weight: 600; }
+.studio-table-scroll { overflow-x: auto; }
+
+.studio-markdown__body .katex-display {
+  margin: 0.7em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.studio-markdown__body eq {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  vertical-align: middle;
+}
+.studio-markdown__body eqn {
+  display: block;
+  overflow-x: auto;
+}
+.studio-markdown__body section.eqno {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+.studio-markdown__body section.eqno > eqn { width: 100%; margin-left: 3em; }
+.studio-markdown__body section.eqno > span { width: 3em; text-align: right; }
+
+.studio-diagram {
+  min-height: 3em;
+  padding: 0.8em;
+  border: 1px dashed #d4d4d4;
+  border-radius: 8px;
+  background: #fafafa;
+  color: #525252;
+  font-size: 0.85em;
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+.studio-diagram[data-studio-diagram='rendered'] {
+  border-style: solid;
+  background: #ffffff;
+  white-space: normal;
+}
+.studio-diagram[data-studio-diagram='failed']::before {
+  content: '图示渲染不可用，以下为原始源码：\n';
+  display: block;
+  margin-bottom: 0.4em;
+  color: #b45309;
+}
+.studio-diagram[data-studio-diagram='rendering']::before {
+  content: '正在渲染图示…';
+  display: block;
+  color: #737373;
+}
+.studio-diagram__frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+}
+.studio-image-blocked { color: #737373; font-size: 0.9em; }

@@ -60,9 +60,10 @@ from quantide.web.pages.ai_config_views import (
 )
 from quantide.web.pages.factors import _factor_menu
 from quantide.web.pages.studio_cards import card
+from quantide.web.pages.studio_markdown import markdown_source, studio_markdown_assets
 from quantide.web.theme import AppTheme
 
-factors_studio_app, rt = fast_app(hdrs=AppTheme.headers())
+factors_studio_app, rt = fast_app(hdrs=[*AppTheme.headers(), *studio_markdown_assets()])
 
 
 def _layout(title: str, active: str = "/factors/studio") -> MainLayout:
@@ -217,7 +218,10 @@ def _message_bubble(message: dict[str, Any]) -> Any:
     if role == "assistant":
         return Div(
             Div("AI", cls="text-xs text-gray-500 mb-1"),
-            Div(content, cls="rounded-xl bg-white px-4 py-3 text-sm text-gray-800 shadow-sm"),
+            Div(
+                markdown_source(content),
+                cls="rounded-xl bg-white px-4 py-3 text-sm text-gray-800 shadow-sm",
+            ),
             cls="max-w-3xl",
         )
     return None
