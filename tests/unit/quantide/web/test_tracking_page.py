@@ -1,4 +1,4 @@
-"""dry-run 对照页基础渲染测试。"""
+"""影子运行对照页基础渲染测试。"""
 
 from __future__ import annotations
 
@@ -8,14 +8,79 @@ from tests.e2e.support.system_settings_session import system_settings_e2e_sessio
 def test_tracking_page_renders_empty_state():
     with system_settings_e2e_session() as session:
         response = session.client.get("/tracking/unknown-account")
+        fragment = session.client.get("/tracking/unknown-account", headers={"HX-Request": "true"})
+        signals = session.client.get("/tracking/unknown-account?view=signals")
     assert response.status_code == 200
-    assert "dry-run 对照" in response.text
+    assert response.text.count("<head>") == 1
+    assert "/static/vendor/franken-ui-2.0.0-core.min.css" in response.text
+    assert "/static/vendor/htmx-1.9.12.min.js" in response.text
+    assert fragment.status_code == 200 and "<head>" not in fragment.text
+    assert "影子运行对照" in response.text
     assert "暂无跟踪数据" in response.text
+    assert "净值对照" in response.text and "信号对照" in response.text
+    assert 'data-tracking-view="nav"' in response.text
+    assert "shadow-signals" not in response.text
+    assert signals.status_code == 200
+    assert 'data-tracking-view="signals"' in signals.text
+    assert 'id="shadow-signals"' in signals.text
+    assert 'id="shadow-signals"' not in fragment.text
+
+
+def test_tracking_demo_is_read_only_and_navigable(tmp_path, monkeypatch):
+    from starlette.requests import Request
+
+    import quantide.web.pages.tracking as module
+    from quantide.service.strategy_tracking import TrackingStore
+
+    store = TrackingStore(tmp_path / "demo-track.db")
+
+    class _ForbiddenStore:
+        path = store.path
+
+        def __getattr__(self, name):
+            raise AssertionError(f"demo touched tracking_store.{name}")
+
+    monkeypatch.setattr(module, "tracking_store", _ForbiddenStore())
+
+    def req(path: str) -> Request:
+        query = path.split("?", 1)[1] if "?" in path else ""
+        return Request(
+            {
+                "type": "http",
+                "path": path.split("?", 1)[0],
+                "query_string": query.encode(),
+                "headers": [],
+                "path_params": {"portfolio_id": "paper-example"},
+            }
+        )
+
+    before = store.path.stat().st_mtime_ns
+    nav = module.tracking_page(req("/tracking/paper-example?demo=1")).body.decode()
+    signals = module.tracking_page(req("/tracking/paper-example?demo=1&view=signals")).body.decode()
+
+    assert "只读示例" in nav and "不代表真实账户" in nav
+    assert "2026-11-20" in nav and "1,023,560.00" in nav
+    assert "?demo=1" in nav and "退出示例" in nav
+    assert "view=signals" in nav and "demo=1" in nav
+    assert "shadow-signals" not in nav
+    assert 'data-tracking-view="signals"' in signals
+    assert "600519.SH" in signals and "300750.SZ" in signals
+    assert signals.count("交易日：2026-11-20") == 1
+    assert "闭合槽" not in signals and "数据截止" not in signals
+    assert ">14:57:03<" in signals and ">15:04:11<" in signals
+    assert ">板块<" not in signals and ">目标<" not in signals
+    assert "+0.842<" in signals and "计划持有：第 1、2 名" in signals
+    assert "?demo=1" in signals
+    assert 'href="/tracking/paper-example?view=signals"' in signals
+    assert 'href="/tracking/paper-example"' in nav
+    assert "/toggle" not in nav + signals
+    assert store.path.stat().st_mtime_ns == before
 
 
 def test_tracking_page_renders_30m_bars_and_gaps(tmp_path, monkeypatch):
     import datetime
-    from types import SimpleNamespace
+
+    from starlette.requests import Request
 
     import quantide.web.pages.tracking as module
     from quantide.service.strategy_tracking import TrackingStore
@@ -63,7 +128,16 @@ def test_tracking_page_renders_30m_bars_and_gaps(tmp_path, monkeypatch):
         positions=[{"asset": "000001.SZ", "shares": 1000, "avail": 1000}],
     )
     monkeypatch.setattr(module, "tracking_store", store)
-    response = module.tracking_page(SimpleNamespace(path_params={"portfolio_id": "p1"}, scope={}))
+    req = Request(
+        {
+            "type": "http",
+            "path": "/tracking/p1",
+            "query_string": b"",
+            "headers": [],
+            "path_params": {"portfolio_id": "p1"},
+        }
+    )
+    response = module.tracking_page(req)
     html = response.body.decode()
     assert "逐 30m bar" in html
     assert "2026-10-27 10:00" in html

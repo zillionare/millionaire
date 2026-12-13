@@ -55,7 +55,9 @@ def test_trade_panel_renders_the_persisted_ranking_and_timing(store) -> None:
 
     assert "data-trade-signal" in html
     assert "已生成信号" in html
-    assert "2026-11-20T14:57:03" in html  # 生成时间
+    assert "14:57:03" in html and "交易日" in html
+    assert "闭合槽" not in html and "数据截止" not in html
+    assert "+0.420<" in html and "计划持有" not in html
     assert "600001.SH" in html and "300001.SZ" in html
     assert html.index("600001.SH") < html.index("300001.SZ")
 
@@ -139,15 +141,24 @@ def test_trade_tabs_expose_the_signal_entry_only_with_an_account(store) -> None:
 
 
 def test_tracking_page_has_a_shadow_signal_entry(store, tmp_path, monkeypatch) -> None:
-    from types import SimpleNamespace
+    from starlette.requests import Request
 
     import quantide.web.pages.tracking as tracking
     from quantide.service.strategy_tracking import TrackingStore
 
     monkeypatch.setattr(tracking, "tracking_store", TrackingStore(tmp_path / "track.db"))
-    response = tracking.tracking_page(SimpleNamespace(path_params={"portfolio_id": "p1"}, scope={}))
+    req = Request(
+        {
+            "type": "http",
+            "path": "/tracking/p1",
+            "query_string": b"view=signals",
+            "headers": [],
+            "path_params": {"portfolio_id": "p1"},
+        }
+    )
+    response = tracking.tracking_page(req)
 
-    assert "影子信号" in response.body.decode()
+    assert "影子运行信号" in response.body.decode()
 
 
 def test_shadow_section_shows_the_pending_slot_not_an_older_success(store, monkeypatch) -> None:
@@ -243,14 +254,10 @@ def test_trade_tabs_read_the_account_bar_interval(store) -> None:
     _write(store, bar_interval="30m", slot="2026-11-20T10:00:00+08:00")
 
     thirty = to_xml(
-        PositionsOrdersTabs(
-            [], [], active_tab="signals", portfolio_id="p1", bar_interval="30m"
-        )
+        PositionsOrdersTabs([], [], active_tab="signals", portfolio_id="p1", bar_interval="30m")
     )
     daily = to_xml(
-        PositionsOrdersTabs(
-            [], [], active_tab="signals", portfolio_id="p1", bar_interval="1d"
-        )
+        PositionsOrdersTabs([], [], active_tab="signals", portfolio_id="p1", bar_interval="1d")
     )
 
     assert 'data-signal-status="ready"' in thirty

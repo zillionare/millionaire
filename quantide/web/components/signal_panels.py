@@ -1,4 +1,4 @@
-"""Signal panels: the actual account's selection and its dry-run shadow.
+"""Signal panels: the actual account's selection and its shadow run.
 
 Both panels read the durable record written at computation time.  Statuses are
 rendered explicitly so "no record yet", "waiting for data", "completed with no
@@ -7,6 +7,7 @@ candidate" and "failed" never collapse into an empty table.
 
 from __future__ import annotations
 
+import datetime as dt
 from typing import Any
 
 from fasthtml.common import H3, Div, P, Span, Table, Tbody, Td, Th, Thead, Tr
@@ -64,36 +65,62 @@ def _meta_row(label: str, value: str) -> Any:
     )
 
 
-def _ranking_table(signal: StrategySignal | None) -> Any:
-    if signal is None or signal.status != READY or not signal.candidates:
-        return Div()
+def _display_time(value: str, day: str = "") -> str:
+    """Shorten a same-day timestamp, retaining a different date and any offset."""
+    if not value or len(value) <= 10:
+        return value
+    try:
+        stamp = dt.datetime.fromisoformat(value)
+    except ValueError:
+        return value
+    text = stamp.isoformat(sep=" ", timespec="seconds")
+    return text[11:] if text[:10] == day else text
+
+
+def _signal_times(signal: StrategySignal, shared_slot: str | None) -> Any:
+    day = signal.signal_date
+    fields = []
+    if not shared_slot or day != shared_slot[:10]:
+        fields.append(_meta_row("交易日", day))
+    if not shared_slot and signal.slot and signal.slot != day:
+        fields.append(_meta_row("K 线结束", _display_time(signal.slot, day)))
+    fields.append(_meta_row("生成时间", _display_time(signal.generated_at, day)))
+    if not signal.data_cutoff or signal.data_cutoff not in {day, signal.slot}:
+        fields.append(_meta_row("数据截止", _display_time(signal.data_cutoff, day)))
+    return Div(*fields, cls="flex flex-wrap gap-x-4 gap-y-1 mb-3", title=signal.generated_at)
+
+
+def _ranking_table(signal: StrategySignal) -> Any:
     targets = set(signal.targets)
+    ranks = []
     rows = []
     for index, item in enumerate(signal.candidates, start=1):
         asset = str(item.get("asset") or "")
+        rank = str(item.get("rank") or index)
+        if asset in targets:
+            ranks.append(rank)
+        score = item.get("ml_score")
+        if score is None:
+            score = item.get("score")
         rows.append(
             Tr(
-                Td(str(item.get("rank") or index)),
+                Td(rank),
                 Td(asset),
-                Td(str(item.get("name") or "-")),
-                Td(f"{float(item.get('ml_score') or item.get('score') or 0.0):+.4f}"),
-                Td(str(item.get("board") or "-")),
-                Td("目标" if asset in targets else ""),
+                Td(str(item.get("name") or "—"), title=str(item.get("board") or "")),
+                Td(f"{float(score):+.3f}" if score is not None else "—", cls="text-right"),
             )
         )
-    return Table(
-        Thead(
-            Tr(
-                Th("排名"),
-                Th("证券"),
-                Th("名称"),
-                Th("分数"),
-                Th("板块"),
-                Th("目标"),
-            )
+    note = None
+    if len(ranks) < len(rows):
+        text = "计划持有：第 " + "、".join(ranks) + " 名" if ranks else "本次未选入持仓"
+        note = P(text, cls="mt-2 text-xs text-gray-500 break-words")
+    return Div(
+        Table(
+            Thead(Tr(Th("排名"), Th("证券"), Th("名称"), Th("分数", cls="text-right"))),
+            Tbody(*rows),
+            cls="q-table signal-ranking tabular-nums",
         ),
-        Tbody(*rows),
-        cls="uk-table uk-table-divider uk-table-small",
+        note,
     )
 
 
@@ -103,6 +130,7 @@ def SignalPanel(
     signal: StrategySignal | None,
     empty_hint: str,
     data_attr: str,
+    shared_slot: str | None = None,
 ) -> Any:
     """Render one instance's latest signal with explicit status and timing."""
     body: list[Any] = [
@@ -115,15 +143,7 @@ def SignalPanel(
     if signal is None:
         body.append(P(empty_hint, cls="text-sm text-gray-500"))
     else:
-        body.append(
-            Div(
-                _meta_row("交易日", signal.signal_date),
-                _meta_row("闭合槽", signal.slot),
-                _meta_row("生成时间", signal.generated_at),
-                _meta_row("数据截止", signal.data_cutoff),
-                cls="flex flex-wrap gap-4 mb-3",
-            )
-        )
+        body.append(_signal_times(signal, shared_slot))
         if signal.status == FAILED:
             body.append(P(f"失败原因：{signal.error}", cls="text-sm text-red-600"))
         elif signal.status == AWAITING_DATA:
@@ -135,11 +155,11 @@ def SignalPanel(
             body.append(P(signal.error or "该周期不产生选股候选。", cls="text-sm text-gray-600"))
         elif signal.status == EMPTY:
             body.append(P("选股已完成，但当日没有符合条件的候选。", cls="text-sm text-gray-600"))
-        else:
+        elif signal.status == READY and signal.candidates:
             body.append(_ranking_table(signal))
     return Div(
         *body,
-        cls="bg-white dark:bg-gray-800 rounded-lg shadow p-4",
+        cls="card min-w-0 p-4",
         **{data_attr: "1"},
     )
 
@@ -183,15 +203,15 @@ def ShadowSignalPanel(
     bar_interval: str = "1d",
     store: StrategySignalStore | None = None,
 ) -> Any:
-    """Render the dry-run shadow's own selection for the same closed slot."""
+    """Render the shadow run's own selection for the same closed slot."""
     target = store or _signal_store(portfolio_id)
     signal = target.latest_for_portfolio(
         portfolio_id, source=SHADOW, slot=slot, bar_interval=bar_interval
     )
     return SignalPanel(
-        title="影子选股信号",
+        title="影子运行信号",
         signal=signal,
-        empty_hint="dry-run 影子尚未产生该交易日的信号。",
+        empty_hint="影子运行尚未产生该交易日的信号。",
         data_attr="data-shadow-signal",
     )
 

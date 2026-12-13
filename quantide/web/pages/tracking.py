@@ -1,4 +1,4 @@
-"""dry-run 影子 vs 仿真/实盘 对照页。"""
+"""影子运行（dry-run）与仿真/实盘账户的净值、选股对照页。"""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from fasthtml.common import (
     Button,
     Div,
     Form,
-    P,
     Script,
     Span,
     Table,
@@ -23,17 +22,20 @@ from fasthtml.common import (
     Th,
     Thead,
     Tr,
-    to_xml,
 )
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, RedirectResponse
+from starlette.responses import RedirectResponse
 
 from quantide.service.strategy_tracking import tracking_store
 from quantide.web.application import fast_app
 from quantide.web.layouts.main import MainLayout
+from quantide.web.layouts.response import render_layout
 from quantide.web.theme import ECHARTS_SRC, AppTheme
 
 tracking_app, rt = fast_app(hdrs=AppTheme.headers())
+
+_NAV_VIEW = "nav"
+_SIGNAL_VIEW = "signals"
 
 
 def _append_tracking_table_rows(
@@ -133,10 +135,10 @@ def _intraday_section(portfolio_id: str, run: Mapping[str, Any] | None) -> Any:
                 Thead(
                     Tr(
                         Th("bar 槽位"),
-                        Th("dry-run 净值", cls="text-right"),
+                        Th("影子运行净值", cls="text-right"),
                         Th("实际净值", cls="text-right"),
                         Th("差异", cls="text-right"),
-                        Th("dry-run 持仓"),
+                        Th("影子运行持仓"),
                         Th("实际持仓"),
                     ),
                     cls="text-xs text-gray-500 border-b",
@@ -159,83 +161,120 @@ def _drawdown(values: list[float]) -> float:
     return worst
 
 
-def _shadow_signal_section(portfolio_id: str, run: dict[str, Any] | None) -> Any:
+def _view_href(portfolio_id: str, view: str, *, demo: bool) -> str:
+    query = "" if view == _NAV_VIEW else f"?view={view}"
+    if demo:
+        query += ("&" if query else "?") + "demo=1"
+    return f"/tracking/{portfolio_id}{query}"
+
+
+def _view_tabs(portfolio_id: str, view: str, *, demo: bool) -> Any:
+    def tab(label: str, target: str) -> Any:
+        active = view == target
+        return A(
+            label,
+            href=_view_href(portfolio_id, target, demo=demo),
+            cls=f"q-btn q-btn--sm {'q-btn--primary' if active else 'q-btn--ghost'}",
+            aria_current="page" if active else None,
+        )
+
+    return Div(
+        tab("净值对照", _NAV_VIEW),
+        tab("信号对照", _SIGNAL_VIEW),
+        cls="flex gap-2",
+        data_tracking_view=view,
+    )
+
+
+def _shadow_signal_section(
+    portfolio_id: str,
+    run: dict[str, Any] | None,
+    *,
+    samples: tuple[Any, Any] | None = None,
+) -> Any:
     """Show the actual and shadow selections for the same closed slot.
 
     The slot comes from the durable records, not from a "last success" cursor:
     a slot that is still waiting for data or failed is the current one, so a
     repeated or failed instance is never hidden behind an older success key.
+    ``samples`` carries the read-only demo records so the demo never reads or
+    writes the real tracking stores.
     """
-    from quantide.service.strategy_signals import preferred_slot, store_for
-    from quantide.web.components.signal_panels import ShadowSignalPanel, TradeSignalPanel
+    from quantide.web.components.signal_panels import SignalPanel
 
     interval = str((run or {}).get("bar_interval") or "1d")
-    store = store_for(tracking_store.path)
-    slot = preferred_slot(store, portfolio_id, run=run, bar_interval=interval)
+    if samples is not None:
+        actual, shadow = samples
+        slot: str | None = str(actual.slot)
+    else:
+        from quantide.service.strategy_signals import ACTUAL, SHADOW, preferred_slot, store_for
+
+        store = store_for(tracking_store.path)
+        slot = preferred_slot(store, portfolio_id, run=run, bar_interval=interval)
+        actual, shadow = (
+            store.latest_for_portfolio(
+                portfolio_id, source=source, slot=slot, bar_interval=interval
+            )
+            for source in (ACTUAL, SHADOW)
+        )
+    if not slot:
+        heading = "暂无可对照的信号记录"
+    elif interval == "30m":
+        heading = f"30 分钟 K 线结束时间：{slot.replace('T', ' ')[:16]}"
+    else:
+        heading = f"交易日：{slot}"
     return Div(
-        H2("影子信号", cls="text-base font-semibold text-gray-900 mb-3"),
-        P(
-            f"同一闭合槽：{slot}" if slot else "尚无闭合槽记录。",
-            cls="text-xs text-gray-500 mb-3",
-        ),
+        H2(heading, cls="text-sm font-medium text-gray-700 mb-3"),
         Div(
-            TradeSignalPanel(portfolio_id, slot, bar_interval=interval, store=store),
-            ShadowSignalPanel(portfolio_id, slot, bar_interval=interval, store=store),
-            cls="grid gap-4 md:grid-cols-2",
+            SignalPanel(
+                title="账户选股信号",
+                signal=actual,
+                empty_hint="该账户尚未产生选股记录。",
+                data_attr="data-trade-signal",
+                shared_slot=slot,
+            ),
+            SignalPanel(
+                title="影子运行信号",
+                signal=shadow,
+                empty_hint="影子运行尚未产生该交易日的信号。",
+                data_attr="data-shadow-signal",
+                shared_slot=slot,
+            ),
+            cls="signal-comparison",
         ),
         cls="mt-6 scroll-mt-24",
         id="shadow-signals",
     )
 
 
-def tracking_page(req: Request) -> Any:
-    portfolio_id = str(req.path_params.get("portfolio_id") or "")
-    runs = [run for run in tracking_store.list_runs() if run.get("portfolio_id") == portfolio_id]
-    run = runs[0] if runs else None
-    rows = tracking_store.list_daily(portfolio_id=portfolio_id)
+def _tracking_page_body(
+    portfolio_id: str,
+    *,
+    run: dict[str, Any] | None,
+    rows: list[dict[str, Any]],
+    view: str,
+    demo: bool,
+    samples: tuple[Any, Any] | None = None,
+    latest_model: str = "",
+    toggle: Any = None,
+) -> Any:
     series = _tracking_series(rows)
-
-    session = req.scope.get("session", {}) if hasattr(req, "scope") else {}
-    layout = MainLayout(title="对照", user=session.get("auth"))
-    mode = str(run.get("runtime_id", "")).split(":", 1)[0] if run else ""
-    layout.header_active = "实盘" if mode == "live" else "仿真"
-    layout.set_sidebar_active("/trade")
-
-    chart_script = _tracking_chart(portfolio_id, series)
-
     table_rows: list[Any] = []
     _append_tracking_table_rows(series.actual, series.dates, series.shadow, table_rows)
     if not table_rows:
         table_rows.append(
             Tr(
                 Td(
-                    "暂无跟踪数据；dry-run 任务会在收盘后生成。",
+                    "暂无跟踪数据；影子运行任务会在收盘后生成。",
                     colspan=4,
                     cls="py-8 text-center text-gray-500",
                 )
             )
         )
 
-    latest_model = next(
-        (row.get("model_hash") for row in reversed(rows) if row.get("model_hash")), ""
-    )
-    toggle = (
-        Form(
-            Button(
-                "关闭 dry-run" if run.get("dry_run_enabled") else "开启 dry-run",
-                type="submit",
-                cls="q-btn q-btn--sm whitespace-nowrap",
-            ),
-            action=f"/tracking/{portfolio_id}/toggle",
-            method="POST",
-            cls="inline-flex",
-        )
-        if run is not None
-        else Span("尚未创建跟踪任务", cls="text-xs text-gray-400")
-    )
     summary = Div(
         Div(
-            H2("dry-run 对照", cls="text-lg font-semibold text-gray-900"),
+            H2("影子运行对照", cls="text-lg font-semibold text-gray-900"),
             Span(
                 f"影子模型: {latest_model or '-'}",
                 cls="text-xs text-gray-500",
@@ -244,7 +283,7 @@ def tracking_page(req: Request) -> Any:
         ),
         Div(
             Span(
-                f"dry-run 回撤 {_tracking_drawdown(series.shadow_values)}%",
+                f"影子运行回撤 {_tracking_drawdown(series.shadow_values)}%",
                 cls="text-xs text-gray-600",
             ),
             Span(
@@ -258,49 +297,157 @@ def tracking_page(req: Request) -> Any:
                 cls="text-xs text-gray-600",
             ),
             cls="flex flex-wrap gap-4",
-        ),
-        toggle,
-        cls="flex items-start justify-between gap-4",
+        )
+        if view == _NAV_VIEW
+        else None,
+        toggle if toggle is not None else Span(),
+        cls="flex flex-wrap items-start justify-between gap-4",
     )
 
-    content = Div(
+    nav_body: list[Any] = [
+        Div(id=f"tracking_chart_{portfolio_id}", cls="mt-4 h-[320px] w-full"),
+        Script(src=ECHARTS_SRC),
+        _tracking_chart(portfolio_id, series),
         Div(
-            A("← 返回", href="/trade", cls="text-sm text-gray-500 hover:text-gray-900"),
+            Table(
+                Thead(
+                    Tr(
+                        Th("日期"),
+                        Th("影子运行净值", cls="text-right"),
+                        Th("实际净值", cls="text-right"),
+                        Th("差异", cls="text-right"),
+                    ),
+                    cls="text-xs text-gray-500 border-b",
+                ),
+                Tbody(*table_rows, cls="text-sm"),
+                cls="w-full",
+            ),
+            cls="mt-4 overflow-x-auto",
+        ),
+    ]
+    if not demo:
+        nav_body.append(_intraday_section(portfolio_id, run))
+
+    selected = (
+        _shadow_signal_section(portfolio_id, run, samples=samples) if view == _SIGNAL_VIEW else None
+    )
+
+    return Div(
+        Div(
+            A("← 返回交易", href="/trade", cls="text-sm text-gray-500 hover:text-gray-900"),
             cls="mb-4",
         ),
         Div(
             summary,
-            _shadow_signal_section(portfolio_id, run),
-            Div(id=f"tracking_chart_{portfolio_id}", cls="mt-4 h-[320px] w-full"),
-            Script(src=ECHARTS_SRC),
-            chart_script,
-            _intraday_section(portfolio_id, run),
             Div(
-                Table(
-                    Thead(
-                        Tr(
-                            Th("日期"),
-                            Th("dry-run 净值", cls="text-right"),
-                            Th("实际净值", cls="text-right"),
-                            Th("差异", cls="text-right"),
-                        ),
-                        cls="text-xs text-gray-500 border-b",
-                    ),
-                    Tbody(*table_rows, cls="text-sm"),
-                    cls="w-full",
-                ),
-                cls="mt-4 overflow-x-auto",
+                _view_tabs(portfolio_id, view, demo=demo),
+                cls="mt-4",
             ),
-            cls="rounded-xl border border-gray-100 bg-white p-6 shadow-sm",
+            *([selected] if selected is not None else nav_body),
+            cls="card p-3 sm:p-6",
         ),
+    )
+
+
+def _demo_banner(portfolio_id: str, view: str) -> Any:
+    return Div(
+        Div(
+            Span(
+                "只读示例",
+                cls="rounded bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800",
+            ),
+            Span(
+                "以下为演示数据，不代表真实账户，也不会写入跟踪存储。",
+                cls="text-xs text-gray-600",
+            ),
+            cls="flex flex-wrap items-center gap-2",
+        ),
+        A("退出示例 →", href=_view_href(portfolio_id, view, demo=False), cls="q-btn q-btn--sm"),
+        cls="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg "
+        "border border-amber-200 bg-amber-50 px-4 py-3",
+        data_tracking_demo="1",
+    )
+
+
+def _render_demo(req: Request, layout: MainLayout, view: str) -> Any:
+    from quantide.web.pages.tracking_demo import DEMO_MODEL, demo_daily_rows, demo_signals
+
+    portfolio_id = str(req.path_params["portfolio_id"])
+    body = _tracking_page_body(
+        portfolio_id,
+        run=None,
+        rows=demo_daily_rows(),
+        view=view,
+        demo=True,
+        samples=demo_signals(),
+        latest_model=DEMO_MODEL,
+    )
+    content = Div(
+        _demo_banner(portfolio_id, view),
+        body,
         cls="mx-auto w-full max-w-[1200px] p-6",
     )
     layout.set_main_block(content)
-    return HTMLResponse(to_xml(layout.render()))
+    return render_layout(req, layout)
+
+
+def tracking_page(req: Request) -> Any:
+    query = getattr(req, "query_params", {}) or {}
+    demo = str(query.get("demo") or "").lower() in {"1", "true", "yes"}
+    view = _SIGNAL_VIEW if str(query.get("view") or "") == _SIGNAL_VIEW else _NAV_VIEW
+
+    session = req.scope.get("session", {}) if hasattr(req, "scope") else {}
+    layout = MainLayout(title="影子运行对照", user=session.get("auth"))
+    layout.set_sidebar_active("/trade")
+
+    if demo:
+        layout.header_active = "仿真"
+        return _render_demo(req, layout, view)
+
+    portfolio_id = str(req.path_params.get("portfolio_id") or "")
+    runs = [run for run in tracking_store.list_runs() if run.get("portfolio_id") == portfolio_id]
+    run = runs[0] if runs else None
+    mode = str(run.get("runtime_id", "")).split(":", 1)[0] if run else ""
+    layout.header_active = "实盘" if mode == "live" else "仿真"
+    rows = tracking_store.list_daily(portfolio_id=portfolio_id)
+    latest_model = next(
+        (row.get("model_hash") for row in reversed(rows) if row.get("model_hash")), ""
+    )
+    toggle = (
+        Form(
+            Button(
+                "关闭影子运行" if run.get("dry_run_enabled") else "开启影子运行",
+                type="submit",
+                cls="q-btn q-btn--sm whitespace-nowrap",
+            ),
+            action=f"/tracking/{portfolio_id}/toggle",
+            method="POST",
+            cls="inline-flex",
+        )
+        if run is not None
+        else Span("尚未创建跟踪任务", cls="text-xs text-gray-400")
+    )
+
+    body = _tracking_page_body(
+        portfolio_id,
+        run=run,
+        rows=rows,
+        view=view,
+        demo=False,
+        latest_model=latest_model,
+        toggle=toggle,
+    )
+    demo_entry = A(
+        "查看只读示例 →",
+        href=_view_href(portfolio_id, view, demo=True),
+        cls="text-xs text-gray-500 hover:text-gray-900",
+    )
+    layout.set_main_block(Div(demo_entry, body, cls="mx-auto w-full max-w-[1200px] p-6"))
+    return render_layout(req, layout)
 
 
 async def toggle_tracking(req: Request) -> Any:
-    """切换 dry-run 开关；模型维护任务不受影响。"""
+    """切换影子运行开关；模型维护任务不受影响。"""
     portfolio_id = str(req.path_params.get("portfolio_id") or "")
     runs = [run for run in tracking_store.list_runs() if run.get("portfolio_id") == portfolio_id]
     if runs:
@@ -342,21 +489,21 @@ def _tracking_series(rows: list[dict[str, Any]]) -> _TrackingSeries:
 
 def _tracking_chart(portfolio_id: str, series: _TrackingSeries) -> Any:
     """Render the two aligned account-equity series."""
-    chart_id = f"tracking_chart_{portfolio_id}"
+    chart_id = json.dumps(f"tracking_chart_{portfolio_id}").replace("<", "\\u003c")
     chart_script = Script(
         f"""
         (function() {{
-            var el = document.getElementById('{chart_id}');
+            var el = document.getElementById({chart_id});
             if (!el || typeof echarts === 'undefined') return;
             var chart = echarts.init(el);
             chart.setOption({{
                 tooltip: {{ trigger: 'axis' }},
-                legend: {{ data: ['dry-run 影子', '实际账户'] }},
-                grid: {{ left: 50, right: 20, top: 40, bottom: 30 }},
+                legend: {{ data: ['影子运行', '实际账户'] }},
+                grid: {{ left: 8, right: 20, top: 40, bottom: 8, containLabel: true }},
                 xAxis: {{ type: 'category', data: {json.dumps(series.dates)} }},
                 yAxis: {{ type: 'value', scale: true }},
                 series: [
-                    {{ name: 'dry-run 影子', type: 'line', showSymbol: false,
+                    {{ name: '影子运行', type: 'line', showSymbol: false,
                        data: {json.dumps(series.shadow_values)} }},
                     {{ name: '实际账户', type: 'line', showSymbol: false,
                        data: {json.dumps(series.actual_values)} }}
