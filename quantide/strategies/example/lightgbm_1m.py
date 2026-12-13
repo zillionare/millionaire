@@ -58,6 +58,8 @@ class LightGBM1MStrategy(BaseStrategy):
     SUPPORTS_FEATURE_SELECTION = True
     #: No preset keeps the hand-written monthly features unchanged.
     DEFAULT_FEATURES: tuple[str, ...] = MONTHLY_FEATURE_IDS
+    # This complete ordered plan is computed by the model, not by factor plugins.
+    INTERNAL_FEATURES: tuple[str, ...] = MONTHLY_FEATURE_IDS
     PARAMS: dict[str, Any] = {
         "pool": list(EXAMPLE_POOL_30M),
         "top_k": 3,

@@ -17,6 +17,7 @@ from quantide.core.enums import BidType, OrderSide
 from quantide.core.errors import (
     InsufficientCash,
     LimitPrice,
+    MarketLimitRejection,
     NoDataForMatch,
     PriceNotMeet,
 )
@@ -107,14 +108,14 @@ class BacktestMatching:
                 f"资产 {order.asset} 在开盘处于{label}停，无法成交",
                 dt=order.tm,
             )
-            raise LimitPrice(order.asset, base)
+            raise MarketLimitRejection(order.asset, base)
         if (is_buy and match_price > limit) or (not is_buy and match_price < limit):
             self._log(
                 "WARNING",
                 (f"资产 {order.asset} 滑点后价格 {match_price} 超过{label}停价 {limit}，无法成交"),
                 dt=order.tm,
             )
-            raise LimitPrice(order.asset, match_price)
+            raise MarketLimitRejection(order.asset, match_price)
         return self._clamp_fill_to_limit(order, match_price, side)
 
     def _day_or_minute_fill_price(

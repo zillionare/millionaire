@@ -91,7 +91,9 @@ def selected_factor_ids(strategy_class: type, config: dict[str, Any] | None) -> 
     return sg.selected_features(strategy_class, effective)
 
 
-def external_factor_identity(factor_ids: Iterable[str]) -> tuple[dict[str, str], tuple[str, ...]]:
+def external_factor_identity(
+    factor_ids: Iterable[str], *, internal_features: tuple[str, ...] = ()
+) -> tuple[dict[str, str], tuple[str, ...]]:
     """Split factor IDs into external identity hashes and unresolved (unknown) IDs.
 
     Built-in factors carry no external source hash (D-48).  A factor ID that is
@@ -100,6 +102,11 @@ def external_factor_identity(factor_ids: Iterable[str]) -> tuple[dict[str, str],
     """
     from quantide.factors.plugins import discover_factor_plugins, is_builtin_plugin
 
+    # Only the complete, ordered internal plan bypasses plugin lookup. A subset
+    # or a preset with similar names still requires normal factor verification.
+    factor_ids = tuple(factor_ids)
+    if internal_features and factor_ids == internal_features:
+        return {}, ()
     discovery = discover_factor_plugins()
     hashes: dict[str, str] = {}
     unresolved: list[str] = []
@@ -209,10 +216,7 @@ def _report_verdict(
             qualified=False,
             source="none",
             fingerprint=fingerprint,
-            reason=(
-                "策略实现或其外部自定义因子尚无当前 PASS 风洞报告；"
-                "请先运行 millionaire strategy check"
-            ),
+            reason=("请在回测报告中点击「在本地行情上重检」，验证策略和所用的自定义因子。"),
             origin=origin.kind,
             external_factors=external,
         )
@@ -224,7 +228,7 @@ def _report_verdict(
             qualified=False,
             source="report",
             fingerprint=fingerprint,
-            reason="策略实现或外部因子源码已变化，旧的风洞结论失效；请重新运行 strategy check",
+            reason="策略或自定义因子已变化，请在回测报告中重新进行风洞验证。",
             origin=origin.kind,
             external_factors=external,
         )
@@ -246,7 +250,7 @@ def _report_verdict(
             qualified=False,
             source="report",
             fingerprint=fingerprint,
-            reason="策略实现的风洞结论为 FAIL；请查看首个差异并修复后重跑 strategy check",
+            reason="风洞验证未通过。请查看检查结果，修复后重新验证。",
             origin=origin.kind,
             external_factors=external,
         )
@@ -256,7 +260,7 @@ def _report_verdict(
         qualified=False,
         source="report",
         fingerprint=fingerprint,
-        reason=f"策略实现的风洞结论为 {status or 'UNVERIFIED'}，不能作为资格依据",
+        reason="上次风洞检查未能确认策略通过，请查看检查结果后重试。",
         origin=origin.kind,
         external_factors=external,
     )
@@ -271,14 +275,16 @@ def qualification_for(
     declaration = declaration_from_class(strategy_class)
     origin = classify_origin(strategy_class)
     factor_ids = selected_factor_ids(strategy_class, config)
-    external, unresolved = external_factor_identity(factor_ids)
+    external, unresolved = external_factor_identity(
+        factor_ids, internal_features=declaration.internal_features
+    )
     fingerprint = qualification_fingerprint(declaration, external_factors=external)
     if not declaration.source_resolved:
         return _unresolved_verdict(
             declaration,
             fingerprint,
             origin,
-            "无法读取策略源码，实现身份不可确定，需确认策略文件可读后重新检验",
+            "无法读取策略代码。请检查策略文件是否存在、可读，然后重新扫描。",
             unresolved,
         )
     if unresolved:
@@ -286,7 +292,7 @@ def qualification_for(
             declaration,
             fingerprint,
             origin,
-            f"无法解析外部自定义因子：{', '.join(unresolved)}；不能确认实现身份",
+            f"无法识别因子：{', '.join(unresolved)}。请检查因子名称和文件，然后重新验证。",
             unresolved,
         )
     report = _latest_implementation_report(declaration, fingerprint)
@@ -341,13 +347,13 @@ def require_qualified(strategy_id: str, verdict: QualificationVerdict) -> None:
 
 def qualification_label(status: str) -> str:
     return {
-        RELEASE_QUALIFIED: "发布认证",
-        QUALIFIED: "已认证",
-        UNVERIFIED: "未认证",
-        FAIL: "未通过",
-        STALE: "已过期",
-        UNRESOLVED: "身份未确认",
-    }.get(status, "未认证")
+        RELEASE_QUALIFIED: "官方已验证",
+        QUALIFIED: "本地已验证",
+        UNVERIFIED: "待验证",
+        FAIL: "验证未通过",
+        STALE: "需重新验证",
+        UNRESOLVED: "无法验证",
+    }.get(status, "待验证")
 
 
 __all__ = [

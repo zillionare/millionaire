@@ -301,6 +301,10 @@ def selected_features(strategy_cls: Any, config: dict[str, Any]) -> tuple[str, .
 
     requested = config.get("features")
     interval = class_interval(strategy_cls)
+    internal = getattr(strategy_cls, "INTERNAL_FEATURES", ())
+    if internal and requested and tuple(requested) == internal:
+        # Model-native inputs keep their original order even if plugin names collide.
+        return tuple(str(item) for item in requested)
     if not requested:
         defaults = getattr(strategy_cls, "DEFAULT_FEATURES", None)
         if defaults is not None:

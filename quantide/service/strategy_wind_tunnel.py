@@ -61,6 +61,7 @@ class StrategyDeclaration:
     source: str = ""
     source_hash: str = ""
     source_resolved: bool = True
+    internal_features: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -402,7 +403,9 @@ def qualification_fingerprint_for(
         qualification_fingerprint,
     )
 
-    external, unresolved = external_factor_identity(feature_ids)
+    external, unresolved = external_factor_identity(
+        feature_ids, internal_features=declaration.internal_features
+    )
     if unresolved:
         return ""
     return qualification_fingerprint(declaration, external_factors=external)
@@ -473,7 +476,13 @@ def declaration_from_class(strategy_class: type) -> StrategyDeclaration:
         source_hash = _framework_version()
     else:
         source_hash = _user_source_hash(strategy_class, resolved)
+    from quantide.service.strategy_origin import is_builtin_strategy
+
+    internal = getattr(strategy_class, "INTERNAL_FEATURES", ())
     return StrategyDeclaration(
+        internal_features=tuple(internal)
+        if internal and is_builtin_strategy(strategy_class)
+        else (),
         strategy_id=str(getattr(strategy_class, "STRATEGY_ID", "")),
         version=str(getattr(strategy_class, "VERSION", "")),
         display_name=str(getattr(strategy_class, "DISPLAY_NAME", "")),

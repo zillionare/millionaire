@@ -12,7 +12,12 @@ from loguru import logger
 
 from quantide.config.settings import get_cheat_on_close_lead_minutes
 from quantide.core.enums import FrameType
-from quantide.core.errors import NoDataForMatch, RiskStrategyNotBacktestable
+from quantide.core.errors import (
+    MarketLimitRejection,
+    NoDataForMatch,
+    RiskStrategyNotBacktestable,
+    TradingHaltedError,
+)
 from quantide.core.intervals import normalize_interval
 from quantide.core.order_execution import BROKER_ORDER_METHODS
 from quantide.core.ports import ClockPort
@@ -24,6 +29,7 @@ from quantide.data.models.daily_bars import daily_bars
 from quantide.data.models.minute_bars import minute_bars
 from quantide.data.sqlite import db
 from quantide.service.backtest_broker import BacktestBroker
+from quantide.service.backtest_fill_prices import missing_daily_quote
 from quantide.service.backtest_logs import record_backtest_log
 from quantide.service.backtest_params import resolve_fee_config
 from quantide.service.metrics import metrics
@@ -56,9 +62,7 @@ class _BacktestNextOpenBrokerProxy:
         self._broker = broker
         #: Minute (30m) runs mark the order as a next-open fill.
         self._mark_next_open = mark_next_open
-        #: Daily next-open orders also fill at the open; unlike 30m, a missing
-        #: bar there is a hard error rather than a dropped bucket.  A directly
-        #: constructed proxy defaults to the legacy 30m-only behaviour.
+        # A missing session is fatal; a single unquoted asset is not tradable.
         self._fill_at_open = mark_next_open if fill_at_open is None else fill_at_open
         self.pending: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
 
@@ -74,6 +78,13 @@ class _BacktestNextOpenBrokerProxy:
 
             return queued
         return object.__getattribute__(self, item)
+
+    def _missing_quote_reason(self, asset: str, day: datetime.date) -> str:
+        if self._mark_next_open:
+            return "30m next_open 目标桶缺失"
+        if self._fill_at_open and missing_daily_quote(self._broker, asset, day):
+            return "当日无个股报价，请检查该股行情或停牌记录"
+        return ""
 
     async def flush(
         self,
@@ -93,32 +104,30 @@ class _BacktestNextOpenBrokerProxy:
         self.pending.clear()
         for method_name, args, kwargs in pending:
             call_kwargs = dict(kwargs)
-            # The queue owns the execution instant.  A public ``BaseStrategy``
-            # method forwards ``order_time=None`` as a keyword, so assigning
-            # unconditionally would raise "got multiple values for 'order_time'"
-            # and drop the order before matching.
+            # Replace any forwarded order_time=None with the actual execution instant.
             call_kwargs["order_time"] = order_time
-            # A queued next-open order fills from the following bar's open, so
-            # the matcher must price it at ``open`` and mark the new holding at
-            # that open rather than the session's later close.  This applies to
-            # both the daily and 30m queues, not only the 30m test double.
+            # Price and mark the holding at the open, never at the later close.
             if object.__getattribute__(self, "_fill_at_open"):
                 call_kwargs["fill_timing"] = "next_open"
             if match_time is not None and match_time != order_time:
                 call_kwargs["match_time"] = match_time
             try:
                 await getattr(self._broker, method_name)(*args, **call_kwargs)
-            except NoDataForMatch:
-                # A 30m next-open order whose target bucket has no valid open is
-                # a non-fill, not a replay-stopping error.  It must not be
-                # matched from an earlier bucket or another period, so the order
-                # is dropped and the run continues.
-                if not object.__getattribute__(self, "_mark_next_open"):
+            except MarketLimitRejection:
+                # Matching already logged the refusal and persisted a rejected order.
+                # Only this order failed; keep processing the rest of the opening batch.
+                continue
+            except TradingHaltedError as exc:
+                self._broker._log(
+                    "WARNING", f"{exc.security} 暂停交易，跳过该笔委托", dt=order_time
+                )
+            except NoDataForMatch as exc:
+                asset = str(exc.args[0])
+                reason = self._missing_quote_reason(asset, order_time.date())
+                if not reason:
                     raise
                 self._broker._log(
-                    "WARNING",
-                    f"30m next_open 目标桶缺失，放弃该笔委托: {method_name}",
-                    dt=order_time,
+                    "WARNING", f"{asset} {reason}，放弃该笔委托: {method_name}", dt=order_time
                 )
 
 

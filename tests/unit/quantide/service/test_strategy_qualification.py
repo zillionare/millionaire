@@ -166,6 +166,47 @@ def test_official_builtin_with_only_builtin_factors_is_release_qualified():
     assert verdict.reason == ""
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_monthly_default_features_belong_to_the_model(explicit):
+    from quantide.service.strategy_gate import declaration_for_config, selected_features
+    from quantide.service.strategy_wind_tunnel import qualification_fingerprint_for
+    from quantide.strategies.example._ml_monthly import MONTHLY_FEATURE_IDS
+    from quantide.strategies.example.lightgbm_1m import LightGBM1MStrategy as monthly
+
+    config = {"features": list(MONTHLY_FEATURE_IDS)} if explicit else {}
+    verdict = qualification_for(monthly, config=config)
+    assert verdict.status == RELEASE_QUALIFIED and verdict.qualified
+    assert not verdict.external_factors
+    declaration = declaration_for_config(monthly, config)
+    features = selected_features(monthly, config)
+    assert features == MONTHLY_FEATURE_IDS
+    assert qualification_fingerprint_for(declaration, features) == verdict.fingerprint
+    _record(verdict.fingerprint, status=Status.FAIL, strategy_id=monthly.STRATEGY_ID)
+    assert qualification_for(monthly, config=config).status == "FAIL"
+
+
+def test_monthly_defaults_do_not_make_arbitrary_factors_trusted(external_factor):
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
+    from quantide.strategies.example.lightgbm_1m import LightGBM1MStrategy as monthly
+
+    class UserMonthly(monthly):
+        pass
+
+    defaults = list(monthly.DEFAULT_FEATURES)
+    for strategy, features in (
+        (monthly, defaults[:1]),
+        (monthly, defaults + ["ghost"]),
+        (monthly, defaults[::-1]),
+        (UserMonthly, defaults),
+        (LightGBM1DStrategy, defaults),
+    ):
+        verdict = qualification_for(strategy, config={"features": features})
+        assert verdict.status == UNRESOLVED and not verdict.qualified
+    preset = qualification_for(monthly, config={"features": ["ai_used"]})
+    assert preset.status == "UNVERIFIED" and preset.external_factors == ("ai_used",)
+    assert qualification_for(monthly, config={"features": ["bias_5"]}).status == RELEASE_QUALIFIED
+
+
 def test_user_strategy_is_never_release_qualified(tmp_path):
     user = _load_user_class(
         tmp_path,
@@ -367,6 +408,7 @@ def test_require_qualified_admits_only_qualified_states(status, expected):
 
 def test_qualification_never_reads_the_local_market(monkeypatch):
     """Data preflight stays in the execution gate; qualification is identity only."""
+
     def _forbid(*_a, **_kw):
         raise AssertionError("qualification must not read the local market")
 

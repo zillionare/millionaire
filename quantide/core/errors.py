@@ -111,6 +111,10 @@ class LimitPrice(TradeError):
         )
 
 
+class MarketLimitRejection(LimitPrice):
+    """撮合参考价触及涨跌停或滑点越界，区别于缺失价格数据。"""
+
+
 class PriceNotMeet(TradeError):
     """委托时，价格不满足要求"""
 

@@ -13,7 +13,7 @@ import datetime
 from typing import Any
 
 from quantide.core.enums import OrderSide
-from quantide.core.errors import LimitPrice, TradingHaltedError
+from quantide.core.errors import LimitPrice, MarketLimitRejection, TradingHaltedError
 from quantide.data.models import Order
 from quantide.service.fill_pricing import clamp_fill_to_limit
 
@@ -58,14 +58,14 @@ def day_fill_prices(
             f"资产 {order.asset} 在 {row['date']} 处于{label}停，无法成交",
             dt=order.tm,
         )
-        raise LimitPrice(order.asset, base_price)
+        raise MarketLimitRejection(order.asset, base_price)
     if (is_buy and match_price > limit) or (not is_buy and match_price < limit):
         broker._log(
             "WARNING",
             (f"资产 {order.asset} 滑点后价格 {match_price} 超过{label}停价 {limit}，无法成交"),
             dt=order.tm,
         )
-        raise LimitPrice(order.asset, match_price)
+        raise MarketLimitRejection(order.asset, match_price)
     return base_price, match_price
 
 
@@ -91,14 +91,14 @@ def minute_fill_price(
             f"资产 {order.asset} 当前撮合参考价 {mean_price} 已到涨停价 {up_limit}，无法成交",
             dt=order.tm,
         )
-        raise LimitPrice(order.asset, mean_price)
+        raise MarketLimitRejection(order.asset, mean_price)
     if side == OrderSide.SELL and down_limit > 0 and mean_price <= down_limit:
         broker._log(
             "WARNING",
             f"资产 {order.asset} 当前撮合参考价 {mean_price} 已到跌停价 {down_limit}，无法成交",
             dt=order.tm,
         )
-        raise LimitPrice(order.asset, mean_price)
+        raise MarketLimitRejection(order.asset, mean_price)
 
     slipped = broker._apply_slippage(mean_price, side)
     # A slipped price may equal the band when the visible market reference was
@@ -109,15 +109,31 @@ def minute_fill_price(
             f"资产 {order.asset} 滑点后价格 {slipped} 超过涨停价 {up_limit}，无法成交",
             dt=order.tm,
         )
-        raise LimitPrice(order.asset, slipped)
+        raise MarketLimitRejection(order.asset, slipped)
     if side == OrderSide.SELL and down_limit > 0 and slipped < down_limit:
         broker._log(
             "WARNING",
             f"资产 {order.asset} 滑点后价格 {slipped} 低于跌停价 {down_limit}，无法成交",
             dt=order.tm,
         )
-        raise LimitPrice(order.asset, slipped)
+        raise MarketLimitRejection(order.asset, slipped)
     return clamp_fill_to_limit(order, slipped, side)
+
+
+def missing_daily_quote(broker: Any, asset: str, day: datetime.date) -> bool:
+    """Distinguish an absent security from a missing session or invalid price band."""
+    import polars as pl
+
+    read = getattr(broker._data_feed, "get_bars_in_range", None)
+    if not callable(read) or not asset:
+        return False
+    bars = read(day, day, assets=None, adjust=None, eager_mode=True)
+    if bars is None or bars.is_empty() or not {"date", "asset", "open"} <= set(bars.columns):
+        return False
+    session = bars.filter(pl.col("date").cast(pl.Date) == day)
+    return not session["asset"].is_in([asset]).any() and bool(
+        (session["open"].is_finite() & (session["open"] > 0)).any()
+    )
 
 
 def select_match_bars(
