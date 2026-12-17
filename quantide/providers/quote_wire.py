@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from quantide.core.market_time import market_now
 from quantide.providers import quote_transport
-from quantide.providers.workshop import SYMBOL, QuoteError, Row, snapshot
+from quantide.providers.workshop import SYMBOL, QuoteError, Row, request_slot, snapshot
 
 # Egress policy only. No URL templates, request parameters, field maps or samples.
 ORIGINS = {
@@ -42,7 +42,7 @@ def _value(columns: list[str], selector: str) -> str:
     return cell.split(match[2])[int(match[3])] if match[2] else cell
 
 
-def _text_row(plan: Row, record: str) -> Row:
+def _text_row(plan: Row, record: str, *, live: bool) -> Row:
     label = ""
     if plan["prefix"]:
         header, eq, body = record.partition("=")
@@ -58,18 +58,26 @@ def _text_row(plan: Row, record: str) -> Row:
     if len(columns) > _COUNT:
         raise QuoteError("文本列过多。")
     try:
-        return {s: label if s == "@" else _value(columns, s) for s in plan["fields"].values()}
+        fields = plan["fields"]
+        if live and pending_price(_value(columns, fields["open"])):
+            # The composite trade column can be empty before the first print.
+            fields = {key: fields[key] for key in ("asset", "open")}
+        return {s: label if s == "@" else _value(columns, s) for s in fields.values()}
     except IndexError as exc:
         raise QuoteError("文本记录缺少指定列或子列。") from exc
 
 
-def decode(plan: Row, text: str) -> list[Row]:
-    """Decode the offline sample and live responses through exactly the same path."""
+def pending_price(value: object) -> bool:
+    return bool(re.fullmatch(r"(?:0+(?:\.0+)?)?", str(value).strip()))
+
+
+def decode(plan: Row, text: str, *, live: bool = False) -> list[Row]:
+    """Decode the declared format, allowing opening placeholders only for live data."""
     if plan["separator"]:
         records = text.split(";" if plan["prefix"] else "\n", 101)
         if len(records) > 101:
             raise QuoteError("单次返回记录过多。")
-        return [_text_row(plan, line.strip()) for line in records if line.strip()]
+        return [_text_row(plan, line.strip(), live=live) for line in records if line.strip()]
     try:
         rows = json.loads(text)
         for key in filter(None, plan["rows_key"].split(".")):
@@ -149,6 +157,14 @@ def verify(plan: Row) -> None:
         raise QuoteError("请构造开盘价与最新价不同的样例，再检查对应列。")
 
 
+def decode_bytes(plan: Row, raw: bytes) -> list[Row]:
+    """Use the same decoding and record bounds for live requests and local replay."""
+    try:
+        return decode(plan, raw.decode(plan["encoding"]), live=True)
+    except UnicodeError as exc:
+        raise QuoteError("实际响应与方案声明的编码不符。") from exc
+
+
 class WireFeed:
     """Fetch only after the user has approved this version and its destination."""
 
@@ -158,12 +174,14 @@ class WireFeed:
         self._lock = threading.Lock()
         self._last = ""
         self._blocked = False
+        self.payload: bytes | None = None
 
-    def fetch(self, symbols: list[str]) -> list[Row]:
+    def fetch(self, symbols: list[str], *, capture: bool = False) -> list[Row]:
         if not 1 <= len(symbols) <= 100 or not all(SYMBOL.fullmatch(s) for s in symbols):
             raise QuoteError("每批只能查询 1–100 只有市场后缀的证券。")
         with self._lock:
-            minute = market_now().isoformat(timespec="minutes")
+            self.payload = None
+            minute = request_slot(market_now())
             if self._blocked or self._last == minute:
                 return []
             self._last = minute
@@ -175,7 +193,6 @@ class WireFeed:
             except QuoteError:
                 self._blocked = True
                 raise
-            try:
-                return decode(self.plan, raw.decode(self.plan["encoding"]))
-            except UnicodeError as exc:
-                raise QuoteError("实际响应与方案声明的编码不符。") from exc
+            if capture:
+                self.payload = raw
+            return decode_bytes(self.plan, raw)

@@ -6,6 +6,7 @@ import datetime as dt
 import math
 import re
 import threading
+import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -30,11 +31,27 @@ NUMBERS = (
     "down_limit",
 )
 JOB = "workshop_quote_snapshots"
+OPEN_RETRIES = (15, 40)
 Row = dict[str, Any]
 
 
 class QuoteError(ValueError):
     """A contract error, containing field names but no vendor response or secrets."""
+
+
+def opening_minute(now: dt.datetime) -> bool:
+    return now.hour == 9 and now.minute == 25
+
+
+def request_slot(now: dt.datetime) -> str:
+    """Permit at most one public request per slot, even if a callback runs twice."""
+    slot = sum(now.second >= second for second in OPEN_RETRIES) if opening_minute(now) else 0
+    return f"{now.isoformat(timespec='minutes')}:{slot}"
+
+
+def pending_open(row: Row) -> bool:
+    """Recognize a live zero placeholder without substituting the last price."""
+    return type(row.get("open")) in (int, float) and row["open"] == 0
 
 
 def polling_time(now: dt.datetime) -> bool:
@@ -80,19 +97,39 @@ def snapshot(row: Any, now: dt.datetime | None = None) -> Row:
 
 
 def read_batch(
-    fetch: Callable[..., Any], normalize: Callable[..., Any], symbols: list[str]
+    fetch: Callable[..., Any],
+    normalize: Callable[..., Any],
+    symbols: list[str],
+    *,
+    live: bool = False,
 ) -> list[Row]:
     """Convert a single subscription snapshot, rejecting duplicates and unsolicited assets."""
+    requested = set(symbols)
     seen: set[str] = set()
     rows = []
     for raw in fetch(symbols.copy()):
-        row = snapshot(normalize(raw))
-        asset = row["asset"]
-        if asset not in symbols or asset in seen:
+        row = normalize(raw)
+        asset = row.get("asset") if isinstance(row, dict) else None
+        if not isinstance(asset, str) or asset not in requested or asset in seen:
             raise QuoteError("存在未订阅或重复返回的证券。")
         seen.add(asset)
-        rows.append(row)
+        # A zero opening price is a placeholder, never a confirmed trade. Retain
+        # the requested universe so missing opening evidence cannot pass the day.
+        if live and pending_open(row):
+            continue
+        rows.append(snapshot(row))
     return rows
+
+
+def await_quote_time(rows: list[Row], clock: Callable[[], dt.datetime]) -> dt.datetime:
+    """Wait out small clock offsets once per batch. Never publish a future timestamp."""
+    now = clock()
+    offsets = [(dt.datetime.fromisoformat(r["ts"]) - now).total_seconds() for r in rows]
+    delay = max((seconds for seconds in offsets if 0 < seconds <= 3), default=0.0)
+    if delay:
+        time.sleep(delay)
+        return clock()
+    return now
 
 
 def advances(previous: Row, row: Row) -> bool:
@@ -123,6 +160,8 @@ class WorkshopPublisher:
         normalize: Callable[..., Any],
         publish: Callable[..., Any],
         subscribed_symbols: Callable[[], Iterable[str]],
+        *,
+        retry_open: bool = False,
     ) -> None:
         self.fetch = fetch
         self.normalize = normalize
@@ -131,6 +170,9 @@ class WorkshopPublisher:
         self._lock = threading.RLock()
         self._scheduled = False
         self._last: dict[str, Row] = {}
+        self._retry_open = retry_open
+        self._pending: set[str] = set()
+        self._opening_day: dt.date | None = None
 
     def start(self) -> None:
         with self._lock:
@@ -138,7 +180,7 @@ class WorkshopPublisher:
                 scheduler.add_job(
                     self.poll,
                     "cron",
-                    second=0,
+                    second=",".join(map(str, (0, *OPEN_RETRIES))) if self._retry_open else 0,
                     id=JOB,
                     replace_existing=True,
                     coalesce=True,
@@ -150,17 +192,29 @@ class WorkshopPublisher:
         if self._scheduled:
             remove_owned_jobs(self, scheduler, (JOB,))
 
+    def _targets(self, now: dt.datetime) -> list[str]:
+        if self._retry_open and now.second >= OPEN_RETRIES[0] and not opening_minute(now):
+            return []
+        symbols = {s for s in self.subscribed() if SYMBOL.fullmatch(s)}
+        if opening_minute(now):
+            if self._opening_day == now.date() and self._retry_open:
+                symbols.intersection_update(self._pending)
+            self._opening_day = now.date()
+            self._pending = symbols.copy()
+        return sorted(symbols)
+
     def poll(self) -> None:
         from quantide.data.models.calendar import calendar
 
         now = market_now()
         if not self._scheduled or not polling_time(now) or not calendar.is_trade_day(now):
             return
-        symbols = sorted({s for s in self.subscribed() if SYMBOL.fullmatch(s)})
+        symbols = self._targets(now)
         if not symbols:
             return
         try:
-            rows = read_batch(self.fetch, self.normalize, symbols)
+            rows = read_batch(self.fetch, self.normalize, symbols, live=True)
+            await_quote_time(rows, market_now)
             with self._lock:
                 if self._scheduled:
                     self._emit(rows, market_now())
@@ -183,4 +237,5 @@ class WorkshopPublisher:
             limits[asset] = {key: row[key] for key in ("up_limit", "down_limit")}
         if quotes:
             self.publish(quotes, limits)
+            self._pending.difference_update(quotes)
             self._last.update({r["asset"]: r for r in rows if r["asset"] in quotes})

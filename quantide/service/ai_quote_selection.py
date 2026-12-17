@@ -73,7 +73,11 @@ def choice_context() -> str:
     from quantide.providers.quote_wire import ORIGINS
     from quantide.service.data_source_access import cached_quote_access
 
-    evidence = "近期检查通过" if cached_quote_access(settings.get_tushare_token()) else "未确认"
+    evidence = (
+        "近期检查通过"
+        if cached_quote_access(settings.get_tushare_token())
+        else ("未确认。用户未指定服务的替代任务中，跳过该付费候选及其文档，优先查阅公开参考工程")
+    )
     current = NAMES.get(_current_source(), "未识别")
     return (
         f"\n当前配置：{current}。Tushare 快照及涨跌停权限：{evidence}。"
@@ -127,4 +131,6 @@ def quote_arguments(state: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         provider_id=state.active_factor_id or "quote_" + state.session_id,
         limits=request_limits(state.messages),
         desk=state.references,
+        replay=state.replay,
+        cancel_event=state.cancel,
     )

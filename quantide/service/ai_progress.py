@@ -72,6 +72,11 @@ def retryable_wind(wind: dict[str, Any] | None) -> bool:
     )
 
 
+def smoke_rejected(result: dict[str, Any]) -> bool:
+    smoke = result.get("smoke_check")
+    return not result.get("ok") or (isinstance(smoke, dict) and smoke.get("passed") is False)
+
+
 def smoke_blocked_result(profile: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     if profile.kind == "quote_provider":
         return {"ok": False, "code": "invalid_mapping", "message": "请先修正字段映射。"}
@@ -87,3 +92,25 @@ def smoke_blocked_result(profile: Any, arguments: dict[str, Any]) -> dict[str, A
             f"{write_tool}，不要调用风洞等后续工具消耗额度。"
         ),
     }
+
+
+def append_repair_cards(cards: list[dict[str, Any]], result: dict[str, Any], attempt: int) -> None:
+    from quantide.service.ai_cards import build_card
+
+    budget_checks = [str(item) for item in result.get("budget_checks") or [] if item]
+    if budget_checks:
+        cards.append(
+            build_card(
+                "diagnostic",
+                "failed",
+                "以下检查因执行预算不足未跑完：" + "、".join(budget_checks),
+            )
+        )
+    cards.append(
+        build_card(
+            "repair",
+            "failed",
+            f"第 {attempt} 轮",
+            first_difference=result.get("first_difference"),
+        )
+    )

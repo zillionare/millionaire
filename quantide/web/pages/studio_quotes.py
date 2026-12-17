@@ -153,6 +153,7 @@ def _sample_details(state: dict[str, Any]) -> Any:
         *[
             P(
                 f"{symbol} · {asset.get('count', 0)} 帧 · {len(asset.get('slots', []))}/8 时段 · "
+                f"首次接收 {asset.get('first_received', '')[11:19] or '—'} · "
                 f"最后报价 {asset.get('last', {}).get('ts', '')[11:19] or '—'}",
                 " · " + reason if (reason := state.get("unverified", {}).get(symbol)) else None,
                 cls="text-xs text-gray-600",
@@ -190,6 +191,21 @@ def _mismatch(session: dict[str, Any], digest: str, state: dict[str, Any]) -> An
     )
 
 
+def _previous_result(previous: dict[str, Any]) -> Any:
+    if not previous:
+        return None
+    stamp = previous.get("updated", "")[11:19]
+    batch = f"收到 {previous['frames']} 批报文，" if previous["frames"] else ""
+    message = previous["message"]
+    if message.startswith("open 必须是有限正数"):
+        message = "未取得有效开盘价，采样提前停止。"
+    return P(
+        f"上次观察：{previous['day']} {stamp} · {_STATUS[previous['status']]} · "
+        f"{batch}有效样本 {previous['confirmed']}/{previous['total']}。{message}",
+        cls="text-sm text-gray-600",
+    )
+
+
 def _progress(state: dict[str, Any], running: bool) -> Any:
     if not state:
         return P("样例格式已通过，尚未实测。09:25 后安排的观察从下一交易日开始。")
@@ -202,6 +218,10 @@ def _progress(state: dict[str, Any], running: bool) -> Any:
         note += "。每 5 分钟自动重试。" if running else "。请同步日线后重新对照。"
     return Div(
         P(f"{state['day']} · {label} · {note}"),
+        _previous_result(state.get("previous") or {}),
+        P(f"本地已留存 {state['frames']} 批报文，可用于修复回放。", cls="text-xs text-gray-600")
+        if state.get("frames")
+        else None,
         _sample_details(state),
     )
 
@@ -239,6 +259,11 @@ def _research_info(plan: dict[str, Any]) -> Any:
     service = ORIGINS[origin(plan["endpoint"])]
     return Div(
         P(f"行情将从{service}获取。观察只发送样本证券代码。"),
+        P(
+            "本机最多保留最近两次观察报文。发送给 AI 分析时，只提供差异和列结构，不发送原始报文。"
+            "修复会自动回放，仍需重新观察后才能启用。",
+            cls="text-xs text-gray-600",
+        ),
         Details(
             Summary("参考资料", cls="cursor-pointer"),
             P(evidence["title"]),
@@ -275,10 +300,13 @@ def quote_panel(session: dict[str, Any]) -> tuple[str, Any]:
         _progress(state, running),
         _mismatch(session, digest, state),
         P(
-            "系统每分钟单独采样，收盘后自动与本地日线对照。观察不参与仿真。",
+            "系统每分钟采样，公开文本或 AI 接口在 09:25 可补查两次未确认开盘的证券。"
+            "收盘后自动与本地日线对照。观察不参与仿真。",
             cls="text-xs text-gray-600",
         ),
-        _controls(key, digest, state, running, plan["source"]),
+        _controls(key, digest, state, running, plan["source"])
+        if running or not session["phase"].endswith("中")
+        else None,
         cls="mt-4 space-y-2 rounded-lg border bg-white p-4 text-sm",
     )
 

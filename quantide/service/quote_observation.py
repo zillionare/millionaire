@@ -12,7 +12,15 @@ from quantide.core.atomic_files import read_json_dict, write_json
 from quantide.core.market_time import market_now
 from quantide.providers.quote_plan import NAMES, Feed, binding, parse_plan
 from quantide.providers.quote_plan import digest as fingerprint
-from quantide.providers.workshop import QuoteError, Row, polling_time
+from quantide.providers.workshop import (
+    OPEN_RETRIES,
+    QuoteError,
+    Row,
+    await_quote_time,
+    opening_minute,
+    polling_time,
+)
+from quantide.service import quote_replay
 from quantide.service.ai_quote_tools import checked_source, draft_path, draft_root
 from quantide.service.ai_studio_store import (
     create_session,
@@ -21,6 +29,7 @@ from quantide.service.ai_studio_store import (
 )
 from quantide.service.quote_day import (
     AUCTION,
+    TOLERANCE,
     accumulate,
     feedback_text,
     history,
@@ -74,9 +83,25 @@ def _report_path(path: Path, digest: str) -> Path:
     return path.with_suffix(f".{digest}.day.json")
 
 
+def _previous(state: Row) -> Row:
+    """Carry one read-only outcome forward, never an activation or repair receipt."""
+    if state.get("status") not in {"FAIL", "INCONCLUSIVE", "PASS"}:
+        return dict(state.get("previous") or {})
+    return {
+        "day": state["day"],
+        "status": state["status"],
+        "message": state.get("message", ""),
+        "updated": state.get("updated", ""),
+        "frames": state.get("frames", 0),
+        "confirmed": len(state.get("assets", {})),
+        "total": len(state.get("symbols", [])),
+    }
+
+
 def report(path: Path, source: str) -> Row:
     digest = fingerprint(source)
-    result = read_json_dict(_report_path(path, digest))
+    target = _report_path(path, digest)
+    result = read_json_dict(target)
     if result.get("fingerprint") != digest:
         return {}
     if issue := sample_issue(result.get("symbols", [])):
@@ -85,6 +110,20 @@ def report(path: Path, source: str) -> Row:
             "status": "INCONCLUSIVE",
             "message": "原样本不符合要求，请重新安排观察。" + issue,
         }
+    if result.get("status") == "PASS" and any(
+        not result.get("assets", {}).get(symbol, {}).get("first_received")
+        for symbol in result["symbols"]
+    ):
+        return {
+            "day": result["day"],
+            "status": "INCONCLUSIVE",
+            "message": "旧报告未记录开盘报价接收时间，请重新安排观察。",
+        }
+    if result.get("status") == "SCHEDULED" and "previous" not in result:
+        # Pre-upgrade rescheduling only left the previous outcome in the atomic backup.
+        backup = read_json_dict(str(target) + ".bak")
+        if backup.get("fingerprint") == digest and backup.get("run_id") != result.get("run_id"):
+            result["previous"] = _previous(backup)
     return result
 
 
@@ -95,6 +134,12 @@ def _compare(state: Row) -> None:
     except Exception:
         references = {}
     state["status"], state["message"] = reconcile(state, references)
+    if state.get("frames") and state["differences"]:
+        state["reference_rows"] = {
+            symbol: {key: row[key] for key in TOLERANCE}
+            for symbol, row in references.items()
+            if symbol not in state["unverified"]
+        }
 
 
 def _receive(state: Row, rows: list[Row], received: dt.datetime) -> None:
@@ -107,7 +152,52 @@ def _receive(state: Row, rows: list[Row], received: dt.datetime) -> None:
     state["message"] = "仅采样，不向仿真账户发布。"
 
 
-def _tick(state: Row, feed: Feed, stop: threading.Event, now: dt.datetime) -> None:
+def _sample(
+    state: Row, feed: Feed, stop: threading.Event, path: Path | None, now: dt.datetime
+) -> None:
+    symbols = state["symbols"]
+    if opening_minute(now):
+        symbols = [symbol for symbol in symbols if symbol not in state["assets"]]
+        if not symbols:
+            return
+    try:
+        rows = feed.batch(symbols)
+    except QuoteError:
+        if path and (raw := feed.take_payload()) is not None:
+            quote_replay.record(path, state, raw, market_now())
+            state["protocol_failed"] = True
+        raise
+    except Exception:
+        rows = []
+    received = await_quote_time(rows, market_now)
+    if stop.is_set():
+        return
+    if path and (raw := feed.take_payload()) is not None:
+        quote_replay.record(path, state, raw, received)
+    _receive(state, rows, received)
+    if opening_minute(now) and len(state["assets"]) < len(state["symbols"]):
+        count = len(state["symbols"]) - len(state["assets"])
+        state["message"] = f"还有 {count} 只证券尚未确认开盘，继续采样。"
+
+
+def _delay(state: Row, feed: Feed, now: dt.datetime) -> int:
+    if state["status"] == "WAITING":
+        return 300
+    if (
+        state["status"] == "OBSERVING"
+        and opening_minute(now)
+        and feed.plan["source"] in {"wire", "qt_text"}
+        and len(state["assets"]) < len(state["symbols"])
+    ):
+        for second in OPEN_RETRIES:
+            if second - now.second >= 10:
+                return second - now.second
+    return 60 - now.second
+
+
+def _tick(
+    state: Row, feed: Feed, stop: threading.Event, now: dt.datetime, path: Path | None = None
+) -> None:
     day = dt.date.fromisoformat(state["day"])
     if now.date() > day or (now.date() == day and now.time() >= dt.time(15, 2)):
         _compare(state)
@@ -115,16 +205,7 @@ def _tick(state: Row, feed: Feed, stop: threading.Event, now: dt.datetime) -> No
     if now.date() != day or not polling_time(now):
         return
     state["status"] = "OBSERVING"
-    try:
-        rows = feed.batch(state["symbols"])
-    except QuoteError:
-        if feed.plan["source"] == "wire":
-            state["protocol_failed"] = True
-        raise
-    except Exception:
-        rows = []
-    if not stop.is_set():
-        _receive(state, rows, market_now())
+    _sample(state, feed, stop, path, now)
 
 
 def _save(path: Path, state: Row) -> None:
@@ -224,8 +305,12 @@ class Observation:
         *,
         authorized: bool = False,
     ) -> None:
+        from quantide.service.ai_agent import is_session_running
+
         with self._lock:
             key = _session_key(session_id)
+            if action in {"start", "resume"} and is_session_running(session_id):
+                raise QuoteError("请等 AI 完成本轮工作后再安排观察。")
             if action.startswith("prepare_"):
                 raise QuoteError("请刷新会话，让 AI 查阅资料后生成方案。")
             if action == "analyze":
@@ -258,7 +343,11 @@ class Observation:
                 if state.get("protocol_failed")
                 else feedback_text(state)
             )
-            start_agent_round(session_id, text, config, require_idle=True)
+            replay = None
+            if parse_plan(source)["source"] == "wire":
+                replay = quote_replay.Repair.open(path, source, state)
+                text += replay.instruction()
+            start_agent_round(session_id, text, config, require_idle=True, replay=replay)
 
     def request(
         self,
@@ -289,7 +378,9 @@ class Observation:
                 return
             if action == "start":
                 feed = _new_feed(source, endpoint, authorized)
+                previous = _previous(state)
                 state = _new_state(digest, symbols, feed.endpoint)
+                state["previous"] = previous
                 state["identity"] = binding(source, feed.endpoint)
             elif action != "resume" or state.get("status") not in ACTIVE:
                 raise ValueError("任务状态已经改变，请刷新会话。")
@@ -320,13 +411,12 @@ class Observation:
             if path.read_text(encoding="utf-8") != source:
                 state.update(status="INCONCLUSIVE", message="草稿已变更，旧观察停止。")
                 break
-            _tick(state, feed, self._stop, now)
+            _tick(state, feed, self._stop, now, path)
             if state["status"] not in ACTIVE or _wait_expired(state, now):
                 break
             if state["status"] != "SCHEDULED":
                 _save(path, state)
-            delay = 300 if state["status"] == "WAITING" else 60 - market_now().second
-            self._stop.wait(delay)
+            self._stop.wait(_delay(state, feed, market_now()))
 
     def shutdown(self) -> None:
         with self._lock:

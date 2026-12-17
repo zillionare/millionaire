@@ -234,7 +234,17 @@ def latest_factor_id(session_id: str) -> str:
     return factor_history(list_messages(session_id))[0]
 
 
+def current_factor_id(session_id: str) -> str:
+    """Keep the active factor linked when a round fails outside the tool loop."""
+    session = get_session(session_id) or {}
+    current = str(session.get("active_factor_id") or "")
+    if not current and session.get("artifact_kind") == "factor":
+        return latest_factor_id(session_id)
+    return current
+
+
 __all__ = [
+    "current_factor_id",
     "ARTIFACT_KINDS",
     "MESSAGE_TABLE",
     "SESSION_TABLE",

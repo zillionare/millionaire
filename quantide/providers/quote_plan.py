@@ -95,18 +95,22 @@ def contract(raw: Any) -> Row:
     return {**raw, "sample": selected}
 
 
-def normalize(plan: Row, raw: Row) -> Row:
+def normalize(plan: Row, raw: Row, *, live: bool = False) -> Row:
     if plan["source"] not in {"json", "wire"}:
         return raw
     try:
-        values = {key: raw[name] for key, name in plan["fields"].items()}
+        fields = plan["fields"]
+        values = {key: raw[fields[key]] for key in ("asset", "open")}
         if plan["symbol_style"] == "prefix":
             symbol = values["asset"]
             values["asset"] = f"{symbol[2:]}.{symbol[:2].upper()}"
+        if live and quote_wire.pending_price(values["open"]):
+            return {"asset": values["asset"], "open": 0.0}
+        values["ts"] = raw[fields["ts"]]
         for key in NUMBERS:
-            if isinstance(values[key], bool):
+            if isinstance(raw[fields[key]], bool):
                 raise ValueError(key)
-            values[key] = float(values[key])
+            values[key] = float(raw[fields[key]])
         for key, factors in UNITS.items():
             values[key] *= factors[plan[key]]
         stamp = str(values["ts"])
@@ -187,10 +191,21 @@ class Feed:
         return [dict(row, asset=asset) for asset, row in quotes.items()]
 
     def normalize(self, row: Row) -> Row:
-        return normalize(self.plan, row)
+        return normalize(self.plan, row, live=True)
 
     def batch(self, symbols: list[str]) -> list[Row]:
-        return read_batch(self.fetch, self.normalize, symbols)
+        if wire := self._wire:
+            return read_batch(
+                lambda keys: wire.fetch(keys, capture=True), self.normalize, symbols, live=True
+            )
+        return read_batch(self.fetch, self.normalize, symbols, live=True)
+
+    def take_payload(self) -> bytes | None:
+        """Drain only model-authored public wire responses, never credentialed feeds."""
+        if self._wire is None:
+            return None
+        raw, self._wire.payload = self._wire.payload, None
+        return raw
 
 
 def binding(source: str, endpoint: str) -> str:
@@ -216,5 +231,9 @@ def selected_publisher() -> Any:
 
     feed = selected_feed()
     return WorkshopPublisher(
-        feed.fetch, feed.normalize, publish_quotes, market_data_hub.subscribed_symbols
+        feed.fetch,
+        feed.normalize,
+        publish_quotes,
+        market_data_hub.subscribed_symbols,
+        retry_open=feed.plan["source"] in {"wire", "qt_text"},
     )

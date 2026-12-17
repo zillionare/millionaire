@@ -85,7 +85,8 @@ def accumulate(state: Row, row: Row, received: dt.datetime) -> None:
         evidence["gap"] = max(evidence["gap"], elapsed)
     else:
         evidence["first"] = row["ts"]
-        evidence["auction"] = received.time() < dt.time(9, 30)
+        evidence["first_received"] = received.isoformat()
+        evidence["auction"] = AUCTION <= received.time() < dt.time(9, 26)
         evidence["bar"] = {"open": row["open"], "high": row["high"], "low": row["low"]}
     slot = _slot(stamp)
     if slot and slot not in evidence["slots"]:
@@ -103,8 +104,8 @@ def accumulate(state: Row, row: Row, received: dt.datetime) -> None:
 
 
 def coverage_issue(asset: Row) -> str:
-    if not asset or not asset.get("auction"):
-        return "缺少 09:25–09:30 开盘确认，可能停牌或未成交"
+    if not asset.get("auction") or not asset.get("first_received"):
+        return "未在 09:25 这一分钟确认开盘，可能延迟、停牌或未成交"
     if dt.datetime.fromisoformat(asset["last"]["ts"]).time() != CLOSE:
         return "缺少 15:00 收盘快照"
     if asset["slots"] != list(range(1, 9)) or asset["gap"] > 180:

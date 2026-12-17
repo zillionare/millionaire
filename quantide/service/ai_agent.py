@@ -20,13 +20,15 @@ from quantide.service.ai_assistant import (
     load_ai_assistant_config,
     redact_secrets,
 )
-from quantide.service.ai_cards import build_card
+from quantide.service.ai_cards import build_card as _card
 from quantide.service.ai_factor_tools import TOOL_SCHEMAS, AIToolError, execute_tool
 from quantide.service.ai_progress import (
     MODEL_BUDGET_STOP,
+    append_repair_cards,
     completed_study,
     phase_name,
     smoke_blocked_result,
+    smoke_rejected,
     tool_message,
 )
 from quantide.service.ai_protocol import (
@@ -48,15 +50,19 @@ from quantide.service.ai_provider_context import (
     realtime_request,
 )
 from quantide.service.ai_quote_selection import quote_arguments, replacement_pending
+from quantide.service.ai_quote_tools import checked_draft_summary
 from quantide.service.ai_round_context import round_messages as _round_messages
 from quantide.service.ai_studio_store import (
     append_message,
     delete_session,
     get_session,
-    latest_factor_id,
     update_session,
 )
+from quantide.service.ai_studio_store import (
+    current_factor_id as _current_factor_id,
+)
 from quantide.service.ai_workbench import FACTOR_PROMPT, WorkbenchProfile, profile_for
+from quantide.service.quote_replay import Repair
 
 # Checked before each model request; in-flight calls retain their own hard budgets.
 _ROUND_BUDGET_SECONDS = 300.0
@@ -272,9 +278,6 @@ def _safe_http_error(response: httpx.Response, api_key: str) -> str:
     return text
 
 
-_card = build_card
-
-
 def _execute(name: str, arguments: dict[str, Any], cancel: threading.Event) -> dict[str, Any]:
     """Use the thread-local profile, preserving the factor tool test seam."""
     profile = _CURRENT_PROFILE.get()
@@ -389,22 +392,12 @@ def _safe_failure(
     return result
 
 
-def _record_tool(
-    session_id: str,
-    cards: list[dict[str, Any]],
-    name: str,
-    result: dict[str, Any],
-    token: object | None = None,
-) -> None:
+def _record_tool(state: _RoundState, result: dict[str, Any]) -> None:
+    trace = source_references.saved_trace(result)
     _commit_if_current(
-        session_id,
-        token,
-        lambda: append_message(
-            session_id,
-            "tool",
-            source_references.saved_trace(result),
-            step_cards=cards[-1:],
-        ),
+        state.session_id,
+        state.round_token,
+        lambda: append_message(state.session_id, "tool", trace, step_cards=state.cards[-1:]),
     )
 
 
@@ -429,6 +422,7 @@ class _RoundState:
     recheck_only: bool = False
     # A one-click repair round gets a fresh budget instead of the global limit.
     repair_budget: int = 0
+    replay: Repair | None = None
     #: The artifact kind's template, tool set and repair policy.
     profile: WorkbenchProfile = field(default_factory=lambda: profile_for("factor"))
 
@@ -460,7 +454,9 @@ def _working(state: _RoundState, name: str, arguments: dict[str, Any]) -> dict[s
             _PHASE[state.session_id] = phase_name(name)
     try:
         if name in source_references.TOOLS:
-            return state.references.run(name, arguments)
+            return state.references.run(name, arguments) | {
+                "tool_steps_left": state.config.max_tool_steps - state.used_steps,
+            }
         if state.profile.kind == "quote_provider":
             arguments = quote_arguments(state, arguments)
         return _execute(name, arguments, state.cancel)
@@ -483,7 +479,7 @@ def _auto_study(state: _RoundState, factor_id: str) -> None:
     state.used_steps += 1
     state.ic_done = True
     state.cards.append(state.profile.card(tool, result, {"factor_id": factor_id}))
-    _record_tool(state.session_id, state.cards, tool, result, state.round_token)
+    _record_tool(state, result)
 
 
 def _repair_limit(state: _RoundState) -> int:
@@ -532,25 +528,9 @@ def _wind_followup(
 
 
 def _repair_after_wind(state: _RoundState, result: dict[str, Any]) -> dict[str, Any] | None:
-    budget_checks = [str(item) for item in result.get("budget_checks") or [] if item]
-    if budget_checks:
-        state.cards.append(
-            _card(
-                "diagnostic",
-                "failed",
-                "以下检查因执行预算不足未跑完：" + "、".join(budget_checks),
-            )
-        )
     limit = _repair_limit(state)
     state.repair_rounds += 1
-    state.cards.append(
-        _card(
-            "repair",
-            "failed",
-            f"第 {state.repair_rounds} 轮",
-            first_difference=result.get("first_difference"),
-        )
-    )
+    append_repair_cards(state.cards, result, state.repair_rounds)
     if state.repair_rounds < limit:
         _commit_if_current(
             state.session_id,
@@ -578,7 +558,7 @@ def _tool_result(
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     if argument_error:
         return {"ok": False, "code": "invalid_arguments", "message": argument_error}, None
-    if name not in state.profile.handlers:
+    if name not in state.profile.handlers or (state.replay and name != state.profile.write_tool):
         return {"ok": False, "code": "unknown_tool", "message": f"未知工具: {name}"}, None
     result = _working(state, name, arguments)
     if not _round_is_current(state.session_id, state.round_token):
@@ -586,11 +566,6 @@ def _tool_result(
     if state.cancel.is_set():
         return None, _finish_state(state, "cancelled", "已停止本轮 AI 工作。")
     return result, None
-
-
-def _smoke_rejected(result: dict[str, Any]) -> bool:
-    smoke = result.get("smoke_check")
-    return not result.get("ok") or (isinstance(smoke, dict) and smoke.get("passed") is False)
 
 
 def _persist_tool_result(
@@ -601,7 +576,7 @@ def _persist_tool_result(
     result: dict[str, Any],
 ) -> bool:
     state.cards.append(state.profile.card(name, result, arguments))
-    _record_tool(state.session_id, state.cards, name, result, state.round_token)
+    _record_tool(state, result)
     committed = _commit_if_current(
         state.session_id,
         state.round_token,
@@ -613,14 +588,30 @@ def _persist_tool_result(
     return True
 
 
+def _replay_followup(state: _RoundState, result: dict[str, Any]) -> dict[str, Any] | None:
+    if result.get("ok"):
+        return _finish_state(state, "completed", result["message"])
+    state.repair_rounds += 1
+    if state.repair_rounds < min(3, _repair_limit(state)):
+        return None
+    return _fail_state(state, "修复后仍未通过回放，已保留原方案。请查看差异或换用其他服务。")
+
+
+def _apply_write(state: _RoundState, result: dict[str, Any], arguments: dict[str, Any]) -> bool:
+    state.smoke_failed = smoke_rejected(result)
+    if not result.get("ok"):
+        return True
+    state.active_factor_id = state.profile.active_id(result, arguments)
+    return _commit_if_current(
+        state.session_id,
+        state.round_token,
+        lambda: update_session(state.session_id, active_factor_id=state.active_factor_id),
+    )
+
+
 def _run_tool_call(state: _RoundState, call: dict[str, Any]) -> dict[str, Any] | None:
     if not _round_is_current(state.session_id, state.round_token):
         return _superseded_result()
-    if state.used_steps >= state.config.max_tool_steps:
-        return _fail_state(
-            state,
-            f"已达到单轮最多 {state.config.max_tool_steps} 个工具步数，受控停止。",
-        )
     if state.cancel.is_set():
         return _finish_state(state, "cancelled", "已停止本轮 AI 工作。")
     name, call_id, arguments, argument_error = _tool_call_parts(call)
@@ -634,19 +625,12 @@ def _run_tool_call(state: _RoundState, call: dict[str, Any]) -> dict[str, Any] |
     if terminal is not None:
         return terminal
     assert result is not None
-    if name == state.profile.write_tool:
-        state.smoke_failed = _smoke_rejected(result)
-    if name == state.profile.write_tool and result.get("ok"):
-        state.active_factor_id = state.profile.active_id(result, arguments)
-        committed = _commit_if_current(
-            state.session_id,
-            state.round_token,
-            lambda: update_session(state.session_id, active_factor_id=state.active_factor_id),
-        )
-        if not committed:
-            return _blocked_result(state)
+    if name == state.profile.write_tool and not _apply_write(state, result, arguments):
+        return _blocked_result(state)
     if not _persist_tool_result(state, name, call_id, arguments, result):
         return _blocked_result(state)
+    if state.replay and name == state.profile.write_tool:
+        return _replay_followup(state, result)
     if name == state.profile.wind_tool:
         return _wind_followup(state, result, arguments)
     return None
@@ -656,7 +640,17 @@ def _handle_calls(state: _RoundState, tool_calls: list[dict[str, Any]]) -> dict[
     write_tool = state.profile.write_tool
     writes = [call for call in tool_calls if _tool_call_parts(call)[0] == write_tool]
     others = [call for call in tool_calls if _tool_call_parts(call)[0] != write_tool]
-    for call in [*writes, *others]:
+    batch = [*writes, *others]
+    for index, call in enumerate(batch):
+        if state.used_steps >= state.config.max_tool_steps:
+            limit = f"已达到单轮最多 {state.config.max_tool_steps} 个工具步数，受控停止。"
+            if (
+                state.profile.kind == "quote_provider"
+                and index == len(batch) - 1
+                and _tool_call_parts(call)[0] == "check_quote_schema"
+            ):
+                return _summary_stop(state, limit)
+            return _fail_state(state, limit)
         # Repair writes first so a later wind tunnel in this batch sees fresh code.
         result = _run_tool_call(state, call)
         if result is not None:
@@ -665,6 +659,9 @@ def _handle_calls(state: _RoundState, tool_calls: list[dict[str, Any]]) -> dict[
 
 
 def _summary_stop(state: _RoundState, message: str) -> dict[str, Any]:
+    if state.profile.kind == "quote_provider":
+        if summary := checked_draft_summary(state.active_factor_id, state.cards):
+            return _finish_state(state, "completed", summary)
     if completed_study(state.cards):
         return _finish_state(
             state, "completed", "风洞已通过，IC 研究已完成。模型未能总结，请查看结果卡片。"
@@ -702,11 +699,15 @@ def _run_loop(
     generation: object | None = None,
     autorounds: int | None = None,
     retry_wind: bool = False,
+    replay: Repair | None = None,
 ) -> dict[str, Any]:
     transport = _TRANSPORTS.get(session_id)
     profile = profile_for((get_session(session_id) or {}).get("artifact_kind"))
     _CURRENT_PROFILE.set(profile)
-    client = AIChatClient(config, transport=transport, schemas=profile.schemas)
+    schemas = profile.schemas
+    if replay:
+        schemas = [s for s in schemas if s["function"]["name"] == profile.write_tool]
+    client = AIChatClient(config, transport=transport, schemas=schemas)
     state = _RoundState(
         session_id=session_id,
         config=config,
@@ -719,6 +720,7 @@ def _run_loop(
         profile=profile,
         active_factor_id=_current_factor_id(session_id),
         recheck_only=retry_wind,
+        replay=replay,
     )
     if profile.kind == "data_provider" and realtime_request(state.messages):
         return _finish_state(state, "completed", REALTIME_GUIDANCE)
@@ -756,13 +758,16 @@ def _consume_message(state: _RoundState, message: dict[str, Any]) -> dict[str, A
     """Apply one assistant turn: finish on text, otherwise run its tool calls."""
     content = str(message.get("content") or "").strip()
     tool_calls = message.get("tool_calls") or []
-    state.messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
     if not isinstance(tool_calls, list) or not tool_calls:
+        if state.replay:
+            return _fail_state(state, "尚未生成通过回放的修复方案，原方案不变。")
         if state.profile.kind == "quote_provider" and replacement_pending(state):
+            state.messages.append({"role": "assistant", "content": content})
             if state.references.retry(state.messages):
                 return None
             return _fail_state(state, "尚未完成行情接入验证。请重试，或说明其他可用的行情服务。")
         return _finish_state(state, "completed", content or "本轮没有新的工具动作，已结束。")
+    state.messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
     return _handle_calls(state, tool_calls)
 
 
@@ -775,6 +780,7 @@ def run_agent_round(
     _generation: object | None = None,
     autorounds: int | None = None,
     retry_wind: bool = False,
+    replay: Repair | None = None,
 ) -> dict[str, Any]:
     """Run one synchronous bounded agent round; useful to workers and tests."""
     if get_session(session_id) is None:
@@ -800,7 +806,9 @@ def run_agent_round(
     if not started:
         return _superseded_result()
     try:
-        return _run_loop(session_id, text, resolved, event, generation, autorounds, retry_wind)
+        return _run_loop(
+            session_id, text, resolved, event, generation, autorounds, retry_wind, replay
+        )
     except AIToolError as exc:
         return _safe_failure(
             session_id,
@@ -818,15 +826,6 @@ def run_agent_round(
             token=generation,
             factor_id=_current_factor_id(session_id),
         )
-
-
-def _current_factor_id(session_id: str) -> str:
-    """Keep the active factor linked when a round fails outside the tool loop."""
-    session = get_session(session_id) or {}
-    current = str(session.get("active_factor_id") or "")
-    if not current and session.get("artifact_kind") == "factor":
-        return latest_factor_id(session_id)
-    return current
 
 
 def _release_round(
@@ -862,6 +861,7 @@ def start_agent_round(
     *,
     auto_repair_rounds: int | None = None,
     retry_wind: bool = False,
+    replay: Repair | None = None,
     require_idle: bool = False,
 ) -> threading.Event:
     """Start one background agent round and return its cancellation event."""
@@ -889,6 +889,7 @@ def start_agent_round(
                 _generation=generation,
                 autorounds=auto_repair_rounds,
                 retry_wind=retry_wind,
+                replay=replay,
             )
         finally:
             _release_round(session_id, event, generation, thread)

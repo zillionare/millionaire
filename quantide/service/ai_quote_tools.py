@@ -18,12 +18,14 @@ from quantide.service.ai_tool_support import (
     target_path,
     write_plugin_file,
 )
+from quantide.service.quote_replay import Repair
 
 PROMPT = """你是 millionaire 的实时行情开发助手。用户只说业务目标，不必懂技术。
 演示到期仍要仿真属于开发替代行情源，不是延长试用。根据本机检查记录和用户的限制，
 自行查阅资料、比较候选、生成声明、检查并修复。不反复追问授权，不要求中转、地址、
 代码、报文、字段清单或证券列表。服务拒绝或限流不得绕过。不承诺免费、永久或无需授权。
-1. 外部接入必须先查阅相关行情接口详情。区分文档事实和你独立提出的待实测协议假设。
+1. 外部接入必须先查阅相关行情接口详情。优先检索可用服务，通常只需一两次检索和
+一两篇详情。选定可行候选后立即编写，留出修复步骤。区分文档事实和待实测协议假设。
 用 write_quote_plan(plan)，plan 为 JSON 字符串，禁止代码或密钥。source 为 wire 时必须给出：
 - document：本轮 read_source_doc 返回的文档编号。endpoint：自行设计的公网 HTTPS GET
 前缀，以等号结尾，系统追加逗号分隔的证券代码。仅限允许的行情域名，一个证券参数。
@@ -31,6 +33,7 @@ PROMPT = """你是 millionaire 的实时行情开发助手。用户只说业务�
 JSON 列表：separator、prefix 为空，rows_key 最多两层点分键，fields 值为原始列名。
 文本：rows_key 为空，separator 是单个分隔符（~、逗号、竖线或制表符）。
 每行一条时 prefix 为空；若为 前缀证券代码="记录"; 则填前缀，@ 表示从标签取证券代码。
+证券代码必须含市场，若正文只有六位数字而标签含市场，asset 取 @，不要选纯数字列。
 fields 值为从零开始的列号字符串；组合列可用列号/子列号或列号:子列号提取，优先精确金额。
 - symbol_style、volume、amount、fields 见下。sample 是你构造的一条原始响应字符串，
 开盘价和最新价要不同，时间在交易时段内。不要用参考工程的标准化结果冒充源端实测。
@@ -46,7 +49,8 @@ prev_close 为交易所昨收。价格、涨跌停为未复权价。volume、amo
 "open":"open","high":"high","low":"low","prev_close":"prev","volume":"vol","amount":"money",
 "up_limit":"up","down_limit":"down"},"sample":{"code":"600000.SH","time":"20260601092500",
 "last":10,"open":10,"high":10,"low":10,"prev":10,"vol":10000,"money":100000,"up":11,"down":9}}
-3. 写入后必须调用 check_quote_schema，不通过按诊断修正。仅代表离线格式通过，不是实测。
+3. 写入时自动执行离线校验，查看 smoke_check，不通过按诊断修正。需要单独复查已有方案
+时调用 check_quote_schema。通过仅代表离线格式通过，不是实测。
 请用户安排一日观察，默认沪深各 6 只，沪深都要有、合计至少 10 只不同证券，北交所可另选。
 只有系统对照通过后，用户才能在页面选择启用。证据不足不能声称通过。
 4. 收到一日观察差异后，按证券、字段核对映射、单位、累计口径、时间和未复权日线，
@@ -78,25 +82,62 @@ def checked_source(path: Path, expected: str) -> str:
     return source
 
 
+def checked_draft_summary(provider_id: str, cards: list[dict[str, Any]]) -> str:
+    """Only replace a missing model summary for a verified write in this round."""
+    if not provider_id or not cards:
+        return ""
+    last = cards[-1]
+    checked = last.get("stage") == "wind_tunnel"
+    write = cards[-2] if checked and len(cards) > 1 else last
+    fingerprint = write.get("source_hash")
+    if (
+        write.get("stage") != "mapping"
+        or write.get("provider_id") != provider_id
+        or not fingerprint
+        or not (write.get("smoke_check") or {}).get("passed")
+    ):
+        return ""
+    if checked and (
+        last.get("status_text") != "PASS"
+        or last.get("provider_id") != provider_id
+        or last.get("fingerprint") != fingerprint
+    ):
+        return ""
+    try:
+        checked_source(draft_path(provider_id), fingerprint)
+    except (AIToolError, OSError, ValueError):
+        return ""
+    return "已生成实时行情方案，离线格式校验通过，尚未实测或启用。请确认使用权限后安排一日观察。"
+
+
 def _write(args: dict[str, Any]) -> dict[str, Any]:
     provider_id = str(args.get("provider_id", ""))
     text = args.get("plan")
+    repair = args.get("replay")
+    replay_message = ""
     try:
         if not isinstance(text, str) or not 0 < len(text) <= 8000:
             raise QuoteError("plan 应为 JSON 字符串。")
-        declaration = select_plan(json.loads(text), args)
+        request = json.loads(text)
+        declaration = (
+            repair.candidate(request) if isinstance(repair, Repair) else select_plan(request, args)
+        )
         plan = contract(declaration)
         source = json.dumps(plan, sort_keys=True, ensure_ascii=False, allow_nan=False)
         if plan["source"] == "wire":
             # Never replace a working candidate with a malformed generated sample.
             parse_plan(source)
+        if isinstance(repair, Repair):
+            replay_message = repair.check(draft_path(provider_id), plan, args.get("cancel_event"))
     except QuoteError as exc:
         raise AIToolError("contract", str(exc)) from exc
     except (ValueError, TypeError, RecursionError) as exc:
         raise AIToolError("contract", "请检查 JSON 格式及字段类型。") from exc
     write_plugin_file(draft_path(provider_id), source, label="行情方案")
     verification = _check(args)
-    message = verification.get("message") or verification["diagnostics"][0]["message"]
+    message = (
+        replay_message or verification.get("message") or verification["diagnostics"][0]["message"]
+    )
     return {
         "ok": True,
         "source": plan["source"],

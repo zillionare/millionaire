@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from quantide.core.market_time import market_now
 from quantide.data.fetchers.tencent import TencentDataFetcher, to_tencent_symbol
 from quantide.providers import quote_transport
-from quantide.providers.workshop import SYMBOL, QuoteError, Row, snapshot
+from quantide.providers.workshop import SYMBOL, QuoteError, Row, request_slot, snapshot
 
 DEFAULT_ENDPOINT = TencentDataFetcher.QUOTE_URL.format("")
 _RECORD = re.compile(r'v_((?:sh|sz|bj)[0-9]{6})="([^";\r\n]+)"')
@@ -22,7 +22,7 @@ def _record(line: str) -> Row | None:
     fields = match[2].split("~")
     if len(fields) < 49 or fields[2] != match[1][2:]:
         raise QuoteError("记录缺列或代码不一致，请使用含涨跌停价的完整行情。")
-    if fields[3] in {"", "0", "0.00"}:
+    if any(fields[i] in {"", "0", "0.0", "0.00", "0.000"} for i in (3, 5)):
         return None
     parsed = TencentDataFetcher._parse_quote_line(line)
     if not parsed:
@@ -66,7 +66,7 @@ def example() -> Row:
 
 
 class TextFeed:
-    """A single, minute-batched request. Refusal or throttling stops this feed instance."""
+    """Batch once per polling slot. Refusal or throttling stops this feed instance."""
 
     def __init__(self, endpoint: str) -> None:
         self._url = urlsplit(quote_transport.validate_endpoint({"source": "qt_text"}, endpoint))
@@ -78,7 +78,7 @@ class TextFeed:
         if not 1 <= len(symbols) <= 100 or not all(SYMBOL.fullmatch(s) for s in symbols):
             raise QuoteError("请一次订阅 1–100 只有市场后缀的证券。")
         with self._lock:
-            minute = market_now().isoformat(timespec="minutes")
+            minute = request_slot(market_now())
             if self._blocked or minute == self._minute:
                 return []
             self._minute = minute
