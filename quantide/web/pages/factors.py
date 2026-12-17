@@ -431,7 +431,7 @@ def _empty_report(
         Div(
             P("尚未建立跟踪。", cls="text-sm font-medium text-gray-700"),
             P(
-                "系统将在每日数据维护后生成快照，也可以立即建立一次。",
+                "系统将在行情数据维护后生成快照，也可以立即建立一次。",
                 cls="mt-1 text-sm text-gray-500",
             ),
             Form(

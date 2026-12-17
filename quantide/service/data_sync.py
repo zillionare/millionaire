@@ -77,6 +77,8 @@ class SyncParams:
     #: daily store skips stored dates, so a source upgrade would otherwise never
     #: fill ``up_limit``/``down_limit`` on rows that already exist.
     daily_refetch_dates: list[datetime.date] = field(default_factory=list)
+    #: Entry point that created the task (e.g. the jobs-page one-off minute backfill).
+    origin: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """转成可 JSON 序列化的字典。"""
@@ -90,6 +92,7 @@ class SyncParams:
             "minute_exchanges": list(self.minute_exchanges),
             "stages": list(self.stages),
             "daily_refetch_dates": [day.isoformat() for day in self.daily_refetch_dates],
+            "origin": self.origin,
         }
 
     @staticmethod
@@ -112,6 +115,7 @@ class SyncParams:
             minute_exchanges=list(payload.get("minute_exchanges") or []),
             stages=stages,
             daily_refetch_dates=refetch,
+            origin=str(payload.get("origin") or ""),
         )
 
     def selected_stages(self) -> tuple[str, ...]:

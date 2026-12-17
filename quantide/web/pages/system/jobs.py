@@ -64,27 +64,37 @@ system_jobs_app, rt = fast_app(hdrs=AppTheme.headers())
 
 PREDEFINED_JOBS: dict[str, dict[str, Any]] = {
     "daily_bars_sync": {
-        "name": "每日数据维护",
+        "name": "行情数据维护",
         "cron": "35 17,18 * * 1-5",  # 收盘后 17:35/18:35，周一到周五
         "description": "统一补齐日线、30 分钟、市值、指数与成分（17:35 主跑，18:35 重试）",
+        "tooltip": (
+            "每个交易日收盘后（17:35 主跑，18:35 补跑一次）自动把本地缺的行情数据补齐，"
+            "包括日线、30 分钟线、市值、指数及成分。先补最近缺的，再往前补历史缺口。"
+            "策略回测和因子计算都依赖这些数据。"
+        ),
         "enabled": True,
     },
     "stock_list_sync": {
         "name": "股票列表同步",
         "cron": "0 16 * * *",  # 每天 16:00
         "description": "更新证券列表（上市/退市）",
+        "tooltip": "每天 16:00 更新证券列表（新上市、退市）。",
         "enabled": True,
     },
     "calendar_sync": {
         "name": "交易日历同步",
         "cron": "0 9 * * 1",  # 每周一 09:00
         "description": "更新节假日和调休数据",
+        "tooltip": "每周一 09:00 更新节假日和调休安排。",
         "enabled": True,
     },
     "daily_snapshot": {
-        "name": "日终快照",
+        "name": "资产快照",
         "cron": "5 15 * * 1-5",  # 每天 15:05，周一到周五
-        "description": "记录当天收盘持仓快照",
+        "description": "记录当天收盘持仓和资产",
+        "tooltip": (
+            "每个交易日 15:05 记录各仿真账户当天收盘时的持仓和资产，用于计算收益曲线和历史对账。"
+        ),
         "enabled": True,
     },
     "market_snapshot": {
@@ -94,6 +104,21 @@ PREDEFINED_JOBS: dict[str, dict[str, Any]] = {
         "enabled": True,
     },
 }
+
+#: Internal tasks whose state is shown elsewhere; never listed on the jobs page.
+HIDDEN_JOB_IDS = frozenset({"market_snapshot"})
+
+#: Job names stored in older history rows, mapped to the current display name.
+LEGACY_JOB_NAMES = {
+    "每日数据维护": "行情数据维护",
+    "日终快照": "资产快照",
+}
+
+#: Tooltip for the one-off all-market 30-minute backfill row.
+MINUTE30_TOOLTIP = (
+    "一次性补齐全部沪深股票最近一年的 30 分钟线，只在需要时手动运行；"
+    "日常的 30 分钟线更新由「行情数据维护」负责。"
+)
 
 
 JOB_SETTINGS_TABLE = "job_settings"
@@ -220,7 +245,9 @@ def _save_job_history(
 
 
 def _get_job_history(job_id: str, limit: int = 5) -> list[JobHistoryRecord]:
-    """获取任务最近执行记录"""
+    """获取任务最近执行记录；内部任务的记录不在页面上展示。"""
+    if job_id in HIDDEN_JOB_IDS:
+        return []
     _init_job_history_table()
     records = list(
         db["job_history"].rows_where(
@@ -230,7 +257,7 @@ def _get_job_history(job_id: str, limit: int = 5) -> list[JobHistoryRecord]:
             limit=limit,
         )
     )
-    return [JobHistoryRecord.from_dict(dict(r)) for r in records]
+    return [_with_display_name(JobHistoryRecord.from_dict(dict(r))) for r in records]
 
 
 def _get_all_job_history(limit: int = 20) -> list[JobHistoryRecord]:
@@ -242,7 +269,75 @@ def _get_all_job_history(limit: int = 20) -> list[JobHistoryRecord]:
             limit=limit,
         )
     )
-    return [JobHistoryRecord.from_dict(dict(r)) for r in records]
+    visible = [r for r in records if str(r["job_id"]) not in HIDDEN_JOB_IDS]
+    return [_with_display_name(JobHistoryRecord.from_dict(dict(r))) for r in visible]
+
+
+#: Tag stored in a ``data_sync_tasks.params`` payload for the jobs-page one-off run.
+MINUTE30_ORIGIN = "minute30_one_off"
+
+
+def _display_job_name(job_id: str, job_name: str) -> str:
+    """Map a history row's stored job name to the current display name, without writing."""
+    job_def = PREDEFINED_JOBS.get(job_id)
+    if job_def and job_def.get("name"):
+        return str(job_def["name"])
+    return LEGACY_JOB_NAMES.get(job_name, job_name)
+
+
+def _with_display_name(record: JobHistoryRecord) -> JobHistoryRecord:
+    record.job_name = _display_job_name(record.job_id, record.job_name)
+    return record
+
+
+def _parse_task_time(value: Any) -> datetime.datetime | None:
+    if isinstance(value, datetime.datetime):
+        return value
+    if not value:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def _latest_minute30_oneoff_task() -> dict[str, Any] | None:
+    """Read the newest persisted one-off minute30 task; missing table means never run."""
+    from quantide.data.models.sync_task import DataSyncTask
+
+    table_name = DataSyncTask.__table_name__
+    try:
+        if table_name not in db.table_names():
+            return None
+        rows = list(
+            db[table_name].rows_where(
+                "json_extract(params, '$.origin') = ?",
+                [MINUTE30_ORIGIN],
+                order_by="created_at desc",
+                limit=1,
+            )
+        )
+    except Exception:
+        logger.exception("读取 30 分钟线一次性同步状态失败")
+        return None
+    return dict(rows[0]) if rows else None
+
+
+def _minute30_completion() -> tuple[bool, datetime.datetime | None]:
+    """Whether the one-off all-market 30-minute sync finished, and when.
+
+    The durable ``data_sync_tasks`` row is the source of truth so a restart
+    does not bring the action back.  An active run keeps the current display
+    (button plus progress notice); a failed or interrupted one stays retryable.
+    """
+    from quantide.web.pages import wizard_state
+
+    if wizard_state._sync_status.get("minute30_running"):
+        return False, None
+    task = _latest_minute30_oneoff_task()
+    if not task or str(task.get("status") or "") != "done":
+        return False, None
+    return True, _parse_task_time(task.get("finished_at"))
 
 
 # ========== 任务执行函数 ==========
@@ -364,23 +459,34 @@ def _toggle_job(job_id: str, enabled: bool) -> None:
 
 
 def _run_job_now(job_id: str) -> str:
-    """Run one known operation, never overlap it or log a failure as a success."""
+    """Run one known operation, never overlap it or log a failure as a success.
+
+    A ``SkippedJob`` result means the pass had nothing to do (for example a
+    market snapshot outside trading hours): it logs one line and writes no
+    history row at all, so internal skips never show up as failures.
+    """
     name = PREDEFINED_JOBS[job_id]["name"]
     lock = _JOB_LOCKS[job_id]
     if not lock.acquire(blocking=False):
         return f"{name}正在执行，请勿重复提交。"
     start = time.monotonic()
     status, message = "success", "更新完成"
+    skipped = False
     try:
         result = JOB_FUNCTIONS[job_id]()
-        if isinstance(result, str) and result:
+        if isinstance(result, maintenance.SkippedJob):
+            skipped, message = True, result.message
+        elif isinstance(result, str) and result:
             message = result
     except Exception as exc:
         status, message = "error", str(exc)
         raise
     finally:
         lock.release()
-        _save_job_history(job_id, name, status, message, int((time.monotonic() - start) * 1000))
+        if skipped:
+            logger.info("任务 {} 跳过本次执行：{}", job_id, message)
+        else:
+            _save_job_history(job_id, name, status, message, int((time.monotonic() - start) * 1000))
     return f"{name}：{message}"
 
 
@@ -399,6 +505,7 @@ def _get_job_status(job_id: str) -> dict[str, Any]:
         "name": job_def.get("name", job_id),
         "cron": job_def.get("cron", ""),
         "description": job_def.get("description", ""),
+        "tooltip": job_def.get("tooltip", ""),
         "enabled": enabled,
         "has_scheduler_job": job is not None,
         "next_run": job.next_run_time.isoformat() if job and job.next_run_time else None,
@@ -500,15 +607,37 @@ def _sync_button(job_id: str, name: str) -> Any:
     )
 
 
-def _minute_row() -> Any:
+def _name_cell(name: str, tooltip: str | None) -> Any:
+    """Render a job name whose hover text explains the task in plain language."""
+    if tooltip:
+        return Td(
+            Span(name, title=tooltip, cls="cursor-help"),
+            cls="px-4 py-3 text-sm font-medium text-gray-900",
+        )
+    return Td(name, cls="px-4 py-3 text-sm font-medium text-gray-900")
+
+
+def _minute30_done_label(finished_at: datetime.datetime | None) -> Any:
+    text = f"已完成（{finished_at.strftime('%Y-%m-%d %H:%M')}）" if finished_at else "已完成"
+    return Span(text, cls="text-sm text-emerald-700", data_status="done")
+
+
+def _minute_row(completion: tuple[bool, datetime.datetime | None] | None = None) -> Any:
+    done, finished_at = _minute30_completion() if completion is None else completion
+    action = (
+        _minute30_done_label(finished_at) if done else _sync_button("minute30", "沪深 30 分钟线")
+    )
     return Tr(
-        Td("沪深 30 分钟线", cls="px-4 py-3 text-sm font-medium"),
+        Td(
+            Span("沪深 30 分钟线", title=MINUTE30_TOOLTIP, cls="cursor-help"),
+            cls="px-4 py-3 text-sm font-medium",
+        ),
         Td(
             "仅本次补齐全部沪深股票最近一年的数据，不改变自动同步范围。",
             colspan=4,
             cls="px-4 py-3 text-sm text-gray-500",
         ),
-        Td(_sync_button("minute30", "沪深 30 分钟线"), cls="px-4 py-3"),
+        Td(action, cls="px-4 py-3"),
         id="minute30-sync",
         data_job_id="minute30",
     )
@@ -518,12 +647,15 @@ def _build_jobs_table(jobs_status: list[dict[str, Any]]) -> Table:
     """构建任务列表表格"""
     rows = []
     for job in jobs_status:
+        if job["id"] in HIDDEN_JOB_IDS:
+            continue
         toggle_url = f"/system/jobs/toggle/{job['id']}"
         detail_url = f"/system/jobs/detail/{job['id']}"
+        tooltip = job.get("tooltip") or PREDEFINED_JOBS.get(job["id"], {}).get("tooltip")
 
         rows.append(
             Tr(
-                Td(job["name"], cls="px-4 py-3 text-sm font-medium text-gray-900"),
+                _name_cell(job["name"], tooltip),
                 Td(_format_cron(job["cron"]), cls="px-4 py-3 text-sm text-gray-500"),
                 Td(_build_job_status_badge(job["enabled"]), cls="px-4 py-3 text-sm"),
                 Td(
@@ -645,7 +777,9 @@ async def index(req: Request) -> Any:
     _init_job_history_table()
     _job_enabled_state.update(_load_persisted_job_enabled_state())
 
-    jobs_status = [_get_job_status(job_id) for job_id in PREDEFINED_JOBS]
+    jobs_status = [
+        _get_job_status(job_id) for job_id in PREDEFINED_JOBS if job_id not in HIDDEN_JOB_IDS
+    ]
     query = getattr(req, "query_params", {}) or {}
     message = str(query.get("message") or "")
     tone = str(query.get("tone") or "success")
@@ -698,7 +832,7 @@ async def toggle_job(req: Request, job_id: str) -> Any:
     if denied is not None:
         return denied
     job_def = PREDEFINED_JOBS.get(job_id)
-    if not job_def:
+    if not job_def or job_id in HIDDEN_JOB_IDS:
         return RedirectResponse("/system/jobs/", status_code=303)
 
     if job_id in _job_enabled_state:
@@ -715,7 +849,7 @@ async def toggle_job(req: Request, job_id: str) -> Any:
 def _start_minute_sync() -> str:
     from quantide.web.pages.wizard_sync import start_minute30_background_sync
 
-    if start_minute30_background_sync(mode="all_shsz"):
+    if start_minute30_background_sync(mode="all_shsz", origin=MINUTE30_ORIGIN):
         return "已启动沪深 30 分钟线后台同步。完成后请重新运行回测。"
     return "30 分钟线正在后台同步，请勿重复提交。"
 
@@ -726,7 +860,7 @@ async def run_job(req: Request, job_id: str) -> Any:
     denied = require_admin(req)
     if denied is not None:
         return denied
-    if job_id != "minute30" and job_id not in PREDEFINED_JOBS:
+    if job_id != "minute30" and (job_id not in PREDEFINED_JOBS or job_id in HIDDEN_JOB_IDS):
         return RedirectResponse("/system/jobs/", status_code=303)
     try:
         if job_id == "minute30":
@@ -745,7 +879,7 @@ async def run_job(req: Request, job_id: str) -> Any:
 async def job_detail(job_id: str) -> Any:
     """任务详情（HTMX 局部更新）"""
     job_def = PREDEFINED_JOBS.get(job_id)
-    if not job_def:
+    if not job_def or job_id in HIDDEN_JOB_IDS:
         return Div("任务不存在", cls="text-red-500 p-4")
 
     return _build_detail_panel(job_id)

@@ -88,14 +88,19 @@ def test_run_daily_snapshot(db):
     assert saved_args[2] == "success"
 
 
-def test_run_market_snapshot(db):
-    with patch.object(jobs_mod, "_save_job_history") as mock_save:
+def test_run_market_snapshot_skip_writes_no_history(db):
+    """A skipped internal snapshot (outside session / no quotes) logs nothing to history."""
+    with (
+        patch.object(
+            jobs_mod.maintenance,
+            "snapshot_market",
+            return_value=jobs_mod.maintenance.SkippedJob("尚未收到行情，已跳过"),
+        ) as snapshot,
+        patch.object(jobs_mod, "_save_job_history") as mock_save,
+    ):
         _run_scheduled("market_snapshot")
-    mock_save.assert_called_once()
-    saved_args = mock_save.call_args.args
-    assert saved_args[0] == "market_snapshot"
-    assert saved_args[2] == "error"
-    assert "未收到行情" in saved_args[3]
+    snapshot.assert_called_once_with()
+    mock_save.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

@@ -94,7 +94,7 @@ def test_r2_sync_minute30_all_requires_admin(monkeypatch):
     assert not started
     req.admin = True
     assert asyncio.run(jobs.run_job(req, "minute30")).status_code == 303
-    assert started == [{"mode": "all_shsz"}]
+    assert started == [{"mode": "all_shsz", "origin": jobs.MINUTE30_ORIGIN}]
 
 
 # ---------------------------------------------------------------------------

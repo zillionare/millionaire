@@ -648,7 +648,7 @@ class PaperOrders:
             self._settle_previous_sessions()
             if not self.factors_ready(set()):
                 # Keep the last confirmed durable snapshot as the restart basis.
-                raise RuntimeError(f"{today} 缺少持仓复权因子，暂不写入日终快照")
+                raise RuntimeError(f"{today} 缺少持仓复权因子，暂不写入资产快照")
             # Sync positions with latest prices
 
             for asset, pos in self._positions.items():

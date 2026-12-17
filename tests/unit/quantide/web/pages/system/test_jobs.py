@@ -44,7 +44,7 @@ class TestJobsPage:
         """页面包含数据同步内容"""
         resp = client.get("/system/jobs/", follow_redirects=True)
         assert "数据同步" in resp.text
-        assert "每日数据维护" in resp.text
+        assert "行情数据维护" in resp.text
 
     def test_each_row_posts_only_its_job(self, client, monkeypatch):
         """每行按任务提交，重复点击不会执行或记录两次。"""
@@ -55,7 +55,10 @@ class TestJobsPage:
         from quantide.web.pages.system import jobs
 
         rows = BeautifulSoup(resp.text, "html.parser").select("#jobs-table tr[data-job-id]")
-        assert {row["data-job-id"] for row in rows} == {*jobs.PREDEFINED_JOBS, "minute30"}
+        visible_jobs = set(jobs.PREDEFINED_JOBS) - jobs.HIDDEN_JOB_IDS
+        assert {row["data-job-id"] for row in rows} == {*visible_jobs, "minute30"}
+        assert "market_snapshot" not in resp.text
+        assert "行情快照" not in resp.text
         for row in rows:
             form = row.find("form", action=f"/system/jobs/run/{row['data-job-id']}")
             assert form["method"].lower() == "post"

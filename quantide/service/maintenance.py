@@ -1,6 +1,7 @@
 """Daily maintenance orchestration shared by scheduled and catch-up runs."""
 
 import asyncio
+import dataclasses
 import datetime
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
@@ -744,6 +745,34 @@ def _oldest_minute_checkpoint(
     return min(checkpoints) if checkpoints else end
 
 
+#: Continuous auction hours on the exchange wall clock.
+MORNING_SESSION = (datetime.time(9, 30), datetime.time(11, 30))
+AFTERNOON_SESSION = (datetime.time(13, 0), datetime.time(15, 0))
+
+
+@dataclasses.dataclass(frozen=True)
+class SkippedJob:
+    """A scheduled pass that had nothing to do; not recorded as a run failure."""
+
+    message: str
+
+
+def _market_session_open(now: datetime.datetime) -> bool:
+    """Whether ``now`` is inside continuous trading on an open session day."""
+    if now.weekday() >= 5:
+        return False
+    try:
+        if not calendar.is_trade_day(now.date()):
+            return False
+    except Exception:
+        # Calendar not loaded yet: the weekday check above is the fallback.
+        pass
+    tm = now.time()
+    return MORNING_SESSION[0] <= tm <= MORNING_SESSION[1] or (
+        AFTERNOON_SESSION[0] <= tm <= AFTERNOON_SESSION[1]
+    )
+
+
 def snapshot_accounts() -> str:
     """Persist actual account state, including empty portfolios and pending cancels."""
     from quantide.service.registry import BrokerRegistry
@@ -761,17 +790,28 @@ def snapshot_accounts() -> str:
             except Exception as exc:
                 errors.append(f"{item['id']}: {exc}")
     if errors:
-        raise RuntimeError(f"已保存 {count} 个账户的日终快照，失败：" + "; ".join(errors))
-    return f"已保存 {count} 个账户的日终快照"
+        raise RuntimeError(f"已保存 {count} 个账户的资产快照，失败：" + "; ".join(errors))
+    return f"已保存 {count} 个账户的资产快照"
 
 
-def snapshot_market() -> str:
-    """Persist the last received market snapshot; absence is an explicit failure."""
+def snapshot_market() -> str | SkippedJob:
+    """Persist the last received market snapshot during trading hours.
+
+    The schedule only spans 9:00-15:55 on weekdays, so outside the continuous
+    session (pre-open, lunch break, after close) and before any quote has
+    arrived there is nothing to save: skip quietly with one log line instead
+    of recording a failure.  A real write error still raises.
+    """
     from quantide.service.quote_monitor import quote_monitor
 
+    now = market_now()
+    if not _market_session_open(now):
+        logger.info("非交易时段，跳过行情快照（{}）", now.strftime("%Y-%m-%d %H:%M"))
+        return SkippedJob("非交易时段，已跳过")
     rows = quote_monitor.snapshot(limit=10000)
     if not rows:
-        raise RuntimeError("未收到行情，无法生成行情快照")
+        logger.info("尚未收到行情，跳过行情快照")
+        return SkippedJob("尚未收到行情，已跳过")
     now = datetime.datetime.now(datetime.UTC)
     # quote timestamps are datetimes; serialize deliberately at this boundary.
     encoded = [

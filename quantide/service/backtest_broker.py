@@ -470,7 +470,7 @@ class BacktestBroker(BacktestSnapshots, BacktestOrders, BacktestMatching, Abstra
 
         if new_dt > old_dt:
             # 1. 结算离开的会话：在真实收盘价已知后，将全部持仓按当日 raw
-            #    收盘价重估并重写该日日终快照。必须在跳空补仓和除权调整之前，
+            #    收盘价重估并重写该日资产快照。必须在跳空补仓和除权调整之前，
             #    否则旧交易日会用到新交易日的复权股数/成本。
             prev_dt = calendar.day_shift(new_dt, -1)
             self._settle_session_close(old_dt)

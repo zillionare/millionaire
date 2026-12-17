@@ -96,10 +96,12 @@ def reset_core_sync_status(*, stage: str = "正在初始化", message: str = "�
     wizard_state._sync_status.update(updates)
 
 
-def start_minute30_background_sync(mode: str = "all_shsz") -> bool:
+def start_minute30_background_sync(mode: str = "all_shsz", origin: str = "") -> bool:
     """Trigger an asynchronous 30-minute backfill job from System Settings.
 
     Returns ``False`` when a 30-minute background download is already active.
+    ``origin`` is stored on the persisted task so the jobs page can recognise
+    its own completed one-off run after a restart.
     """
     owner_id = _claim_minute30_owner(mode)
     if owner_id is None:
@@ -122,7 +124,7 @@ def start_minute30_background_sync(mode: str = "all_shsz") -> bool:
             )
             start = req.start or (end - datetime.timedelta(days=365))
             await _run_minute30_sync(
-                state, start, end, req, observe_timeout=None, owner_id=owner_id
+                state, start, end, req, observe_timeout=None, owner_id=owner_id, origin=origin
             )
         except asyncio.CancelledError:
             _release_minute30_owner(owner_id)
@@ -306,6 +308,7 @@ def _build_minute30_params(
     *,
     epoch: datetime.date | None = None,
     history_start: datetime.date | None = None,
+    origin: str = "",
 ) -> SyncParams:
     """Build the minute-only task for one request, clamped to the history floor.
 
@@ -335,6 +338,7 @@ def _build_minute30_params(
         minute_assets=list(request.assets),
         minute_exchanges=exchanges,
         stages=["minute_bars"],
+        origin=origin,
     )
 
 
@@ -346,6 +350,7 @@ async def _run_minute30_sync(
     *,
     observe_timeout: float | None = MINUTE30_SYNC_TIMEOUT_SECONDS,
     owner_id: str | None = None,
+    origin: str = "",
 ) -> None:
     """Download the optional 30-minute window *after* core initialization.
 
@@ -368,9 +373,12 @@ async def _run_minute30_sync(
     epoch = getattr(state, "epoch", None)
     history_start = getattr(state, "history_start_date", None)
     try:
-        task = data_sync_service.create_task(
-            _build_minute30_params(request, start, end, epoch=epoch, history_start=history_start)
+        params = _build_minute30_params(
+            request, start, end, epoch=epoch, history_start=history_start
         )
+        if origin:
+            params.origin = origin
+        task = data_sync_service.create_task(params)
     except Exception:
         logger.exception("创建 30 分钟线下载任务失败；核心初始化不受影响")
         if _minute30_owner_id == owner_id:
