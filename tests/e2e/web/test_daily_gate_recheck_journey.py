@@ -145,7 +145,7 @@ def test_nondefault_web_backtest_deploys_qualified_builtin_and_refuses_tamper(
         run_obj.status = "finished"
         after_finish = client.get(f"/strategy/backtest/{portfolio_id}/gate/status")
         assert after_finish.status_code == 200
-        assert "返回策略列表查看风洞验证" in after_finish.text
+        assert "返回策略列表查看策略验证" in after_finish.text
         assert 'hx-trigger="every 1s"' not in after_finish.text
 
         # 2. The finished built-in is deploy-eligible on qualification, with no local PASS.

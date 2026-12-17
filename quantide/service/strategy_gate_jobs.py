@@ -157,7 +157,7 @@ def start_backtest_gate_check(portfolio_id: str) -> tuple[GateCheckJob, bool]:
             scope_key=scope_key,
             portfolio_id=portfolio_id,
             status="queued",
-            message="已开始本地行情风洞重检，正在排队…",
+            message="已开始本地行情策略验证，正在排队…",
             started_at=_now_iso(),
         )
         _jobs_by_scope[scope_key] = job

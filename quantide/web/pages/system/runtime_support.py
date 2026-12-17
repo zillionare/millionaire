@@ -223,9 +223,10 @@ def _build_runtime_actions(
             )
         )
     if item.get("can_start"):
+        label = "重新启动" if item.get("status") == "blocked" else "启动"
         action_items.append(
             _runtime_action_button(
-                "启动",
+                label,
                 f"{action_base_path}/start",
                 {"runtime_id": item["runtime_id"]},
                 target_selector,

@@ -54,6 +54,7 @@ from quantide.service.strategy_wind_tunnel import (
     TunnelInputs,
     TunnelScope,
     badge_for,
+    badge_label,
     declaration_from_class,
     evaluate_strategy,
     scope_fingerprint,
@@ -61,7 +62,7 @@ from quantide.service.strategy_wind_tunnel import (
 
 PRODUCTION_DATA_GAP = (
     "工作台只跑离线样本，样本结论不能授权实际行情；"
-    "请使用策略列表中的风洞验证或 millionaire strategy check --backtest <id> "
+    "请使用策略列表中的策略验证或 millionaire strategy check --backtest <id> "
     "完成验证后再转入仿真。"
 )
 LOCAL_REPLAY_GAP = "该周期的本地行情重放尚未接入；只能使用离线样本证据，不能授权仿真。"
@@ -600,7 +601,7 @@ def resolve_backtest_identity(portfolio_id: str) -> tuple[BacktestRun, Any, dict
     if run.status != "finished":
         raise TunnelToolError(
             "backtest_incomplete",
-            f"回测状态为 {run.status}，只有已完成的回测才能发起风洞重检",
+            f"回测状态为 {run.status}，只有已完成的回测才能发起策略验证",
         )
     try:
         strategy_cls = resolve_strategy(run.strategy_name)
@@ -824,7 +825,8 @@ def _market_verdict(
             end,
             badge=Status.UNVERIFIED,
             reason=(
-                "该策略、预设与区间尚未在本地行情上通过风洞；请先运行 millionaire strategy check"
+                "这个策略、预设与区间还没有在本地行情上通过策略验证；"
+                "请先运行 millionaire strategy check"
             ),
             fingerprint=fingerprint,
             data_hash=frames.snapshot.digest,
@@ -870,7 +872,7 @@ def _badge_reason(badge: Status) -> str:
             "请重新运行 millionaire strategy check"
         )
     return (
-        f"本地行情上的风洞结论为 {badge.value}；只有当前指纹 PASS 可转入仿真。"
+        f"本地行情上的策略验证结果为 {badge_label(badge)}（{badge.value}），当前不能转入仿真。"
         "请查看报告中的首个差异并修复后重跑 millionaire strategy check"
     )
 
@@ -889,7 +891,7 @@ def require_backtest_paper_gate(run: BacktestRun, config: dict[str, Any] | None)
         strategy_cls = resolve_strategy(run.strategy_name)
     except ValueError as exc:
         raise SimulationGateError(
-            f"找不到策略 {run.strategy_name}，无法核对实现资格：{exc}"
+            f"找不到策略「{run.strategy_name}」，无法核对策略验证结果：{exc}"
         ) from exc
     from quantide.service.strategy_deploy_gate import require_backtest_paper_deploy
 

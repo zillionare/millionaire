@@ -160,7 +160,7 @@ def test_strategy_runtime_manager_restart_recovery_skips_blocked_specs(
     spec = manager._runtime_specs["live:gateway:demo-1"]
     assert spec["status"] == "blocked"
     assert spec["block_scope"] == "strategy"
-    assert any(event["title"] == "重启恢复跳过封锁运行时" for event in manager.list_risk_events())
+    assert any(event["title"] == "仿真未能自动恢复运行：仍在风控封锁中" for event in manager.list_risk_events())
 
 
 def test_strategy_runtime_manager_backtest_deployment_modes_only_reports_active_runtime():

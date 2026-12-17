@@ -120,7 +120,7 @@ def test_require_implementation_qualified_blocks_fail(monkeypatch):
             qualification_fingerprint=fingerprint,
         )
     )
-    with pytest.raises(SimulationGateError, match="资格"):
+    with pytest.raises(SimulationGateError, match="策略验证"):
         require_implementation_qualified(RuleRotationStrategy, {})
 
 
@@ -181,7 +181,7 @@ def test_paper_gate_blocks_unqualified_implementation(monkeypatch):
     )
     monkeypatch.setattr(sg, "resolve_strategy", lambda _name: _UserRule)
     # No structural qualification report at all -> implementation not qualified.
-    with pytest.raises(SimulationGateError, match="PASS"):
+    with pytest.raises(SimulationGateError, match="策略验证"):
         sg.require_backtest_paper_gate(run, run.config)
 
 
@@ -209,7 +209,7 @@ def test_restart_gate_rechecks_qualification(monkeypatch):
             qualification_fingerprint=fingerprint,
         )
     )
-    with pytest.raises(SimulationGateError, match="资格"):
+    with pytest.raises(SimulationGateError, match="策略验证"):
         _verify_deployed_gate_fast(
             strategy_name="RuleRotationStrategy",
             config={},
@@ -255,7 +255,7 @@ def test_strategy_detail_shows_qualification_badge(monkeypatch):
     from quantide.web.pages.qualification_ui import strategy_qualification_card
 
     html = str(Div(strategy_qualification_card("RuleRotationStrategy", RuleRotationStrategy, {})))
-    assert "风洞验证" in html
+    assert "策略验证" in html
     assert "strategy_qualification_badge_RuleRotationStrategy" in html
     assert 'data-status="RELEASE_QUALIFIED"' in html
     assert "官方已验证" in html
@@ -270,7 +270,7 @@ def test_strategy_detail_qualification_survives_badge_error(monkeypatch):
 
     monkeypatch.setattr("quantide.service.strategy_qualification.qualification_for", _boom)
     html = str(Div(strategy_qualification_card("X", RuleRotationStrategy, {})))
-    assert "风洞验证：无法验证" in html
+    assert "策略验证：无法验证" in html
     assert "identity unavailable" in html
 
 
@@ -303,10 +303,10 @@ def test_backtest_report_renders_qualification_next_to_the_gate(monkeypatch):
     )
     html = str(Div(strategy_report_views._report_strategy_gate("bt-qual")))
     # The deploy-gate badge and the implementation qualification are both shown.
-    assert "风洞验证与仿真" in html
+    assert "策略验证与仿真" in html
     assert "暂不能转入仿真" in html
     assert 'data-status="INCONCLUSIVE"' in html
-    assert "风洞验证" in html
+    assert "策略验证" in html
     assert 'data-status="RELEASE_QUALIFIED"' in html
     assert "官方已验证" in html
     assert "RELEASE_QUALIFIED ·" not in html

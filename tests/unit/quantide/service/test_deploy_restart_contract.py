@@ -235,7 +235,7 @@ def test_restart_refuses_when_structural_identity_changed(tmp_path, monkeypatch)
     manager = _manager(tmp_path)
     manager._backtest_history["bt-deploy"] = _run()
     _, snapshot = _deploy_snapshot(DualMAStrategy, CFG)
-    with pytest.raises(SimulationGateError, match="门禁快照"):
+    with pytest.raises(SimulationGateError, match="启动信息"):
         manager._require_restart_gate(
             "paper",
             "bt-deploy",
@@ -244,10 +244,13 @@ def test_restart_refuses_when_structural_identity_changed(tmp_path, monkeypatch)
             gate_fingerprint="stale-structural-identity",
             gate_snapshot=snapshot,
         )
-    assert any("门禁" in event.get("title", "") for event in manager._risk_events)
+    assert any("仿真未能启动" in event.get("title", "") for event in manager._risk_events)
 
 
-def test_restart_refuses_legacy_spec_without_structural_identity(tmp_path, monkeypatch):
+def test_restart_accepts_legacy_builtin_spec_without_structural_identity(
+    tmp_path, monkeypatch
+):
+    """A release-qualified built-in with only built-in factors is trusted by release."""
     _forbid_market(monkeypatch)
     monkeypatch.setattr(
         "quantide.service.discovery.strategy_loader.load_from_cache",
@@ -255,15 +258,15 @@ def test_restart_refuses_legacy_spec_without_structural_identity(tmp_path, monke
     )
     manager = _manager(tmp_path)
     manager._backtest_history["bt-deploy"] = _run()
-    with pytest.raises(SimulationGateError):
-        manager._require_restart_gate(
-            "paper",
-            "bt-deploy",
-            CFG,
-            strategy_name="DualMAStrategy",
-            gate_fingerprint="",
-            gate_snapshot=None,
-        )
+    manager._require_restart_gate(
+        "paper",
+        "bt-deploy",
+        CFG,
+        strategy_name="DualMAStrategy",
+        gate_fingerprint="",
+        gate_snapshot=None,
+    )
+    assert manager._risk_events == []
 
 
 # ------------------------------------------ deploy -> restart contrast (real path)
@@ -304,7 +307,7 @@ def test_same_illegal_config_is_refused_by_both_deploy_and_restart(tmp_path, mon
     assert fingerprint == qualification_for(DualMAStrategy, config=CFG).fingerprint
     manager = _manager(tmp_path)
     manager._backtest_history["bt-deploy"] = _run()
-    with pytest.raises(SimulationGateError, match="成交模型"):
+    with pytest.raises(SimulationGateError, match="成交方式"):
         manager._require_restart_gate(
             "paper",
             "bt-deploy",
@@ -319,7 +322,7 @@ def test_same_illegal_config_is_refused_by_both_deploy_and_restart(tmp_path, mon
                 "end": END.isoformat(),
             },
         )
-    assert any("门禁" in event.get("title", "") for event in manager._risk_events)
+    assert any("仿真未能启动" in event.get("title", "") for event in manager._risk_events)
 
 
 def test_legal_config_passes_both_deploy_and_restart(tmp_path, monkeypatch):
@@ -358,8 +361,6 @@ def test_restart_refuses_bad_or_empty_snapshot_identity(tmp_path, monkeypatch):
     manager = _manager(tmp_path)
     manager._backtest_history["bt-deploy"] = _run()
     for snapshot in (
-        {},
-        {"fingerprint": "", "strategy_id": "DualMAStrategy"},
         {"fingerprint": "other", "strategy_id": "DualMAStrategy"},
         {"fingerprint": fingerprint, "strategy_id": "SomeOtherStrategy"},
     ):
@@ -372,3 +373,13 @@ def test_restart_refuses_bad_or_empty_snapshot_identity(tmp_path, monkeypatch):
                 gate_fingerprint=fingerprint,
                 gate_snapshot=snapshot,
             )
+    # Empty legacy snapshots are accepted for release-qualified built-ins.
+    for snapshot in ({}, {"fingerprint": "", "strategy_id": "DualMAStrategy"}):
+        manager._require_restart_gate(
+            "paper",
+            "bt-deploy",
+            CFG,
+            strategy_name="DualMAStrategy",
+            gate_fingerprint=fingerprint,
+            gate_snapshot=snapshot,
+        )

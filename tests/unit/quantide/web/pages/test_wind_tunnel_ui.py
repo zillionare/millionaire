@@ -92,7 +92,7 @@ def test_backtest_report_shows_the_strategy_gate_without_blocking(monkeypatch) -
         ),
     )
     html = str(Div(strategy_report_views._report_strategy_gate("bt-gate")))
-    assert "风洞验证与仿真" in html
+    assert "策略验证与仿真" in html
     assert "暂不能转入仿真" in html
     assert 'data-status="UNVERIFIED"' in html
     assert "尚未在本地行情上通过风洞" in html
@@ -111,7 +111,7 @@ def test_backtest_report_gate_degrades_to_unverified_on_errors(monkeypatch) -> N
     )
     html = str(Div(strategy_report_views._report_strategy_gate("bt-gate")))
     assert 'data-status="UNVERIFIED"' in html
-    assert "无法核对策略风洞" in html
+    assert "无法核对策略验证结果" in html
 
 
 def test_backtest_report_gate_links_to_list_and_shows_job_states(monkeypatch) -> None:
@@ -228,7 +228,7 @@ def test_backtest_report_gate_polls_while_running_without_scanning_and_stops_on_
     # Once finished: /gate/status links back to the list and stops polling.
     run.status = "finished"
     finished_html = str(Div(strategy_report_views.backtest_gate_status(req, "bt-poll")))
-    assert "返回策略列表查看风洞验证" in finished_html
+    assert "返回策略列表查看策略验证" in finished_html
     assert "every 1s" not in finished_html
     assert badge_calls == 1
 

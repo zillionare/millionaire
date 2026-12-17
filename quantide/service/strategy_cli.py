@@ -210,7 +210,7 @@ def _backtest_check(backtest_id: str) -> tuple[StrategyWindTunnelReport, Any]:
         )
     except Exception as exc:
         verdict = _sample_verdict(
-            report.strategy_id, preset_id, report, reason=f"无法核对仿真门禁：{exc}"
+            report.strategy_id, preset_id, report, reason=f"无法核对策略验证结果：{exc}"
         )
     return report, verdict
 
@@ -333,7 +333,7 @@ def _verdict_for(
         )
     except Exception as exc:  # the gate stays closed with the reason attached
         return _sample_verdict(
-            report.strategy_id, preset_id, report, reason=f"无法核对仿真门禁：{exc}"
+            report.strategy_id, preset_id, report, reason=f"无法核对策略验证结果：{exc}"
         )
 
 
@@ -352,7 +352,7 @@ def _sample_verdict(
         start=report.start,
         end=report.end,
         badge=Status.UNVERIFIED,
-        reason=reason or "无法核对实现资格；请先运行 millionaire strategy qualify",
+        reason=reason or "无法核对策略验证结果；请先运行 millionaire strategy qualify",
         fingerprint=report.qualification_fingerprint or report.fingerprint,
         data_hash=report.data_hash,
     )

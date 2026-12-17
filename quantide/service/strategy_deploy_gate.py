@@ -87,7 +87,7 @@ def require_backtest_paper_deploy(
 
     if str(getattr(run, "status", "") or "") != "finished":
         raise SimulationGateError(
-            f"回测状态为 {run.status}，只有已完成且实现资格有效的回测才能转入仿真。"
+            f"这次回测还没有完成（当前状态：{run.status}），只有完成的回测才能转入仿真。"
         )
     effective = config if config is not None else run.config
     canonical = canonical_backtest_config(strategy_cls, effective, initial_cash=run.initial_cash)

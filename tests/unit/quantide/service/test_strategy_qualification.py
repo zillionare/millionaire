@@ -402,7 +402,7 @@ def test_require_qualified_admits_only_qualified_states(status, expected):
     if expected:
         require_qualified("S", verdict)
     else:
-        with pytest.raises(SimulationGateError, match="资格"):
+        with pytest.raises(SimulationGateError, match="策略验证"):
             require_qualified("S", verdict)
 
 

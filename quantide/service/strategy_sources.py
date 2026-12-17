@@ -50,7 +50,7 @@ def _import(path: Path, module_name: str, expected: str = "") -> object:
     source = path.read_bytes()
     digest = hashlib.sha256(source).hexdigest()
     if expected and expected != digest:
-        raise StrategySourceError("策略文件在验证期间发生变化，请重新运行风洞。")
+        raise StrategySourceError("策略文件在验证期间发生了变化，请重新做一次策略验证。")
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     try:
@@ -69,7 +69,7 @@ def replay_source(strategy_class: type) -> tuple[str, str]:
         return ("", "")
     module = sys.modules[strategy_class.__module__]
     if getattr(module, strategy_class.__name__, None) is not strategy_class:
-        raise StrategySourceError("策略已重新加载，请重新运行风洞。")
+        raise StrategySourceError("策略已重新加载，请重新做一次策略验证。")
     return str(Path(inspect.getfile(strategy_class)).resolve()), vars(module)["_loaded_digest"]
 
 

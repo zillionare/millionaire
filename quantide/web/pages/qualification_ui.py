@@ -30,10 +30,10 @@ def _explanation(verdict: QualificationVerdict) -> str:
     if verdict.reason:
         return verdict.reason
     if verdict.status == "RELEASE_QUALIFIED":
-        return "这个内置策略已通过官方风洞验证，无需在本地重复验证。"
+        return "这是系统自带策略，已经过官方验证，无需在本地再做策略验证。"
     if verdict.status == "QUALIFIED":
-        return "当前策略和所用的自定义因子已通过本地策略风洞验证。"
-    return "请在回测报告中查看策略风洞的检查结果。"
+        return "当前策略和所用的自定义因子已通过本地策略验证。"
+    return "请在回测报告中查看策略验证的检查结果。"
 
 
 def qualification_badge(verdict: QualificationVerdict, *, target_id: str = "strategy") -> Any:
@@ -58,20 +58,20 @@ def qualification_card(
     """Render the implementation qualification card (never a paper PASS)."""
     if verdict is None:
         return Div(
-            P("风洞验证：无法验证", cls="text-xs text-amber-700"),
+            P("策略验证：无法验证", cls="text-xs text-amber-700"),
             P(error, cls="text-xs text-gray-500"),
             cls="rounded-lg border border-amber-200 bg-amber-50 p-3",
             id="strategy_qualification",
         )
     return Div(
         P(
-            Span("风洞验证：", cls="text-xs text-gray-500"),
+            Span("策略验证：", cls="text-xs text-gray-500"),
             qualification_badge(verdict, target_id=target_id),
             cls="mb-1",
         ),
         P(_explanation(verdict), cls="text-xs text-gray-600"),
         P(
-            "风洞检查的是策略代码和因子，不预测收益，也不保证盈利。",
+            "策略验证检查的是策略代码有没有错误，不预测收益，也不保证盈利。",
             cls="text-xs text-gray-500 mt-1",
         ),
         cls="mt-4 rounded-lg border border-gray-200 bg-white p-3",
@@ -183,7 +183,7 @@ def verification_dialog(req: Request, name: str) -> Any:
         return P("未找到策略，请刷新策略列表。", role="alert")
     choices = _verification_choices(name, cls)
     return _strategy_dialog_modal(
-        f"风洞验证 · {_strategy_display_name(name, cls)}",
+        f"策略验证 · {_strategy_display_name(name, cls)}",
         Div(
             P(
                 "选择一次已完成的回测，使用其参数、因子和本地行情验证当前策略。不会启动仿真。"

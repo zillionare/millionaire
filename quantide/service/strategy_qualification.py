@@ -216,7 +216,7 @@ def _report_verdict(
             qualified=False,
             source="none",
             fingerprint=fingerprint,
-            reason=("请在策略列表的「风洞验证」列点击「验证」，选择一次已完成的回测。"),
+            reason="请在策略列表的「策略验证」列点击「验证」，选择一次已完成的回测。",
             origin=origin.kind,
             external_factors=external,
         )
@@ -228,7 +228,7 @@ def _report_verdict(
             qualified=False,
             source="report",
             fingerprint=fingerprint,
-            reason="框架、策略或自定义因子已变化，请在策略列表点击「重新验证」。",
+            reason="策略或自定义因子的内容和上次验证时不一样了，请在策略列表重新做一次策略验证。",
             origin=origin.kind,
             external_factors=external,
         )
@@ -250,7 +250,7 @@ def _report_verdict(
             qualified=False,
             source="report",
             fingerprint=fingerprint,
-            reason="风洞验证未通过。请查看检查结果，修复后重新验证。",
+            reason="策略验证未通过。请查看检查结果，修复后重新验证。",
             origin=origin.kind,
             external_factors=external,
         )
@@ -260,7 +260,7 @@ def _report_verdict(
         qualified=False,
         source="report",
         fingerprint=fingerprint,
-        reason="上次风洞检查未能确认策略通过，请查看检查结果后重试。",
+        reason="上次策略验证未能确认策略通过，请查看检查结果后重试。",
         origin=origin.kind,
         external_factors=external,
     )
@@ -340,8 +340,7 @@ def require_qualified(strategy_id: str, verdict: QualificationVerdict) -> None:
     if verdict.status in QUALIFIED_STATES and verdict.qualified:
         return
     raise SimulationGateError(
-        f"{strategy_id} 的实现资格为 {verdict.status}，只有已认证的实现才能进入仿真。"
-        f"{verdict.reason}"
+        f"策略「{strategy_id}」还没有通过策略验证，暂时不能进入仿真。{verdict.reason}"
     )
 
 

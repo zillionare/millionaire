@@ -7,7 +7,9 @@ import json
 import uuid
 from _thread import RLock
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
+
+from loguru import logger
 
 from quantide.config.features import (
     is_live_mode,
@@ -81,9 +83,81 @@ def _compute_live_gate_fingerprint(
     try:
         strategy_cls = sg.resolve_strategy(strategy_name)
     except ValueError as exc:
-        raise SimulationGateError(f"找不到策略 {strategy_name}，无法核对实现资格：{exc}") from exc
+        logger.warning("restart gate: strategy not found {}: {}", strategy_name, exc)
+        raise SimulationGateError(
+            f"找不到策略「{strategy_name}」，无法启动这个仿真。请确认策略文件还在，然后重新扫描策略。"
+        ) from exc
     verdict = qualification_for(strategy_cls, config=config)
     return verdict.fingerprint, verdict.strategy_id
+
+
+def _gate_refusal(message: str, detail: str) -> NoReturn:
+    """Log the technical reason for operators and raise the user-facing refusal."""
+    from quantide.service.strategy_wind_tunnel import SimulationGateError
+
+    logger.warning("restart gate refused: {} ({})", detail, message)
+    raise SimulationGateError(message)
+
+
+def _is_release_builtin(strategy_cls: Any, verdict: Any) -> bool:
+    """Whether release trust, not a run-time record, qualifies this implementation.
+
+    A shipped built-in strategy using only built-in factors is qualified by the
+    release/CI gate, never by a particular local run.  When the framework is
+    upgraded its qualification fingerprint changes (the framework version is
+    part of it), so matching the deploy-time fingerprint would wrongly block a
+    strategy the release still guarantees.  User strategies and built-ins that
+    pull in external custom factors keep the strict fingerprint comparison.
+    """
+    from quantide.service.strategy_origin import classify_origin
+    from quantide.service.strategy_qualification import RELEASE_QUALIFIED
+
+    return (
+        bool(getattr(verdict, "qualified", False))
+        and str(getattr(verdict, "status", "")) == RELEASE_QUALIFIED
+        and not tuple(getattr(verdict, "external_factors", ()) or ())
+        and classify_origin(strategy_cls).builtin
+    )
+
+
+def _check_gate_record(
+    *,
+    strategy_cls: Any,
+    verdict: Any,
+    release_builtin: bool,
+    gate_fingerprint: str,
+    gate_snapshot: Any,
+) -> None:
+    """Refuse when the persisted record is inconsistent or missing (user code)."""
+    from quantide.service import strategy_gate as sg
+
+    recorded = str(gate_fingerprint or "").strip()
+    snapshot = gate_snapshot if isinstance(gate_snapshot, dict) else {}
+    snapshot_fp = str(snapshot.get("fingerprint") or "").strip()
+    expected_id = sg._strategy_id(strategy_cls)
+    snapshot_id = str(snapshot.get("strategy_id") or "").strip()
+    if snapshot_id and snapshot_id != expected_id:
+        _gate_refusal(
+            "这个仿真对应的策略和之前不一样了，暂时不能启动。请在「交易(仿真)」页面重新转入仿真。",
+            f"snapshot strategy_id {snapshot_id!r} != {expected_id!r}",
+        )
+    if recorded and snapshot_fp and snapshot_fp != recorded:
+        _gate_refusal(
+            "这个仿真记录的启动信息和之前保存的不一致，暂时不能启动。请在策略列表重新转入仿真。",
+            f"snapshot/record mismatch recorded={recorded!r} snapshot={snapshot_fp!r}",
+        )
+    if release_builtin:
+        return
+    if not recorded or not snapshot_fp:
+        _gate_refusal(
+            "这个仿真记录的信息不完整，暂时不能启动。请在策略列表重新做一次策略验证后再试。",
+            f"missing gate record recorded={recorded!r} snapshot={snapshot_fp!r}",
+        )
+    if verdict.fingerprint != recorded:
+        _gate_refusal(
+            "策略或自定义因子的内容和上次验证时不一样了，需要重新做一次策略验证后才能继续。",
+            f"fingerprint changed recorded={recorded} current={verdict.fingerprint}",
+        )
 
 
 def _verify_deployed_gate_fast(
@@ -98,40 +172,64 @@ def _verify_deployed_gate_fast(
     Restart is gated by the implementation's qualification (never an exact-run
     S1–S5 report), a structural-identity checksum that must agree with both the
     saved ``gate_fingerprint`` and the persisted snapshot, and the *same*
-    execution-legality check the deploy path applies.  A missing, empty or
-    mismatched snapshot is not accepted; changing a legal range, capital, fees,
-    ordinary parameters or refreshing market data is still allowed.
+    execution-legality check the deploy path applies.  The strict snapshot check
+    is kept for user strategies and for built-ins that use external custom
+    factors; a release-qualified built-in using only built-in factors is trusted
+    by release, so a framework upgrade or a legacy spec without a recorded
+    snapshot does not block it.  Changing a legal range, capital, fees, ordinary
+    parameters or refreshing market data is still allowed.
     """
     from quantide.service import strategy_gate as sg
     from quantide.service.strategy_qualification import qualification_for
     from quantide.service.strategy_wind_tunnel import SimulationGateError
 
-    recorded = str(gate_fingerprint or "").strip()
-    snapshot = gate_snapshot if isinstance(gate_snapshot, dict) else {}
-    snapshot_fp = str(snapshot.get("fingerprint") or "").strip()
-    if not recorded or not snapshot_fp or snapshot_fp != recorded:
-        raise SimulationGateError(
-            "持久化门禁快照缺失或与门禁指纹不一致，不能作为恢复依据；请重新完成风洞检验后再启动仿真"
-        )
     try:
         strategy_cls = sg.resolve_strategy(strategy_name)
     except ValueError as exc:
-        raise SimulationGateError(f"找不到策略 {strategy_name}，无法核对实现资格：{exc}") from exc
-    if str(snapshot.get("strategy_id") or "").strip() != sg._strategy_id(strategy_cls):
-        raise SimulationGateError("持久化门禁快照的策略身份与解析到的策略不一致，拒绝恢复仿真")
+        logger.warning("restart gate: strategy not found {}: {}", strategy_name, exc)
+        raise SimulationGateError(
+            f"找不到策略「{strategy_name}」，无法启动这个仿真。请确认策略文件还在，然后重新扫描策略。"
+        ) from exc
     verdict = qualification_for(strategy_cls, config=config)
+    release_builtin = _is_release_builtin(strategy_cls, verdict)
+    _check_gate_record(
+        strategy_cls=strategy_cls,
+        verdict=verdict,
+        release_builtin=release_builtin,
+        gate_fingerprint=gate_fingerprint,
+        gate_snapshot=gate_snapshot,
+    )
     if not verdict.qualified:
-        raise SimulationGateError(
-            f"{verdict.strategy_id} 的实现资格为 {verdict.status}，拒绝恢复仿真。{verdict.reason}"
-        )
-    if verdict.fingerprint != recorded:
-        raise SimulationGateError(
-            "策略实现或外部自定义因子源码已变化，部署时的结构身份与当前不一致；"
-            "请重新完成风洞检验后再启动仿真"
+        _gate_refusal(
+            f"策略「{verdict.strategy_id}」还没有通过策略验证，暂时不能启动仿真。{verdict.reason}",
+            f"qualification status={verdict.status} reason={verdict.reason}",
         )
     gap = sg.paper_execution_gap(strategy_cls, config)
     if gap is not None:
-        raise SimulationGateError(f"仿真成交模型不合法，拒绝恢复：{gap}")
+        _gate_refusal(
+            f"策略的回测成交方式和仿真不一致，暂时不能启动：{gap}",
+            f"paper_execution_gap: {gap}",
+        )
+
+
+def _runtime_from_spec(spec: dict[str, Any]) -> StrategyRuntime:
+    """Build the in-memory row shown for a persisted non-running spec."""
+    reason = str(spec.get("block_reason") or spec.get("error") or "")
+    return StrategyRuntime(
+        runtime_id=str(spec.get("runtime_id") or ""),
+        mode=str(spec.get("mode") or ""),
+        strategy_name=str(spec.get("strategy_name") or ""),
+        strategy_id=str(spec.get("strategy_id") or ""),
+        portfolio_id=str(spec.get("portfolio_id") or ""),
+        account_kind=str(spec.get("account_kind") or ""),
+        status=str(spec.get("status") or "blocked"),
+        config=dict(spec.get("config") or {}),
+        interval=str(spec.get("interval") or "1d"),
+        source_backtest_portfolio_id=str(spec.get("source_backtest_portfolio_id") or ""),
+        symbols=list(spec.get("symbols") or []),
+        principal=float(spec.get("principal") or 0.0),
+        error=reason,
+    )
 
 
 class RuntimeStatePersistence:
@@ -227,8 +325,23 @@ class RuntimeStatePersistence:
 
     def _restore_persisted_runtimes(self) -> None:
         for spec in list(self._runtime_specs.values()):
-            if str(spec.get("status") or "").lower() == "running":
+            status = str(spec.get("status") or "").lower()
+            if status == "running":
                 self._restore_one_runtime(spec)
+            elif status in {"blocked", "stopped", "failed"}:
+                self._ensure_persisted_row(spec)
+
+    def _ensure_persisted_row(self, spec: dict[str, Any]) -> None:
+        """Keep a non-running persisted spec visible in the runtime table.
+
+        Without an in-memory row a blocked paper strategy disappears from the
+        UI after restart, leaving no place to see its reason or restart it.
+        """
+        runtime_id = str(spec.get("runtime_id") or "")
+        mode = str(spec.get("mode") or "")
+        if mode == "backtest" or not runtime_id or runtime_id in self._strategy_runtimes:
+            return
+        self._strategy_runtimes[runtime_id] = _runtime_from_spec(spec)
 
     def _refuse_restoration(
         self, spec: dict[str, Any], block_scope: str, reason: str, event: dict[str, str]
@@ -250,7 +363,7 @@ class RuntimeStatePersistence:
             {
                 "scope": "system",
                 "target_id": runtime_id,
-                "title": "重启恢复阻止：实盘功能不可用",
+                "title": "仿真未能自动恢复运行：实盘功能不可用",
                 "message": reason,
                 "severity": "critical",
             },
@@ -266,7 +379,7 @@ class RuntimeStatePersistence:
         )
         if not unavailable:
             return False
-        reason = "风险程序不可用/已阻止：" + ", ".join(unavailable)
+        reason = "这个仿真用到的风控程序当前不可用：" + ", ".join(unavailable)
         self._refuse_restoration(
             spec,
             "strategy",
@@ -274,8 +387,8 @@ class RuntimeStatePersistence:
             {
                 "scope": "strategy",
                 "target_id": runtime_id,
-                "title": "重启恢复阻止：风险程序不可用",
-                "message": f"运行时 {runtime_id} 未恢复：{reason}",
+                "title": "仿真未能自动恢复运行：风控程序不可用",
+                "message": f"这条仿真在程序重启后没有自动恢复运行。原因：{reason}",
                 "severity": "critical",
             },
         )
@@ -298,19 +411,48 @@ class RuntimeStatePersistence:
             {
                 "scope": scope,
                 "target_id": account_key if scope == "account" else runtime_id,
-                "title": "重启恢复跳过封锁运行时",
+                "title": "仿真未能自动恢复运行：仍在风控封锁中",
                 "message": (
-                    f"重启恢复时跳过运行时 {runtime_id}，因为{scope}仍被封锁："
-                    f"{reason or '待确认解除'}"
+                    "这条仿真在程序重启后没有自动恢复运行，因为账户或策略仍处于风控封锁："
+                    f"{reason or '请到「运行保障」确认解除'}"
                 ),
                 "severity": "warning",
             },
         )
         return True
 
-    def _restore_one_runtime(self, spec: dict[str, Any]) -> None:
+    def _handle_restore_failure(
+        self, spec: dict[str, Any], runtime_id: str, exc: Exception
+    ) -> None:
         from quantide.service.strategy_wind_tunnel import SimulationGateError
 
+        if isinstance(exc, SimulationGateError):
+            self._refuse_restoration(
+                spec,
+                "gate",
+                str(exc),
+                {
+                    "scope": "strategy",
+                    "target_id": runtime_id,
+                    "title": "仿真未能自动恢复运行",
+                    "message": f"这条仿真在程序重启后没有自动恢复运行。原因：{exc}",
+                    "severity": "critical",
+                },
+            )
+        else:
+            spec.update(status="failed", error=str(exc))
+            self._save_specs()
+            self._record_risk_event(
+                scope="system",
+                target_id=runtime_id,
+                title="重启恢复失败",
+                message=f"运行时 {runtime_id} 在重启恢复时失败：{exc}",
+                severity="critical",
+                blocked=False,
+            )
+        self._ensure_persisted_row(spec)
+
+    def _restore_one_runtime(self, spec: dict[str, Any]) -> None:
         runtime_id = str(spec.get("runtime_id") or "")
         if spec.get("mode") == "backtest":
             if spec.get("status") in {"pending", "running", "stopping"}:
@@ -322,42 +464,23 @@ class RuntimeStatePersistence:
             self._risk_prevents_restoration,
             self._existing_block_prevents_restoration,
         )
-        if any(check(spec, runtime_id) for check in checks):
-            return
+        for check in checks:
+            if check(spec, runtime_id):
+                self._ensure_persisted_row(spec)
+                return
         try:
             self._start_from_spec(spec)
-            self._record_risk_event(
-                scope="system",
-                target_id=runtime_id,
-                title="重启恢复完成",
-                message=f"重启恢复已重新启动运行时 {runtime_id}。",
-                severity="info",
-                blocked=False,
-            )
-        except SimulationGateError as exc:
-            self._refuse_restoration(
-                spec,
-                "gate",
-                str(exc),
-                {
-                    "scope": "strategy",
-                    "target_id": runtime_id,
-                    "title": "重启恢复被门禁阻止",
-                    "message": f"运行时 {runtime_id} 未自动恢复：{exc}",
-                    "severity": "critical",
-                },
-            )
         except Exception as exc:
-            spec.update(status="failed", error=str(exc))
-            self._save_specs()
-            self._record_risk_event(
-                scope="system",
-                target_id=runtime_id,
-                title="重启恢复失败",
-                message=f"运行时 {runtime_id} 在重启恢复时失败：{exc}",
-                severity="critical",
-                blocked=False,
-            )
+            self._handle_restore_failure(spec, runtime_id, exc)
+            return
+        self._record_risk_event(
+            scope="system",
+            target_id=runtime_id,
+            title="重启恢复完成",
+            message=f"重启恢复已重新启动运行时 {runtime_id}。",
+            severity="info",
+            blocked=False,
+        )
 
     def _account_key(self, mode: str, portfolio_id: str) -> str:
         return f"{'live' if is_live_mode(mode) else mode}:{portfolio_id}"
@@ -438,10 +561,10 @@ class RuntimeStatePersistence:
                 self._record_risk_event(
                     scope="strategy",
                     target_id=runtime_id,
-                    title="策略启动被阻止",
+                    title="仿真未能启动：仍在风控封锁中",
                     message=(
-                        f"策略运行时 {runtime_id} 仍处于风控封锁："
-                        f"{block.get('reason') or '待确认解除'}"
+                        "这条仿真当前处于风控封锁，没有启动："
+                        f"{block.get('reason') or '请到「运行保障」确认解除'}"
                     ),
                     severity="critical",
                     blocked=True,
@@ -458,10 +581,10 @@ class RuntimeStatePersistence:
                 self._record_risk_event(
                     scope="account",
                     target_id=account_key,
-                    title="账户启动被阻止",
+                    title="仿真未能启动：账户仍在风控封锁中",
                     message=(
-                        f"账户 {account_key} 仍处于风控封锁，无法恢复策略 {runtime_id}："
-                        f"{account_block.get('reason') or '待确认解除'}"
+                        "这个仿真账户当前处于风控封锁，仿真没有启动："
+                        f"{account_block.get('reason') or '请到「运行保障」确认解除'}"
                     ),
                     severity="critical",
                     blocked=True,
@@ -479,16 +602,20 @@ class RuntimeStatePersistence:
     ) -> None:
         with self._lock:
             spec = self._runtime_specs.get(runtime_id)
-            if spec is None:
-                return
-            spec["status"] = status
-            if block_scope:
-                spec["block_scope"] = block_scope
-                spec["block_reason"] = block_reason
-            else:
-                spec.pop("block_scope", None)
-                spec.pop("block_reason", None)
-            self._save_specs()
+            if spec is not None:
+                spec["status"] = status
+                if block_scope:
+                    spec["block_scope"] = block_scope
+                    spec["block_reason"] = block_reason
+                else:
+                    spec.pop("block_scope", None)
+                    spec.pop("block_reason", None)
+                self._save_specs()
+            runtime = self._strategy_runtimes.get(runtime_id)
+            if runtime is not None:
+                runtime.status = status
+                runtime.error = block_reason if status == "blocked" else ""
+                runtime.updated_at = datetime.datetime.now()
 
     @staticmethod
     def _gate_snapshot_from_verdict(verdict: Any, run: Any) -> dict[str, Any] | None:
@@ -627,7 +754,7 @@ class RuntimeStatePersistence:
             self._record_risk_event(
                 scope="strategy",
                 target_id=f"paper:{source_id or strategy_id or strategy_name or 'unknown'}",
-                title="仿真启动被门禁阻止",
+                title="仿真未能启动",
                 message=str(exc),
                 severity="critical",
                 blocked=False,
@@ -648,12 +775,17 @@ class RuntimeStatePersistence:
 
         if not source_id:
             raise SimulationGateError(
-                "无法核对仿真门禁：缺少源回测 ID，请先完成回测与风洞检验后再启动"
+                "这个仿真缺少源回测记录，暂时不能启动。请先完成一次回测，再从回测报告转入仿真。"
             )
         if not str(gate_fingerprint or "").strip() or not isinstance(gate_snapshot, dict):
-            raise SimulationGateError(
-                "旧版仿真配置缺少门禁指纹，拒绝自动启动；请重新完成风洞检验并从回测转入仿真"
+            # Legacy paper specs may predate the recorded gate data.  A shipped
+            # built-in strategy is still release-qualified, so the fast verifier
+            # accepts it; user and external-factor strategies keep refusing.
+            logger.warning(
+                "restart gate: legacy paper spec lacks gate record source_backtest={}",
+                source_id,
             )
+            gate_snapshot = gate_snapshot if isinstance(gate_snapshot, dict) else {}
         effective = dict(config or {})
         if "initial_cash" not in effective and principal > 0:
             effective["initial_cash"] = float(principal)

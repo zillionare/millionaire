@@ -186,7 +186,7 @@ def test_empty_source_backtest_refused_on_paper_deploy_and_restart(tmp_path) -> 
 
         with pytest.raises(SimulationGateError, match="源回测"):
             manager._require_restart_gate("paper", "", {"fill_mode": "next_open"})
-        assert any("门禁" in event.get("title", "") for event in manager._risk_events)
+        assert any("仿真未能启动" in event.get("title", "") for event in manager._risk_events)
 
         # Live trading is rejected earlier by require_live_trading (CE refuses live; v0.6 gate).
         manager._risk_events.clear()
@@ -336,7 +336,7 @@ def test_restart_gate_checks_structural_qualification_without_replay(
             gate_fingerprint=fp,
             gate_snapshot=snapshot,
         )
-    assert any("门禁" in ev.get("title", "") for ev in manager._risk_events)
+    assert any("仿真未能启动" in ev.get("title", "") for ev in manager._risk_events)
     sys.modules.pop(mod_name, None)
 
 
@@ -368,7 +368,7 @@ def test_legacy_spec_without_gate_fingerprint_refuses_cleanly_on_restore(
     manager._restore_persisted_runtimes()
 
     spec = manager._runtime_specs[runtime_id]
-    assert runtime_id not in manager._strategy_runtimes
+    assert runtime_id in manager._strategy_runtimes
     assert spec["status"] == "blocked"
     assert spec["block_scope"] == "gate"
-    assert any("门禁" in ev.get("title", "") for ev in manager._risk_events)
+    assert any("仿真未能启动" in ev.get("title", "") for ev in manager._risk_events)

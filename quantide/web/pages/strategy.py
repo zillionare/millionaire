@@ -464,7 +464,7 @@ def index(req: Request, session: SessionData) -> Any:
                 Th("名称", cls="px-6 py-3 font-medium whitespace-nowrap"),
                 Th("简介", cls="px-6 py-3 font-medium whitespace-nowrap max-w-md"),
                 Th("版本", cls="px-6 py-3 font-medium whitespace-nowrap"),
-                Th("风洞验证", cls="px-6 py-3 font-medium whitespace-nowrap"),
+                Th("策略验证", cls="px-6 py-3 font-medium whitespace-nowrap"),
                 Th("历史回测", cls="px-6 py-3 font-medium whitespace-nowrap"),
                 Th("最新回测", cls="px-6 py-3 font-medium whitespace-nowrap"),
                 cls="text-left text-sm text-gray-600 border-b border-gray-200",

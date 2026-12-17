@@ -246,7 +246,7 @@ def _gate_job_status_line(job: Any, error: str) -> Any:
         return None
     if job.status == "failed":
         return P(
-            f"风洞验证失败：{job.error or job.message}",
+            f"策略验证失败：{job.error or job.message}",
             id="strategy_gate_job_status",
             cls="text-xs text-red-600 mt-2",
         )
@@ -258,7 +258,7 @@ def _gate_job_status_line(job: Any, error: str) -> Any:
     if job.status == "completed" and job.result_status:
         result = Status(job.result_status)
         tone = "text-green-700" if result is Status.PASS else "text-amber-700"
-        message = f"风洞验证：{badge_label(result)}"
+        message = f"策略验证：{badge_label(result)}"
     return P(
         message,
         id="strategy_gate_job_status",
@@ -331,7 +331,7 @@ def _job_gate_state(portfolio_id: str, job: Any) -> tuple[Any | None, Any, str] 
     status = str(getattr(job, "status", "") or "")
     if status in ACTIVE_JOB_STATUSES:
         run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
-        return run, Status.UNVERIFIED, str(getattr(job, "message", "") or "风洞重检执行中")
+        return run, Status.UNVERIFIED, str(getattr(job, "message", "") or "策略验证进行中")
     if status == "completed":
         result = str(getattr(job, "result_status", "") or "")
         if result:
@@ -360,7 +360,7 @@ def _resolve_gate_display(
             return None
         return run, badge, reason
     except Exception as exc:
-        return None, Status.UNVERIFIED, f"无法核对策略风洞：{type(exc).__name__}: {exc}"
+        return None, Status.UNVERIFIED, f"无法核对策略验证结果：{type(exc).__name__}: {exc}"
 
 
 def _simulation_headline(status: str, cached: bool, polling: bool, passed: bool) -> str:
@@ -369,7 +369,7 @@ def _simulation_headline(status: str, cached: bool, polling: bool, passed: bool)
     if status in _PENDING_BACKTEST_STATUSES:
         return "回测进行中"
     if cached:
-        return "正在进行风洞验证" if polling else "请刷新报告查看仿真条件"
+        return "正在进行策略验证" if polling else "请刷新报告查看仿真条件"
     return "可以转入仿真" if passed else "暂不能转入仿真"
 
 
@@ -403,7 +403,7 @@ def _report_strategy_gate(
     )
     cached_job = job is not None and (use_job_cache or job.status in ACTIVE_JOB_STATUSES)
     items = [
-        H3("风洞验证与仿真", cls="text-sm font-semibold mb-2"),
+        H3("策略验证与仿真", cls="text-sm font-semibold mb-2"),
         _simulation_badge(run_status, badge, cached_job, polling),
         P(reason, cls="text-xs text-gray-600") if reason and not cached_job else None,
         _report_strategy_qualification(portfolio_id),
@@ -427,7 +427,7 @@ def _verification_link(run: Any, badge: Any) -> Any:
     )
     query = "?" + urlencode({"verify": name}) if needed else ""
     return A(
-        "返回策略列表查看风洞验证",
+        "返回策略列表查看策略验证",
         href=f"/strategy/{query}#qualification-{name}",
         cls="inline-block mt-3 text-sm underline",
     )
@@ -446,11 +446,11 @@ def _report_strategy_qualification(portfolio_id: str) -> Any:
         strategy_class = resolve_strategy(run.strategy_name)
         verdict = qualification_for(strategy_class, config=dict(run.config or {}))
     except Exception as exc:
-        return P("无法读取风洞验证结果。", title=str(exc), cls="text-sm text-amber-700")
+        return P("无法读取策略验证结果。", title=str(exc), cls="text-sm text-amber-700")
     return Div(
         Span("策略代码：", cls="text-sm text-gray-600"),
         qualification_badge(verdict, target_id=portfolio_id),
-        P("风洞验证检查策略代码和因子，不保证盈利。", cls="text-xs text-gray-500 mt-1"),
+        P("策略验证检查策略代码有没有错误，不保证盈利。", cls="text-xs text-gray-500 mt-1"),
         id="strategy_qualification",
         cls="mt-2",
     )
@@ -639,7 +639,7 @@ def _require_gate_operator(req: Request) -> JSONResponse | None:
         return JSONResponse({"error": "账户已停用"}, status_code=403)
     role = str(getattr(user, "role", "user") or "user")
     if role not in {"user", "manager", "admin"}:
-        return JSONResponse({"error": "无权执行策略风洞重检"}, status_code=403)
+        return JSONResponse({"error": "无权执行策略验证"}, status_code=403)
     return None
 
 
@@ -704,7 +704,7 @@ def _gate_status_json(portfolio_id: str, job: Any) -> JSONResponse:
                 "job": job.as_dict() if job is not None else None,
                 "badge": "UNVERIFIED",
                 "paper_eligible": False,
-                "reason": f"无法核对策略风洞：{type(exc).__name__}: {exc}",
+                "reason": f"无法核对策略验证结果：{type(exc).__name__}: {exc}",
             }
         )
     if run is None:

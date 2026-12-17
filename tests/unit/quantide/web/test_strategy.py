@@ -92,11 +92,11 @@ def test_strategy_index_shows_monthly_verification_in_plain_language(monkeypatch
         strategy_page.strategy_loader, "load_from_cache", lambda: {name: LightGBM1MStrategy}
     )
     page = BeautifulSoup(to_xml(strategy_page.index(None, {"auth": "admin"})), "html.parser")
-    assert "风洞验证" in [th.get_text(strip=True) for th in page.find_all("th")]
+    assert "策略验证" in [th.get_text(strip=True) for th in page.find_all("th")]
     badge = page.find(id=f"strategy_qualification_badge_{name}")
     assert badge.get_text(strip=True) == "官方已验证"
     assert badge["data-status"] == "RELEASE_QUALIFIED"
-    assert "无需在本地重复验证" in badge["title"]
+    assert "无需在本地再做策略验证" in badge["title"]
 
 
 def test_scan_config_modal_describes_builtin_examples_and_setting_only(monkeypatch):

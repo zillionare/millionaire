@@ -81,7 +81,9 @@ from quantide.web.components.trade_tables import (
 )
 from quantide.web.layouts.main import MainLayout
 from quantide.web.layouts.response import render_layout
+from quantide.web.pages.trade_pause_view import paper_pause_banner
 from quantide.web.semantic_styles import account_badge
+from quantide.web.services.paper_pause import paper_pause_info
 from quantide.web.services.trade_accounts import (
     LiveAccountUnavailable,
     account_details,
@@ -143,15 +145,28 @@ def _get_registry(req: Request) -> BrokerRegistry:
     return cast(BrokerRegistry, req.scope.get("registry"))
 
 
+def _account_pause(account: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Pause details for a simulation account; live accounts never carry them."""
+    if account.get("is_live") or is_live_kind(account.get("kind")):
+        return None
+    try:
+        return paper_pause_info(str(account.get("id") or ""))
+    except Exception as exc:
+        logger.warning("读取仿真暂停原因失败: {}", exc)
+        return None
+
+
 def _get_all_accounts(reg: BrokerRegistry) -> list[dict[str, Any]]:
-    """获取所有账号列表"""
+    """获取所有账号列表，并为仿真账户附带策略是否暂停的信息"""
     accounts = []
     kinds = [BrokerKind.SIMULATION]
     if supports_live_trading():
         kinds.insert(0, BrokerKind.QMT)
     for kind in kinds:
         for info in reg.list_by_kind(kind):
-            accounts.append(listed_account(kind, info))
+            account = listed_account(kind, info)
+            account["pause"] = _account_pause(account)
+            accounts.append(account)
     return accounts
 
 
@@ -219,6 +234,12 @@ def SelectAccountView(accounts: list[dict[str, Any]]) -> Any:
     sim_accounts = [a for a in accounts if not a["is_live"]]
 
     def AccountCard(account: dict[str, Any]) -> Any:
+        paused = bool(account.get("pause"))
+        state_label = "已暂停" if paused else ("在线" if account["status"] else "离线")
+        online = bool(account["status"])
+        state_cls = (
+            "text-amber-600" if paused else ("text-green-600" if online else "text-gray-400")
+        )
         return Div(
             Div(
                 Div(
@@ -230,11 +251,8 @@ def SelectAccountView(accounts: list[dict[str, Any]]) -> Any:
                         ),
                     ),
                     Span(
-                        "在线" if account["status"] else "离线",
-                        cls=(
-                            "ml-2 text-xs "
-                            f"{('text-green-600' if account['status'] else 'text-gray-400')}"
-                        ),
+                        state_label,
+                        cls=f"ml-2 text-xs {state_cls}",
                     ),
                     cls="mb-2",
                 ),
@@ -366,6 +384,7 @@ def _trade_account_content(
             A("影子运行对照", href=f"/tracking/{portfolio_id}", cls="q-btn q-btn--sm"),
             cls="flex flex-wrap items-center justify-between gap-2 mb-4",
         ),
+        paper_pause_banner(active_account.get("pause")),
         AssetInfoBar(**capital),
         LightningTradePanel(
             portfolio_id,
@@ -413,6 +432,8 @@ def trade_main_page(request: Request) -> Any:
 
     # 获取活动账号
     active_account = _get_active_account(reg, session, request.query_params)
+    if active_account is not None:
+        active_account["pause"] = _account_pause(active_account)
 
     # 如果没有活动账号，显示选择页面
     if not active_account:
@@ -548,6 +569,25 @@ async def trade_live_quote(req: Request) -> Any:
     return JSONResponse(
         _build_live_quote_payload(asset) if asset else _build_live_quote_payload("")
     )
+
+
+async def restart_paused_runtime(req: Request) -> Any:
+    """Restart one paused paper runtime from the trade-page banner.
+
+    The restart re-runs the same implementation check as boot restoration, so a
+    built-in strategy succeeds while a changed user strategy stays paused and
+    shows the verification prompt again.
+    """
+    from quantide.service.strategy_runtime import strategy_runtime_manager
+
+    form = await req.form()
+    runtime_id = str(form.get("runtime_id") or "").strip()
+    if runtime_id:
+        try:
+            strategy_runtime_manager.start_strategy_runtime(runtime_id)
+        except Exception as exc:
+            logger.warning("交易页重新启动仿真失败 {}: {}", runtime_id, exc)
+    return RedirectResponse(url="/trade", status_code=303)
 
 
 async def set_active_account(req: Request, session: dict[str, Any] | None = None) -> Any:

@@ -59,6 +59,15 @@ if TYPE_CHECKING:
     from quantide.service.strategy_session import StrategySession
 
 
+def _runtime_can_start(runtime: StrategyRuntime, blocked_scope: str) -> bool:
+    """Whether the monitor's start button may retry this runtime."""
+    if not runtime.strategy_id:
+        return False
+    if blocked_scope == "gate" and runtime.status == "blocked":
+        return True
+    return runtime.status in {"stopped", "failed"} and not blocked_scope
+
+
 def _validate_runtime_start(
     self: "StrategyRuntimeManager",
     strategy_name: str,
@@ -505,15 +514,27 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
                 return runtime
         return None
 
-    def _runtime_to_row(self, runtime: StrategyRuntime) -> dict[str, Any]:
-        cash, mv, total, positions, orders = runtime_account_totals(runtime.portfolio_id, db)
+    def _runtime_block_state(self, runtime: StrategyRuntime) -> tuple[str, str, str]:
+        """Return (account_key, reason, scope) including persisted gate blocks."""
         account_key = self._account_key_for_runtime(runtime)
         account_block = self._blocked_accounts.get(account_key)
         strategy_block = (
             self._blocked_strategies.get(runtime.runtime_id) if runtime.strategy_id else None
         )
         block_reason, blocked_scope = _runtime_block_reason(account_block, "", "", strategy_block)
+        if blocked_scope or runtime.status != "blocked":
+            return account_key, block_reason, blocked_scope
+        spec = self._runtime_specs.get(runtime.runtime_id) or {}
+        spec_scope = str(spec.get("block_scope") or "")
+        if spec_scope:
+            return account_key, str(spec.get("block_reason") or runtime.error or ""), spec_scope
+        return account_key, block_reason, blocked_scope
+
+    def _runtime_to_row(self, runtime: StrategyRuntime) -> dict[str, Any]:
+        cash, mv, total, positions, orders = runtime_account_totals(runtime.portfolio_id, db)
+        account_key, block_reason, blocked_scope = self._runtime_block_state(runtime)
         status = "blocked" if blocked_scope else runtime.status
+        can_start = _runtime_can_start(runtime, blocked_scope)
         return {
             "runtime_id": runtime.runtime_id,
             "mode": runtime.mode,
@@ -536,9 +557,7 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             "can_stop": bool(runtime.strategy_id)
             and runtime.status in {"running", "stopping"}
             and not blocked_scope,
-            "can_start": bool(runtime.strategy_id)
-            and runtime.status in {"stopped", "failed"}
-            and not blocked_scope,
+            "can_start": can_start,
             "can_block_account": not runtime.strategy_id and not blocked_scope,
             "can_unblock_account": not runtime.strategy_id and blocked_scope == "account",
             "can_block_strategy": bool(runtime.strategy_id) and not blocked_scope,

@@ -49,7 +49,7 @@ from quantide.service.health import HealthSnapshot, build_health_snapshot
 from quantide.service.lifecycle import application_lifespan, recover_interrupted_tasks
 from quantide.service.registry import BrokerRegistry
 from quantide.service.strategy_runtime import strategy_runtime_manager
-from quantide.web.application import fast_app
+from quantide.web.application import RouteRegistrar, fast_app
 from quantide.web.auth.guard import AuthGuard
 from quantide.web.auth.manager import AuthManager
 from quantide.web.middleware import BrokerRegistryMiddleware, exception_handler
@@ -336,6 +336,7 @@ _WEB_SURFACES: tuple[tuple[str, str, str], ...] = (
     ("cancel_order_trade", "quantide.web.pages.trade_main", "cancel_order_trade"),
     ("place_order_trade", "quantide.web.pages.trade_main", "place_order_trade"),
     ("search_trade_assets", "quantide.web.pages.trade_main", "search_trade_assets"),
+    ("restart_paused_runtime", "quantide.web.pages.trade_main", "restart_paused_runtime"),
     ("set_active_account", "quantide.web.pages.trade_main", "set_active_account"),
     ("trade_asset_stats", "quantide.web.pages.trade_main", "trade_asset_stats"),
     ("trade_live_quote", "quantide.web.pages.trade_main", "trade_live_quote"),
@@ -883,11 +884,18 @@ def _create_app_impl(
     _attach_root_app_to_app_states(app)
     _attach_runtime_to_app_states(runtime)
 
+    _register_trade_routes(rt)
+    return app
+
+
+def _register_trade_routes(rt: RouteRegistrar) -> None:
     @rt("/trade/set-active", methods=["POST"])
     async def trade_set_active(req: Request, session: SessionData) -> Any:
         return _SURFACES.set_active_account(req)
 
-    return app
+    @rt("/trade/restart-runtime", methods=["POST"])
+    async def trade_restart_runtime(req: Request) -> Any:
+        return await _SURFACES.restart_paused_runtime(req)
 
 
 __all__ = ["create_app"]
