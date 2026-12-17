@@ -39,7 +39,7 @@ from quantide.core.ports.data_fetcher import (
 from quantide.data.fetchers.budget import NoQuotaBudget
 
 #: 实时行情批量上限（a-stock-data 实测约 800 支/次）
-DEFAULT_QUOTE_BATCH = 100
+DEFAULT_QUOTE_BATCH = 800
 _TENCENT_BUDGET = NoQuotaBudget("tencent")
 
 
@@ -139,7 +139,7 @@ class TencentDataFetcher:
         timeout: float = 3.0,
         max_retries: int = 2,
         quote_batch: int = DEFAULT_QUOTE_BATCH,
-        min_interval: float = 5.0,
+        min_interval: float = 0.05,
         session: requests.Session | None = None,
         access_check: Callable[[], None] | None = None,
     ) -> None:
@@ -148,13 +148,13 @@ class TencentDataFetcher:
         Args:
             timeout: 单次 HTTP 超时（秒）；实时扫描要求 <5 秒，默认 3 秒。
             max_retries: 失败重试次数。
-            quote_batch: 实时行情单次请求标的数（演示上限 100）。
+            quote_batch: 实时行情单次请求标的数（腾讯实测可到 800）。
             min_interval: 同一适配器连续请求的最小间隔（秒）。
             session: 可注入的 requests.Session（测试用）。
         """
         self._timeout = float(timeout)
         self._max_retries = max(0, int(max_retries))
-        self._quote_batch = min(100, max(1, int(quote_batch)))
+        self._quote_batch = max(1, int(quote_batch))
         self._min_interval = max(0.0, float(min_interval))
         self._lock = threading.Lock()
         self._last_request = 0.0
@@ -264,11 +264,11 @@ class TencentDataFetcher:
         )
 
     def fetch_quote_snapshot(self, symbols: Iterable[str] | str) -> dict[str, dict[str, Any]]:
-        """获取实时快照（演示范围最多 100 个标的）。"""
+        """获取实时快照（自动分批，单批默认 800 支）。"""
         if isinstance(symbols, str):
             symbols = [symbols]
         result: dict[str, dict[str, Any]] = {}
-        unique = list(dict.fromkeys(str(s).strip().upper() for s in symbols if s))[:100]
+        unique = list(dict.fromkeys(str(s).strip().upper() for s in symbols if s))
         for start in range(0, len(unique), self._quote_batch):
             batch = unique[start : start + self._quote_batch]
             query = ",".join(to_tencent_symbol(symbol) for symbol in batch)

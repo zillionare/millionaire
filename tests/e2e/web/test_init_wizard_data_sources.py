@@ -44,9 +44,10 @@ def test_no_realtime_account_sees_optional_demo_then_explicit_download_confirmat
         assert response.text.count("用于仿真与实盘交易的实时行情") == 1
         assert "MarketDataHub" not in response.text
         assert "仿真行情" not in response.text
-        assert "仅能启用30天。30天之后，将自动关闭。" in response.text
-        assert "启用爬虫获取实时行情（仅演示，首次启用30天自动关闭）" in response.text
-        assert "勾选不代表取得腾讯或交易所的数据授权。演示结束后，请自行通过扩展接入其它行情实现。" in response.text
+        assert "覆盖全部 A 股和主要指数，约每 30 秒刷新一轮，仅在交易时段运行" in response.text
+        assert "首次启用后 30 天内可用，到期后需要自己接入行情。" in response.text
+        assert "启用内置演示行情（覆盖全部 A 股和主要指数，约每 30 秒刷新一轮，首次启用 30 天后自动关闭）" in response.text
+        assert "勾选不代表取得腾讯或交易所的数据授权。到期后需要自己接入行情。" in response.text
         assert "暂不启用，仅研究回测（仿真功能将不可用）" in response.text
         assert "自定义实时行情扩展" not in response.text
         assert not trial_status().enabled
@@ -170,7 +171,7 @@ def test_damaged_realtime_choice_does_not_make_next_silently_do_nothing():
                               history_years="1")
         assert response.status_code == 200
         assert _step(response) == "6"
-        assert "启用爬虫获取实时行情" in response.text
+        assert "启用内置演示行情" in response.text
 
         response = _next_step(session.client, 7, 6, realtime_choice="tencent")
         assert response.status_code == 200

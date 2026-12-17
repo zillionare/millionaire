@@ -72,16 +72,44 @@ def _status_card(label: str, value: str, hint: str = "", tone: str = "gray") -> 
     )
 
 
+def _uses_demo_source() -> bool:
+    """Whether the active realtime feed is the built-in demo publisher."""
+    try:
+        source = realtime_source()
+    except (OSError, ValueError):
+        return False
+    if source == "tencent":
+        return True
+    if source:
+        return False
+    try:
+        from quantide.providers.extensions import quote_provider_enabled
+
+        return not quote_provider_enabled()
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _freshness_windows() -> tuple[float, float]:
+    """Freshness thresholds in seconds; the demo publisher polls every 30 seconds."""
+    if _uses_demo_source():
+        from quantide.providers.tencent_publisher import DEMO_REFRESH_SECONDS
+
+        return DEMO_REFRESH_SECONDS * 1.5, DEMO_REFRESH_SECONDS * 3
+    return 15.0, 60.0
+
+
 def _freshness(now: datetime.datetime, last: datetime.datetime | None) -> tuple[str, str, str]:
     """返回 (文案, 颜色, 提示)。"""
     if not _is_session(now):
         return "休市", "gray", "非交易时段"
     if last is None:
         return "中断", "red", "尚未收到任何行情"
+    live_window, delayed_window = _freshness_windows()
     age = max(0.0, (now - last).total_seconds())
-    if age <= 15:
+    if age <= live_window:
         return "实时", "green", f"延迟 {age:.0f}s"
-    if age <= 60:
+    if age <= delayed_window:
         return "延迟", "amber", f"延迟 {age:.0f}s"
     return "中断", "red", f"已 {age:.0f}s 无更新"
 
@@ -275,12 +303,13 @@ def _source_notice() -> str:
         source = realtime_source()
         if not _paper_quotes_configured(source):
             if source == "tencent":
-                return "腾讯实时行情演示未启用或已到期。请检查演示期限或改用其他实时行情源。"
+                return "内置演示行情尚未启用或已到期。到期后需要自己接入行情。"
             if source == "extension":
-                return "自定义实时行情扩展尚未启用，请检查扩展配置。"
+                return "自行接入的实时行情源尚未启用，请检查配置。"
             return (
                 "未启用实时行情。可在初始化向导中选择具备 rt_k 权限的 Tushare 账号、"
-                "腾讯 30 天演示，或使用自定义行情扩展。历史行情查询不受影响。"
+                "内置演示源（覆盖全部 A 股和主要指数，30 天内可用），或自行接入行情。"
+                "历史行情查询不受影响。"
             )
         if source == "tushare":
             from quantide.service.data_source_access import load_access_report

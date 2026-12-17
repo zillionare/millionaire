@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from quantide.config.tencent_trial import configure_trial, trial_status
+from quantide.config.tencent_trial import configure_trial, require_tencent_access, trial_status
 from quantide.data.fetchers.tencent import TencentDataFetcher, to_tencent_symbol
 from quantide.data.sqlite import db
 
@@ -52,3 +52,18 @@ def test_http_is_blocked_before_any_network_request():
 ])
 def test_exchange_mapping(asset, expected):
     assert to_tencent_symbol(asset) == expected
+
+
+def test_expired_trial_still_rejects_access_and_http(monkeypatch):
+    configure_trial(True, START)
+    expired = START + datetime.timedelta(days=31)
+    monkeypatch.setattr(
+        "quantide.config.tencent_trial.trial_status",
+        lambda now=None: trial_status(expired),
+    )
+    session = Mock()
+    fetcher = TencentDataFetcher(session=session)
+    with pytest.raises(PermissionError):
+        require_tencent_access()
+    assert fetcher.fetch_quote_snapshot(["000001.SZ"]) == {}
+    session.get.assert_not_called()

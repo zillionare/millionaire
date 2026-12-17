@@ -76,7 +76,8 @@ def test_the_realtime_step_renders_and_explains_a_discarded_choice(profile, monk
         wizard_data_views, "load_access_report", lambda state: {"realtime_ready": False}
     )
     html = str(wizard_data_views.RealtimeSetup())
-    assert "启用爬虫获取实时行情" in html
+    assert "启用内置演示行情" in html
+    assert "覆盖全部 A 股和主要指数" in html
     assert wizard_data_views.DAMAGED_CHOICE_MESSAGE in html
 
 

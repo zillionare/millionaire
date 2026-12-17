@@ -16,6 +16,6 @@ def TencentTrialControl(*, checked: bool = False) -> FT:
             checked=checked and not status.expired,
             disabled=status.expired,
         ),
-        "启用爬虫获取实时行情（仅演示，首次启用30天自动关闭）",
+        "启用内置演示行情（覆盖全部 A 股和主要指数，约每 30 秒刷新一轮，首次启用 30 天后自动关闭）",
         cls="block",
     )

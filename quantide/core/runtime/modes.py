@@ -191,9 +191,9 @@ class RuntimeBootstrap:
         raw_symbols = os.environ.get("QUANTIDE_QUOTE_SYMBOLS", "")
         symbols = [part.strip() for part in raw_symbols.split(",") if part.strip()] or None
         try:
-            interval = float(os.environ.get("QUANTIDE_QUOTE_INTERVAL", "5") or 5)
+            interval = float(os.environ.get("QUANTIDE_QUOTE_INTERVAL", "30") or 30)
         except ValueError:
-            interval = 5.0
+            interval = 30.0
         return TencentPublisher(symbols, interval=interval)
 
     def _register_broker_adapters(

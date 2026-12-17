@@ -7,7 +7,7 @@
 
 用法::
 
-    # 需先在 wizard 显式启用演示；默认取当前订阅，最多 100 个标的
+    # 需先在 wizard 显式启用演示；默认取全部 A 股、重要指数和当前订阅
     python -m quantide.providers.tencent_publisher
     python -m quantide.providers.tencent_publisher --symbols 600519.SH,000001.SZ
 
@@ -15,10 +15,10 @@
 
     from quantide.providers.tencent_publisher import TencentPublisher
 
-    TencentPublisher(symbols=["600519.SH"], interval=5.0).start()
+    TencentPublisher(symbols=["600519.SH"], interval=30.0).start()
 
 默认关闭。首次启用后固定 30 天，到期停止所有请求；之后请通过用户扩展接入行情。
-默认最短轮询间隔 5 秒，最多请求 100 个订阅标的。
+内置演示源每 30 秒轮询一轮，覆盖全部 A 股和重要指数，仅在交易时段运行，不按策略订阅数量截断。
 """
 
 from __future__ import annotations
@@ -37,8 +37,22 @@ from quantide.core.market_time import market_now
 from quantide.core.message import msg_hub
 from quantide.data.fetchers.tencent import TencentDataFetcher
 
+#: 内置演示源的最短刷新间隔（秒），仅用于控制演示源的请求频率
+DEMO_REFRESH_SECONDS = 30.0
+
 #: 默认轮询间隔（秒）
-DEFAULT_INTERVAL = 5.0
+DEFAULT_INTERVAL = DEMO_REFRESH_SECONDS
+
+#: 随全市场行情一起发布的常用指数
+IMPORTANT_INDICES = (
+    "000001.SH",  # 上证综指
+    "399001.SZ",  # 深证成指
+    "399006.SZ",  # 创业板指
+    "000300.SH",  # 沪深300
+    "000905.SH",  # 中证500
+    "000852.SH",  # 中证1000
+    "000688.SH",  # 科创50
+)
 
 #: 行情请求时段（含集合竞价与收盘后 30 秒，确保拿到收盘快照）
 SESSION_WINDOWS = (
@@ -47,15 +61,29 @@ SESSION_WINDOWS = (
 )
 
 
+def _local_stock_assets() -> list[str]:
+    """从本地股票列表取全部 A 股代码，列表不可用时返回空。"""
+    try:
+        from quantide.data.models.stocks import stock_list
+
+        if stock_list.size == 0:
+            return []
+        frame = stock_list.data
+        if "asset" not in frame.columns:
+            return []
+        return [str(asset).strip().upper() for asset in frame["asset"].to_list() if asset]
+    except Exception:
+        return []
+
+
 def _resolve_symbols(symbols: list[str] | None) -> list[str]:
-    """未显式给定时，取当前订阅标的和演示基准，最多 100 个。"""
+    """未显式给定时，取全部 A 股、重要指数和当前订阅，去重保序且不截断。"""
     if symbols:
-        return list(dict.fromkeys(str(s).strip().upper() for s in symbols if str(s).strip()))[:100]
+        return list(dict.fromkeys(str(s).strip().upper() for s in symbols if str(s).strip()))
     from quantide.service.market_data_hub import market_data_hub
 
     subscribed = market_data_hub.subscribed_symbols()
-    indices = ["000001.SH", "000300.SH", "399001.SZ", "399006.SZ"]
-    return list(dict.fromkeys([*subscribed, *indices, "000001.SZ"]))[:100]
+    return list(dict.fromkeys([*_local_stock_assets(), *IMPORTANT_INDICES, *subscribed]))
 
 
 class TencentPublisher:
@@ -75,7 +103,7 @@ class TencentPublisher:
         """初始化。
 
         Args:
-            symbols: 标的列表；None 表示使用当前订阅和演示基准（最多 100 个）。
+            symbols: 标的列表；None 表示使用全部 A 股、重要指数和当前订阅。
             interval: 轮询间隔（秒）。
             fetcher: 可注入的腾讯适配器（测试用）。
             calendar: 交易日历（测试可注入）。
@@ -85,7 +113,7 @@ class TencentPublisher:
 
         self._access_check = access_check or require_tencent_access
         self.symbols = list(symbols) if symbols else None
-        self.interval = max(5.0, float(interval))
+        self.interval = max(DEMO_REFRESH_SECONDS, float(interval))
         self._fetcher = fetcher or TencentDataFetcher()
         self._calendar = calendar
         self._clock = clock or market_now
@@ -182,7 +210,7 @@ class TencentPublisher:
         self._thread.start()
         logger.info(
             "腾讯行情发布者已启动，标的数 {}，间隔 {}s",
-            len(self.symbols) if self.symbols else "当前订阅（最多 100）",
+            len(self.symbols) if self.symbols else "全部 A 股、重要指数与当前订阅",
             self.interval,
         )
 
@@ -211,7 +239,7 @@ def main() -> None:
     """命令行入口。"""
     parser = argparse.ArgumentParser(description="腾讯行情发布者")
     parser.add_argument(
-        "--symbols", default="", help="逗号分隔的标的代码；为空=当前订阅（最多 100）"
+        "--symbols", default="", help="逗号分隔的标的代码；为空=全部 A 股、重要指数与当前订阅"
     )
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL)
     args = parser.parse_args()

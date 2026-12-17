@@ -6,6 +6,7 @@ import datetime
 import json
 
 import pandas as pd
+import pytest
 
 from quantide.data.fetchers.tencent import TencentDataFetcher
 
@@ -165,3 +166,103 @@ def test_fetch_index_bars_filters_and_labels_index_code():
     assert row["index_code"] == "000300.SH"
     assert row["close"] == 3005.0
     assert not pd.isna(frame["close"]).any()
+
+
+class _StatusError(Exception):
+    def __init__(self, status: int) -> None:
+        super().__init__(f"HTTP {status}")
+        self.response = type("_Response", (), {"status_code": status})()
+
+
+class _CountingSession:
+    """按调用序号返回行情或抛出 HTTP 错误，用来断言批次数与重试次数。"""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls: list[str] = []
+
+    def get(self, url, params=None, timeout=None):  # noqa: ANN001
+        self.calls.append(url)
+        if self.error is not None:
+            raise self.error
+        text = ",".join(url.split("q=", 1)[-1].split(","))
+        lines = ";".join(_quote_line(symbol=s) for s in text.split(","))
+        return _FakeResponse(lines.encode("gbk"))
+
+
+def test_fetch_quote_snapshot_batches_1700_symbols_into_three_requests():
+    """单批 800 个代码，1700 个代码应分为 800 + 800 + 100 三批。"""
+    symbols = [f"{600000 + index:06d}.SH" for index in range(1700)]
+    session = _CountingSession()
+    fetcher = TencentDataFetcher(
+        access_check=lambda: None, session=session, min_interval=0
+    )
+
+    snapshot = fetcher.fetch_quote_snapshot(symbols)
+
+    assert len(session.calls) == 3
+    batch_sizes = [len(url.split("q=", 1)[1].split(",")) for url in session.calls]
+    assert batch_sizes == [800, 800, 100]
+    assert len(snapshot) == 1700
+
+
+def test_fetcher_defaults_allow_800_batch_and_fast_snapshot_interval():
+    fetcher = TencentDataFetcher(access_check=lambda: None)
+    assert fetcher._quote_batch == 800
+    # 30 秒刷新只属于内置演示发布者；通用适配器保持 0.05 秒默认间隔。
+    assert fetcher._min_interval == 0.05
+    large = TencentDataFetcher(access_check=lambda: None, quote_batch=1500)
+    assert large._quote_batch == 1500
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_rate_limit_and_auth_errors_are_not_retried(status, monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr("quantide.data.fetchers.tencent.time.sleep", sleeps.append)
+    session = _CountingSession(error=_StatusError(status))
+    fetcher = TencentDataFetcher(
+        access_check=lambda: None, session=session, min_interval=0, max_retries=2
+    )
+
+    assert fetcher.fetch_quote_snapshot(["600519.SH"]) == {}
+
+    assert len(session.calls) == 1
+    assert sleeps == []
+
+
+def test_other_errors_back_off_and_retry(monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr("quantide.data.fetchers.tencent.time.sleep", sleeps.append)
+    session = _CountingSession(error=_StatusError(500))
+    fetcher = TencentDataFetcher(
+        access_check=lambda: None, session=session, min_interval=0, max_retries=2
+    )
+
+    assert fetcher.fetch_quote_snapshot(["600519.SH"]) == {}
+
+    assert len(session.calls) == 3
+    assert sleeps == [1, 2]
+
+
+def test_transient_error_recovers_on_retry(monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr("quantide.data.fetchers.tencent.time.sleep", sleeps.append)
+
+    class _FlakySession:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get(self, url, params=None, timeout=None):  # noqa: ANN001
+            self.calls += 1
+            if self.calls == 1:
+                raise _StatusError(503)
+            return _FakeResponse(_quote_line().encode("gbk"))
+
+    fetcher = TencentDataFetcher(
+        access_check=lambda: None, session=_FlakySession(), min_interval=0, max_retries=2
+    )
+
+    snapshot = fetcher.fetch_quote_snapshot(["600519.SH"])
+
+    assert "600519.SH" in snapshot
+    assert sleeps == [1]

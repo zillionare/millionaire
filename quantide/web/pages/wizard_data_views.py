@@ -150,12 +150,14 @@ def RealtimeSetup() -> Any:
             cls="w-full",
         )
     notice = P(DAMAGED_CHOICE_MESSAGE, cls="mb-4 text-sm text-red-600") if damaged else None
+    demo = (
+        "出于演示本软件功能之目的，本软件提供内置演示行情，覆盖全部 A 股和主要指数，"
+        "约每 30 秒刷新一轮，仅在交易时段运行，首次启用后 30 天内可用，到期后需要自己接入行情。"
+    )
     intro = (
-        "您的 Tushare 账号不包含实时行情权限。出于演示本软件功能之目的，本软件集成了爬虫以"
-        "从腾讯财经获取实时行情，但仅能启用30天。30天之后，将自动关闭。"
+        "您的 Tushare 账号不包含实时行情权限。" + demo
         if report.get("source") == "tushare"
-        else "当前未配置含实时权限的 Tushare 账号。出于演示本软件功能之目的，本软件集成了爬虫以"
-        "从腾讯财经获取实时行情，但仅能启用30天。30天之后，将自动关闭。"
+        else "当前未配置含实时权限的 Tushare 账号。" + demo
     )
     return Div(
         notice,
@@ -173,7 +175,7 @@ def RealtimeSetup() -> Any:
             Div(
                 TencentTrialControl(checked=selected == "tencent"),
                 P(
-                    "勾选不代表取得腾讯或交易所的数据授权。演示结束后，请自行通过扩展接入其它行情实现。"
+                    "勾选不代表取得腾讯或交易所的数据授权。到期后需要自己接入行情。"
                     "关闭或重新配置不会延长演示期。",
                     cls="text-sm text-gray-500 mt-1 ml-5",
                 ),
@@ -198,7 +200,7 @@ def HistoryConfirmation(state: Any) -> Any:
     }
     realtime = {
         "tushare": "Tushare 实时快照（每分钟更新）",
-        "tencent": "腾讯财经 30 天演示",
+        "tencent": "内置演示行情（全部 A 股和主要指数，30 天内可用）",
         "extension": "自定义实时行情扩展",
         "workshop": "AI 工坊实时行情源",
         "none": "暂不启用，仅研究回测",
