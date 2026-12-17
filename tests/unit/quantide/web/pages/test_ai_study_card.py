@@ -63,7 +63,8 @@ def test_failed_study_card_states_ic_is_missing() -> None:
         {},
     )
     html = str(_card(card, "session", "bias_5"))
-    assert "failed" in html
+    assert card["status"] == "failed"
+    assert "未通过" in html and "failed" not in html
     assert "IC 与十分位研究尚未完成" in html
     assert "计算超时，已终止受控子进程。" in html
 

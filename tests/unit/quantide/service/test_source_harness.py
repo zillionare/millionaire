@@ -10,7 +10,9 @@ import pytest
 from quantide.config.realtime_source import configure_realtime_source, realtime_source
 from quantide.providers import quote_plan, quote_transport, quote_wire
 from quantide.providers.workshop import QuoteError
-from quantide.service import ai_agent, ai_quote_tools as tools, quote_observation as obs
+from quantide.service import ai_agent
+from quantide.service import ai_quote_tools as tools
+from quantide.service import quote_observation as obs
 from quantide.service.ai_studio_store import append_message, create_session, list_messages
 from quantide.service.source_references import ReferenceDesk
 from tests.unit.quantide.service.test_ai_workbench import _config, _text_response, _tool_response
@@ -60,6 +62,23 @@ PLAN = {
 }
 
 
+def test_quote_prompt_keeps_technical_details_internal():
+    """普通用户只描述目标，AI 不应把接入工作转嫁给用户。"""
+    prompt = "".join(tools.PROMPT.split())
+
+    assert "用户只说业务目标，不必懂技术" in prompt
+    assert "自行查阅资料" in prompt
+    assert "不要求中转、地址、代码、报文、字段清单或证券列表" in prompt
+
+    # 防止旧版“请用户准备接口资料”的话术回归。
+    for forbidden in (
+        "请提供服务器地址",
+        "请提供字段映射",
+        "请粘贴脱敏样例",
+    ):
+        assert forbidden not in prompt
+
+
 def _docs(host, path):
     assert host == "electkismet.github.io"
     assert path in ("/AxData/interfaces/index.html", "/AxData/interfaces/quotes.html")
@@ -90,6 +109,69 @@ def write_wire(monkeypatch, provider=ID):
     return result["source_hash"]
 
 
+@pytest.mark.parametrize(
+    ("steps", "extra", "expected"),
+    [(2, False, "failed"), (3, False, "completed"), (3, True, "completed"), (4, True, "completed")],
+)
+def test_quote_last_step_requires_current_checked_draft(
+    db, profile, monkeypatch, steps, extra, expected
+):
+    monkeypatch.setattr(quote_transport, "_get", _docs)
+    key = create_session(artifact_kind="quote_provider")["session_id"]
+    calls = []
+
+    def send(request):
+        last = json.loads(request.content)["messages"][-1]
+        calls.append(last)
+        if len(calls) == 1:
+            return _tool_response(
+                [("search_source_docs", {"project": "axdata", "keyword": "快照"})]
+            )
+        evidence = json.loads(last["content"])
+        assert evidence["tool_steps_left"] == steps - len(calls) + 1
+        if len(calls) == 2:
+            (doc,) = evidence["documents"]
+            return _tool_response([("read_source_doc", {"document": doc})])
+        plan = dict(PLAN, document=evidence["document"])
+        batch = [("write_quote_plan", {"plan": json.dumps(plan)})]
+        if extra:
+            batch.append(("check_quote_schema", {}))
+        return _tool_response(batch)
+
+    ai_agent.register_transport(key, httpx.MockTransport(send))
+    try:
+        result = ai_agent.run_agent_round(
+            key, "实时行情要过期了，请开发替代品", _config(max_tool_steps=steps)
+        )
+    finally:
+        ai_agent._TRANSPORTS.pop(key, None)
+    assert result["status"] == expected
+    assert len(calls) == min(steps, 3)
+    if expected == "completed":
+        assert "尚未实测" in result["content"] and "一日观察" in result["content"]
+        assert tools.draft_path("quote_" + key).with_suffix(".schema.json").is_file()
+    else:
+        assert not tools.draft_path("quote_" + key).exists()
+
+
+def test_no_quote_completion_from_stale_or_failed_evidence(profile, monkeypatch):
+    digest = write_wire(monkeypatch)
+    write = {
+        "stage": "mapping",
+        "provider_id": ID,
+        "source_hash": digest,
+        "smoke_check": {"passed": True},
+    }
+    assert tools.checked_draft_summary(ID, [write])
+    assert not tools.checked_draft_summary("other", [write])
+    assert not tools.checked_draft_summary(
+        ID, [write, {"stage": "wind_tunnel", "status_text": "FAIL"}]
+    )
+    assert not tools.checked_draft_summary(ID, [write, {"stage": "mapping", "status": "failed"}])
+    tools.draft_path(ID).write_text("{}")
+    assert not tools.checked_draft_summary(ID, [write])
+
+
 def test_goal_to_reference_to_independent_declaration_and_retry(db, profile, monkeypatch):
     configure_realtime_source("tencent")
     key = create_session(artifact_kind="quote_provider")["session_id"]
@@ -106,6 +188,9 @@ def test_goal_to_reference_to_independent_declaration_and_retry(db, profile, mon
             assert "qt_text" not in body["messages"][0]["content"]
             return _text_response("请提供网址和代码")
         if len(calls) == 2:
+            assert "tool_calls" not in body["messages"][-2]
+            assert last["role"] == "system"
+            assert "不要要求用户提供技术细节" in last["content"]
             return _tool_response(
                 [("search_source_docs", {"project": "axdata", "keyword": "快照"})]
             )
@@ -133,6 +218,7 @@ def test_goal_to_reference_to_independent_declaration_and_retry(db, profile, mon
         ai_agent._TRANSPORTS.pop(key, None)
     assert result["status"] == "completed" and result["cards"][-1]["status_text"] == "PASS", result
     assert "fixture-only" not in str(list_messages(key)) and len(calls) == 6
+    assert "请提供网址和代码" not in str(list_messages(key))
     source = tools.draft_path("quote_" + key).read_text()
     plan = json.loads(source)
     assert plan["source"] == "wire" and plan["fields"] == PLAN["fields"]
@@ -165,31 +251,30 @@ def test_evidence_is_scoped_and_model_cannot_authorize_network(profile, monkeypa
     assert not desk.run("read_source_doc", {"document": "https://example.org"})["ok"]
 
 
-def test_wire_observation_and_activation_reuse_only_approved_version(db, profile, monkeypatch):
-    digest = write_wire(monkeypatch)
-    path = tools.draft_path(ID)
-    source = path.read_text()
-    manager = obs.Observation()
-    with pytest.raises(QuoteError, match="确认有权"):
-        manager.request(ID, digest, "start", ",".join(SYMBOLS))
-    with pytest.raises(QuoteError, match="目标"):
-        manager.request(
-            ID, digest, "start", ",".join(SYMBOLS), "https://qt.gtimg.cn/other=", authorized=True
-        )
+def simulate_day(monkeypatch, manager, provider, digest, *, mismatch=False, ready_at=None):
     now = _time(9, 24)
     calls = []
 
     def fetch(host, target):
         assert host == "qt.gtimg.cn" and target.startswith("/q=sz000001,")
         calls.append(now)
+        if ready_at and now < ready_at:
+            return "".join(
+                f'row_{s[-2:].lower()}{s[:6]}="{now:%Y%m%d%H%M%S}|0||10|0|0|0||11|9";'
+                for s in SYMBOLS
+            ).encode()
         stamp = min(now, _time(15, 0))
         if stamp < _time(9, 30):
             stamp = _time(9, 25)
         if stamp == _time(11, 31):
             stamp = _time(11, 30)
         row = _sample(stamp)
+        amounts = f'0/{row["amount"] * 1000}'
+        if mismatch:
+            actual = row["amount"] * 1000
+            amounts = f'0/{actual + (50 if stamp.hour == 15 else 0)}/{actual}'
         return "".join(
-            f'row_{s[-2:].lower()}{s[:6]}="{stamp:%Y%m%d%H%M%S}|{row["price"]}|10|10|{row["high"]}|{row["low"]}|{row["volume"]}|0/{row["amount"] * 1000}|11|9";'
+            f'row_{s[-2:].lower()}{s[:6]}="{stamp:%Y%m%d%H%M%S}|{row["price"]}|10|10|{row["high"]}|{row["low"]}|{row["volume"]}|{amounts}|11|9|private-marker";'
             for s in SYMBOLS
         ).encode()
 
@@ -205,7 +290,22 @@ def test_wire_observation_and_activation_reuse_only_approved_version(db, profile
     monkeypatch.setattr(obs, "history", lambda *_: _references())
     monkeypatch.setattr(manager._stop, "wait", wait)
     monkeypatch.setattr(manager, "_start", manager._observe)
-    manager.request(ID, digest, "start", ",".join(SYMBOLS), authorized=True)
+    manager.request(provider, digest, "start", ",".join(SYMBOLS), authorized=True)
+    return calls
+
+
+def test_wire_observation_and_activation_reuse_only_approved_version(db, profile, monkeypatch):
+    digest = write_wire(monkeypatch)
+    path = tools.draft_path(ID)
+    source = path.read_text()
+    manager = obs.Observation()
+    with pytest.raises(QuoteError, match="确认有权"):
+        manager.request(ID, digest, "start", ",".join(SYMBOLS))
+    with pytest.raises(QuoteError, match="目标"):
+        manager.request(
+            ID, digest, "start", ",".join(SYMBOLS), "https://qt.gtimg.cn/other=", authorized=True
+        )
+    calls = simulate_day(monkeypatch, manager, ID, digest)
     state = obs.report(path, source)
     assert state["status"] == "PASS" and not realtime_source(), state["message"]
     assert calls[0] == _time(9, 25) and calls[-1] == _time(15, 1) and len(calls) == len(set(calls))

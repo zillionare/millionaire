@@ -37,7 +37,7 @@ class AiBreakoutStrategy(BaseStrategy):
     DISPLAY_NAME = "AI 30 分钟动量"
     fill_mode = "next_open"
     REQUIRED_DATASETS = ("bars:30m",)
-    PARAMS: dict[str, Any] = {"symbols": ["000001.SZ"], "invest": 100_000}
+    PARAMS: dict[str, Any] = {"symbols": ["000001.SZ"], "initial_cash": 100_000}
 
     @staticmethod
     def default_config() -> dict[str, Any]:
@@ -208,5 +208,9 @@ def test_backtest_reports_the_badge_even_when_not_pass(workbench):
     assert result["badge_status"] in {"PASS", "FAIL", "INCONCLUSIVE"}
     assert result["badge"]
     assert result["backtest"]
+    assert result["backtest"]["initial_cash"] == 100_000
+    assert result["backtest"]["equity_curve"][0]["total"] == 100_000
+    assert result["backtest"]["start"] == result["start"]
+    assert result["backtest"]["end"] == result["end"]
     assert result["fingerprint"]
     assert result["paper_eligible"] is (result["badge_status"] == "PASS")

@@ -150,6 +150,7 @@ def test_provider_prompt_only_names_variables_never_values(studio_db, monkeypatc
     system = seen["body"]["messages"][0]["content"]
     assert "数据源接入助手" in system
     assert "env_requirements" in system
+    assert "Path(__file__).with_name" in system and "env_requirements=()" in system
     assert "sk-workbench-secret-4321" not in json.dumps(seen["body"])
     tool_names = {item["function"]["name"] for item in seen["body"]["tools"]}
     assert tool_names == set(PROFILES["data_provider"].handlers)
@@ -172,6 +173,9 @@ def test_strategy_session_uses_the_strategy_tool_set(studio_db, monkeypatch):
     system = seen["body"]["messages"][0]["content"]
     assert "策略编写助手" in system
     assert "include_forming_bar=False" in system
+    assert 'bars["close"]' in system and "self.positions.get(asset)" in system
+    assert "position.shares" in system and "position.avail" in system
+    assert "await self.buy(" in system and "await self.sell(" in system
     tool_names = {item["function"]["name"] for item in seen["body"]["tools"]}
     assert tool_names == set(PROFILES["strategy"].handlers)
 

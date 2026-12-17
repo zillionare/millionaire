@@ -127,6 +127,26 @@ def push(source, hub, stamp, monkeypatch):
             pub.stop()
         assert "trade_time" in client.rt_k.call_args.kwargs["fields"]
         assert client.rt_k.call_args.kwargs["ts_code"] == S
+    elif source == "wire":
+        from quantide.data.models.calendar import calendar as trading_days
+        from quantide.providers import quote_plan, quote_transport, workshop
+        from tests.unit.quantide.service.test_source_harness import PLAN
+
+        feed = quote_plan.Feed(PLAN, PLAN["endpoint"])
+        raw = f'row_sh600519="{stamp:%Y%m%d%H%M%S}|10.5|10|9.9|10.5|10|20|0/20000|11|9";'
+        monkeypatch.setattr(quote_transport, "_get", lambda *_: raw.encode())
+        monkeypatch.setattr(workshop, "market_now", lambda: stamp)
+        monkeypatch.setattr(trading_days, "is_trade_day", lambda _: True)
+        monkeypatch.setattr(workshop.scheduler, "add_job", Mock())
+        pub = workshop.WorkshopPublisher(
+            feed.fetch, feed.normalize, publish_quotes, hub.subscribed_symbols
+        )
+        pub.start()
+        try:
+            pub.poll()
+            assert feed.take_payload() is None
+        finally:
+            pub.stop()
     elif source == "tencent":
         fields = [""] * 49
         for i, v in {
@@ -157,7 +177,7 @@ def push(source, hub, stamp, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["tushare", "tencent", "extension"])
+@pytest.mark.parametrize("source", ["tushare", "tencent", "extension", "wire"])
 @pytest.mark.parametrize("delay", [0, 360])
 async def test_first_confirmed_frame_can_fill_once(account, source, delay, monkeypatch):
     a = account
@@ -183,7 +203,7 @@ async def test_first_confirmed_frame_can_fill_once(account, source, delay, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["tushare", "tencent", "extension"])
+@pytest.mark.parametrize("source", ["tushare", "tencent", "extension", "wire"])
 @pytest.mark.parametrize("account", ["formal"], indirect=True)
 async def test_registered_auction_waits_for_dated_factor(account, source, monkeypatch, tmp_path):
     from quantide.data.opening_factors import opening_factors

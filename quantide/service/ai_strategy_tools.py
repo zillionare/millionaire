@@ -10,6 +10,7 @@ shell, arbitrary path access or an arbitrary URL fetch.
 from __future__ import annotations
 
 import datetime as dt
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -180,16 +181,17 @@ def _wind_worker(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _sample_market_backtest(strategy_class: type, strategy_id: str) -> dict[str, Any]:
+def _sample_market_backtest(strategy_class: type, strategy_id: str, scope: Any) -> dict[str, Any]:
     """Run one backtest against the committed sample market, offline."""
-    import tempfile
-    from pathlib import Path
-
     from quantide.service.research_cli import backtest_run_payload
     from quantide.service.strategy_engine import build_bundle, market_for
+    from quantide.service.strategy_gate import config_for_run
     from quantide.service.strategy_market import coverage_bypassed, offline_market
 
-    bundle = build_bundle(strategy_class)
+    config = config_for_run(strategy_id, strategy_class)
+    bundle = build_bundle(
+        strategy_class, config=config, start=scope.start.isoformat(), end=scope.end.isoformat()
+    )
     scratch = Path(tempfile.mkdtemp(prefix="quantide-workbench-backtest-"))
     try:
         market = market_for(bundle.request, scratch)
@@ -198,6 +200,7 @@ def _sample_market_backtest(strategy_class: type, strategy_id: str) -> dict[str,
                 strategy_id,
                 start=bundle.start,
                 end=bundle.end,
+                initial_cash=config["initial_cash"],
                 # This run uses the committed sample market, not the user's data
                 # home, so the local-coverage gate does not apply here.
                 require_datasets=False,
@@ -224,7 +227,7 @@ def _backtest_worker(payload: dict[str, Any]) -> dict[str, Any]:
     prepare_isolated_worker(payload)
     strategy_class = load_strategy_source(Path(payload["path"]), payload["strategy_id"])
     report, scope = _sample_report(strategy_class, payload["strategy_id"], payload, None)
-    data = _sample_market_backtest(strategy_class, payload["strategy_id"])
+    data = _sample_market_backtest(strategy_class, payload["strategy_id"], scope)
     return {
         "backtest": data,
         "start": scope.start.isoformat(),

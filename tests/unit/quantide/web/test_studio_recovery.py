@@ -319,3 +319,58 @@ def test_quote_mismatches_return_to_same_session_only_on_explicit_request(monkey
         assert "已分析两市的差异" in client.get(url + "/panel").text
         assert obs.report(path, path.read_text())["status"] == "FAIL"
         assert realtime_source() == before
+
+
+def test_wire_repair_button_runs_replay_before_offering_new_observation(monkeypatch):
+    import json
+    import threading
+
+    import httpx
+
+    from quantide.providers import quote_transport
+    from quantide.service import ai_agent, ai_quote_tools, quote_observation as obs
+    from tests.unit.quantide.service.test_ai_workbench import _tool_response
+    from tests.unit.quantide.service.test_quote_replay import PATCH
+    from tests.unit.quantide.service.test_source_harness import simulate_day, write_wire
+
+    received, release = threading.Event(), threading.Event()
+
+    def model(request):
+        received.set()
+        release.wait(5)
+        return _tool_response([("write_quote_plan", {"plan": json.dumps(PATCH)})])
+
+    def buttons(html):
+        return {b.text_content().strip() for b in lxml.html.fromstring(html).xpath("//button")}
+
+    with system_settings_e2e_session() as fixture:
+        client = fixture.client
+        client.post("/system/ai/save", data=FORM)
+        key = create_session(artifact_kind="quote_provider")["session_id"]
+        provider = "quote_" + key
+        update_session(key, active_factor_id=provider)
+        url = f"/factors/studio/sessions/{key}"
+        with monkeypatch.context() as patch:
+            digest = write_wire(patch, provider)
+            simulate_day(patch, obs.Observation(), provider, digest, mismatch=True)
+        path = ai_quote_tools.draft_path(provider)
+        state = obs.report(path, path.read_text())
+        monkeypatch.setitem(ai_agent._TRANSPORTS, key, httpx.MockTransport(model))
+        network = Mock(side_effect=AssertionError("unexpected quote request"))
+        monkeypatch.setattr(quote_transport, "_get", network)
+        panel = client.get(url + "/panel").text
+        assert "首次接收 09:25:00" in panel and f"已留存 {state['frames']} 批" in panel
+        assert "发送给 AI 分析" in buttons(panel) and "private-marker" not in panel
+        send = dict(action="analyze", fingerprint=digest, run_id=state["run_id"])
+        try:
+            result = client.post(url + "/observation", data=send, follow_redirects=False)
+            assert result.status_code == 303 and received.wait(5)
+            panel = client.get(url + "/panel").text
+            assert "发送给 AI 分析" not in buttons(panel) and "安排一日观察" not in buttons(panel)
+        finally:
+            release.set()
+            if thread := ai_agent._ROUND_THREADS.get(key):
+                thread.join(5)
+        panel = client.get(url + "/panel").text
+        assert "与原交易日未复权日线一致" in panel and "安排一日观察" in buttons(panel)
+        assert "下次启动使用此行情源" not in buttons(panel) and not network.called
