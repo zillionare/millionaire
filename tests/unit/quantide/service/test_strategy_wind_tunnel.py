@@ -102,9 +102,22 @@ def test_forbidden_source_patterns_are_fail(source):
     assert report.status is Status.FAIL
 
 
-def test_zero_trade_smoke_is_inconclusive():
-    report = _evaluate(inputs=_inputs(smoke=lambda start, end: {"trades": 0}))
+@pytest.mark.parametrize("counts", [{}, {"orders": 2, "signals": 3}])
+def test_zero_trade_smoke_is_inconclusive(counts):
+    outcome = {"trades": 0, **counts}
+    report = _evaluate(inputs=_inputs(smoke=lambda start, end: outcome))
     assert report.status is Status.INCONCLUSIVE
+    smoke = next(check for check in report.checks if check.check_id == "S2.smoke")
+    assert smoke.details == outcome
+
+
+def test_partial_sample_cannot_pass_on_trades_in_covered_subset():
+    outcome = {"trades": 2, "missing_assets": ["999999.SZ"]}
+    report = _evaluate(inputs=_inputs(smoke=lambda start, end: outcome))
+    smoke = next(check for check in report.checks if check.check_id == "S2.smoke")
+    assert report.status is Status.INCONCLUSIVE
+    assert smoke.details == outcome
+    assert "999999.SZ" in smoke.message and "零成交" not in smoke.message
 
 
 def test_smoke_exception_is_fail():

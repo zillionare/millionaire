@@ -556,6 +556,17 @@ def _intent_modules() -> list[Any]:
     return [monthly_intents, lightgbm_1m, monthly_ma]
 
 
+def missing_sample_assets(config: dict[str, Any], daily: pl.DataFrame) -> tuple[str, ...]:
+    """Compare explicit symbols with the replay market after its coverage filters."""
+    from quantide.service.shadow_support import config_symbols
+
+    symbols = config_symbols(config)
+    if not symbols:
+        return ()
+    available = set(daily["asset"].unique().to_list())
+    return tuple(sorted(set(symbols) - available))
+
+
 def restrict_market(
     daily: pl.DataFrame,
     minutes: pl.DataFrame | None,

@@ -43,6 +43,7 @@ from quantide.service.strategy_market import (
     coverage_bypassed,
     daily_sessions,
     minute_sessions,
+    missing_sample_assets,
     monthly_sessions,
     offline_market,
     perturb_market,
@@ -114,6 +115,7 @@ class BacktestEvidence:
     signals: tuple[dict[str, Any], ...] = ()
     oversold: tuple[dict[str, Any], ...] = ()
     error: str = ""
+    missing_assets: tuple[str, ...] = ()
 
     @property
     def trade_count(self) -> int:
@@ -184,6 +186,7 @@ class BacktestEvidence:
             "signals": list(self.signals),
             "oversold": list(self.oversold),
             "error": self.error,
+            "missing_assets": list(self.missing_assets),
         }
 
     @classmethod
@@ -194,6 +197,7 @@ class BacktestEvidence:
             signals=tuple(payload.get("signals") or ()),
             oversold=tuple(payload.get("oversold") or ()),
             error=str(payload.get("error") or ""),
+            missing_assets=tuple(payload.get("missing_assets") or ()),
         )
 
 
@@ -624,6 +628,8 @@ def run_backtest(request: EngineRequest) -> BacktestEvidence:
     try:
         _require_signed_market(request)
         market = market_for(request, scratch)
+        sample = request.market_source == "sample"
+        missing = missing_sample_assets(config, market[0]) if sample else ()
         if request.interval == "1M":
             _isolate_monthly_intents(scratch)
         db.init(":memory:")
@@ -641,6 +647,7 @@ def run_backtest(request: EngineRequest) -> BacktestEvidence:
             trades=reduce_trades(db.trades_all(PORTFOLIO_ID)),
             signals=(*reduce_signals(outcome.decisions), *monthly_signals),
             oversold=outcome.sell_attempts,
+            missing_assets=missing,
         )
     finally:
         import shutil
@@ -781,6 +788,7 @@ class EngineBundle:
             "trades": evidence.trade_count,
             "orders": len(evidence.orders),
             "signals": len(evidence.signals),
+            "missing_assets": list(evidence.missing_assets),
         }
 
     def future(self, cutoff: dt.date | dt.datetime) -> dict[str, Any]:

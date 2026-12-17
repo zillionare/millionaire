@@ -155,7 +155,7 @@ def check_declaration(declaration: StrategyDeclaration) -> StrategyCheck:
             check_id="S1.contract",
             required=True,
             status=Status.INCONCLUSIVE,
-            message="无法读取策略源码，指纹不可确定，需确认策略文件可读后重新检验",
+            message="无法读取策略源码，无法判断策略代码是否一致，需确认策略文件可读后重新验证",
         )
     return StrategyCheck(
         check_id="S1.contract",
@@ -203,8 +203,20 @@ def _smoke_check(inputs: TunnelInputs, start: dt.date, end: dt.date) -> Strategy
         return StrategyCheck("S2.smoke", True, Status.FAIL, str(outcome["error"]))
     if outcome.get("inconclusive"):
         return StrategyCheck("S2.smoke", True, Status.INCONCLUSIVE, str(outcome["inconclusive"]))
-    if trades <= 0:
-        return StrategyCheck("S2.smoke", True, Status.INCONCLUSIVE, "样本区间零成交，无法判定")
+    missing = outcome.get("missing_assets")
+    if trades <= 0 or missing:
+        details = {key: outcome[key] for key in ("orders", "signals", "trades") if key in outcome}
+        message = (
+            "样本区间零成交，无法判定" if trades <= 0 else f"样本成交 {trades} 笔，验证证据不足"
+        )
+        if missing:
+            details["missing_assets"] = missing
+            names = "、".join(missing[:5])
+            message += (
+                f"。该区间的离线样本未完整覆盖 {names}（共 {len(missing)} 只）。"
+                "请使用覆盖所需标的的行情重新验证。"
+            )
+        return StrategyCheck("S2.smoke", True, Status.INCONCLUSIVE, message, details=details)
     return StrategyCheck("S2.smoke", True, Status.PASS, details={"trades": trades})
 
 
@@ -455,8 +467,8 @@ def require_paper_eligible(strategy_id: str, badge: Status, *, hint: str = "") -
         return
     action = hint or "请先运行 millionaire strategy check"
     raise SimulationGateError(
-        f"{strategy_id} 的当前风洞状态为 {badge.value}（{badge_label(badge)}），"
-        f"只有当前指纹 PASS 可转入仿真。{action}"
+        f"策略「{strategy_id}」当前不能转入仿真（状态：{badge_label(badge)}，{badge.value}）。"
+        f"请先取得与当前策略匹配的验证通过结果（PASS）。{action}"
     )
 
 

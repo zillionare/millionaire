@@ -25,6 +25,7 @@ from tests.e2e.support.system_settings_session import (
     _reset_market_data_hub,
     _seed_initialized_state,
     _seed_market_data,
+    offline_startup_maintenance,
     system_settings_e2e_session,
 )
 from tests.e2e.support.tushare_stub import patched_tushare_fetcher
@@ -147,7 +148,7 @@ def initialized_client() -> Iterator[TestClient]:
         _reset_global_state()
         _seed_market_data(market_home)
 
-        with patched_tushare_fetcher():
+        with patched_tushare_fetcher(), offline_startup_maintenance():
             app = create_app(
                 app_config_dir=app_config_dir,
                 enforce_single_instance=False,

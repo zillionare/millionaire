@@ -233,8 +233,14 @@ class MyStrategy(BaseStrategy):
 - 按用户需要调整 count 和最小行数。get_bars 返回 Polars DataFrame，不能用 bars.close。
   self.positions 是按证券代码索引的持仓字典，不要用 getattr 猜字段或捕获异常后静默跳过。
   self.buy / self.sell 是 Broker 的异步封装，必须 await，数量单位为股。
+  ExecutionResult 的订单号或 submitted 不代表成交。以 trades 和实际持仓变化确认成交。
+  处理拒单、未成交和部分成交；不要在提交卖单时重置持仓状态或开始清仓后的冷却期。
 - 风洞与样本回测仅针对离线样本。即使 PASS，也不能声称已经满足本地行情仿真条件。
 - BAR_INTERVAL 只能是 "1d" / "30m" / "1M"，与 REQUIRED_DATASETS 一致。
+- 取列转列表用 bars["close"].to_list()，不用 Pandas 的 .values。不要把接口异常当成空行情。
+- 用户周期与基础行情不同，先核实能否从已闭合数据构造，明确决策时点、预热长度和未完成周期的处理。
+- 零成交时查看 S2.smoke.details：orders 为正先查委托与成交条件，为零则查取数、预热、信号和下单调用。
+  signals 只统计已记录的信号，缺失计数不代表零。能确认实现错误才修复并重验，否则说明证据不足。
 - 30 分钟策略在每个已闭合槽位决策一次；forming bar 绝不触发决策。
 - 当日买入的仓位当日不可卖（T+1），卖出只卖成交时点可卖的数量。
 """

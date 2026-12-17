@@ -507,9 +507,11 @@ def _wind_followup(
             _auto_study(state, state.active_factor_id)
         return None
     if state.profile.kind == "strategy" and result["status"] == "INCONCLUSIVE":
-        return _finish_state(
-            state, "completed", "策略验证证据不足，暂未通过。请查看诊断，不会自动改写交易规则。"
+        reason = next(
+            (d["message"] for d in result.get("diagnostics", []) if d.get("message")),
+            "请查看诊断。",
         )
+        return _finish_state(state, "completed", f"策略验证证据不足，暂未通过。{reason}")
     if no_comparable_rows(state.profile.kind, result):
         return _fail_state(
             state, "没有可比的历史样本。请核对数据类型、市场、证券格式和日期范围后重试。"

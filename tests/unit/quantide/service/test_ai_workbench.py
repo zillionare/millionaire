@@ -174,6 +174,7 @@ def test_strategy_session_uses_the_strategy_tool_set(studio_db, monkeypatch):
     assert "策略编写助手" in system
     assert "include_forming_bar=False" in system
     assert 'bars["close"]' in system and "self.positions.get(asset)" in system
+    assert 'bars["close"].to_list()' in system and "S2.smoke.details" in system
     assert "position.shares" in system and "position.avail" in system
     assert "await self.buy(" in system and "await self.sell(" in system
     tool_names = {item["function"]["name"] for item in seen["body"]["tools"]}
@@ -296,6 +297,23 @@ def test_failed_smoke_check_blocks_the_provider_followup_tools(studio_db, monkey
     assert [name for name, _ in executor.calls] == ["write_provider_plugin"]
     tool_messages = [row for row in list_messages(session_id) if row.get("role") == "tool"]
     assert any("smoke_check_failed" in str(row.get("content") or "") for row in tool_messages)
+
+
+def test_strategy_round_explains_missing_sample_without_rewriting(studio_db, monkeypatch):
+    session_id = _session("strategy")
+    message = "该区间的离线样本未完整覆盖 999999.SZ。"
+    executor = _Scripted([
+        {"status": "INCONCLUSIVE", "diagnostics": [{"code": "S2.smoke", "message": message}]}
+    ])
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    response = _tool_response([("run_strategy_wind_tunnel", {"strategy_id": "ai_breakout"})])
+    register_transport(session_id, httpx.MockTransport(lambda request: response))
+    try:
+        result = run_agent_round(session_id, "验证现有策略", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+    assert message in result["content"]
+    assert [name for name, _ in executor.calls] == ["run_strategy_wind_tunnel"]
 
 
 def test_strategy_session_does_not_run_a_factor_followup(studio_db, monkeypatch):
