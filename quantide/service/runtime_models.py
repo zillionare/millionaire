@@ -62,7 +62,14 @@ class BacktestRun:
 
 def build_backtest_spec(run: BacktestRun, feature_audit: dict[str, Any]) -> dict[str, Any]:
     """Serialize one backtest runtime into its persisted spec record."""
+    from quantide.service.backtest_identity import backtest_metadata
+
     return {
+        **backtest_metadata(run.strategy_name, run.config),
+        "created_at": run.created_at.isoformat(),
+        "start_date": run.start_date,
+        "end_date": run.end_date,
+        "save_logs": run.save_logs,
         "runtime_id": run.runtime_id,
         "mode": "backtest",
         "strategy_name": run.strategy_name,

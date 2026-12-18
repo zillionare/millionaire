@@ -82,6 +82,8 @@ def _gate_pause(row: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
         "runtime_id": str(row.get("runtime_id") or ""),
         "status": str(row.get("status") or ""),
         "strategy_name": strategy_name,
+        "source_backtest_portfolio_id": row.get("source_backtest_portfolio_id")
+        or spec.get("source_backtest_portfolio_id"),
         "scope": "gate",
     }
     kind = _gate_pause_kind(strategy_name, config)

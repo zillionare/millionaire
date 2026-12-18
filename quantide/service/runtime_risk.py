@@ -218,6 +218,18 @@ class RuntimeRiskControls:
                 summary["idle"] += 1
         return summary
 
+    def paper_backtest_sources(self: _RiskHost, account_id: str) -> list[tuple[str, str]]:
+        """Snapshot links without querying balances or holding the lock during comparison."""
+        with self._lock:
+            return [
+                (item.strategy_name, item.source_backtest_portfolio_id)
+                for item in self._strategy_runtimes.values()
+                if item.mode == "paper"
+                and item.portfolio_id == account_id
+                and item.status in {"running", "blocked"}
+                and item.source_backtest_portfolio_id
+            ]
+
     def list_runtime_rows(self: _RiskHost) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         with self._lock:

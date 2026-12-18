@@ -8,11 +8,13 @@ from urllib.parse import quote
 from fasthtml.common import A, Button, Div, Form, Input, P
 
 
-def _verify_link(strategy_name: str) -> str:
-    name = quote(strategy_name or "").strip()
+def _verify_link(info: dict[str, Any]) -> str:
+    name = quote(str(info.get("strategy_name") or "").strip(), safe="")
     if not name:
         return "/strategy/"
-    return f"/strategy/?verify={name}#qualification-{name}"
+    source = quote(str(info.get("source_backtest_portfolio_id") or ""), safe="")
+    scope = f"&verify_run={source}" if source else ""
+    return f"/strategy/?verify={name}{scope}#qualification-{name}"
 
 
 def _pause_action(info: dict[str, Any]) -> Any:
@@ -27,7 +29,7 @@ def _pause_action(info: dict[str, Any]) -> Any:
     if action == "verify":
         return A(
             "去验证",
-            href=_verify_link(str(info.get("strategy_name") or "")),
+            href=_verify_link(info),
             cls="q-btn q-btn--sm q-btn--ghost",
         )
     return None

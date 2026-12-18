@@ -38,6 +38,7 @@ from quantide.service.discovery import strategy_loader
 from quantide.service.factor_presets import example_presets, list_presets
 from quantide.service.risk_programs import (
     ALLOW_SAME_BAR_REPURCHASE_KEY,
+    RISK_PROGRAMS_KEY,
     available_risk_programs,
 )
 from quantide.service.runner import BacktestRunner
@@ -54,7 +55,6 @@ from quantide.web.pages.strategy_format import (
     _backtest_parameters_text,
     _extract_params_from_info,
     _foldable_cell,
-    _format_date,
     _format_number,
     _format_percent,
     _format_range,
@@ -69,6 +69,8 @@ from quantide.web.pages.strategy_metrics import (
     _build_metrics_payload,
 )
 from quantide.web.pages.strategy_param_meta import param_field, universe_param_field
+from quantide.web.pages.strategy_rerun import latest_backtest, rerun_prefill
+from quantide.web.pages.strategy_rerun import rerun_url as rerun_url
 from quantide.web.pages.strategy_routes import (
     BACKTEST_WIZARD_SCRIPT,
     rt,
@@ -226,30 +228,12 @@ def _build_strategy_rows(strategies: dict[str, Any]) -> list[Any]:
         doc = cls.__doc__ or "暂无描述"
         display_name = _strategy_display_name(name, cls)
         version = _strategy_version(cls)
-        portfolios = db.get_portfolios_by_strategy(name)
-        history_count = portfolios.height if hasattr(portfolios, "height") else 0
-        latest_link = None
-        latest_date = "--"
-        if not portfolios.is_empty():
-            portfolios = portfolios.sort("start", descending=True)
-            latest_row = portfolios.row(0, named=True)
-            latest_date = _format_date(latest_row.get("end") or latest_row.get("start"))
-            latest_link = latest_row.get("portfolio_id")
-
-        latest_cell = (
-            A(
-                latest_date,
-                href=f"/strategy/backtest/{latest_link}",
-                cls="text-[#e41815] hover:underline",
-            )
-            if latest_link
-            else Span("--", cls="text-gray-400")
-        )
+        history_count, latest_cell = latest_backtest(name, db.get_portfolios_by_strategy(name))
 
         action_controls: list[Any] = [
             fh.Button(
                 UkIcon("play", size=16, cls="text-[#e41815]"),
-                title="重新运行回测",
+                title="运行回测",
                 hx_get=f"/strategy/{name}/backtest/modal",
                 hx_target="#modal-container",
                 hx_indicator="#global-loading",
@@ -376,7 +360,7 @@ def _build_param_inputs(
     return rows
 
 
-def _preset_selector(interval: str | None = None) -> Any:
+def _preset_selector(interval: str | None = None, selected: str = "") -> Any:
     """因子组合下拉：只读示例与用户组合，默认不选。"""
     presets = [
         preset for preset in list_presets() if interval is None or preset.bar_interval == interval
@@ -387,6 +371,7 @@ def _preset_selector(interval: str | None = None) -> Any:
             f"示例：{example.name}",
             value=f"example:{example.preset_id}",
             data_features=json.dumps(list(example.features)),
+            selected=selected == f"example:{example.preset_id}",
             data_example="1",
         )
         for example in examples
@@ -395,6 +380,7 @@ def _preset_selector(interval: str | None = None) -> Any:
         fh.Option(
             f"{preset.name} ({preset.preset_id})",
             value=preset.preset_id,
+            selected=selected == preset.preset_id,
             data_features=json.dumps(list(preset.features)),
         )
         for preset in presets
@@ -406,7 +392,7 @@ def _preset_selector(interval: str | None = None) -> Any:
                 cls="w-16 whitespace-nowrap shrink-0 text-xs font-medium text-gray-600",
             ),
             fh.Select(
-                fh.Option("不使用组合（手动勾选因子）", value="", selected=True),
+                fh.Option("不使用组合（手动勾选因子）", value="", selected=not selected),
                 *example_options,
                 *user_options,
                 name="preset_id",
@@ -441,6 +427,7 @@ def _build_feature_selection_panel(
     默认因子不在因子目录中时（1M 月度特征），本步允许不勾选而沿用默认集。
     """
     optional_default = default_features_outside_catalog(strategy_cls, interval)
+    label = ((prefill or {}).get("params") or {}).get("label_kind", "raw_return")
     return Div(
         H4("因子与训练标签", cls="text-sm font-semibold text-gray-600 mb-2"),
         Div(
@@ -449,9 +436,13 @@ def _build_feature_selection_panel(
                 cls="w-16 whitespace-nowrap shrink-0 text-xs font-medium text-gray-600",
             ),
             fh.Select(
-                fh.Option("raw_return（未来收益）", value="raw_return", selected=True),
-                fh.Option("excess_mean（截面超额）", value="excess_mean"),
-                fh.Option("cs_rank（截面秩）", value="cs_rank"),
+                fh.Option(
+                    "raw_return（未来收益）", value="raw_return", selected=label == "raw_return"
+                ),
+                fh.Option(
+                    "excess_mean（截面超额）", value="excess_mean", selected=label == "excess_mean"
+                ),
+                fh.Option("cs_rank（截面秩）", value="cs_rank", selected=label == "cs_rank"),
                 name="param_label_kind",
                 cls="q-input h-8 flex-1 min-w-0",
             ),
@@ -472,7 +463,7 @@ def _build_feature_selection_panel(
         factor_picker(
             interval,
             field="param_features",
-            preset_select=_preset_selector(interval),
+            preset_select=_preset_selector(interval, (prefill or {}).get("preset_id", "")),
             heading="选择因子",
             selected=_default_wizard_features(strategy_cls, prefill),
         ),
@@ -484,6 +475,7 @@ def _build_risk_selection_panel(
     strategy_cls: Any,
     interval: str = "1d",
     selected: list[dict[str, Any]] | None = None,
+    allow_same_bar: bool = True,
 ) -> Any:
     """Build the explicit, priority-ordered risk-program step."""
     selected_by_id = {
@@ -494,10 +486,11 @@ def _build_risk_selection_panel(
         programs = available_risk_programs(strategy_cls, interval)
     except Exception:
         programs = []
+    missing = selected_by_id.keys() - {str(program["id"]) for program in programs}
+    if missing:
+        raise ValueError("原风控程序不可用，请新建回测：" + "、".join(sorted(missing)))
     for index, program in enumerate(programs):
-        program_id = str(program["id"])
-        item = selected_by_id.get(program_id)
-        checked = item is not None
+        item = selected_by_id.get(str(program["id"]))
         params = dict(program.get("params") or {})
         params.update((item or {}).get("params") or {})
         priority = (item or {}).get("priority", index)
@@ -511,7 +504,7 @@ def _build_risk_selection_panel(
         ]
         cards.append(
             Div(
-                RiskProgramCheckbox(program, checked, "font-medium text-sm"),
+                RiskProgramCheckbox(program, item is not None, "font-medium text-sm"),
                 P(str(program.get("description") or ""), cls="text-xs text-gray-500 mt-1"),
                 Div(
                     Span("优先级", cls="text-xs text-gray-500 w-32 shrink-0"),
@@ -565,7 +558,7 @@ def _build_risk_selection_panel(
                 type="checkbox",
                 name=ALLOW_SAME_BAR_REPURCHASE_KEY,
                 value="true",
-                checked=True,
+                checked=allow_same_bar,
                 cls="checkbox checkbox-sm",
             ),
             Span("允许风控卖出后同一 bar 再买入", cls="text-sm text-gray-700"),
@@ -675,7 +668,12 @@ def _base_backtest_fields(interval: str, prefill: dict[str, Any]) -> list[Any]:
         Div(
             Span("日志保存", cls="text-sm font-medium text-gray-500 w-24 shrink-0"),
             fh.Label(
-                fh.Input(name="save_logs", type="checkbox", cls="checkbox checkbox-sm"),
+                fh.Input(
+                    name="save_logs",
+                    type="checkbox",
+                    checked=prefill.get("save_logs", False),
+                    cls="checkbox checkbox-sm",
+                ),
                 Span("保存回测日志到本地文件", cls="text-sm text-gray-700"),
                 cls="flex items-center gap-2",
             ),
@@ -795,6 +793,13 @@ def _build_backtest_steps(
     prefill: dict[str, Any],
 ) -> tuple[list[Any], list[str]]:
     """Build only the steps relevant to the selected strategy."""
+    params = prefill.get("params") or {}
+    risk = _build_risk_selection_panel(
+        cls,
+        interval,
+        params.get(RISK_PROGRAMS_KEY),
+        params.get(ALLOW_SAME_BAR_REPURCHASE_KEY, True),
+    )
     if supports_feature_selection:
         nodes: list[Any] = [
             step1,
@@ -805,7 +810,7 @@ def _build_backtest_steps(
                 cls="hidden",
             ),
             Div(
-                _build_risk_selection_panel(cls, interval),
+                risk,
                 data_bt_step="4",
                 cls="hidden",
             ),
@@ -815,7 +820,7 @@ def _build_backtest_steps(
     nodes = [
         step1,
         Div(
-            _build_risk_selection_panel(cls, interval),
+            risk,
             data_bt_step="2",
             cls="hidden",
         ),
@@ -879,7 +884,7 @@ def backtest_modal(name: str, req: Request | None = None) -> Any:
     try:
         interval = BacktestRunner.strategy_interval(cls)
         display_name = _strategy_display_name(name, cls)
-        prefill = _decode_backtest_prefill(req)
+        prefill = rerun_prefill(name, req, interval, cls) or _decode_backtest_prefill(req)
         supports_feature_selection = bool(getattr(cls, "SUPPORTS_FEATURE_SELECTION", False))
         steps, labels = _build_backtest_steps(
             _build_backtest_step1(
@@ -921,6 +926,11 @@ def backtest_modal(name: str, req: Request | None = None) -> Any:
             aria_label=f"运行回测 - {display_name}",
         ),
         Script(BACKTEST_WIZARD_SCRIPT),
+        Script(
+            "qFactorPickerPreset(document.querySelector('#strategy-modal [data-factor-preset]'))"
+        )
+        if prefill.get("preset_id") and supports_feature_selection
+        else None,
         cls="backtest-dialog-overlay",
         id="strategy-modal",
     )

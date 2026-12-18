@@ -81,6 +81,7 @@ from quantide.web.components.trade_tables import (
 )
 from quantide.web.layouts.main import MainLayout
 from quantide.web.layouts.response import render_layout
+from quantide.web.pages.retest_notice import paper_retest_notices
 from quantide.web.pages.trade_pause_view import paper_pause_banner
 from quantide.web.semantic_styles import account_badge
 from quantide.web.services.paper_pause import paper_pause_info
@@ -385,6 +386,7 @@ def _trade_account_content(
             cls="flex flex-wrap items-center justify-between gap-2 mb-4",
         ),
         paper_pause_banner(active_account.get("pause")),
+        paper_retest_notices(portfolio_id) if kind == BrokerKind.SIMULATION.value else None,
         AssetInfoBar(**capital),
         LightningTradePanel(
             portfolio_id,

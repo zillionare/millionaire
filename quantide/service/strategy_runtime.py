@@ -223,10 +223,11 @@ class StrategyRuntimeManager(RuntimeRiskControls, RuntimeStatePersistence, Runti
             end_date=end_date,
             run_id=run.runtime_id,
         )
+        spec = build_backtest_spec(run, audit)
         with self._lock:
             self._backtest_runtimes[portfolio_id] = run
             self._backtest_history[portfolio_id] = run
-            self._runtime_specs[run.runtime_id] = build_backtest_spec(run, audit)
+            self._runtime_specs[run.runtime_id] = spec
             self._save_specs()
 
     @staticmethod
