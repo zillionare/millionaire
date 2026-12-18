@@ -122,7 +122,6 @@ class TrackingService:
             misfire_grace_time=None,
             name="factor_tracking.daily",
         )
-        ft._warm_summaries()
         ensure_worker()
         ensure_study_worker()
         if recover:

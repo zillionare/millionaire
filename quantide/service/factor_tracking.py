@@ -17,7 +17,7 @@ from filelock import FileLock
 from loguru import logger
 
 from quantide.config.paths import get_app_config_dir
-from quantide.core.atomic_files import atomic_path, read_json_dict, write_json
+from quantide.core.atomic_files import atomic_path, read_json_dict
 from quantide.core.market_time import market_now
 from quantide.core.scheduler import scheduler as _scheduler_import
 from quantide.factors.alphatest import MIN_CROSS_SECTION, load_factor_panel
@@ -26,7 +26,7 @@ from quantide.factors.registry import all_factor_ids, factor_version
 from quantide.factors.research import STATISTICS_VERSION, common_cohort
 from quantide.factors.universe import UniverseFilterConfig
 from quantide.service import factor_profiles as _fp
-from quantide.service import factor_tracking_summary as _summary
+from quantide.service import factor_tracking_store as _store
 from quantide.service.factor_profiles import TrackingProfile, profiles_path
 from quantide.service.factor_profiles import (
     default_profile as _default_profile,
@@ -98,11 +98,6 @@ def _profiles_path() -> Path:
     return profiles_path(_root())
 
 
-def _state_path(factor_id: str) -> Path:
-    return _root() / "snapshots" / f"{factor_id}.json"
-
-
-_STATE_LOCK = threading.RLock()
 _REFRESH_LOCK = threading.RLock()
 _REFRESHING: set[str] = set()
 _PENDING_REFRESH: set[str] = set()
@@ -151,27 +146,11 @@ def reset_profile(factor_id: str) -> TrackingProfile:
 
 
 def load_state(factor_id: str) -> dict[str, Any]:
-    with _STATE_LOCK:
-        payload = read_json_dict(_state_path(factor_id))
-        return {
-            "current": payload.get("current"),
-            "last_attempt": payload.get("last_attempt"),
-        }
+    return _store.load(factor_id)
 
 
 def _load_summary_state(factor_id: str) -> dict[str, Any]:
-    with _STATE_LOCK:
-        payload = read_json_dict(_summary.summary_path(_root(), factor_id))
-        if payload.get("version") != _summary.SUMMARY_VERSION:
-            payload = _summary.summary_payload(read_json_dict(_state_path(factor_id)))
-            write_json(_summary.summary_path(_root(), factor_id), payload)
-        return {"current": payload.get("current"), "last_attempt": payload.get("last_attempt")}
-
-
-def _write_state(factor_id: str, state: dict[str, Any]) -> None:
-    with _STATE_LOCK:
-        write_json(_state_path(factor_id), state)
-        write_json(_summary.summary_path(_root(), factor_id), _summary.summary_payload(state))
+    return _store.load(factor_id, overview=True)
 
 
 def is_refreshing(factor_id: str) -> bool:
@@ -382,6 +361,7 @@ def _build_snapshot(
         result for result in results if result.holding_days == profile.primary_holding_days
     )
     latest_symbols = _latest_symbols(batch.panel, factor_id, data_cutoff)
+    metrics = {str(result.holding_days): result.as_dict() for result in results}
     snapshot = {
         "factor_id": factor_id,
         "profile_revision": profile.revision,
@@ -401,8 +381,8 @@ def _build_snapshot(
         "source_kind": "tracking",
         "status": "ok" if primary.daily_ic else "insufficient",
         "primary_holding_days": profile.primary_holding_days,
-        "primary_metrics": primary.as_dict(),
-        "horizon_metrics": {str(result.holding_days): result.as_dict() for result in results},
+        "primary_metrics": metrics[str(primary.holding_days)],
+        "horizon_metrics": metrics,
         "common_cohort": common_cohort(results).as_dict(),
         "universe_filter": UniverseFilterConfig.from_mapping(profile.universe_filter).as_dict(),
         "universe_diagnostics": batch.diagnostics,
@@ -489,30 +469,32 @@ def _publish_snapshot(
 ) -> dict[str, Any]:
     lock_path = getattr(fence, "lock_path", None)
     commit_lock = FileLock(str(lock_path), timeout=30) if lock_path else nullcontext()
-    with _fp.PROFILE_LOCK, _STATE_LOCK:
+    if callable(fence) and not fence():
+        return load_state(factor_id)
+    profile_lock = FileLock(str(_profiles_path()) + ".profiles.lock", timeout=30)
+    with _fp.PROFILE_LOCK, profile_lock, commit_lock, _store.transaction() as db:
+        state = _store.read(db, factor_id)
         if callable(fence) and not fence():
-            return load_state(factor_id)
-        with commit_lock:
-            latest = load_profile(factor_id)
-            state = load_state(factor_id)
-            if callable(fence) and not fence():
-                return state
-            accepted, status, revision = _publication_plan(
-                factor_id, profile, latest, snapshot, state
-            )
-            if revision is not None:
-                snapshot["input_revision"] = revision
-                snapshot["idempotency_key"] = _idempotency_key(factor_id, profile, snapshot)
-            if accepted:
-                state["current"] = snapshot
-            state["last_attempt"] = _attempt_payload(
-                status,
-                now,
-                run_id=run_id,
-                idempotency_key=str(snapshot.get("idempotency_key") or ""),
-                started_at=started_at,
-            )
-            _write_state(factor_id, state)
+            return state
+        if not _store.owns_attempt(db, factor_id, run_id):
+            return state
+        accepted, status, revision = _publication_plan(
+            factor_id, profile, load_profile(factor_id), snapshot, state
+        )
+        if revision is not None:
+            snapshot["input_revision"] = revision
+            snapshot["idempotency_key"] = _idempotency_key(factor_id, profile, snapshot)
+        if accepted:
+            _store.publish(db, factor_id, snapshot)
+            state["current"] = snapshot
+        state["last_attempt"] = _attempt_payload(
+            status,
+            now,
+            run_id=run_id,
+            idempotency_key=str(snapshot.get("idempotency_key") or ""),
+            started_at=started_at,
+        )
+        _store.write_attempt(db, factor_id, state["last_attempt"])
     return state
 
 
@@ -525,40 +507,37 @@ def _record_failure(
     started_at: str | None = None,
 ) -> dict[str, Any]:
     logger.exception("Factor tracking refresh failed: {}", factor_id)
-    state = load_state(factor_id)
-    state["last_attempt"] = _attempt_payload(
+    attempt = _attempt_payload(
         "failed",
         now,
         str(exc),
         run_id=run_id,
         started_at=started_at,
     )
-    _write_state(factor_id, state)
-    return state
+    _store.record(factor_id, attempt)
+    return load_state(factor_id)
 
 
 def _begin_attempt(factor_id: str, run_id: str, now: datetime.datetime) -> str:
     started_at = now.isoformat()
-    state = load_state(factor_id)
-    state["last_attempt"] = _attempt_payload(
+    attempt = _attempt_payload(
         "running",
         now,
         run_id=run_id,
         started_at=started_at,
     )
-    _write_state(factor_id, state)
+    _store.record(factor_id, attempt)
     return started_at
 
 
 def _source_unavailable(factor_id: str, now: datetime.datetime) -> dict[str, Any]:
-    state = load_state(factor_id)
-    state["last_attempt"] = _attempt_payload(
+    attempt = _attempt_payload(
         "source_unavailable",
         now,
         "raw source versions unavailable; refusing to verify freshness",
     )
-    _write_state(factor_id, state)
-    return state
+    _store.record(factor_id, attempt)
+    return load_state(factor_id)
 
 
 def _check_cancel(should_cancel: Any) -> None:
@@ -573,23 +552,21 @@ def _record_cancelled(
     run_id: str = "",
     started_at: str | None = None,
 ) -> dict[str, Any]:
-    state = load_state(factor_id)
-    state["last_attempt"] = _attempt_payload(
+    attempt = _attempt_payload(
         "cancelled",
         now,
         "run cancelled",
         run_id=run_id,
         started_at=started_at,
     )
-    _write_state(factor_id, state)
-    return state
+    _store.record(factor_id, attempt)
+    return load_state(factor_id)
 
 
 def _disabled_attempt(factor_id: str, now: datetime.datetime) -> dict[str, Any]:
-    state = load_state(factor_id)
-    state["last_attempt"] = _attempt_payload("disabled", now)
-    _write_state(factor_id, state)
-    return state
+    attempt = _attempt_payload("disabled", now)
+    _store.record(factor_id, attempt)
+    return load_state(factor_id)
 
 
 def _refresh_attempt(context: _RefreshContext) -> dict[str, Any]:
@@ -713,18 +690,12 @@ def _refresh_group_factor(
     run_id, started_at = run
     try:
         snapshot = _build_snapshot(profile.factor_id, profile, batch, now, source, source_revision)
+        state = _publish_snapshot(
+            profile.factor_id, profile, snapshot, now, run_id, started_at, fence=fence
+        )
     except Exception as exc:
         _record_failure(profile.factor_id, now, exc, run_id=run_id, started_at=started_at)
         return False
-    state = _publish_snapshot(
-        profile.factor_id,
-        profile,
-        snapshot,
-        now,
-        run_id,
-        started_at,
-        fence=fence,
-    )
     return state.get("current") is snapshot
 
 
@@ -907,35 +878,27 @@ def _recover_interrupted() -> None:
 
     recover()
     for factor_id in all_factor_ids():
-        state = load_state(factor_id)
+        state = _load_summary_state(factor_id)
         attempt = state.get("last_attempt")
         if isinstance(attempt, dict) and attempt.get("status") == "running":
             interrupted = dict(attempt)
             interrupted["status"] = "interrupted"
-            state["last_attempt"] = interrupted
-            _write_state(factor_id, state)
+            _store.record(factor_id, interrupted)
 
 
 def _needs_backfill() -> bool:
+    from quantide.service.factor_tracking_summary import tracking_summary
+
     for factor_id in all_factor_ids():
         profile = load_profile(factor_id)
         if not profile.enabled:
             continue
-        view = tracking_view(factor_id)
+        view = tracking_summary(factor_id)
         if view.status != "normal":
             return True
         if isinstance(view.current, dict) and _config_changed(profile, view.current):
             return True
     return False
-
-
-def _warm_summaries() -> None:
-    """Migrate large snapshots to compact overview files before serving."""
-    for factor_id in all_factor_ids():
-        try:
-            _load_summary_state(factor_id)
-        except Exception as exc:
-            logger.warning("因子跟踪摘要预热失败 {}: {}", factor_id, exc)
 
 
 def _startup_catch_up(stop: threading.Event | None = None) -> None:

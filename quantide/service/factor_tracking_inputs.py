@@ -24,7 +24,7 @@ from quantide.factors.universe import UniverseFilterConfig, attach_universe_elig
 from quantide.service.factor_profiles import TrackingProfile
 from quantide.service.factor_profiles import profile_hash as _profile_hash
 from quantide.service.factor_sources import SOURCE_FIELDS
-from quantide.service.factor_study import _study_horizons
+from quantide.service.factor_study import _study_horizons, compact_universe
 from quantide.service.factor_tracking_dates import lookback_start
 
 
@@ -58,6 +58,7 @@ class TrackingPanel:
             config,
             fill_timing="next_open" if profile.price_field == "open" else "auction_close",
         )
+        compact_universe(self.diagnostics)
         self.data_hash = _panel_fingerprint(self.panel)
         self.universe_hash = _universe_hash(self.panel)
         self._prices = self._daily_prices(profile.price_field)
@@ -256,7 +257,7 @@ def is_current(profile: TrackingProfile, source: dict[str, Any], revision: int) 
     """
     from quantide.service import factor_tracking as ft
 
-    state = ft.load_state(profile.factor_id)
+    state = ft._load_summary_state(profile.factor_id)
     current = state.get("current")
     if not isinstance(current, dict) or current.get("status") != "ok":
         return False
@@ -272,7 +273,7 @@ def refresh_order(profiles: list[TrackingProfile]) -> list[TrackingProfile]:
     from quantide.service import factor_tracking as ft
 
     def _has_current(profile: TrackingProfile) -> bool:
-        current = ft.load_state(profile.factor_id).get("current")
+        current = ft._load_summary_state(profile.factor_id).get("current")
         return isinstance(current, dict) and current.get("status") == "ok"
 
     return sorted(profiles, key=lambda profile: (_has_current(profile), profile.factor_id))

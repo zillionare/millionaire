@@ -158,7 +158,7 @@ class FactorRunStore:
         return connection
 
     @contextmanager
-    def _connection(self) -> Iterator[sqlite3.Connection]:
+    def connection(self) -> Iterator[sqlite3.Connection]:
         connection = self._connect()
         try:
             with connection:
@@ -167,7 +167,10 @@ class FactorRunStore:
             connection.close()
 
     def _initialize(self) -> None:
-        with self._connection() as connection:
+        from quantide.service.factor_tracking_store import initialize
+
+        with self.connection() as connection:
+            initialize(connection)
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS factor_runs (
@@ -329,7 +332,7 @@ class FactorRunStore:
                 }
             )
             stamp = (now or market_now()).isoformat()
-            with self._connection() as connection:
+            with self.connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 active = connection.execute(
                     "SELECT run_id FROM factor_runs WHERE status IN (?, ?) AND idempotency_key = ?",
@@ -412,7 +415,7 @@ class FactorRunStore:
                 raise ValueError("task requires at least one factor")
             key = idempotency_key({"scope": scope, "factors": factors, "payload": payload})
             stamp = (now or market_now()).isoformat()
-            with self._connection() as connection:
+            with self.connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 existing = connection.execute(
                     "SELECT run_id FROM factor_runs WHERE idempotency_key = ? AND status IN (?, ?)",
@@ -436,7 +439,7 @@ class FactorRunStore:
             return run_id
 
     def set_result(self, run_id: str, result: dict[str, Any], *, owner: str) -> bool:
-        with self._connection() as connection:
+        with self.connection() as connection:
             cursor = connection.execute(
                 "UPDATE factor_runs SET result = ? WHERE cancel_requested = 0 "
                 "AND run_id = ? AND owner = ? AND status = ? AND lease_until > ?",
@@ -446,7 +449,7 @@ class FactorRunStore:
             return cursor.rowcount > 0
 
     def get(self, run_id: str) -> FactorRun | None:
-        with self._connection() as connection:
+        with self.connection() as connection:
             row = connection.execute(
                 "SELECT * FROM factor_runs WHERE run_id = ?", (run_id,)
             ).fetchone()
@@ -475,7 +478,7 @@ class FactorRunStore:
                 return None
             stamp = (now or market_now()).isoformat()
             now_seconds = time.time()
-            with self._connection() as connection:
+            with self.connection() as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 self._settle_cancellations(connection, stamp, now_seconds)
                 connection.execute(
@@ -537,7 +540,7 @@ class FactorRunStore:
         checkpoint: dict[str, Any],
         lease_seconds: float,
     ) -> bool:
-        with self._connection() as connection:
+        with self.connection() as connection:
             now = time.time()
             cursor = connection.execute(
                 "UPDATE factor_runs SET phase = ?, checkpoint = ?, lease_until = ? "
@@ -558,7 +561,7 @@ class FactorRunStore:
 
     def owns(self, run_id: str, owner: str) -> bool:
         """Return whether this owner still holds an uncancelled, unexpired lease."""
-        with self._connection() as connection:
+        with self.connection() as connection:
             row = connection.execute(
                 "SELECT 1 FROM factor_runs WHERE run_id = ? AND owner = ? AND status = ? "
                 "AND lease_until > ? AND cancel_requested = 0",
@@ -567,7 +570,7 @@ class FactorRunStore:
         return row is not None
 
     def touch(self, run_id: str, owner: str, lease_seconds: float) -> bool:
-        with self._connection() as connection:
+        with self.connection() as connection:
             now = time.time()
             cursor = connection.execute(
                 "UPDATE factor_runs SET lease_until = ? "
@@ -581,7 +584,7 @@ class FactorRunStore:
     def finish(self, run_id: str, owner: str, status: str, error: str = "") -> bool:
         if status not in TERMINAL:
             raise ValueError("invalid terminal run status")
-        with self._connection() as connection:
+        with self.connection() as connection:
             cursor = connection.execute(
                 "UPDATE factor_runs SET status = CASE WHEN cancel_requested = 1 THEN ? ELSE ? END, "
                 "error = ?, finished_at = ? "
@@ -603,7 +606,7 @@ class FactorRunStore:
     def release_owner(self, owner: str) -> int:
         with self._fence():
             """Fence a stopped worker and make its unfinished runs claimable again."""
-            with self._connection() as connection:
+            with self.connection() as connection:
                 cursor = connection.execute(
                     "UPDATE factor_runs SET status = CASE WHEN cancel_requested THEN ? ELSE ? END, "
                     "owner = '', lease_until = 0, finished_at = CASE WHEN cancel_requested "
@@ -615,7 +618,7 @@ class FactorRunStore:
 
     def request_cancel(self, run_id: str) -> bool:
         with self._fence():
-            with self._connection() as connection:
+            with self.connection() as connection:
                 requested = connection.execute(
                     "UPDATE factor_runs SET cancel_requested = 1 "
                     "WHERE run_id = ? AND status IN (?, ?)",
@@ -628,7 +631,7 @@ class FactorRunStore:
     def cancel_factors(self, factor_ids: Iterable[str]) -> list[str]:
         targets = set(factor_ids)
         cancelled: list[str] = []
-        with self._connection() as connection:
+        with self.connection() as connection:
             rows = connection.execute(
                 "SELECT run_id, factor_ids FROM factor_runs WHERE status IN (?, ?)",
                 ACTIVE,
@@ -640,7 +643,7 @@ class FactorRunStore:
         return cancelled
 
     def cancelled(self, run_id: str) -> bool:
-        with self._connection() as connection:
+        with self.connection() as connection:
             row = connection.execute(
                 "SELECT cancel_requested FROM factor_runs WHERE run_id = ?", (run_id,)
             ).fetchone()
@@ -648,7 +651,7 @@ class FactorRunStore:
 
     def recover(self) -> int:
         with self._fence():
-            with self._connection() as connection:
+            with self.connection() as connection:
                 now = time.time()
                 settled = self._settle_cancellations(connection, market_now().isoformat(), now)
                 cursor = connection.execute(
@@ -667,7 +670,7 @@ class FactorRunStore:
             parameters = (status,)
         query += " ORDER BY created_at DESC LIMIT ?"
         parameters += (limit,)
-        with self._connection() as connection:
+        with self.connection() as connection:
             return [self._row(row) for row in connection.execute(query, parameters).fetchall()]
 
 

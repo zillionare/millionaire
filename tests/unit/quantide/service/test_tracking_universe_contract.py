@@ -35,9 +35,7 @@ def source_environment(tmp_path, monkeypatch):
     monkeypatch.setattr(factor_tracking, "trading_days", _days)
     monkeypatch.setattr(factor_tracking, "_latest_market_day", lambda: None)
     monkeypatch.setattr(factor_tracking, "load_factor_panel", lambda start, end: _panel())
-    monkeypatch.setattr(
-        factor_study, "load_factor_panel", lambda start, end, **_kwargs: _panel()
-    )
+    monkeypatch.setattr(factor_study, "load_factor_panel", lambda start, end, **_kwargs: _panel())
     monkeypatch.setattr(factor_study, "trading_days", _days)
     return data, assets
 
@@ -77,8 +75,9 @@ def test_real_status_sidecar_applies_per_profile_in_shared_refresh(source_enviro
     for day in _DAYS:
         strict_day = strict["universe_diagnostics"]["by_date"][day.isoformat()]
         relaxed_day = relaxed["universe_diagnostics"]["by_date"][day.isoformat()]
-        assert assets[0] not in strict_day["assets"]
-        assert assets[0] in relaxed_day["assets"]
+        assert "assets" not in strict_day and "assets" not in relaxed_day
+        assert strict_day["asset_count"] == len(assets) - 1
+        assert relaxed_day["asset_count"] == len(assets)
         assert strict_day["exclusion_counts"]["st"] == 1
     assert strict["universe_filter"]["exclude_st"] is True
     assert relaxed["universe_filter"]["exclude_st"] is False
@@ -96,7 +95,8 @@ def test_missing_history_diagnostics_survive_study_and_persisted_tracking(source
     )
     first = study.as_dict()["universe_diagnostics"]["by_date"][_DAYS[0].isoformat()]
     assert "st_history_unavailable" in first["warnings"]
-    assert set(first["assets"]) == set(assets)
+    assert "assets" not in first
+    assert first["asset_count"] == len(assets)
     _save_profile("bias_5")
     state = factor_tracking.refresh_factor("bias_5")
     assert state["last_attempt"]["status"] == "succeeded"

@@ -196,8 +196,10 @@ def close_unit_paper_brokers(paper_broker_cleanup_probe):
 
 @pytest.fixture(autouse=True)
 def restore_global_calendar_state():
-    """Restore the singleton calendar after tests that load or mutate it."""
+    """Restore singleton market state after tests that load or mutate it."""
     from quantide.data.models.calendar import calendar
+    from quantide.data.models.daily_bars import daily_bars
+    from quantide.data.models.stocks import stock_list
 
     state = (
         calendar._path,
@@ -206,6 +208,12 @@ def restore_global_calendar_state():
         calendar.week_frames,
         calendar.month_frames,
     )
+    daily_state = (
+        daily_bars._initialized,
+        getattr(daily_bars, "_dates", None),
+        getattr(daily_bars, "_last_update_time", None),
+    )
+    stocks = stock_list._data
     yield
     (
         calendar._path,
@@ -214,6 +222,22 @@ def restore_global_calendar_state():
         calendar.week_frames,
         calendar.month_frames,
     ) = state
+    daily_bars._initialized, daily_bars._dates, daily_bars._last_update_time = daily_state
+    stock_list._data = stocks
+
+
+@pytest.fixture(autouse=True)
+def commit_leaked_sqlite_transactions():
+    """Finish transactions left open by raw ``db.execute`` cleanup statements."""
+    yield
+    from quantide.data.sqlite import db
+
+    for connection in tuple(getattr(db, "_connections", ())):
+        try:
+            if connection.in_transaction:
+                connection.commit()
+        except Exception:
+            pass
 
 
 @pytest.fixture(scope="session")

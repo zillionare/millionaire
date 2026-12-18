@@ -3,19 +3,12 @@
 from __future__ import annotations
 
 import datetime
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from quantide.service.factor_sources import SOURCE_FIELDS
 
 if TYPE_CHECKING:
     from quantide.service.factor_tracking import TrackingView
-
-SUMMARY_VERSION = 1
-
-
-def summary_path(root: Path, factor_id: str) -> Path:
-    return root / "summaries" / f"{factor_id}.json"
 
 
 def compact_current(current: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -57,14 +50,6 @@ def compact_current(current: dict[str, Any] | None) -> dict[str, Any] | None:
     return compact
 
 
-def summary_payload(state: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "version": SUMMARY_VERSION,
-        "current": compact_current(state.get("current")),
-        "last_attempt": state.get("last_attempt"),
-    }
-
-
 def tracking_summary(
     factor_id: str,
     *,
@@ -72,7 +57,7 @@ def tracking_summary(
     latest_day: datetime.date | None = None,
     revision: int | None = None,
 ) -> TrackingView:
-    """Return compact overview state without parsing 500 KB snapshots."""
+    """Return compact overview state without loading daily series."""
     from quantide.service import factor_tracking as ft
 
     profile = ft.load_profile(factor_id)

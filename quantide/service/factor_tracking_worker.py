@@ -69,14 +69,14 @@ def _tracking_target(run: FactorRun) -> dict[str, Any]:
         # current-input skip so a resumed batch never redoes finished factors.
         refreshed = ft._refresh_group(factor_ids, run.lookback, fence=fence, force=force)
         if run.scope == "factor" and len(factor_ids) == 1 and not refreshed:
-            status = _isolated_status(ft.load_state(factor_ids[0]))
+            status = _isolated_status(ft._load_summary_state(factor_ids[0]))
         else:
             status = _group_status(factor_ids)
     return {"status": status, "pending": ft._take_pending(factor_ids)}
 
 
 def _group_status(factor_ids: list[str]) -> str:
-    statuses = [_isolated_status(ft.load_state(factor_id)) for factor_id in factor_ids]
+    statuses = [_isolated_status(ft._load_summary_state(factor_id)) for factor_id in factor_ids]
     if "cancelled" in statuses or "superseded" in statuses:
         return CANCELLED
     if "failed" in statuses:

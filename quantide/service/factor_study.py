@@ -36,6 +36,13 @@ from quantide.factors.universe import UniverseFilterConfig, attach_universe_elig
 _HOLDING_CHOICES = (1, 2, 3, 5, 10, 20)
 
 
+def compact_universe(diagnostics: dict[str, Any]) -> None:
+    """Discard the daily member lists once eligibility is attached to the panel."""
+    for day in diagnostics.get("by_date", {}).values():
+        if "assets" in day:
+            day["asset_count"] = len(day.pop("assets"))
+
+
 def trading_days(start: dt.date, end: dt.date) -> tuple[dt.date, ...]:
     """Authoritative exchange sessions used for label maturity."""
     days = tuple(trade_calendar.get_trade_dates(start, end))
@@ -409,6 +416,7 @@ def run_custom_study(
         _universe_config(universe_filter),
         fill_timing="next_open" if price_field == "open" else "auction_close",
     )
+    compact_universe(universe_diagnostics)
     results = _study_horizons(
         factor_id, start, end, holdings, panel, data_cutoff, days, price_field, should_cancel
     )
