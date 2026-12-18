@@ -74,6 +74,7 @@ from quantide.web.pages.studio_status import (
     thread_view,
     understood_requests,
 )
+from quantide.web.pages.studio_url_confirm import url_confirmation_panel
 from quantide.web.theme import AppTheme
 
 _STUDIO_LAYOUT = Style("""
@@ -499,6 +500,7 @@ def _conversation_content(session: dict[str, Any], sidebar_version: str = "") ->
         if legacy_study(cards)
         else None,
         _continue_repair(session, cards, running, messages),
+        url_confirmation_panel(session),
         quote_view,
         cls="pb-2",
         data_version=version,
@@ -799,6 +801,17 @@ def _message_target(session: dict[str, Any], text: str) -> str:
     return str(session["session_id"])
 
 
+def _dispatch_text(session: dict[str, Any], text: str, override: int | None) -> str:
+    from quantide.service.ai_url_gate import queue_confirmation
+
+    target_id = _message_target(session, text)
+    target = get_session(target_id)
+    kind = str((target or {}).get("artifact_kind") or "")
+    if not target or not queue_confirmation(target_id, kind, text):
+        start_agent_round(target_id, text, auto_repair_rounds=override)
+    return target_id
+
+
 @rt("/sessions/{session_id}/messages", methods=["POST"])
 async def post_message(req: Request, session_id: str) -> RedirectResponse:
     form = await req.form()
@@ -816,8 +829,7 @@ async def post_message(req: Request, session_id: str) -> RedirectResponse:
         if target == retry and retryable_wind(wind) and not is_session_running(session_id):
             start_agent_round(session_id, "按当前预算重新运行风洞，不改写因子。", retry_wind=True)
     elif text:
-        session_id = _message_target(session, text)
-        start_agent_round(session_id, text, auto_repair_rounds=override)
+        session_id = _dispatch_text(session, text, override)
     return RedirectResponse(f"/factors/studio/?session_id={session_id}", status_code=303)
 
 
@@ -911,6 +923,32 @@ async def action_preset(session_id: str, req: Request) -> RedirectResponse:
                 }
             ],
         )
+    return RedirectResponse(f"/factors/studio/?session_id={session_id}", status_code=303)
+
+
+def _confirm_urls(session_id: str, req: Request, action: str) -> str:
+    from quantide.service import source_url_confirm as confirm
+
+    session = get_session(session_id)
+    if not session:
+        return ""
+    if action == "diagnose":
+        return confirm.diagnose_pending(session_id)
+    if action == "reject":
+        confirm.reject_pending(session_id)
+        update_session(session_id, status="cancelled")
+        append_message(session_id, "assistant", "已中止：没有读取该网址，也未生成或修改数据源。")
+        return "rejected"
+    message, _ = confirm.approve_pending(session_id)
+    if message and _configured() and not is_session_running(session_id):
+        start_agent_round(session_id, message, resume=True)
+    return "approved"
+
+
+@rt("/sessions/{session_id}/url-confirm/{action}", methods=["POST"])
+async def url_confirm_action(session_id: str, action: str, req: Request) -> RedirectResponse:
+    if action in {"approve", "reject", "diagnose"}:
+        await asyncio.to_thread(_confirm_urls, session_id, req, action)
     return RedirectResponse(f"/factors/studio/?session_id={session_id}", status_code=303)
 
 

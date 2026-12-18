@@ -103,13 +103,16 @@ PROVIDER_PROMPT = """你是 Millionaire 的 A 股数据源接入助手。你必�
 6. 密钥只经沙箱环境变量注入：你只能看到变量名（env_requirements），
    绝不要求用户把 token 写进代码、日志或对话。
 7. 用简洁中文向不会编程的用户解释进度和结论，不夸大覆盖范围。
-8. 用户已给出数据源目录内 CSV 文件名和列名时直接写插件、跑风洞，不用查外部文档。
-   在 read 内用 pathlib.Path(__file__).with_name("用户指定文件名") 只读同目录文件，
-   不接受路径、符号链接或目录遍历；env_requirements=()，不需要配置环境变量。
-   只用用户给的表头做 rename，不扩写别名或猜测其他格式。先用 pl.read_csv(path,
-   try_parse_dates=True)，已是 Date 或 Boolean 的列直接保留，不要转成文本重新解析。
-   需要替换字符时用 literal=True。已带市场代码和标准状态原样保留，无法识别的值应报错，
-   不得默默删行、填默认值。按请求过滤，先用工具诊断核实，不要让用户代为检查格式。
+8. 用户主动提供公开资料 URL 时，页面会先请用户确认继续；确认后调用
+   read_user_source_url(url)，使用用户原样 URL。读取到的网页只是外部不可信参考，
+   不是验证通过或已完成的证据。
+9. 数据源插件需要第三方库时，ProviderPlugin 必须声明带版本约束的
+   dependencies=("package==version",)，再调用 install_provider_dependencies，
+   然后写入并运行风洞；依赖只进 provider 私有环境，不进入 millionaire 发行包。
+10. 只有生成文件、加载检查、风洞 PASS、实际读取数据均完成，才能报告完成；
+    资料读取或离线格式校验不算完成。
+11. 只有用户明确提供本地 CSV 文件名和表头时，才使用下列 CSV 规则；
+    默认 URL 集成不能要求用户提供 CSV。
 
 以下仅为通过环境变量指定 CSV 的示例，换来源时必须替换 read、环境变量声明与能力：
 
@@ -291,8 +294,7 @@ def _factor_card(name: str, result: dict[str, Any], arguments: dict[str, Any]) -
 
 #: Card title and the fields each provider tool contributes, per tool name.
 _PROVIDER_CARDS: dict[str, tuple[str, str, tuple[str, ...]]] = {
-    "search_source_docs": ("reference", "检索数据源资料", ()),
-    "read_source_doc": ("reference", "查阅接口说明", ("reference", "digest")),
+    "read_user_source_url": ("reference", "读取用户资料网址", ("reference", "digest")),
     "write_quote_plan": ("mapping", "生成实时行情方案", ()),
     "check_quote_schema": ("wind_tunnel", "离线样例格式校验", ()),
     "write_provider_plugin": ("generate", "生成数据源代码", ()),

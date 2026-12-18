@@ -469,8 +469,7 @@ def test_realtime_session_end_to_end_with_isolated_schema(db, profile):
     assert set(PROFILES["quote_provider"].handlers) == {
         "write_quote_plan",
         "check_quote_schema",
-        "search_source_docs",
-        "read_source_doc",
+        "read_user_source_url",
     }
     assert not (profile / "extensions").exists()
 
@@ -711,7 +710,7 @@ def test_auto_replacement_uses_local_evidence_not_the_trial(
         ai_agent._TRANSPORTS.pop(key, None)
     assert result["status"] == "failed" and "服务器" not in result["content"]
     prompt = json.loads(payloads[0])["messages"][0]["content"]
-    assert "当前配置：腾讯财经演示" in prompt and "search_source_docs" in prompt
+    assert "当前配置：腾讯财经演示" in prompt and "read_user_source_url" in prompt
     assert "快照及涨跌停权限：" + expected in prompt
     assert "系统检查" in payloads[-1]
     for private in [token, "private-probe-detail", token_fingerprint("mock-credential")]:

@@ -11,13 +11,18 @@ ever sees the variable *names* a plugin declares.
 from __future__ import annotations
 
 import datetime as dt
+import re
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
 
 from quantide.config.paths import get_app_config_dir
+from quantide.data.datasets.provider_envs import RESERVED_PROVIDER_IDS
 from quantide.data.datasets.registry import provider_dir
 from quantide.service.ai_tool_support import (
+    ARTIFACT_ID,
     AIToolError,
     artifact_root,
     execute_whitelisted,
@@ -26,26 +31,124 @@ from quantide.service.ai_tool_support import (
     run_smoke,
     smoke_failure,
     target_path,
-    write_result,
+    write_plugin_file,
 )
 
 WIND_BUDGET_SECONDS = 120.0
 SYNC_BUDGET_SECONDS = 150.0
 SMOKE_BUDGET_SECONDS = 10.0
+INSTALL_BUDGET_SECONDS = 180.0
 
 
-def _payload_base() -> dict[str, Any]:
+def _validate_provider_id(provider_id: str) -> str:
+    if not ARTIFACT_ID.fullmatch(provider_id):
+        raise AIToolError("invalid_provider_id", "provider_id 必须匹配 ^[a-z][a-z0-9_]{2,63}$")
+    if provider_id in RESERVED_PROVIDER_IDS:
+        raise AIToolError("builtin_conflict", f"{provider_id} 与内置名称重名，禁止覆盖。")
+    return provider_id
+
+
+def _dependency_site(provider_id: str) -> Path:
+    """Return the one private site-packages path used by install and child imports."""
+    from quantide.data.datasets.provider_envs import private_site_target
+
+    _validate_provider_id(provider_id)
+    site = private_site_target(provider_id)
+    if site is None:
+        raise AIToolError("invalid_provider_id", "provider_id 不能作为私有依赖目录名")
+    return site
+
+
+def _payload_base(provider_id: str = "") -> dict[str, Any]:
     from quantide.config.settings import get_data_home
 
-    return {"config_home": str(get_app_config_dir()), "data_home": get_data_home()}
+    payload: dict[str, Any] = {
+        "config_home": str(get_app_config_dir()),
+        "data_home": get_data_home(),
+    }
+    if provider_id:
+        _validate_provider_id(provider_id)
+        site = _dependency_site(provider_id)
+        if site.is_dir():
+            payload["dependency_env"] = str(site)
+    return payload
 
 
 def _provider_root() -> Path:
     return artifact_root(provider_dir())
 
 
-#: Built-in provider ids the workshop must never overwrite.
-RESERVED_PROVIDER_IDS = frozenset({"tushare", "baostock"})
+DEPENDENCY_PATTERN = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\[[A-Za-z0-9_.-]+\])?"
+    r"(?:==|>=|<=|~=|!=|>|<)[A-Za-z0-9][A-Za-z0-9.*+!-]*\Z"
+)
+
+
+def _validate_dependencies(deps: tuple[str, ...]) -> None:
+    if any(len(x) > 200 or not DEPENDENCY_PATTERN.fullmatch(x) for x in deps):
+        raise AIToolError(
+            "invalid_dependencies", "必须提供带版本约束的第三方依赖列表，例如 package==1.2.3。"
+        )
+
+
+def _install_worker(payload: dict[str, Any]) -> dict[str, Any]:
+    site = artifact_root(Path(payload["site"]))
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--target",
+                str(site),
+                *payload["dependencies"],
+            ],
+            capture_output=True,
+            text=True,
+            timeout=float(payload.get("timeout") or INSTALL_BUDGET_SECONDS - 5),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "returncode": -1, "message": str(exc)[:300]}
+    return {
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "message": (proc.stderr or proc.stdout or "")[-300:],
+    }
+
+
+def install_provider_dependencies(
+    arguments: dict[str, Any] | None = None,
+    *,
+    cancel: threading.Event | None = None,
+    **_kwargs: Any,
+) -> dict[str, Any]:
+    """Install only the provider's declared pinned dependencies in its private site."""
+    args = arguments or {}
+    provider_id = _validate_provider_id(str(args.get("provider_id") or "").strip())
+    deps = tuple(str(x).strip() for x in (args.get("dependencies") or ()) if str(x).strip())
+    if not deps:
+        raise AIToolError("invalid_dependencies", "必须提供带版本约束的第三方依赖列表。")
+    _validate_dependencies(deps)
+    site = _dependency_site(provider_id)
+    result = run_process(
+        _install_worker,
+        {"site": str(site), "dependencies": list(deps)},
+        timeout=INSTALL_BUDGET_SECONDS,
+        cancel=cancel,
+    )
+    if not isinstance(result, dict) or not result.get("ok"):
+        raise AIToolError(
+            "dependency_install_failed", "数据源依赖安装失败，请查看依赖声明和网络权限。"
+        )
+    return {
+        "ok": True,
+        "provider_id": provider_id,
+        "dependencies": list(deps),
+        "environment": str(site),
+    }
 
 
 def _target(provider_id: str) -> Path:
@@ -54,8 +157,10 @@ def _target(provider_id: str) -> Path:
     )
 
 
-def _smoke_worker(target: str, provider_id: str) -> dict[str, Any]:
+def _smoke_worker(target: str, provider_id: str, dependency_env: str = "") -> dict[str, Any]:
     """Load the freshly written plugin and validate its declaration."""
+    if dependency_env and dependency_env not in sys.path:
+        sys.path.insert(0, dependency_env)
     try:
         from quantide.data.datasets.discovery import load_provider
         from quantide.data.datasets.registry import source_hash_for
@@ -82,36 +187,111 @@ def _smoke_worker(target: str, provider_id: str) -> dict[str, Any]:
             for capability in provider.capabilities
         ],
         "env_requirements": list(provider.env_requirements),
+        "dependencies": list(provider.dependencies),
     }
+
+
+def _plugin_call(code: str) -> object | None:
+    import ast
+
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
+            continue
+        names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        if "PROVIDER_PLUGIN" in names:
+            return node.value
+    return None
+
+
+def _declared_dependencies(code: str) -> tuple[str, ...]:
+    """Read only explicit ProviderPlugin(dependencies=(...)) literals, never imports."""
+    import ast
+
+    call = _plugin_call(code)
+    if not isinstance(call, ast.Call):
+        return ()
+    for keyword in call.keywords:
+        if keyword.arg != "dependencies" or not isinstance(keyword.value, (ast.Tuple, ast.List)):
+            continue
+        try:
+            return tuple(str(ast.literal_eval(item)) for item in keyword.value.elts)
+        except (ValueError, SyntaxError, TypeError):
+            return ()
+    return ()
+
+
+def _module_name(message: str) -> str | None:
+    match = re.search(r"No module named ['\"]([^'\"]+)", message)
+    if not match:
+        return None
+    return match.group(1).split(".")[0].strip() or None
+
+
+def _declared_for_module(code: str, module: str) -> str | None:
+    def normalize(name: str) -> str:
+        return name.lower().replace("_", "-")
+
+    wanted = normalize(module)
+    for dep in _declared_dependencies(code):
+        base = re.split(r"[\[=<>!~ ]", dep, maxsplit=1)[0].strip()
+        if base and normalize(base) == wanted:
+            return dep
+    return None
 
 
 def write_provider_plugin(
     arguments: dict[str, Any] | None = None, **_kwargs: Any
 ) -> dict[str, Any]:
-    """Atomically write one provider file inside ``provider_dir``."""
+    """Write one provider and run its load smoke check with any installed private deps."""
     args = arguments or {}
     provider_id = str(args.get("provider_id") or "").strip()
     code = str(args.get("code") or "")
     if not code.strip():
         raise AIToolError("empty_code", "Provider 代码不能为空。")
     target = _target(provider_id)
-    return write_result(
-        id_argument="provider_id",
-        artifact_id=provider_id,
-        target=target,
-        code=code,
-        smoke_check=lambda: run_smoke(
-            _smoke_worker, (str(target), provider_id), budget_seconds=SMOKE_BUDGET_SECONDS
-        ),
-        label=" Provider ",
+    deps = _declared_dependencies(code)
+    _validate_dependencies(deps)
+    source_hash = write_plugin_file(target, code, label=" Provider ")
+    site = _dependency_site(provider_id)
+    smoke = run_smoke(
+        _smoke_worker,
+        (str(target), provider_id, str(site) if site.is_dir() else ""),
+        budget_seconds=SMOKE_BUDGET_SECONDS,
     )
+    return {
+        "ok": True,
+        "provider_id": provider_id,
+        "path": str(target),
+        "source_hash": source_hash,
+        "dependencies": {"ok": True, "dependencies": list(deps)},
+        "smoke_check": smoke,
+        "message": str(smoke.get("message") or "")
+        if not smoke.get("passed")
+        else "Provider 已写入并完成加载检查。",
+    }
 
 
 def _check_worker(payload: dict[str, Any]) -> dict[str, Any]:
     prepare_isolated_worker(payload)
+    from quantide.data.datasets.discovery import discover_providers
+    from quantide.data.datasets.registry import ProviderRegistryError
     from quantide.service.provider_service import check_provider
 
-    outcome = check_provider(payload["provider_id"], directory=payload["directory"], isolated=False)
+    try:
+        outcome = check_provider(
+            payload["provider_id"], directory=payload["directory"], isolated=False
+        )
+    except ProviderRegistryError as exc:
+        skipped = discover_providers(payload["directory"]).skipped
+        detail = next(
+            (item.detail for item in skipped if Path(item.path).stem == payload["provider_id"]),
+            str(exc),
+        )
+        return {"__tool_error__": {"code": "provider_load_failed", "message": detail}}
     return {"exit_code": outcome.exit_code, **outcome.report.as_dict()}
 
 
@@ -168,26 +348,47 @@ def _check_summary(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _wind_result(payload: dict[str, Any], cancel: threading.Event | None) -> dict[str, Any]:
+    result = run_process(_check_worker, payload, timeout=WIND_BUDGET_SECONDS, cancel=cancel)
+    if not isinstance(result, dict):
+        raise AIToolError("worker_failed", "风洞子进程没有返回结构化结果。")
+    return result
+
+
 def run_provider_wind_tunnel(
     arguments: dict[str, Any] | None = None,
     *,
     cancel: threading.Event | None = None,
     **_kwargs: Any,
 ) -> dict[str, Any]:
-    """Run L1/L2/L3 for one provider inside an isolated subprocess."""
+    """Run L1/L2/L3, auto-installing only a missing declared dependency once."""
     args = arguments or {}
     provider_id = str(args.get("provider_id") or "").strip()
     target = _target(provider_id)
     if not target.is_file():
         raise AIToolError("provider_missing", f"Provider 文件不存在: {provider_id}.py")
-    result = run_process(
-        _check_worker,
-        {**_payload_base(), "provider_id": provider_id, "directory": str(target.parent)},
-        timeout=WIND_BUDGET_SECONDS,
-        cancel=cancel,
-    )
-    if not isinstance(result, dict):
-        raise AIToolError("worker_failed", "风洞子进程没有返回结构化结果。")
+    payload = {
+        **_payload_base(provider_id),
+        "provider_id": provider_id,
+        "directory": str(target.parent),
+    }
+    try:
+        result = _wind_result(payload, cancel)
+    except AIToolError as exc:
+        code_text = target.read_text(encoding="utf-8")
+        missing = _module_name(str(exc))
+        declared = _declared_for_module(code_text, missing) if missing else None
+        if missing and not declared:
+            raise AIToolError(
+                "dependency_undeclared", f"该数据源依赖未声明，无法自动安装：{missing}"
+            ) from exc
+        if not declared:
+            raise
+        install_provider_dependencies(
+            {"provider_id": provider_id, "dependencies": [declared]}, cancel=cancel
+        )
+        payload["dependency_env"] = str(_dependency_site(provider_id))
+        result = _wind_result(payload, cancel)
     return _check_summary(result)
 
 
@@ -205,7 +406,7 @@ def register_provider(
         raise AIToolError("provider_missing", f"Provider 文件不存在: {provider_id}.py")
     result = run_process(
         _register_worker,
-        {**_payload_base(), "provider_id": provider_id, "directory": str(target.parent)},
+        {**_payload_base(provider_id), "provider_id": provider_id, "directory": str(target.parent)},
         timeout=WIND_BUDGET_SECONDS,
         cancel=cancel,
     )
@@ -237,7 +438,7 @@ def sync_provider_sample(
     result = run_process(
         _sync_worker,
         {
-            **_payload_base(),
+            **_payload_base(provider_id),
             "provider_id": provider_id,
             "directory": str(target.parent),
             "start": start.isoformat(),
@@ -346,8 +547,30 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "install_provider_dependencies",
+            "description": (
+                "在该 provider 的私有隔离环境安装带版本约束的依赖；"
+                "不修改 millionaire 核心发行环境。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "provider_id": {"type": "string"},
+                    "dependencies": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["provider_id", "dependencies"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "write_provider_plugin",
-            "description": "只在 provider_dir 直接子级写入合法 provider_id.py 数据源插件。",
+            "description": (
+                "只在 provider_dir 直接子级写入合法 provider_id.py 数据源插件。"
+                "插件可声明 dependencies，依赖由独立工具安装，不进入 millionaire 发行包。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -420,6 +643,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 TOOL_HANDLERS: dict[str, Any] = {
+    "install_provider_dependencies": install_provider_dependencies,
     "write_provider_plugin": write_provider_plugin,
     "run_provider_wind_tunnel": run_provider_wind_tunnel,
     "register_provider": register_provider,
@@ -428,6 +652,7 @@ TOOL_HANDLERS: dict[str, Any] = {
 }
 
 _CANCELLABLE = {
+    "install_provider_dependencies",
     "run_provider_wind_tunnel",
     "register_provider",
     "enable_provider",
@@ -450,6 +675,7 @@ __all__ = [
     "TOOL_SCHEMAS",
     "enable_provider",
     "execute_tool",
+    "install_provider_dependencies",
     "register_provider",
     "run_provider_wind_tunnel",
     "sync_provider_sample",

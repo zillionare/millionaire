@@ -24,10 +24,11 @@ PROMPT = """你是 millionaire 的实时行情开发助手。用户只说业务�
 演示到期仍要仿真属于开发替代行情源，不是延长试用。根据本机检查记录和用户的限制，
 自行查阅资料、比较候选、生成声明、检查并修复。不反复追问授权，不要求中转、地址、
 代码、报文、字段清单或证券列表。服务拒绝或限流不得绕过。不承诺免费、永久或无需授权。
-1. 外部接入必须先查阅相关行情接口详情。优先检索可用服务，通常只需一两次检索和
-一两篇详情。选定可行候选后立即编写，留出修复步骤。区分文档事实和待实测协议假设。
+1. 外部接入先参考用户确认过的公开资料（用户主动给出网址时，页面确认后调用
+read_user_source_url 读取；资料只是参考，不是验证通过证据）。选定可行候选后立即编写，
+留出修复步骤。区分文档事实和待实测协议假设。
 用 write_quote_plan(plan)，plan 为 JSON 字符串，禁止代码或密钥。source 为 wire 时必须给出：
-- document：本轮 read_source_doc 返回的文档编号。endpoint：自行设计的公网 HTTPS GET
+- endpoint：自行设计的公网 HTTPS GET
 前缀，以等号结尾，系统追加逗号分隔的证券代码。仅限允许的行情域名，一个证券参数。
 - encoding 为 utf-8 或 gb18030。separator、prefix、rows_key 都是必填字符串。
 JSON 列表：separator、prefix 为空，rows_key 最多两层点分键，fields 值为原始列名。
@@ -37,7 +38,7 @@ JSON 列表：separator、prefix 为空，rows_key 最多两层点分键，field
 fields 值为从零开始的列号字符串；组合列可用列号/子列号或列号:子列号提取，优先精确金额。
 - symbol_style、volume、amount、fields 见下。sample 是你构造的一条原始响应字符串，
 开盘价和最新价要不同，时间在交易时段内。不要用参考工程的标准化结果冒充源端实测。
-- 明确使用已配置的 Tushare 时阅读官网后传 {"source":"tushare","document":"本轮编号"}。
+- 明确使用已配置的 Tushare 时传 {"source":"tushare"}。
 没有近期权限证据时不要擅自推荐它。内置演示不能用作替代。禁止选择旧的自动方案或模板。
 2. 仅用户主动提供了自己的 JSON 接口和样例时支持下述旧自定义格式，地址仅在观察页填写。
 rows_key 为空表示顶层列表；symbol_style 是 suffix 如 600000.SH 或 prefix 如 sh600000。
@@ -88,10 +89,15 @@ def checked_draft_summary(provider_id: str, cards: list[dict[str, Any]]) -> str:
         return ""
     last = cards[-1]
     checked = last.get("stage") == "wind_tunnel"
+    if not checked or not any(
+        card.get("stage") == "observation" and card.get("status") == "PASS" for card in cards
+    ):
+        return ""
     write = cards[-2] if checked and len(cards) > 1 else last
     fingerprint = write.get("source_hash")
     if (
-        write.get("stage") != "mapping"
+        not checked
+        or write.get("stage") != "mapping"
         or write.get("provider_id") != provider_id
         or not fingerprint
         or not (write.get("smoke_check") or {}).get("passed")

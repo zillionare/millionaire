@@ -468,7 +468,7 @@ def _universe_digest(diagnostics: Any) -> dict[str, Any] | None:
         size_bases.add(str(entry.get("size_basis") or "none"))
         for key, value in (entry.get("exclusion_counts") or {}).items():
             counts[key] = counts.get(key, 0) + int(value)
-        effective += len(entry.get("assets") or ())
+        effective += int(entry.get("asset_count", len(entry.get("assets") or ())))
         capped = capped or bool(entry.get("capped"))
     return {
         "applied": diagnostics.get("applied"),

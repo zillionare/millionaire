@@ -69,7 +69,7 @@ def contract(raw: Any) -> Row:
         raise QuoteError("请根据资料编写 wire 行情声明，或选择已配置的服务。")
     if raw["source"] == "wire":
         return quote_wire.validate(raw)
-    if raw["source"] == "tushare" and set(raw) == {"source", "evidence"}:
+    if raw["source"] == "tushare" and set(raw) == {"source"}:
         return raw
     if raw["source"] != "json":
         if set(raw) != {"source"}:

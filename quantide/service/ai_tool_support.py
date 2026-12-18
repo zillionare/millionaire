@@ -53,6 +53,12 @@ def prepare_isolated_worker(payload: dict[str, Any]) -> None:
 
     if payload.get("config_home"):
         set_app_config_dir_override(payload["config_home"])
+    if payload.get("dependency_env"):
+        import sys
+
+        site = str(payload["dependency_env"])
+        if site not in sys.path:
+            sys.path.insert(0, site)
     if payload.get("data_home"):
         # Never fetch during a workbench tool run: the child must stay offline
         # and must not turn an empty data home into a network call.

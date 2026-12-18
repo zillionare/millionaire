@@ -255,7 +255,6 @@ def saved_quote_menu() -> Any:
 def _research_info(plan: dict[str, Any]) -> Any:
     if plan["source"] != "wire":
         return None
-    evidence = plan["evidence"]
     service = ORIGINS[origin(plan["endpoint"])]
     return Div(
         P(f"行情将从{service}获取。观察只发送样本证券代码。"),
@@ -263,14 +262,6 @@ def _research_info(plan: dict[str, Any]) -> Any:
             "本机最多保留最近两次观察报文。发送给 AI 分析时，只提供差异和列结构，不发送原始报文。"
             "修复会自动回放，仍需重新观察后才能启用。",
             cls="text-xs text-gray-600",
-        ),
-        Details(
-            Summary("参考资料", cls="cursor-pointer"),
-            P(evidence["title"]),
-            P(evidence["reference"], cls="break-all"),
-            P("资料只供设计参考，实际结果以一日观察为准。"),
-            id="quote-references",
-            cls="mt-1 text-xs text-gray-600",
         ),
     )
 

@@ -85,17 +85,8 @@ def choice_context() -> str:
     )
 
 
-def _require_tushare(evidence: dict[str, Any], limits: list[str]) -> None:
-    from quantide.service.data_source_access import cached_quote_access
-
-    if evidence["project"] != "tushare" or evidence["title"] != "实时日线":
-        raise QuoteError("请先阅读官方 A 股实时日线说明。")
-    if "tencent" in limits and not cached_quote_access(settings.get_tushare_token()):
-        raise QuoteError("近期未确认该账号实时权限，请寻找其他方案。")
-
-
 def select_plan(request: Any, args: dict[str, Any]) -> Any:
-    """Bind an authored declaration to real evidence, never to model-supplied receipts."""
+    """Accept an authored declaration within user limits; reading docs is never a gate."""
     from quantide.providers.quote_wire import ORIGINS, origin
 
     if not isinstance(request, dict):
@@ -103,34 +94,31 @@ def select_plan(request: Any, args: dict[str, Any]) -> Any:
     source = request.get("source")
     limits = args.get("limits", [])
     if source in limits or source in ("auto", "qt_text", "tencent"):
-        raise QuoteError("不提供预制替代方案。请查阅资料，按用户限制自行编写行情映射。")
-    if source not in {"wire", "tushare"}:
-        if source == "json" and "tencent" in limits:
-            raise QuoteError("替代任务不能要求用户填服务器地址，请使用 wire。")
-        return request
-    from quantide.service.source_references import ReferenceDesk
-
-    desk = args.get("desk")
-    if not isinstance(desk, ReferenceDesk) or "evidence" in request:
-        raise QuoteError("请在本轮自行查阅数据源资料，不能指定查阅记录。")
-    evidence = desk.receipt(str(request.pop("document", "")))
+        raise QuoteError("不提供预制替代方案。请按用户限制自行编写行情映射。")
     if source == "tushare":
-        _require_tushare(evidence, limits)
-        return {**request, "evidence": evidence}
-    vendor = ORIGINS[origin(str(request.get("endpoint", "")))]
-    desk.require_snapshot(evidence, vendor)
-    if "qt_text" in limits and vendor == "腾讯财经":
-        raise QuoteError("用户已排除此供应商，请选择其他服务。")
-    return {**request, "evidence": evidence}
+        if "tencent" in limits:
+            from quantide.config import settings
+            from quantide.service.data_source_access import cached_quote_access
+
+            if not cached_quote_access(settings.get_tushare_token()):
+                raise QuoteError("近期未确认该账号实时权限，请寻找其他方案。")
+        return request
+    if source == "wire":
+        vendor = ORIGINS[origin(str(request.get("endpoint", "")))]
+        if "qt_text" in limits and vendor == "腾讯财经":
+            raise QuoteError("用户已排除此供应商，请选择其他服务。")
+        return request
+    if source == "json" and "tencent" in limits:
+        raise QuoteError("替代任务不能要求用户填服务器地址，请使用 wire。")
+    return request
 
 
 def quote_arguments(state: Any, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Override the model's session identifier, restrictions and reference desk."""
+    """Override the model's session identifier, restrictions and replay context."""
     return dict(
         arguments,
         provider_id=state.active_factor_id or "quote_" + state.session_id,
         limits=request_limits(state.messages),
-        desk=state.references,
         replay=state.replay,
         cancel_event=state.cancel,
     )

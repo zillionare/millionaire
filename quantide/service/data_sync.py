@@ -546,10 +546,21 @@ class DataSyncService:
         store = get_index_bars_store()
         store.append_data(_to_index_bars_frame(frame))
 
-    def _sync_minute_bars(self, params: SyncParams) -> None:
+    def _sync_minute_bars(self, params: SyncParams, task_id: str | None = None) -> None:
         """Backfill supported minutes and evict only committed, verified intervals."""
         if params.include_minute or params.minute_assets:
-            MinuteBackfill(params, self._cancel, _publish).run()
+
+            def publish(payload: dict[str, Any]) -> None:
+                if task_id:
+                    payload = {**payload, "task_id": task_id}
+                    self._update_task(
+                        task_id,
+                        progress=int(payload.get("progress") or 0),
+                        message=str(payload.get("message") or "正在同步 minute_bars..."),
+                    )
+                _publish(payload)
+
+            MinuteBackfill(params, self._cancel, publish).run()
 
     def _sync_index_weight(self, params: SyncParams) -> None:
         """同步指数成分（逐期抓取，绕过 7000 行上限）。"""

@@ -132,6 +132,7 @@ class ProviderPlugin:
     display_name: str = ""
     version: str = "0.0.0"
     env_requirements: tuple[str, ...] = ()
+    dependencies: tuple[str, ...] = ()
     allowed_hosts: tuple[str, ...] = ()
 
 

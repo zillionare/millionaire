@@ -45,4 +45,9 @@ def test_kind_cannot_be_changed_after_creation(studio, kind):
 
 
 def test_three_kinds_are_supported():
-    assert ai_studio_store.ARTIFACT_KINDS == {"factor", "data_provider", "strategy"}
+    assert ai_studio_store.ARTIFACT_KINDS == {
+        "factor",
+        "data_provider",
+        "quote_provider",
+        "strategy",
+    }

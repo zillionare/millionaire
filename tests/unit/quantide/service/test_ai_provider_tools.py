@@ -104,6 +104,7 @@ def workbench(tmp_path, monkeypatch):
 def test_tool_set_is_exactly_the_five_provider_tools():
     names = {item["function"]["name"] for item in TOOL_SCHEMAS}
     assert names == {
+        "install_provider_dependencies",
         "write_provider_plugin",
         "run_provider_wind_tunnel",
         "register_provider",
@@ -286,3 +287,166 @@ def test_tools_never_place_a_token_in_the_result(workbench, monkeypatch):
     result = write_provider_plugin({"provider_id": "ai_st", "code": code})
     assert result["smoke_check"]["env_requirements"] == ["MY_PROVIDER_TOKEN"]
     assert "sk-super-secret-9999" not in repr(result)
+
+
+_PROMPT_EXAMPLE = """
+from __future__ import annotations
+
+import datetime
+import os
+import polars as pl
+
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+from quantide.data.datasets.schema import empty_frame
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    frame = pl.read_csv(os.environ["ST_CSV"], try_parse_dates=True)
+    if frame.is_empty():
+        return empty_frame(request.dataset)
+    return frame
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="my_source",
+    env_requirements=("ST_CSV",),
+    display_name="我的数据源",
+    version="0.1.0",
+    capabilities=(DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
+    read=read,
+)
+"""
+
+
+def test_prompt_example_with_stdlib_imports_does_not_trigger_dependency_install(workbench):
+    directory, _ = workbench
+    result = write_provider_plugin({"provider_id": "my_source", "code": _PROMPT_EXAMPLE})
+    assert result["ok"] is True
+    assert result["smoke_check"]["passed"] is True
+    assert result["dependencies"] == {"ok": True, "dependencies": []}
+    assert (directory / "my_source.py").is_file()
+
+
+def test_dependency_extraction_uses_only_declared_dependencies():
+    code = (
+        "import os\nimport datetime as dt\nimport csv\n"
+        "PROVIDER_PLUGIN = ProviderPlugin(provider_id='a', dependencies=('x==1.0',))\n"
+    )
+    assert ai_provider_tools._declared_dependencies(code) == ("x==1.0",)
+    assert ai_provider_tools._declared_dependencies("import nobody_uses_this\n") == ()
+
+
+@pytest.mark.parametrize("provider_id", ["tushare", "baostock", "../escape", "A_Bad", ""])
+def test_install_dependencies_rejects_reserved_or_malformed_provider_id(workbench, provider_id):
+    with pytest.raises(AIToolError) as exc:
+        ai_provider_tools.install_provider_dependencies(
+            {"provider_id": provider_id, "dependencies": ["requests==2.31.0"]}
+        )
+    assert exc.value.code in {"invalid_provider_id", "builtin_conflict"}
+
+
+@pytest.mark.parametrize("dependency", ["requests", "x==1.0 --extra", "", "a;rm", "pkg==1.0\nrm"])
+def test_install_dependencies_requires_version_constraint(workbench, dependency):
+    with pytest.raises(AIToolError) as exc:
+        ai_provider_tools.install_provider_dependencies(
+            {"provider_id": "ai_st", "dependencies": [dependency]}
+        )
+    assert exc.value.code == "invalid_dependencies"
+
+
+def test_install_dependencies_runs_in_cancellable_child_with_budget(workbench, monkeypatch):
+    calls = []
+
+    def fake_run_process(worker, payload, *, timeout, cancel):
+        calls.append((worker, payload, timeout, cancel))
+        return {"ok": False, "returncode": 1, "message": "refused"}
+
+    monkeypatch.setattr(ai_provider_tools, "run_process", fake_run_process)
+    cancel = __import__("threading").Event()
+    result = ai_provider_tools.execute_tool(
+        "install_provider_dependencies",
+        {"provider_id": "ai_st", "dependencies": ["requests==2.31.0"]},
+        cancel=cancel,
+    )
+    assert result["code"] == "dependency_install_failed"
+    assert calls and calls[0][2] == ai_provider_tools.INSTALL_BUDGET_SECONDS
+    assert calls[0][3] is cancel
+    assert "site-packages" in calls[0][1]["site"]
+
+
+def test_undeclared_missing_module_is_not_auto_installed(workbench, monkeypatch):
+    directory, _ = workbench
+    code = textwrap.dedent(_GOOD).replace(
+        "import polars as pl",
+        "import polars as pl\nimport not_declared_pkg_xyz",
+    )
+    (directory / "ai_st.py").write_text(code, encoding="utf-8")
+    installs = []
+
+    def fake_run_process(worker, payload, *, timeout, cancel):
+        if worker is ai_provider_tools._install_worker:
+            installs.append(payload)
+            return {"ok": True}
+        if payload.get("dependency_env"):
+            raise AssertionError("dependency_env must not be set before installation")
+        raise AIToolError(
+            "provider_load_failed",
+            "ProviderLoadError: ImportError: No module named 'not_declared_pkg_xyz'",
+        )
+
+    monkeypatch.setattr(ai_provider_tools, "run_process", fake_run_process)
+    with pytest.raises(AIToolError) as exc:
+        ai_provider_tools.run_provider_wind_tunnel({"provider_id": "ai_st"})
+    assert exc.value.code == "dependency_undeclared"
+    assert "not_declared_pkg_xyz" in exc.value.message
+    assert not installs
+
+
+def test_missing_module_declared_by_plugin_is_installed_once_then_retried(workbench, monkeypatch):
+    directory, _ = workbench
+    code = textwrap.dedent(_GOOD).replace(
+        "import polars as pl",
+        "import polars as pl\nimport declared_pkg_abc",
+    ).replace(
+        'display_name="AI st_status",',
+        'display_name="AI st_status",\n    dependencies=("declared-pkg-abc==1.2.3",),',
+    )
+    (directory / "ai_st.py").write_text(code, encoding="utf-8")
+    installs = []
+
+    def fake_run_process(worker, payload, *, timeout, cancel):
+        if worker is ai_provider_tools._install_worker:
+            installs.append(payload)
+            return {"ok": True}
+        if len(installs) == 0:
+            raise AIToolError(
+                "provider_load_failed",
+                "ProviderLoadError: ImportError: No module named 'declared_pkg_abc'",
+            )
+        assert payload["dependency_env"].endswith("site-packages")
+        return {
+            "provider_id": "ai_st",
+            "status": "PASS",
+            "fingerprint": "fp",
+            "checks": [],
+            "coverage": {},
+        }
+
+    monkeypatch.setattr(ai_provider_tools, "run_process", fake_run_process)
+    result = ai_provider_tools.run_provider_wind_tunnel({"provider_id": "ai_st"})
+    assert result["status"] == "PASS"
+    assert len(installs) == 1
+    assert installs[0]["dependencies"] == ["declared-pkg-abc==1.2.3"]
+
+
+def test_missing_module_that_is_not_an_safe_identifier_is_not_installed(workbench, monkeypatch):
+    directory, _ = workbench
+    (directory / "ai_st.py").write_text(textwrap.dedent(_GOOD), encoding="utf-8")
+    monkeypatch.setattr(
+        ai_provider_tools,
+        "run_process",
+        lambda *a, **k: (_ for _ in ()).throw(AIToolError("provider_load_failed", "No module named ''")),
+    )
+    with pytest.raises(AIToolError) as exc:
+        ai_provider_tools.run_provider_wind_tunnel({"provider_id": "ai_st"})
+    assert exc.value.code == "provider_load_failed"

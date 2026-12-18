@@ -251,7 +251,7 @@ def test_unnamed_replacement_from_default_composer_and_existing_session(monkeypa
 
         write_wire(monkeypatch, "quote_" + key)
         page = client.get(f"{STUDIO}sessions/{key}/panel")
-        assert "参考资料" in page.text and "腾讯财经" in page.text
+        assert "腾讯财经" in page.text and "资料只供设计参考" not in page.text
         dom = lxml.html.fromstring(page.text)
         assert "安排一日观察" in page.text and "沪深各 6 只" in page.text
         assert not dom.xpath('//input[@name="endpoint" and @required]')

@@ -62,6 +62,7 @@ class LoadedProvider:
     capabilities: tuple[DatasetCapability, ...]
     read: ReadFn
     env_requirements: tuple[str, ...] = ()
+    dependencies: tuple[str, ...] = ()
     allowed_hosts: tuple[str, ...] = ()
 
     def ports(self) -> ProviderDatasetPorts:
@@ -96,6 +97,7 @@ class ProviderMetadata:
     source_hash: str
     capabilities: tuple[DatasetCapability, ...]
     env_requirements: tuple[str, ...] = ()
+    dependencies: tuple[str, ...] = ()
     allowed_hosts: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
@@ -107,6 +109,7 @@ class ProviderMetadata:
             "source_hash": self.source_hash,
             "capabilities": [capability_dict(item) for item in self.capabilities],
             "env_requirements": list(self.env_requirements),
+            "dependencies": list(self.dependencies),
             "allowed_hosts": list(self.allowed_hosts),
         }
 
@@ -198,6 +201,7 @@ def _metadata_from_payload(item: dict[str, Any]) -> ProviderMetadata:
             if (capability := _capability_from_payload(entry)) is not None
         ),
         env_requirements=_strings(item.get("env_requirements")),
+        dependencies=_strings(item.get("dependencies")),
         allowed_hosts=_strings(item.get("allowed_hosts")),
     )
 
@@ -227,6 +231,7 @@ def provider_metadata(provider: LoadedProvider) -> ProviderMetadata:
         source_hash=provider.source_hash,
         capabilities=provider.capabilities,
         env_requirements=provider.env_requirements,
+        dependencies=provider.dependencies,
         allowed_hosts=provider.allowed_hosts,
     )
 
@@ -302,7 +307,9 @@ def _check_capability(capability: DatasetCapability) -> None:
         )
 
 
-def _validate_metadata(declaration: Any, path: Path) -> tuple[str, str, str, Any, Any, Any, Any]:
+def _validate_metadata(
+    declaration: Any, path: Path
+) -> tuple[str, str, str, Any, Any, Any, Any, Any]:
     if declaration is None:
         raise ProviderLoadError(SkippedProviderReason.MISSING_DECLARATION, "缺少 PROVIDER_PLUGIN")
     provider_id = _provider_id_of(declaration, path)
@@ -321,24 +328,34 @@ def _validate_metadata(declaration: Any, path: Path) -> tuple[str, str, str, Any
         capabilities,
         read,
         tuple(getattr(declaration, "env_requirements", ()) or ()),
+        tuple(getattr(declaration, "dependencies", ()) or ()),
         tuple(getattr(declaration, "allowed_hosts", ()) or ()),
     )
 
 
 def load_provider(path: Path, source_hash: str) -> LoadedProvider:
-    """Import one provider file and validate its declaration."""
+    """Import one provider file and validate its declaration.
+
+    The provider's private dependency directory (if any) is mounted only for
+    the duration of its own module import, so one provider's private package
+    can never leak into another provider scanned in the same process.
+    """
+    from quantide.data.datasets.provider_envs import provider_private_site
+
     provider_id = path.stem
-    module = _load_module(path, provider_id, source_hash)
-    declaration = getattr(module, "PROVIDER_PLUGIN", None)
-    (
-        provider_id,
-        display_name,
-        version,
-        capabilities,
-        read,
-        env_requirements,
-        allowed_hosts,
-    ) = _validate_metadata(declaration, path)
+    with provider_private_site(provider_id):
+        module = _load_module(path, provider_id, source_hash)
+        declaration = getattr(module, "PROVIDER_PLUGIN", None)
+        (
+            provider_id,
+            display_name,
+            version,
+            capabilities,
+            read,
+            env_requirements,
+            dependencies,
+            allowed_hosts,
+        ) = _validate_metadata(declaration, path)
     return LoadedProvider(
         provider_id=provider_id,
         display_name=display_name,
@@ -348,6 +365,7 @@ def load_provider(path: Path, source_hash: str) -> LoadedProvider:
         capabilities=capabilities,
         read=read,
         env_requirements=env_requirements,
+        dependencies=dependencies,
         allowed_hosts=allowed_hosts,
     )
 

@@ -35,6 +35,12 @@ class {class_name}(BaseStrategy):
             )
             if bars is None or bars.is_empty():
                 continue
+            position = (getattr(self.broker, "positions", None) or {{}}).get(asset)
+            shares = float(getattr(position, "shares", 0) or 0)
+            if shares <= 0:
+                await self.broker.buy_amount(
+                    asset, self.config["invest"], price=0, order_time=tm
+                )
 '''
 
 

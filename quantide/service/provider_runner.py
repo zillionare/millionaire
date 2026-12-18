@@ -183,6 +183,13 @@ def _resolve_child_provider(provider_id_or_path: str, directory: str | None) -> 
     return discover_providers(directory).get(provider_id_or_path)
 
 
+def _mount_provider_private_site(provider: str) -> None:
+    """Mount one provider's private site-packages in this isolated child."""
+    from quantide.data.datasets.provider_envs import mount_child_provider_site
+
+    mount_child_provider_site(provider)
+
+
 def _write_one_shard(provider: Any, spec: RequestSpec, target: Path) -> dict[str, Any]:
     """Read one parent-planned request and write its bounded parquet to ``target``."""
     from quantide.data.datasets.ports import DatasetRequest
@@ -303,6 +310,7 @@ def _produce_child(payload: dict[str, Any]) -> dict[str, Any]:
     records the module set after it returns.
     """
     _prepare_child(payload)
+    _mount_provider_private_site(payload["provider"])
     with isolated_cwd():
         result = _produce_inside(payload)
     _write_boundary_record(payload)
@@ -947,6 +955,7 @@ def _sync_child(payload: dict[str, Any]) -> dict[str, Any]:
     from quantide.service.provider_sync import SyncRefused, sync_provider
 
     _prepare_child(payload)
+    _mount_provider_private_site(payload["provider"])
     data_home = _bind_data_home(payload.get("data_home"))
     with isolated_cwd():
         try:

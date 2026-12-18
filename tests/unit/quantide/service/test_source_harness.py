@@ -27,9 +27,7 @@ from tests.unit.quantide.service.test_quote_workshop import (
 )
 
 ID = "quote_harness"
-INDEX = """<a href="quotes.html">实时快照</a><a href="https://evil.example/x.html">快照</a>
-<a href="/AxData/interfaces/other.html?key=secret">快照</a><a href="//127.0.0.1/a.html">快照</a>
-<a href="../sdk/code.py">快照</a><a href="bad.html#secret">快照</a>"""
+PAGE_URL = "https://docs.example.org/guide.html"
 PAGE = "<h1>腾讯财经实时快照</h1><pre>install-external-package</pre><script>bad()</script>" + (
     "<p>fixture-only:开盘价、涨停价、跌停价、成交量与累计成交额，仅供参考，不是原始报文。</p>" * 4
 )
@@ -80,42 +78,41 @@ def test_quote_prompt_keeps_technical_details_internal():
 
 
 def _docs(host, path):
-    assert host == "electkismet.github.io"
-    assert path in ("/AxData/interfaces/index.html", "/AxData/interfaces/quotes.html")
-    return (INDEX if path.endswith("index.html") else PAGE).encode()
+    assert host == "docs.example.org"
+    assert path in ("/guide.html", "/AxData/interfaces/quotes.html")
+    return PAGE.encode()
 
 
-def research(monkeypatch):
+def _public_resolver(host, port):
+    return ("93.184.216.34",)
+
+
+def read_user_page(monkeypatch, url=PAGE_URL):
     fetch = Mock(side_effect=_docs)
     monkeypatch.setattr(quote_transport, "_get", fetch)
-    desk = ReferenceDesk()
-    found = desk.run("search_source_docs", {"project": "axdata", "keyword": "快照"})
-    (key,) = found["documents"]
-    assert not ReferenceDesk().run("read_source_doc", {"document": key})["ok"]
-    detail = desk.run("read_source_doc", {"document": key})
-    assert "fixture-only" in detail["untrusted_text"] and "bad()" not in str(detail)
-    assert "install-external-package" not in str(detail)
-    assert desk.run("read_source_doc", {"document": key}) == detail and fetch.call_count == 2
-    return desk, key
+    monkeypatch.setattr(
+        "quantide.service.source_references.validate_public_url",
+        lambda target: "93.184.216.34",
+    )
+    desk = ReferenceDesk(approved_urls=(url,))
+    detail = desk.run("read_user_source_url", {"url": url})
+    assert detail["ok"] and "fixture-only" in detail["untrusted_text"]
+    assert "bad()" not in str(detail) and "install-external-package" not in str(detail)
+    assert fetch.call_count == 1
+    return desk, detail["document"]
 
 
 def write_wire(monkeypatch, provider=ID):
-    desk, key = research(monkeypatch)
     result = tools.execute_tool(
         "write_quote_plan",
-        {"provider_id": provider, "desk": desk, "plan": json.dumps(dict(PLAN, document=key))},
+        {"provider_id": provider, "plan": json.dumps(PLAN)},
     )
     assert result["smoke_check"]["passed"], result
     return result["source_hash"]
 
 
-@pytest.mark.parametrize(
-    ("steps", "extra", "expected"),
-    [(2, False, "failed"), (3, False, "completed"), (3, True, "completed"), (4, True, "completed")],
-)
-def test_quote_last_step_requires_current_checked_draft(
-    db, profile, monkeypatch, steps, extra, expected
-):
+@pytest.mark.parametrize(("steps", "extra"), [(1, False), (2, False), (2, True), (3, True)])
+def test_quote_last_step_requires_current_checked_draft(db, profile, monkeypatch, steps, extra):
     monkeypatch.setattr(quote_transport, "_get", _docs)
     key = create_session(artifact_kind="quote_provider")["session_id"]
     calls = []
@@ -124,18 +121,12 @@ def test_quote_last_step_requires_current_checked_draft(
         last = json.loads(request.content)["messages"][-1]
         calls.append(last)
         if len(calls) == 1:
-            return _tool_response(
-                [("search_source_docs", {"project": "axdata", "keyword": "快照"})]
-            )
+            return _tool_response([("write_quote_plan", {"plan": json.dumps(PLAN)})])
         evidence = json.loads(last["content"])
         assert evidence["tool_steps_left"] == steps - len(calls) + 1
-        if len(calls) == 2:
-            (doc,) = evidence["documents"]
-            return _tool_response([("read_source_doc", {"document": doc})])
-        plan = dict(PLAN, document=evidence["document"])
-        batch = [("write_quote_plan", {"plan": json.dumps(plan)})]
-        if extra:
-            batch.append(("check_quote_schema", {}))
+        batch = [("check_quote_schema", {})]
+        if extra and len(calls) == 2:
+            batch.insert(0, ("write_quote_plan", {"plan": json.dumps(PLAN)}))
         return _tool_response(batch)
 
     ai_agent.register_transport(key, httpx.MockTransport(send))
@@ -145,13 +136,10 @@ def test_quote_last_step_requires_current_checked_draft(
         )
     finally:
         ai_agent._TRANSPORTS.pop(key, None)
-    assert result["status"] == expected
-    assert len(calls) == min(steps, 3)
-    if expected == "completed":
-        assert "尚未实测" in result["content"] and "一日观察" in result["content"]
-        assert tools.draft_path("quote_" + key).with_suffix(".schema.json").is_file()
-    else:
-        assert not tools.draft_path("quote_" + key).exists()
+    assert result["status"] == "failed"
+    assert len(calls) <= steps
+    if tools.draft_path("quote_" + key).exists():
+        assert not tools.checked_draft_summary("quote_" + key, [])
 
 
 def test_no_quote_completion_from_stale_or_failed_evidence(profile, monkeypatch):
@@ -162,7 +150,7 @@ def test_no_quote_completion_from_stale_or_failed_evidence(profile, monkeypatch)
         "source_hash": digest,
         "smoke_check": {"passed": True},
     }
-    assert tools.checked_draft_summary(ID, [write])
+    assert not tools.checked_draft_summary(ID, [write])
     assert not tools.checked_draft_summary("other", [write])
     assert not tools.checked_draft_summary(
         ID, [write, {"stage": "wind_tunnel", "status_text": "FAIL"}]
@@ -172,7 +160,7 @@ def test_no_quote_completion_from_stale_or_failed_evidence(profile, monkeypatch)
     assert not tools.checked_draft_summary(ID, [write])
 
 
-def test_goal_to_reference_to_independent_declaration_and_retry(db, profile, monkeypatch):
+def test_goal_to_independent_declaration_and_retry(db, profile, monkeypatch):
     configure_realtime_source("tencent")
     key = create_session(artifact_kind="quote_provider")["session_id"]
     append_message(key, "user", "帮我接入实时行情")
@@ -191,64 +179,56 @@ def test_goal_to_reference_to_independent_declaration_and_retry(db, profile, mon
             assert "tool_calls" not in body["messages"][-2]
             assert last["role"] == "system"
             assert "不要要求用户提供技术细节" in last["content"]
-            return _tool_response(
-                [("search_source_docs", {"project": "axdata", "keyword": "快照"})]
-            )
-        evidence = json.loads(last["content"])
+            bad = dict(PLAN, fields={**PLAN["fields"], "open": "1"})
+            return _tool_response([("write_quote_plan", {"plan": json.dumps(bad)})])
+        result = json.loads(last["content"])
         if len(calls) == 3:
-            (doc,) = evidence["documents"]
-            return _tool_response([("read_source_doc", {"document": doc})])
-        if len(calls) == 4:
-            assert "fixture-only" in evidence["untrusted_text"]
-            plan = dict(PLAN, document=evidence["document"], fields={**PLAN["fields"], "open": "1"})
-            return _tool_response([("write_quote_plan", {"plan": json.dumps(plan)})])
-        if len(calls) == 5:
-            assert not evidence["ok"] and "重复" in evidence["message"]
-            doc = json.loads(calls[3]["messages"][-1]["content"])["document"]
-            plan = dict(PLAN, document=doc)
+            assert not result["ok"] and "重复" in result["message"]
             return _tool_response(
-                [("write_quote_plan", {"plan": json.dumps(plan)}), ("check_quote_schema", {})]
+                [("write_quote_plan", {"plan": json.dumps(PLAN)}), ("check_quote_schema", {})]
             )
-        return _text_response("参考工程只提供字段说明。已检查样例，尚未实测。")
+        assert result["status"] == "PASS"
+        return _text_response("尚未实测，请安排一日观察。")
 
     ai_agent.register_transport(key, httpx.MockTransport(send))
     try:
         result = ai_agent.run_agent_round(key, "30天后实时数据源到期，帮我写个替代品", _config())
     finally:
         ai_agent._TRANSPORTS.pop(key, None)
-    assert result["status"] == "completed" and result["cards"][-1]["status_text"] == "PASS", result
-    assert "fixture-only" not in str(list_messages(key)) and len(calls) == 6
+    assert result["status"] == "completed" and len(calls) == 4, result
     assert "请提供网址和代码" not in str(list_messages(key))
     source = tools.draft_path("quote_" + key).read_text()
     plan = json.loads(source)
     assert plan["source"] == "wire" and plan["fields"] == PLAN["fields"]
-    assert plan["evidence"]["title"] == "实时快照" and len(plan["evidence"]["digest"]) == 64
-    assert "fixture-only" not in source and realtime_source() == "tencent"
+    assert "evidence" not in plan and realtime_source() == "tencent"
 
 
-def test_evidence_is_scoped_and_model_cannot_authorize_network(profile, monkeypatch):
-    desk, key = research(monkeypatch)
-    args = {"plan": json.dumps(dict(PLAN, document=key)), "provider_id": ID}
-    for extra in [{}, {"desk": ReferenceDesk()}, {"desk": desk, "limits": ["qt_text"]}]:
-        assert not tools.execute_tool("write_quote_plan", {**args, **extra})["ok"]
+def test_declaration_is_not_a_verdict_and_model_cannot_authorize_network(profile, monkeypatch):
+    monkeypatch.setattr(quote_transport, "_get", _docs)
+    desk, key = read_user_page(monkeypatch)
+    args = {"plan": json.dumps(PLAN), "provider_id": ID}
     for change in [
-        {"document": "unread"},
         {"evidence": desk.receipt(key)},
+        {"document": key},
         {"endpoint": "https://127.0.0.1/x="},
         {"endpoint": ENDPOINT + "?key=xx"},
         {"endpoint": ENDPOINT.replace("https", "http")},
-        {"endpoint": ENDPOINT.replace("qt.gtimg.cn", "hq.sinajs.cn")},
+        {"endpoint": ENDPOINT.replace("qt.gtimg.cn", "evil.example")},
         {"code": "anything"},
     ]:
-        plan = {**PLAN, "document": key, **change}
+        plan = {**PLAN, **change}
         assert not tools.execute_tool(
-            "write_quote_plan", {**args, "desk": desk, "plan": json.dumps(plan)}
+            "write_quote_plan", {**args, "plan": json.dumps(plan)}
         )["ok"]
     assert not tools.draft_path(ID).exists()
-    assert not desk.run("search_source_docs", {"project": "https://example.org", "keyword": "abc"})[
-        "ok"
-    ]
-    assert not desk.run("read_source_doc", {"document": "https://example.org"})["ok"]
+    assert not ReferenceDesk(approved_urls=(PAGE_URL,)).run("unknown", {})["ok"]
+    assert not ReferenceDesk().run("read_user_source_url", {"url": PAGE_URL})["ok"]
+    # Reading a page is not evidence: an offline PASS cannot complete without observation.
+    assert tools.execute_tool("write_quote_plan", args)["smoke_check"]["passed"]
+    assert not tools.checked_draft_summary(
+        ID, [{"stage": "mapping", "provider_id": ID, "source_hash": write_wire(monkeypatch),
+              "smoke_check": {"passed": True}}]
+    )
 
 
 def simulate_day(monkeypatch, manager, provider, digest, *, mismatch=False, ready_at=None):
@@ -313,57 +293,43 @@ def test_wire_observation_and_activation_reuse_only_approved_version(db, profile
     assert quote_plan.selected_feed().endpoint == ENDPOINT
 
 
-def test_official_docs_only_not_token_or_live_quotes(db, profile, monkeypatch):
+def test_tushare_requires_local_permission_not_document_evidence(db, profile, monkeypatch):
     from quantide.service import data_source_access
     from quantide.service.ai_round_context import round_messages
     from quantide.service.ai_workbench import PROFILES
 
-    def docs(host, target):
-        assert host == "tushare.pro"
-        if target == "/document/2":
-            return '<a href="/document/2?doc_id=372">实时日线</a>'.encode()
-        assert target == "/document/2?doc_id=372"
-        return (
-            "<h2>A股实时日线</h2>" + "官方测试说明：开盘价、时间、成交量及权限检查。" * 6
-        ).encode()
-
-    fetch = Mock(side_effect=docs)
+    fetch = Mock(side_effect=AssertionError("no document fetch"))
     monkeypatch.setattr(quote_transport, "_get", fetch)
-    desk = ReferenceDesk()
-    (doc,) = desk.run("search_source_docs", {"project": "tushare", "keyword": "实时"})["documents"]
     args = {
-        "plan": json.dumps({"source": "tushare", "document": doc}),
-        "desk": desk,
+        "plan": json.dumps({"source": "tushare"}),
         "provider_id": ID,
         "limits": ["tencent"],
     }
-    assert not tools.execute_tool("write_quote_plan", args)["ok"]
-    assert desk.run("read_source_doc", {"document": doc})["ok"]
     monkeypatch.setattr(data_source_access, "cached_quote_access", lambda token: False)
     assert not tools.execute_tool("write_quote_plan", args)["ok"]
     monkeypatch.setattr(data_source_access, "cached_quote_access", lambda token: True)
     assert tools.execute_tool("write_quote_plan", args)["smoke_check"]["passed"]
-    assert fetch.call_count == 2
+    assert not fetch.called
     key = create_session(artifact_kind="quote_provider", active_factor_id=ID)["session_id"]
-    assert "doc_id=372" not in str(round_messages(key, "继续", PROFILES["quote_provider"]))
+    context = str(round_messages(key, "继续", PROFILES["quote_provider"]))
+    assert "read_user_source_url" in context and "search_source_docs" not in context
 
 
 def test_reference_limits_and_refusal(monkeypatch):
-    desk = ReferenceDesk()
     fetch = Mock(side_effect=TimeoutError("private-info"))
     monkeypatch.setattr(quote_transport, "_get", fetch)
+    monkeypatch.setattr("quantide.service.source_references.validate_public_url", lambda u: "93.184.216.34")
+    desk = ReferenceDesk(approved_urls=(PAGE_URL,))
     for _ in range(7):
-        result = desk.run("search_source_docs", {"project": "axdata", "keyword": "test"})
+        result = desk.run("read_user_source_url", {"url": PAGE_URL})
         assert not result["ok"] and "private-info" not in str(result)
     assert fetch.call_count == 6 and "次数" in result["message"]
     assert not desk.run("unknown", {})["ok"]
 
 
 def test_json_wire_sample_and_bad_repair_do_not_replace_good_draft(profile, monkeypatch):
-    desk, key = research(monkeypatch)
     plan = dict(
         PLAN,
-        document=key,
         separator="",
         prefix="",
         symbol_style="suffix",
@@ -375,9 +341,7 @@ def test_json_wire_sample_and_bad_repair_do_not_replace_good_draft(profile, monk
     )
 
     def write(candidate):
-        return tools.execute_tool(
-            "write_quote_plan", {"provider_id": ID, "plan": json.dumps(candidate), "desk": desk}
-        )
+        return tools.execute_tool("write_quote_plan", {"provider_id": ID, "plan": json.dumps(candidate)})
 
     digest = write(plan)["source_hash"]
     path = tools.draft_path(ID)

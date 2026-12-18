@@ -12,7 +12,15 @@ from quantide.data.sqlite import db
 
 SESSION_TABLE = "ai_studio_sessions"
 MESSAGE_TABLE = "ai_studio_messages"
-SESSION_STATUSES = {"idle", "running", "cancelling", "cancelled", "failed", "completed"}
+SESSION_STATUSES = {
+    "idle",
+    "running",
+    "cancelling",
+    "cancelled",
+    "failed",
+    "completed",
+    "awaiting_confirmation",
+}
 #: Workbench artifact families; a session keeps its kind for its whole life.
 ARTIFACT_KINDS = {"factor", "data_provider", "quote_provider", "strategy"}
 MESSAGE_ROLES = {"system", "user", "assistant", "tool"}

@@ -102,8 +102,8 @@ def test_every_profile_exposes_only_its_own_tool_set():
         "save_preset_and_run_ablation",
     }
     assert names["data_provider"] == {
-        "search_source_docs",
-        "read_source_doc",
+        "read_user_source_url",
+        "install_provider_dependencies",
         "write_provider_plugin",
         "run_provider_wind_tunnel",
         "register_provider",
@@ -121,9 +121,10 @@ def test_no_profile_offers_a_shell_or_arbitrary_url_tool():
     for profile in PROFILES.values():
         for item in profile.schemas:
             name = item["function"]["name"]
-            assert "shell" not in name and "url" not in name and "command" not in name
             properties = item["function"]["parameters"].get("properties", {})
-            assert "url" not in properties and "path" not in properties
+            assert "url" not in properties or name == "read_user_source_url"
+            assert "path" not in properties
+            assert "shell" not in name and "command" not in name
 
 
 def test_profile_for_unknown_kind_is_refused():
@@ -150,7 +151,8 @@ def test_provider_prompt_only_names_variables_never_values(studio_db, monkeypatc
     system = seen["body"]["messages"][0]["content"]
     assert "数据源接入助手" in system
     assert "env_requirements" in system
-    assert "Path(__file__).with_name" in system and "env_requirements=()" in system
+    assert "read_user_source_url" in system and "install_provider_dependencies" in system
+    assert "会话页面会先请用户确认" in system
     assert "sk-workbench-secret-4321" not in json.dumps(seen["body"])
     tool_names = {item["function"]["name"] for item in seen["body"]["tools"]}
     assert tool_names == set(PROFILES["data_provider"].handlers)

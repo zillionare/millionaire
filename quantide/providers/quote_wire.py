@@ -123,16 +123,11 @@ def validate(plan: Row) -> Row:
         "symbol_style",
         "fields",
         "sample",
-        "evidence",
         *UNITS,
     }
-    if set(plan) != keys or not all(
-        isinstance(plan[k], str) for k in keys - {"fields", "evidence"}
-    ):
+    if set(plan) != keys or not all(isinstance(plan[k], str) for k in keys - {"fields"}):
         raise QuoteError("行情声明字段不完整或类型不正确。")
     origin(plan["endpoint"])
-    if not isinstance(plan["evidence"], dict) or not plan["evidence"].get("digest"):
-        raise QuoteError("方案缺少查阅记录。")
     fields = plan["fields"]
     if not isinstance(fields, dict) or set(fields) != set(FIELDS):
         raise QuoteError("每个标准行情字段都需要映射。")

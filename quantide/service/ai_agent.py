@@ -2,26 +2,35 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextvars
-import queue
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any
 
 import httpx
 from loguru import logger
 
-from quantide.service import source_references
+from quantide.service import ai_url_gate, source_references, source_url_confirm
 from quantide.service.ai_assistant import (
     AIAssistantConfig,
     load_ai_assistant_config,
-    redact_secrets,
 )
 from quantide.service.ai_cards import build_card as _card
-from quantide.service.ai_factor_tools import TOOL_SCHEMAS, AIToolError, execute_tool
+from quantide.service.ai_chat_client import (
+    _PROTOCOL_CACHE as _PROTOCOL_CACHE,
+)
+from quantide.service.ai_chat_client import (
+    AIChatClient as AIChatClient,
+)
+from quantide.service.ai_chat_client import (
+    AIClientError as AIClientError,
+)
+from quantide.service.ai_chat_client import (
+    _await_request as _await_request,
+)
+from quantide.service.ai_factor_tools import AIToolError, execute_tool
 from quantide.service.ai_progress import (
     MODEL_BUDGET_STOP,
     append_repair_cards,
@@ -30,18 +39,6 @@ from quantide.service.ai_progress import (
     smoke_blocked_result,
     smoke_rejected,
     tool_message,
-)
-from quantide.service.ai_protocol import (
-    DetectedProtocol,
-    chat_payload,
-    chat_url,
-    parse_chat_message,
-    parse_responses_message,
-    request_headers,
-    response_error_detail,
-    responses_payload,
-    responses_url,
-    unsupported_protocol,
 )
 from quantide.service.ai_protocol import tool_call_parts as _tool_call_parts
 from quantide.service.ai_provider_context import (
@@ -66,7 +63,6 @@ from quantide.service.quote_replay import Repair
 
 # Checked before each model request; in-flight calls retain their own hard budgets.
 _ROUND_BUDGET_SECONDS = 300.0
-_PROTOCOL_CACHE: dict[tuple[str, str], str] = {}
 
 #: The factor prompt is the default for every factor-kind session; the
 #: workbench module owns it so all profiles live in one place.
@@ -83,199 +79,6 @@ _PHASE: dict[str, str] = {}
 _CURRENT_PROFILE: contextvars.ContextVar[WorkbenchProfile | None] = contextvars.ContextVar(
     "workbench_profile", default=None
 )
-
-
-class AIClientError(RuntimeError):
-    """Credential-safe model call failure."""
-
-    def __init__(self, code: str, message: str, status_code: int | None = None) -> None:
-        super().__init__(message)
-        self.code = code
-        self.status_code = status_code
-
-
-class AIChatClient:
-    """Small synchronous Chat Completions client with structured tools."""
-
-    def __init__(
-        self,
-        config: AIAssistantConfig,
-        *,
-        transport: httpx.BaseTransport | None = None,
-        schemas: list[dict[str, Any]] | None = None,
-    ) -> None:
-        self.config = config
-        self.transport = transport
-        self.schemas = TOOL_SCHEMAS if schemas is None else schemas
-
-    def _cache_key(self) -> tuple[str, str]:
-        return (self.config.base_url, self.config.model)
-
-    def _protocols(self) -> list[DetectedProtocol]:
-        if self.config.api_protocol != "auto":
-            return [self.config.api_protocol]
-        cached = _PROTOCOL_CACHE.get(self._cache_key())
-        if cached == "chat_completions":
-            return ["chat_completions"]
-        if cached == "responses":
-            return ["responses"]
-        return ["chat_completions", "responses"]
-
-    def chat(
-        self, messages: list[dict[str, Any]], cancel: threading.Event | None = None
-    ) -> dict[str, Any]:
-        last: AIClientError | None = None
-        for protocol in self._protocols():
-            try:
-                return self._request(protocol, messages, cancel)
-            except AIClientError as exc:
-                if exc.code != "unsupported_protocol":
-                    raise
-                last = exc
-        if last is not None:
-            raise last
-        raise AIClientError("incompatible", "端点没有可用的模型协议。")
-
-    def _request(
-        self,
-        protocol: DetectedProtocol,
-        messages: list[dict[str, Any]],
-        cancel: threading.Event | None,
-    ) -> dict[str, Any]:
-        headers = request_headers(self.config.api_key)
-        if protocol == "chat_completions":
-            url = chat_url(self.config.base_url)
-            payload = chat_payload(self.config.model, messages, self.schemas, temperature=0.2)
-        else:
-            url = responses_url(self.config.base_url)
-            payload = responses_payload(self.config.model, messages, self.schemas, temperature=0.2)
-        try:
-            response = self._post(url, headers, payload, cancel)
-        except httpx.TimeoutException as exc:
-            raise AIClientError("timeout", "模型请求超时。") from exc
-        except httpx.RequestError as exc:
-            message = redact_secrets(str(exc), self.config.api_key)
-            raise AIClientError("unreachable", f"模型端点不可达：{message}") from exc
-        if response.status_code >= 400:
-            error_message = _safe_http_error(response, self.config.api_key)
-            if unsupported_protocol(response, protocol):
-                raise AIClientError("unsupported_protocol", error_message, response.status_code)
-            code = "auth_failed" if response.status_code in {401, 403} else "http_error"
-            if response.status_code == 429:
-                code = "rate_limited"
-            raise AIClientError(code, error_message, response.status_code)
-        try:
-            body = response.json()
-        except ValueError as exc:
-            raise AIClientError("incompatible", "模型响应不是合法 JSON。") from exc
-        if not isinstance(body, dict):
-            raise AIClientError("incompatible", "模型响应 JSON 不是对象。")
-        try:
-            assistant_message = (
-                parse_chat_message(body)
-                if protocol == "chat_completions"
-                else parse_responses_message(body)
-            )
-        except ValueError as exc:
-            raise AIClientError("incompatible", f"模型响应不兼容：{exc}") from exc
-        _PROTOCOL_CACHE[self._cache_key()] = protocol
-        return assistant_message
-
-    def _http_client(self) -> httpx.Client:
-        return httpx.Client(
-            timeout=float(self.config.timeout_seconds),
-            trust_env=False,
-            transport=self.transport,
-        )
-
-    def _post(
-        self,
-        url: str,
-        headers: dict[str, str],
-        payload: dict[str, Any],
-        cancel: threading.Event | None,
-    ) -> httpx.Response:
-        """POST with a cancellable async socket when a stop event is supplied."""
-        if cancel is None:
-            with self._http_client() as client:
-                return client.post(url, headers=headers, json=payload)
-        results: queue.Queue[tuple[str, Any]] = queue.Queue()
-        holder: dict[str, Any] = {}
-
-        async def _request() -> httpx.Response:
-            holder["loop"] = asyncio.get_running_loop()
-            holder["task"] = asyncio.current_task()
-            async with httpx.AsyncClient(
-                timeout=float(self.config.timeout_seconds),
-                trust_env=False,
-                transport=cast(Any, self.transport),
-            ) as client:
-                return await client.post(url, headers=headers, json=payload)
-
-        def _run() -> None:
-            try:
-                results.put(("ok", asyncio.run(_request())))
-            except BaseException as exc:  # cross-thread transport failure
-                results.put(("error", exc))
-
-        worker = threading.Thread(target=_run, daemon=True, name="ai-model-request")
-        worker.start()
-        return _await_request(worker, results, holder, cancel)
-
-
-def _cancel_async_request(holder: dict[str, Any]) -> bool:
-    loop = holder.get("loop")
-    task = holder.get("task")
-    if loop is None or task is None:
-        return False
-    try:
-        loop.call_soon_threadsafe(task.cancel)
-    except RuntimeError:
-        return False
-    return True
-
-
-def _read_request_event(
-    worker: threading.Thread, results: queue.Queue[tuple[str, Any]]
-) -> tuple[str, Any] | None:
-    try:
-        return results.get(timeout=0.05)
-    except queue.Empty:
-        if not worker.is_alive():
-            raise AIClientError("incompatible", "模型请求线程异常结束。") from None
-        return None
-
-
-def _await_request(
-    worker: threading.Thread,
-    results: queue.Queue[tuple[str, Any]],
-    holder: dict[str, Any],
-    cancel: threading.Event,
-) -> httpx.Response:
-    while True:
-        if cancel.is_set():
-            # The worker may not have published its loop/task yet. Re-issue the
-            # thread-safe cancellation until the request holder is ready.
-            _cancel_async_request(holder)
-            if not worker.is_alive():
-                worker.join(timeout=2)
-                raise AIClientError("cancelled", "模型请求已取消。")
-        event = _read_request_event(worker, results)
-        if event is None:
-            continue
-        if cancel.is_set():
-            worker.join(timeout=2)
-            raise AIClientError("cancelled", "模型请求已取消。")
-        kind, value = event
-        if kind == "error":
-            raise value
-        return cast(httpx.Response, value)
-
-
-def _safe_http_error(response: httpx.Response, api_key: str) -> str:
-    detail = response_error_detail(response) or f"HTTP {response.status_code}"
-    text = redact_secrets(detail, api_key)
-    return text
 
 
 def _execute(name: str, arguments: dict[str, Any], cancel: threading.Event) -> dict[str, Any]:
@@ -664,6 +467,7 @@ def _summary_stop(state: _RoundState, message: str) -> dict[str, Any]:
     if state.profile.kind == "quote_provider":
         if summary := checked_draft_summary(state.active_factor_id, state.cards):
             return _finish_state(state, "completed", summary)
+        return _fail_state(state, "实时行情源未生成并验证可写入的插件，不能报告为完成。")
     if completed_study(state.cards):
         return _finish_state(
             state, "completed", "风洞已通过，IC 研究已完成。模型未能总结，请查看结果卡片。"
@@ -693,24 +497,19 @@ def _model_turn(
     return message, None
 
 
-def _run_loop(
+def _new_round_state(
     session_id: str,
     user_text: str,
     config: AIAssistantConfig,
     cancel: threading.Event,
-    generation: object | None = None,
-    autorounds: int | None = None,
-    retry_wind: bool = False,
-    replay: Repair | None = None,
-) -> dict[str, Any]:
-    transport = _TRANSPORTS.get(session_id)
-    profile = profile_for((get_session(session_id) or {}).get("artifact_kind"))
-    _CURRENT_PROFILE.set(profile)
-    schemas = profile.schemas
-    if replay:
-        schemas = [s for s in schemas if s["function"]["name"] == profile.write_tool]
-    client = AIChatClient(config, transport=transport, schemas=schemas)
-    state = _RoundState(
+    *,
+    generation: object | None,
+    autorounds: int | None,
+    retry_wind: bool,
+    replay: Repair | None,
+    profile: WorkbenchProfile,
+) -> _RoundState:
+    return _RoundState(
         session_id=session_id,
         config=config,
         cancel=cancel,
@@ -723,7 +522,48 @@ def _run_loop(
         active_factor_id=_current_factor_id(session_id),
         recheck_only=retry_wind,
         replay=replay,
+        references=source_references.ReferenceDesk(
+            approved_urls=source_url_confirm.approved_urls(session_id)
+        ),
     )
+
+
+def _round_client(
+    config: AIAssistantConfig, session_id: str, profile: WorkbenchProfile, replay: Repair | None
+) -> AIChatClient:
+    schemas = profile.schemas
+    if replay:
+        schemas = [s for s in schemas if s["function"]["name"] == profile.write_tool]
+    return AIChatClient(config, transport=_TRANSPORTS.get(session_id), schemas=schemas)
+
+
+def _run_loop(
+    session_id: str,
+    user_text: str,
+    config: AIAssistantConfig,
+    cancel: threading.Event,
+    generation: object | None = None,
+    autorounds: int | None = None,
+    retry_wind: bool = False,
+    replay: Repair | None = None,
+) -> dict[str, Any]:
+    profile = profile_for((get_session(session_id) or {}).get("artifact_kind"))
+    _CURRENT_PROFILE.set(profile)
+    client = _round_client(config, session_id, profile, replay)
+    state = _new_round_state(
+        session_id,
+        user_text,
+        config,
+        cancel,
+        generation=generation,
+        autorounds=autorounds,
+        retry_wind=retry_wind,
+        replay=replay,
+        profile=profile,
+    )
+    gate = ai_url_gate.url_confirmation_gate(state, user_text)
+    if gate is not None:
+        return gate
     if profile.kind == "data_provider" and realtime_request(state.messages):
         return _finish_state(state, "completed", REALTIME_GUIDANCE)
     if retry_wind and profile.kind == "factor":
@@ -783,6 +623,7 @@ def run_agent_round(
     autorounds: int | None = None,
     retry_wind: bool = False,
     replay: Repair | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Run one synchronous bounded agent round; useful to workers and tests."""
     if get_session(session_id) is None:
@@ -802,7 +643,7 @@ def run_agent_round(
 
     def _start() -> None:
         if _RUNNING.get(session_id) is not generation:
-            _begin_round(session_id, generation, text)
+            _begin_round(session_id, generation, text, append_user=not resume)
 
     started = _commit_if_current(session_id, generation, _start)
     if not started:
@@ -850,10 +691,13 @@ def _release_round(
             _CANCELLED.pop(session_id, None)
 
 
-def _begin_round(session_id: str, generation: object, text: str) -> None:
+def _begin_round(
+    session_id: str, generation: object, text: str, *, append_user: bool = True
+) -> None:
     _RUNNING[session_id] = generation
     update_session(session_id, status="running")
-    append_message(session_id, "user", text)
+    if append_user:
+        append_message(session_id, "user", text)
 
 
 def start_agent_round(
@@ -865,6 +709,7 @@ def start_agent_round(
     retry_wind: bool = False,
     replay: Repair | None = None,
     require_idle: bool = False,
+    resume: bool = False,
 ) -> threading.Event:
     """Start one background agent round and return its cancellation event."""
     event = threading.Event()
@@ -904,7 +749,7 @@ def start_agent_round(
         _ROUND_THREADS[session_id] = thread
         try:
             if _GENERATION.get(session_id) is generation:
-                _begin_round(session_id, generation, user_text)
+                _begin_round(session_id, generation, user_text, append_user=not resume)
             thread.start()
         except BaseException:
             _release_round(session_id, event, generation, thread)

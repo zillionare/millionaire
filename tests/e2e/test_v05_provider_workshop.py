@@ -278,6 +278,8 @@ def test_web_provider_studio_closed_loop_with_mock_model() -> None:
         assert all(_PROVIDER_TOKEN not in payload for payload in payloads)
         tool_names = {item["function"]["name"] for item in server.state.requests[0]["tools"]}
         assert tool_names == {
+            "read_user_source_url",
+            "install_provider_dependencies",
             "write_provider_plugin",
             "run_provider_wind_tunnel",
             "register_provider",
