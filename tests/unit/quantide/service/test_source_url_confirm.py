@@ -357,3 +357,60 @@ def test_agent_receives_only_approved_urls_in_desk(monkeypatch):
     names = {item["function"]["name"] for item in PROFILES["quote_provider"].schemas}
     assert names == {"write_quote_plan", "check_quote_schema", "read_user_source_url"}
     assert "继续" in seen["messages"][-1]["content"]
+
+
+def test_queued_url_message_keeps_original_bubble_without_duplicate_on_approve():
+    from quantide.service import ai_url_gate
+    from quantide.service.ai_studio_store import list_messages
+
+    key = _session("data_provider")
+    url = "https://docs.example.org/guide"
+    message = f"请用 {url} 接入历史数据源"
+    assert ai_url_gate.queue_confirmation(key, "data_provider", message)
+    messages = list_messages(key)
+    assert [(m["role"], m["content"]) for m in messages] == [("user", message)]
+
+    def handler(request):
+        body = json.loads(request.content)["messages"]
+        assert [m["content"] for m in body if m["role"] == "user"] == [message]
+        return httpx.Response(
+            200, json={"choices": [{"message": {"role": "assistant", "content": "已开始处理"}}]}
+        )
+
+    confirm.approve_pending(key)
+    ai_agent.register_transport(key, httpx.MockTransport(handler))
+    try:
+        result = ai_agent.run_agent_round(key, message, _config(), resume=True)
+    finally:
+        ai_agent._TRANSPORTS.pop(key, None)
+    assert result["status"] == "completed"
+    stored = list_messages(key)
+    assert [m["role"] for m in stored].count("user") == 1
+    assert stored[0]["content"] == message
+    assert stored[-1]["content"] == "已开始处理"
+
+
+def test_aborting_a_queued_url_keeps_the_original_user_message(monkeypatch):
+    with system_settings_e2e_session() as fixture:
+        client = fixture.client
+        client.post("/system/ai/save", data=FORM)
+        monkeypatch.setattr(
+            "quantide.web.pages.factors_studio.start_agent_round",
+            lambda *a, **k: pytest.fail("abort must not start the model"),
+        )
+        sid = client.post(
+            "/factors/studio/sessions", data={"kind": "data_provider"}, follow_redirects=False
+        ).headers["location"].split("session_id=")[1]
+        message = "请看 https://docs.example.org/a 的说明"
+        page = client.post(f"/factors/studio/sessions/{sid}/messages", data={"message": message})
+        assert page.text.count(message) >= 1 and "studio-url-confirm" in page.text
+        client.post(
+            f"/factors/studio/sessions/{sid}/url-confirm/reject", data={}, follow_redirects=False
+        )
+        from quantide.service.ai_studio_store import list_messages
+
+        stored = list_messages(sid)
+        assert stored[0]["role"] == "user" and stored[0]["content"] == message
+        assert any("已中止" in row["content"] for row in stored if row["role"] == "assistant")
+        after = client.get(f"/factors/studio/?session_id={sid}").text
+        assert message in after and "已中止" in after

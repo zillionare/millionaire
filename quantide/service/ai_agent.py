@@ -465,9 +465,11 @@ def _handle_calls(state: _RoundState, tool_calls: list[dict[str, Any]]) -> dict[
 
 def _summary_stop(state: _RoundState, message: str) -> dict[str, Any]:
     if state.profile.kind == "quote_provider":
+        if message.startswith("模型调用失败："):
+            return _fail_state(state, message)
         if summary := checked_draft_summary(state.active_factor_id, state.cards):
             return _finish_state(state, "completed", summary)
-        return _fail_state(state, "实时行情源未生成并验证可写入的插件，不能报告为完成。")
+        return _fail_state(state, "实时行情源未生成并验证可写入的行情接入方案，不能报告为完成。")
     if completed_study(state.cards):
         return _finish_state(
             state, "completed", "风洞已通过，IC 研究已完成。模型未能总结，请查看结果卡片。"

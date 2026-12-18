@@ -589,3 +589,26 @@ def test_workshop_is_a_top_level_destination_and_keeps_session_kinds():
         fragment = client.get(url, headers={"HX-Request": "true"})
         tree = lxml.html.fromstring(fragment.text)
         assert tree.xpath("//aside[@hx-swap-oob='true']//*[@id='studio-sidebar']")
+
+
+def test_empty_provider_sessions_prompt_for_public_docs_or_github_urls() -> None:
+    with system_settings_e2e_session() as session:
+        session.client.post("/system/ai/save", data=FORM, follow_redirects=False)
+        for kind, label in (("data_provider", "历史数据源"), ("quote_provider", "实时行情源")):
+            created = session.client.post(
+                "/factors/studio/sessions", data={"kind": kind}, follow_redirects=False
+            )
+            url = created.headers["location"]
+            tree = lxml.html.fromstring(session.client.get(url).text)
+            thread = tree.get_element_by_id("studio-thread")
+            text = thread.text_content()
+            assert "公开" in text and "文档" in text
+            assert "GitHub" in text and "网址" in text
+            assert "确认" in text and "密钥" in text
+            placeholder = tree.xpath("//textarea[@name='message']/@placeholder")[0]
+            assert "GitHub" in placeholder and "网址" in placeholder
+            assert "AkShare" not in text and "akfamily" not in text.lower()
+            assert "AkShare" not in placeholder and "akfamily" not in placeholder.lower()
+            if kind == "data_provider":
+                assert "本地 CSV" not in placeholder and "从本地 CSV" not in text
+                assert "确认前不会读取" in text

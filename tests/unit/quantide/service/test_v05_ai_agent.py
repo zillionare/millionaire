@@ -1154,3 +1154,86 @@ def test_background_phase_follows_real_round_and_clears_on_completion(db, monkey
     assert not ai_agent.session_phase(key)
     assert phases == ["思考中", "风洞校验中", "计算 IC 中", "思考中"]
     assert get_session(key)["status"] == "completed"
+
+
+def test_quote_provider_keeps_real_model_failure_message(db, monkeypatch) -> None:
+    ensure_ai_studio_tables()
+    session_id = create_session("quote failure", artifact_kind="quote_provider")["session_id"]
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("All connection attempts failed")
+
+    register_transport(session_id, httpx.MockTransport(handler))
+    try:
+        result = run_agent_round(session_id, "帮我找实时行情替代方案", _config())
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+    assert result["status"] == "failed"
+    assert "模型调用失败：" in result["content"]
+    assert "模型端点不可达" in result["content"]
+    assert "未生成并验证可写入" not in result["content"]
+    assert "未生成并验证可写入" not in str(latest_assistant_cards(session_id))
+    assert get_session(session_id)["status"] == "failed"
+
+
+def test_chat_client_unreachable_hint_detects_nested_errno_65() -> None:
+    from quantide.service.ai_chat_client import AIChatClient, AIClientError
+
+    inner = OSError(65, "No route to host")
+    wrapped = httpx.ConnectError("All connection attempts failed")
+    wrapped.__cause__ = inner
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise wrapped
+
+    client = AIChatClient(
+        AIAssistantConfig(
+            provider_preset="custom",
+            base_url="http://192.168.1.20:11434/v1",
+            model="local",
+            api_protocol="chat_completions",
+        ),
+        transport=httpx.MockTransport(handler),
+        schemas=[],
+    )
+    with pytest.raises(AIClientError) as exc:
+        client.chat([{"role": "user", "content": "hi"}])
+    assert exc.value.code == "unreachable"
+    assert "模型端点不可达" in str(exc.value)
+    assert "本地网络" in str(exc.value) and "MillionaireService" in str(exc.value)
+
+    plain = AIChatClient(
+        AIAssistantConfig(
+            provider_preset="custom",
+            base_url="http://192.168.1.20:11434/v1",
+            model="local",
+            api_protocol="chat_completions",
+        ),
+        transport=httpx.MockTransport(
+            lambda _request: (_ for _ in ()).throw(
+                httpx.ConnectError("All connection attempts failed")
+            )
+        ),
+        schemas=[],
+    )
+    with pytest.raises(AIClientError) as exc2:
+        plain.chat([{"role": "user", "content": "hi"}])
+    assert exc2.value.code == "unreachable"
+    assert "本地网络" in str(exc2.value)
+    remote = AIChatClient(
+        AIAssistantConfig(
+            provider_preset="custom",
+            base_url="https://api.example.com/v1",
+            model="remote",
+            api_protocol="chat_completions",
+        ),
+        transport=httpx.MockTransport(
+            lambda _request: (_ for _ in ()).throw(
+                httpx.ConnectError("All connection attempts failed")
+            )
+        ),
+        schemas=[],
+    )
+    with pytest.raises(AIClientError) as exc3:
+        remote.chat([{"role": "user", "content": "hi"}])
+    assert "本地网络" not in str(exc3.value)

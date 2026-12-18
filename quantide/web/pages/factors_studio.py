@@ -451,7 +451,7 @@ def _conversation_flow(session: dict[str, Any], factor_id: str, running: bool) -
                 Div("理解需求 · 已完成", cls="text-xs text-gray-500", data_step="understand")
             )
     if not items:
-        return P("输入需求开始。", cls="mt-4 text-sm text-gray-500")
+        return _empty_session_hint(_kind_of(session))
     return Div(*items, cls="mt-4 space-y-4")
 
 
@@ -669,9 +669,29 @@ _KIND_TITLES = {
 }
 _KIND_COMPOSER_HINTS = {
     "factor": "描述因子想法，例如：写一个 20 日缩量反转因子，并按证券分组计算",
-    "data_provider": "描述历史数据源，例如：从本地 CSV 读取 ST 状态。",
-    "quote_provider": "例如：演示到期后我还想继续跑仿真，帮我找个替代方案。请勿发送密钥。",
+    "data_provider": (
+        "请直接粘贴公开的官方文档网址或 GitHub 仓库网址，"
+        "例如公开财经数据文档或开源数据仓库主页。"
+        "提交后页面会先请你确认，确认前不会读取网页；请勿发送密码或密钥。"
+    ),
+    "quote_provider": (
+        "可提供公开的行情接口文档网址或 GitHub 仓库网址，也可描述替换需求。"
+        "提交网址后需先在页面确认再读取；请勿发送密钥。"
+    ),
     "strategy": "描述策略，例如：写一个 30 分钟放量突破策略，只做已闭合 bar",
+}
+_EMPTY_SESSION_HINTS = {
+    "factor": "输入需求开始。",
+    "strategy": "输入需求开始。",
+    "data_provider": (
+        "请直接提供公开的官方文档网址或 GitHub 仓库网址（例如公开财经数据文档或开源数据仓库主页），"
+        "我会根据文档接入历史数据源。提交网址后，页面会先弹出安全确认，"
+        "确认前不会读取网页内容；请勿发送密码或密钥。"
+    ),
+    "quote_provider": (
+        "可提供公开的行情接口文档网址或 GitHub 仓库网址，也可以直接说明替换需求。"
+        "提交网址后，需要先在页面确认再读取；请勿发送密钥。"
+    ),
 }
 _ARTIFACT_LABELS = {
     "factor": "因子",
@@ -683,6 +703,11 @@ _ARTIFACT_LABELS = {
 
 def _kind_of(session: dict[str, Any] | None) -> str:
     return str((session or {}).get("artifact_kind") or "factor")
+
+
+def _empty_session_hint(kind: str) -> Any:
+    text = _EMPTY_SESSION_HINTS.get(kind, _EMPTY_SESSION_HINTS["factor"])
+    return P(text, cls="mt-4 text-sm text-gray-500")
 
 
 def _active_session(req: Request) -> dict[str, Any]:

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import queue
 import threading
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -25,6 +27,70 @@ from quantide.service.ai_protocol import (
 )
 
 _PROTOCOL_CACHE: dict[tuple[str, str], str] = {}
+
+
+def _exception_chain(exc: BaseException) -> list[BaseException]:
+    """Walk explicit and implicit causes without looping on shared exceptions."""
+    seen: set[int] = set()
+    chain: list[BaseException] = []
+    pending: list[BaseException] = [exc]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        chain.append(current)
+        for child in _child_exceptions(current):
+            pending.append(child)
+    return chain
+
+
+def _child_exceptions(exc: BaseException) -> list[BaseException]:
+    children = [child for child in (exc.__cause__, exc.__context__) if child is not None]
+    nested = getattr(exc, "exceptions", None)
+    if isinstance(nested, (list, tuple)):
+        children.extend(item for item in nested if isinstance(item, BaseException))
+    return children
+
+
+def _chain_hits_local_network(exc: BaseException) -> bool:
+    for item in _exception_chain(exc):
+        errno = getattr(item, "errno", None)
+        text = str(item)
+        if errno == 65 or "No route to host" in text or "Errno 65" in text:
+            return True
+    return False
+
+
+def _targets_local_network(base_url: str) -> bool:
+    try:
+        host = (urlsplit(str(base_url or "")).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".local"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        # A bare hostname is not provably local; only explicit local names and IPs get this hint.
+        return False
+    return bool(
+        address.is_private or address.is_loopback or address.is_link_local or address.is_unspecified
+    )
+
+
+def _unreachable_hint(exc: BaseException, base_url: str) -> str:
+    hits_local = _chain_hits_local_network(exc) or (
+        "All connection attempts failed" in str(exc) and _targets_local_network(base_url)
+    )
+    if not hits_local:
+        return ""
+    return (
+        " 若服务端是 macOS，请在「系统设置 > 隐私与安全性 > 本地网络」中"
+        "允许 MillionaireService，然后重试。"
+    )
 
 
 class AIClientError(RuntimeError):
@@ -97,7 +163,8 @@ class AIChatClient:
             raise AIClientError("timeout", "模型请求超时。") from exc
         except httpx.RequestError as exc:
             message = redact_secrets(str(exc), self.config.api_key)
-            raise AIClientError("unreachable", f"模型端点不可达：{message}") from exc
+            hint = _unreachable_hint(exc, self.config.base_url)
+            raise AIClientError("unreachable", f"模型端点不可达：{message}{hint}") from exc
         if response.status_code >= 400:
             error_message = _safe_http_error(response, self.config.api_key)
             if unsupported_protocol(response, protocol):
