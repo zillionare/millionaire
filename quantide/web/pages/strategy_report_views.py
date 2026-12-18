@@ -41,6 +41,7 @@ from quantide.service.strategy_runtime import strategy_runtime_manager
 from quantide.web.components.pagination import PaginationBar, paginate_groups
 from quantide.web.layouts.main import MainLayout
 from quantide.web.pages.qualification_ui import verification_progress
+from quantide.web.pages.retest_notice import report_retest_notice
 from quantide.web.pages.strategy_format import (
     _format_number,
     _format_percent,
@@ -198,6 +199,7 @@ def _render_backtest_report(
             Div(
                 Div(
                     back_link,
+                    report_retest_notice(portfolio_id) if status == "finished" else None,
                     _report_error_panel(backtest_error),
                     _build_cheat_on_close_badge(portfolio_id),
                     _build_consistency_warning_badge(portfolio_id),
@@ -406,9 +408,8 @@ def _report_strategy_gate(
         H3("策略验证与仿真", cls="text-sm font-semibold mb-2"),
         _simulation_badge(run_status, badge, cached_job, polling),
         P(reason, cls="text-xs text-gray-600") if reason and not cached_job else None,
-        _report_strategy_qualification(portfolio_id),
+        _report_strategy_qualification(portfolio_id, run, polling),
         _gate_job_status_line(job, error),
-        _verification_link(run, badge) if run is not None and not polling else None,
     ]
     return Div(
         *[item for item in items if item is not None],
@@ -416,33 +417,25 @@ def _report_strategy_gate(
     )
 
 
-def _verification_link(run: Any, badge: Any) -> Any:
-    from quantide.data.datasets.wind_tunnel import Status
-
-    # A run with custom factors can need validation even when the default is certified.
+def _verification_link(run: Any, needed: bool, portfolio_id: str) -> Any:
     name = run.strategy_name
-    needed = (
-        badge in {Status.STALE, Status.FAIL, Status.UNVERIFIED}
-        and getattr(run, "status", "finished") == "finished"
-    )
-    query = "?" + urlencode({"verify": name}) if needed else ""
+    query = "?" + urlencode({"verify": name, "verify_run": portfolio_id}) if needed else ""
     return A(
-        "返回策略列表查看策略验证",
+        "验证本次回测组合" if needed else "返回策略列表查看策略验证",
         href=f"/strategy/{query}#qualification-{name}",
         cls="inline-block mt-3 text-sm underline",
     )
 
 
-def _report_strategy_qualification(portfolio_id: str) -> Any:
+def _report_strategy_qualification(portfolio_id: str, run: Any, polling: bool) -> Any:
     """Show the implementation qualification next to (never instead of) the gate."""
     from quantide.service.factor_presets import resolve_strategy
     from quantide.service.strategy_qualification import qualification_for
     from quantide.web.pages.qualification_ui import qualification_badge
 
+    if run is None:
+        return None
     try:
-        run = strategy_runtime_manager.get_backtest_run_or_resolve(portfolio_id)
-        if run is None:
-            return None
         strategy_class = resolve_strategy(run.strategy_name)
         verdict = qualification_for(strategy_class, config=dict(run.config or {}))
     except Exception as exc:
@@ -451,6 +444,9 @@ def _report_strategy_qualification(portfolio_id: str) -> Any:
         Span("策略代码：", cls="text-sm text-gray-600"),
         qualification_badge(verdict, target_id=portfolio_id),
         P("策略验证检查策略代码有没有错误，不保证盈利。", cls="text-xs text-gray-500 mt-1"),
+        _verification_link(run, verdict.actionable, portfolio_id)
+        if not polling and getattr(run, "status", "finished") == "finished"
+        else None,
         id="strategy_qualification",
         cls="mt-2",
     )

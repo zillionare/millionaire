@@ -142,9 +142,15 @@ def test_backtest_report_gate_links_to_list_and_shows_job_states(monkeypatch) ->
     )
 
     monkeypatch.setattr(strategy_report_views, "_current_gate_job", lambda _pid: None)
+    from quantide.service.strategy_qualification import QualificationVerdict
+
+    monkeypatch.setattr(
+        "quantide.service.strategy_qualification.qualification_for",
+        lambda *_a, **_k: QualificationVerdict("DualMAStrategy", "UNVERIFIED", False, "none", "fp"),
+    )
     idle_html = str(Div(strategy_report_views._report_strategy_gate("bt-ui")))
     assert "/gate/check" not in idle_html
-    assert 'href="/strategy/?verify=DualMAStrategy#qualification-DualMAStrategy"' in idle_html
+    assert 'href="/strategy/?verify=DualMAStrategy&amp;verify_run=bt-ui#qualification-DualMAStrategy"' in idle_html
     assert "every 1s" not in idle_html
 
     running_job = GateCheckJob(
@@ -228,7 +234,7 @@ def test_backtest_report_gate_polls_while_running_without_scanning_and_stops_on_
     # Once finished: /gate/status links back to the list and stops polling.
     run.status = "finished"
     finished_html = str(Div(strategy_report_views.backtest_gate_status(req, "bt-poll")))
-    assert "返回策略列表查看策略验证" in finished_html
+    assert "验证本次回测组合" not in finished_html
     assert "every 1s" not in finished_html
     assert badge_calls == 1
 
@@ -380,7 +386,8 @@ def test_gate_status_polling_skips_market_scan_when_job_is_running_or_completed(
     assert badge_calls == 0
 
 
-def test_stale_strategy_offers_verification_or_first_backtest(monkeypatch):
+def test_verification_uses_one_action_and_explains_missing_backtest(monkeypatch):
+    from dataclasses import replace
     from types import SimpleNamespace
 
     import polars as pl
@@ -389,32 +396,75 @@ def test_stale_strategy_offers_verification_or_first_backtest(monkeypatch):
 
     from quantide.data.sqlite import db
     from quantide.service.discovery import strategy_loader
+    from quantide.service.strategy_qualification import QualificationVerdict
     from quantide.web.pages import qualification_ui as ui
 
     name = "LightGBM1DStrategy"
     cls = SimpleNamespace(DISPLAY_NAME="机器学习选股")
-    verdict = SimpleNamespace(status="STALE", reason="需重新验证", fingerprint="default")
+
+    verdict = QualificationVerdict(name, "STALE", False, "report", "default")
     monkeypatch.setattr(ui, "_qualification_for_class", lambda *_: verdict)
     monkeypatch.setattr(strategy_loader, "load_from_cache", lambda: {name: cls})
     monkeypatch.setattr(db, "get_portfolios_by_strategy", lambda _: pl.DataFrame())
-    cell = to_xml(ui.qualification_cell(name, cls))
-    assert "需重新验证" in cell and ">重新验证</button>" in cell
+    for status, label in (("STALE", "需重新验证"), ("FAIL", "验证未通过"), ("UNVERIFIED", "待验证")):
+        verdict = replace(verdict, status=status)
+        cell = to_xml(ui.qualification_cell(name, cls))
+        assert cell.count("<button") == 1 and "<span" not in cell
+        assert f">{label}</button>" in cell
     assert f'hx-get="/strategy/{name}/verification"' in cell
     assert 'class="q-btn q-btn--sm q-btn--ghost"' in cell and "underline" not in cell
     for status in ("RELEASE_QUALIFIED", "QUALIFIED", "UNRESOLVED"):
-        verdict.status = status
+        verdict = replace(verdict, status=status)
         rendered = to_xml(ui.qualification_cell(name, cls))
         assert "<button" not in rendered and "hx-get" not in rendered
         assert f'data-status="{status}"' in rendered
-    verdict.status = "STALE"
-    req = Request({"type": "http", "method": "GET", "path": "/verification"})
+    verdict = replace(verdict, status="STALE")
+    req = Request({"type": "http", "method": "GET", "path": "/verification", "query_string": b""})
     modal = to_xml(ui.verification_dialog(req, name))
-    assert "请先运行回测" in modal and "/gate/check" not in modal
-    assert f'hx-get="/strategy/{name}/backtest/modal"' in modal
+    assert "没有符合验证范围的已完成回测" in modal and "/gate/check" not in modal
+    assert "运行回测" not in modal and "/backtest/modal" not in modal
+
+
+def test_verification_dialog_separates_default_and_custom_runs(monkeypatch):
+    from types import SimpleNamespace
+
+    import polars as pl
+    from fasthtml.common import to_xml
+    from starlette.requests import Request
+
+    from quantide.data.sqlite import db
+    from quantide.service.discovery import strategy_loader
+    from quantide.service.strategy_qualification import QualificationVerdict
+    from quantide.service.strategy_runtime import strategy_runtime_manager
+    from quantide.web.pages import qualification_ui as ui
+
+    name = "Example"
+    default = QualificationVerdict(name, "STALE", False, "report", "default")
+    custom = QualificationVerdict(name, "FAIL", False, "report", "custom", external_factors=("x",))
+    runs = {
+        pid: SimpleNamespace(
+            strategy_name=name, portfolio_id=pid, start_date="2025", end_date="2026",
+            interval="1d", status="finished", config={"features": ["x"]} if pid == "b" else {},
+        )
+        for pid in ("a", "b")
+    }
+    history = pl.DataFrame({"portfolio_id": list(runs), "kind": ["bt", "bt"], "start": [1, 2]})
+    monkeypatch.setattr(db, "get_portfolios_by_strategy", lambda _: history)
+    monkeypatch.setattr(strategy_runtime_manager, "get_backtest_run_or_resolve", runs.get)
+    monkeypatch.setattr(strategy_loader, "load_from_cache", lambda: {name: SimpleNamespace()})
+    monkeypatch.setattr(ui, "_qualification_for_class", lambda _, cfg: custom if cfg else default)
+    scope = {"type": "http", "method": "GET", "path": "/verification"}
+    modal = to_xml(ui.verification_dialog(Request(dict(scope, query_string=b"")), name))
+    assert "/a/gate/check" in modal and "/b/gate/check" not in modal
+    req = Request(dict(scope, query_string=b"verify=Example&verify_run=b"))
+    modal = to_xml(ui.verification_dialog(req, name))
+    assert "/b/gate/check" in modal and "/a/gate/check" not in modal
+    assert "自定义因子：x" in modal and "/backtest/modal" not in modal
 
 
 def test_official_factor_badge_is_not_a_local_report_or_a_gate_override(monkeypatch):
     from dataclasses import replace
+
     from quantide.service import factor_audit
     from quantide.web.pages.wind_tunnel_ui import wind_tunnel_badge, wind_tunnel_card
 

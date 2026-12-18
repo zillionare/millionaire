@@ -291,8 +291,12 @@ def test_unreadable_user_source_fails_closed():
 
 
 def test_official_with_external_factor_requires_a_pass(external_factor):
+    from quantide.service.strategy_qualification import default_qualification
     from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
+    default = default_qualification(LightGBM1DStrategy)
+    assert default.status == RELEASE_QUALIFIED
+    assert qualification_for(LightGBM1DStrategy, config={}).status == "UNVERIFIED"
     config = {"features": ["ai_used"]}
     unverified = qualification_for(LightGBM1DStrategy, config=config)
     assert unverified.status == "UNVERIFIED"
@@ -365,6 +369,7 @@ def test_editing_external_factor_source_makes_qualification_stale(external_facto
 
 def test_existing_fail_report_cannot_be_overridden_by_release_trust(monkeypatch):
     """A shipped built-in with a recorded implementation FAIL stays failed."""
+    from quantide.service import strategy_qualification as sq
     from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
 
     fingerprint = qualification_for(LightGBM1DStrategy, config={}).fingerprint
@@ -372,6 +377,9 @@ def test_existing_fail_report_cannot_be_overridden_by_release_trust(monkeypatch)
     verdict = qualification_for(LightGBM1DStrategy, config={})
     assert verdict.status == "FAIL"
     assert verdict.qualified is False
+    assert sq.default_qualification(LightGBM1DStrategy).status == "FAIL"
+    monkeypatch.setattr(sq, "_framework_version", lambda: "framework:upgraded")
+    assert sq.default_qualification(LightGBM1DStrategy).status == RELEASE_QUALIFIED
 
 
 # --------------------------------------------------------------- fail-closed gate

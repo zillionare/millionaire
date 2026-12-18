@@ -157,7 +157,7 @@ def RealtimeSetup() -> Any:
     intro = (
         "您的 Tushare 账号不包含实时行情权限。" + demo
         if report.get("source") == "tushare"
-        else "当前未配置含实时权限的 Tushare 账号。" + demo
+        else "当前未配置含实时行情权限的 Tushare 账号。" + demo
     )
     return Div(
         notice,

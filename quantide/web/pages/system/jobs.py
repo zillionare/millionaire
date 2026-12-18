@@ -850,7 +850,7 @@ def _start_minute_sync() -> str:
     from quantide.web.pages.wizard_sync import start_minute30_background_sync
 
     if start_minute30_background_sync(mode="all_shsz", origin=MINUTE30_ORIGIN):
-        return "已启动沪深 30 分钟线后台同步。完成后请重新运行回测。"
+        return "已启动沪深 30 分钟线后台同步。"
     return "30 分钟线正在后台同步，请勿重复提交。"
 
 

@@ -67,6 +67,10 @@ class QualificationVerdict:
     origin: str = "user"
     external_factors: tuple[str, ...] = ()
 
+    @property
+    def actionable(self) -> bool:
+        return self.status in {UNVERIFIED, STALE, FAIL}
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "strategy_id": self.strategy_id,
@@ -216,7 +220,7 @@ def _report_verdict(
             qualified=False,
             source="none",
             fingerprint=fingerprint,
-            reason="请在策略列表的「策略验证」列点击「验证」，选择一次已完成的回测。",
+            reason="策略验证尚未完成。请在策略列表点击「待验证」，自定义因子组合请从对应回测报告进入验证。",
             origin=origin.kind,
             external_factors=external,
         )
@@ -266,6 +270,27 @@ def _report_verdict(
     )
 
 
+def default_qualification(strategy_class: type) -> QualificationVerdict:
+    """Describe the shipped strategy, not an implicit selection of every local plugin.
+
+    Only unconfigured built-in pickers expand an empty selection to the entire
+    catalog. Never apply this display scope to saved runs or deployment checks.
+    """
+    if (
+        classify_origin(strategy_class).builtin
+        and getattr(strategy_class, "SUPPORTS_FEATURE_SELECTION", False)
+        and getattr(strategy_class, "DEFAULT_FEATURES", None) is None
+    ):
+        from quantide.service.strategy_gate import canonical_config
+
+        if not canonical_config(strategy_class, None).get("features"):
+            shipped = [
+                fid for fid in selected_factor_ids(strategy_class, None) if _is_known_builtin(fid)
+            ]
+            return qualification_for(strategy_class, config={"features": shipped})
+    return qualification_for(strategy_class)
+
+
 def qualification_for(
     strategy_class: type,
     *,
@@ -296,9 +321,7 @@ def qualification_for(
             unresolved,
         )
     report = _latest_implementation_report(declaration, fingerprint)
-    if _recorded_fail(report, fingerprint):
-        return _report_verdict(declaration, fingerprint, origin, report, ())
-    if origin.builtin and not external:
+    if origin.builtin and not external and not _recorded_fail(report, fingerprint):
         return _release_verdict(declaration, fingerprint, origin)
     return _report_verdict(declaration, fingerprint, origin, report, tuple(sorted(external)))
 
@@ -365,6 +388,7 @@ __all__ = [
     "STALE",
     "UNRESOLVED",
     "UNVERIFIED",
+    "default_qualification",
     "external_factor_identity",
     "qualification_fingerprint",
     "qualification_for",
