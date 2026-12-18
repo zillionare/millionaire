@@ -94,6 +94,7 @@ def smoke_blocked_result(profile: Any, arguments: dict[str, Any]) -> dict[str, A
 
 
 def append_repair_cards(cards: list[dict[str, Any]], result: dict[str, Any], attempt: int) -> None:
+    """Record one repair attempt, tolerating tool errors with no verdict or diagnostics."""
     from quantide.service.ai_cards import build_card
 
     budget_checks = [str(item) for item in result.get("budget_checks") or [] if item]
@@ -105,11 +106,25 @@ def append_repair_cards(cards: list[dict[str, Any]], result: dict[str, Any], att
                 "以下检查因执行预算不足未跑完：" + "、".join(budget_checks),
             )
         )
+    raw_diagnostics = result.get("diagnostics")
+    diagnostics = (
+        [item for item in raw_diagnostics if isinstance(item, dict)]
+        if isinstance(raw_diagnostics, list)
+        else []
+    )
+    message = str(result.get("message") or "").strip()
+    if not message and not diagnostics:
+        code = str(result.get("code") or "").strip()
+        message = f"未能完成校验：{code}" if code else "未能完成校验，请查看工具返回的诊断。"
     cards.append(
         build_card(
             "repair",
             "failed",
             f"第 {attempt} 轮",
+            status_text=result.get("status"),
+            code=result.get("code"),
+            message=message,
+            diagnostics=diagnostics,
             first_difference=result.get("first_difference"),
         )
     )

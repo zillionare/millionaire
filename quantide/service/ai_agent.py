@@ -289,16 +289,62 @@ def _repair_limit(state: _RoundState) -> int:
     return max(1, state.repair_budget or state.config.max_repair_rounds)
 
 
+def _provider_failure_note(result: dict[str, Any]) -> str:
+    """Return a trader-friendly explanation of a provider tunnel error."""
+    code = str(result.get("code") or "")
+    message = str(result.get("message") or "").strip()
+    if code in {"missing_env", "missing_credential", "invalid_credential", "no_permission"}:
+        return "需要先补齐数据源所需的凭证或配置后再继续。"
+    if code == "cancelled":
+        return "本轮已停止，可稍后重试。"
+    detail = message or code or "未知原因"
+    return f"原因：{detail}。"
+
+
+#: Provider tunnel errors that no code change in the plugin can resolve.
+_PROVIDER_BLOCKING_CODES = frozenset(
+    {
+        "cancelled",
+        "missing_env",
+        "missing_credential",
+        "invalid_credential",
+        "no_permission",
+    }
+)
+
+
+def _provider_wind_error(
+    state: _RoundState, result: dict[str, Any], arguments: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Repair runtime provider failures; stop early on environment/config blockers."""
+    code = str(result.get("code") or "")
+    if code in _PROVIDER_BLOCKING_CODES:
+        return _fail_state(
+            state,
+            "风洞未能开始有效校验，已停止本轮而不消耗自动修复轮次。"
+            f"{_provider_failure_note(result)}",
+        )
+    if state.recheck_only:
+        return _fail_state(
+            state,
+            f"数据源校验未通过，请查看诊断。本次未修改数据源。{_provider_failure_note(result)}",
+        )
+    state.active_factor_id = state.profile.active_id(result, arguments) or state.active_factor_id
+    return _repair_after_wind(state, result)
+
+
 def _wind_followup(
     state: _RoundState, result: dict[str, Any], arguments: dict[str, Any]
 ) -> dict[str, Any] | None:
     if result.get("status") not in state.profile.verdicts:
+        if state.profile.kind == "data_provider":
+            return _provider_wind_error(state, result, arguments)
         # Load/syntax/env failure: not a strategy finding, so no repair budget is spent.
         return _fail_state(
             state,
             "风洞未能给出有效结论，已停止本轮而不消耗自动修复轮次。"
-            f"原因：{result.get('message') or result.get('code')}。"
-            "请先修正插件文件或运行环境，再让我继续。",
+            f"{_provider_failure_note(result)}"
+            "请核对数据或配置后再让我继续。",
         )
     state.active_factor_id = state.profile.active_id(result, arguments) or state.active_factor_id
     if result.get("status") == "PASS":
@@ -346,7 +392,7 @@ def _repair_after_wind(state: _RoundState, result: dict[str, Any]) -> dict[str, 
         return _fail_state(
             state,
             f"风洞连续 {limit} 轮未通过，已停止自动修复。"
-            "请查看首次差异与诊断后调整需求，或手动编辑插件。",
+            "请查看首次差异与诊断后调整需求或稍后重试。",
         )
     return None
 

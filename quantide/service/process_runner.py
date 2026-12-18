@@ -381,13 +381,42 @@ def _read_frame_sidecar(path: str, limit: int) -> Any:
     return pl.read_ipc(io.BytesIO(raw), memory_map=False)
 
 
+#: A crashed worker's stderr is diagnostic evidence; keep only its tail so a
+#: noisy log cannot flood the parent's error string or memory.
+_STDERR_TAIL_BYTES = 4096
+_STDERR_SUMMARY_LIMIT = 400
+_STDERR_SUMMARY_LINES = 4
+
+
+def _redirect_stderr(path: str) -> None:
+    """Send the child's stderr to ``path`` so native crashes keep their diagnostics."""
+    if not path:
+        return
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+        handle = os.open(path, flags, 0o600)
+    except OSError:
+        return
+    try:
+        os.dup2(handle, 2)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(handle)
+        except OSError:
+            pass
+
+
 def _child(
     target: Callable[..., Any],
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     result_path: str,
     memory_bytes: int | None,
+    stderr_path: str = "",
 ) -> None:
+    _redirect_stderr(stderr_path)
     if os.name != "nt":
         if not os.environ.get("QUANTIDE_OWNED_WORKER"):
             try:
@@ -546,6 +575,55 @@ def _ready_result(
     return ProcessOutcome(FAILED, error=str(payload))
 
 
+def _exit_status_text(exitcode: int) -> str:
+    """Describe how a worker ended without turning a negative code into a signal number."""
+    if exitcode < 0:
+        number = -exitcode
+        try:
+            name = signal.Signals(number).name
+        except ValueError:
+            name = ""
+        return f"signal {name} (-{number})" if name else f"signal {-number}"
+    return f"exit code {exitcode}"
+
+
+def _stderr_summary(path: str) -> str:
+    """Return a bounded tail of the worker's stderr, keeping the last meaningful lines."""
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - _STDERR_TAIL_BYTES))
+            raw = handle.read(_STDERR_TAIL_BYTES)
+    except OSError:
+        return ""
+    text = raw[-_STDERR_TAIL_BYTES:].decode("utf-8", errors="replace")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    summary = " | ".join(lines[-_STDERR_SUMMARY_LINES:])
+    if len(summary) > _STDERR_SUMMARY_LIMIT:
+        summary = summary[-_STDERR_SUMMARY_LIMIT:]
+    return summary
+
+
+def _worker_crash_error(process: BaseProcess, stderr_path: str) -> str:
+    """Keep the stable prefix tests/plugins rely on, then append the real cause."""
+    error = "worker exited without a result"
+    # ``is_alive()`` already polls the child, so exitcode is normally set; the
+    # short join covers a platform or fake process that has not reported it yet.
+    if process.exitcode is None:
+        process.join(timeout=0.5)
+    if process.exitcode is not None:
+        error = f"{error} ({_exit_status_text(process.exitcode)})"
+    summary = _stderr_summary(stderr_path)
+    if summary:
+        error = f"{error}; stderr: {summary}"
+    return error
+
+
 def _await_result(
     process: BaseProcess,
     result_path: str,
@@ -553,6 +631,7 @@ def _await_result(
     cancel: threading.Event | None,
     memory_bytes: int | None,
     frame_limit: int,
+    stderr_path: str = "",
 ) -> ProcessOutcome:
     rss_failures = 0
     while True:
@@ -566,7 +645,7 @@ def _await_result(
         if ready is not None:
             return ready
         if not process.is_alive():
-            return ProcessOutcome(FAILED, error="worker exited without a result")
+            return ProcessOutcome(FAILED, error=_worker_crash_error(process, stderr_path))
         time.sleep(0.05)
 
 
@@ -583,17 +662,20 @@ def run_isolated(
     context = multiprocessing.get_context("spawn")
     work_dir = tempfile.mkdtemp(prefix="quantide-worker-")
     result_path = os.path.join(work_dir, "result")
+    stderr_path = os.path.join(work_dir, "stderr.log")
     owned_group_hint = not os.environ.get("QUANTIDE_OWNED_WORKER")
     process = context.Process(
         target=_child,
-        args=(target, args, kwargs or {}, result_path, memory_bytes),
+        args=(target, args, kwargs or {}, result_path, memory_bytes, stderr_path),
         daemon=False,
     )
     process.start()
     job = _windows_job(process.pid) if process.pid is not None else None
     deadline = None if timeout is None else time.monotonic() + timeout
     try:
-        return _await_result(process, result_path, deadline, cancel, memory_bytes, frame_limit)
+        return _await_result(
+            process, result_path, deadline, cancel, memory_bytes, frame_limit, stderr_path
+        )
     finally:
         _terminate(process, owned_group_hint)
         _close_windows_job(job)

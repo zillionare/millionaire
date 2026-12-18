@@ -96,6 +96,8 @@ PROVIDER_PROMPT = """你是 Millionaire 的 A 股数据源接入助手。你必�
 3. 风洞返回 FAIL 或 INCONCLUSIVE 时，读取 diagnostics 与 first_difference
    （dataset/asset/date/field/expected/got/case/hint）修正映射后重检。
    禁止修改风洞阈值、容差、样本集或跳过失败项。
+   若首选接口在风洞中持续请求失败或运行异常，应结合已读取的文档与报错诊断调整实现
+   或改用文档中其他可用接口后重检。
 4. 只有当前指纹风洞 PASS 后，才可调用 register_provider，需要启用时调用
    enable_provider，再调用 sync_provider_sample 把已启用（数据集, 市场）写入本地标准存储。
 5. 缺失值必须写 NULL 并给出 *_status 原因，禁止用 0 / 1.0 / False 表示“未知”。
@@ -169,6 +171,8 @@ PROVIDER_PLUGIN = ProviderPlugin(
 - 空结果返回带标准列的空表，不返回 None，不抛未分类异常。
 - write_provider_plugin 若返回 smoke_check.passed == False，先按 message 修正，
   不要直接调用风洞浪费修复轮次。
+- 抓取外部数据时优先采用简单稳妥的顺序请求与轻度重试，避免盲目并发引发限流或
+  底层库线程安全崩溃。
 """
 
 STRATEGY_PROMPT = """你是 Millionaire 的 A 股策略编写助手。你必须遵守：

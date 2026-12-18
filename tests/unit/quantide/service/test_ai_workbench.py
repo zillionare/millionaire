@@ -430,6 +430,174 @@ def test_provider_zero_evidence_stops_without_rewriting(studio_db, monkeypatch):
     assert "没有可比的历史样本" in result["content"] and "因子" not in result["content"]
 
 
+def test_provider_worker_failure_enters_repair_then_passes(studio_db, monkeypatch):
+    """A crash/load error in the provider tunnel is diagnosable and repairable."""
+    session_id = _session("data_provider")
+    script = [
+        {
+            "ok": True,
+            "provider_id": "ai_st",
+            "source_hash": "hash1",
+            "smoke_check": {"passed": True},
+        },
+        {
+            "ok": False,
+            "code": "worker_failed",
+            "message": "worker exited without a result; stderr: native abort",
+        },
+        {
+            "ok": True,
+            "provider_id": "ai_st",
+            "source_hash": "hash2",
+            "smoke_check": {"passed": True},
+        },
+        {
+            "ok": True,
+            "status": "PASS",
+            "provider_id": "ai_st",
+            "fingerprint": "fp-ok",
+            "diagnostics": [],
+        },
+    ]
+    executor = _Scripted(script)
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    responses = [
+        _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "edge"})]),
+        _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "fixed"})]),
+        _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _text_response("数据源已通过风洞。"),
+    ]
+    register_transport(session_id, httpx.MockTransport(lambda request: responses.pop(0)))
+    try:
+        result = run_agent_round(session_id, "接入数据源", _config(max_repair_rounds=3))
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+    assert result["status"] == "completed"
+    wind_names = [name for name, _ in executor.calls if name == "run_provider_wind_tunnel"]
+    assert len(wind_names) == 2
+    cards = latest_assistant_cards(session_id)
+    repair = [card for card in cards if card.get("stage") == "repair"]
+    assert len(repair) == 1
+    assert "worker exited without a result" in repair[0]["message"]
+    assert "native abort" in repair[0]["message"]
+    tool_rows = [row for row in list_messages(session_id) if row.get("role") == "tool"]
+    assert any("native abort" in str(row.get("content") or "") for row in tool_rows)
+
+
+def test_provider_environment_blocker_stops_without_spending_repair(studio_db, monkeypatch):
+    """A missing credential is not a code defect, so no repair round is consumed."""
+    session_id = _session("data_provider")
+    executor = _Scripted(
+        [
+            {
+                "ok": True,
+                "provider_id": "ai_st",
+                "source_hash": "hash1",
+                "smoke_check": {"passed": True},
+            },
+            {"ok": False, "code": "missing_env", "message": "缺少环境变量 MY_TOKEN"},
+        ]
+    )
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    responses = [
+        _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "X"})]),
+        _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _text_response("不应继续。"),
+    ]
+    register_transport(session_id, httpx.MockTransport(lambda request: responses.pop(0)))
+    try:
+        result = run_agent_round(session_id, "接入数据源", _config(max_repair_rounds=3))
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+    assert result["status"] == "failed"
+    assert "不消耗自动修复轮次" in result["content"]
+    assert "插件文件" not in result["content"] and "worker" not in result["content"]
+    assert [name for name, _ in executor.calls] == [
+        "write_provider_plugin",
+        "run_provider_wind_tunnel",
+    ]
+    cards = latest_assistant_cards(session_id)
+    assert not any(card.get("stage") == "repair" for card in cards)
+
+
+def test_provider_repeated_crashes_stop_at_repair_limit(studio_db, monkeypatch):
+    session_id = _session("data_provider")
+    executor = _Scripted(
+        [
+            {
+                "ok": True,
+                "provider_id": "ai_st",
+                "source_hash": "hash1",
+                "smoke_check": {"passed": True},
+            },
+            {
+                "ok": False,
+                "code": "worker_failed",
+                "message": "worker exited without a result (signal SIGABRT (-6))",
+            },
+        ]
+    )
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    responses = [
+        _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "X"})]),
+        *[
+            _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})])
+            for _ in range(6)
+        ],
+        _text_response("should not be reached"),
+    ]
+    register_transport(session_id, httpx.MockTransport(lambda request: responses.pop(0)))
+    try:
+        result = run_agent_round(session_id, "接入数据源", _config(max_repair_rounds=3))
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+    assert result["status"] == "failed"
+    assert "连续 3 轮未通过" in result["content"]
+    assert [name for name, _ in executor.calls].count("run_provider_wind_tunnel") == 3
+    repair_cards = [
+        card for card in latest_assistant_cards(session_id) if card.get("stage") == "repair"
+    ]
+    assert len(repair_cards) == 3
+    assert all("SIGABRT" in str(card.get("message") or "") for card in repair_cards)
+
+
+def test_provider_prompt_requires_sequential_requests_with_fallback():
+    prompt = PROFILES["data_provider"].prompt
+    assert "顺序请求" in prompt
+    assert "轻度重试" in prompt
+    assert "避免盲目并发" in prompt
+    assert "其他可用接口" in prompt
+    for vendor in ("AkShare", "akshare", "新浪", "Tencent", "AxData"):
+        assert vendor not in prompt
+
+
+def test_quote_prompt_prefers_exact_amount_field():
+    prompt = PROFILES["quote_provider"].prompt
+    assert "成交额" in prompt and "amount" in prompt
+    assert "0.01 千元" in prompt
+    assert "精确" in prompt
+    for vendor in ("AkShare", "akshare", "新浪", "Tencent", "AxData"):
+        assert vendor not in prompt
+
+
+def test_append_repair_cards_tolerates_result_without_diagnostics():
+    from quantide.service.ai_progress import append_repair_cards
+
+    cards: list[dict[str, Any]] = []
+    append_repair_cards(cards, {"ok": False, "code": "worker_failed", "message": ""}, 1)
+    append_repair_cards(cards, {"ok": False}, 2)
+
+    assert [card["stage"] for card in cards] == ["repair", "repair"]
+    assert cards[0]["code"] == "worker_failed"
+    assert "worker_failed" in cards[0]["message"]
+    assert cards[1]["diagnostics"] == []
+    assert cards[1]["message"]
+
+
 def test_legacy_strategy_retries_resolve_original_stem(studio_db, monkeypatch):
     from quantide.service.ai_studio_store import append_message, update_session
     from quantide.service.ai_round_context import round_messages

@@ -763,6 +763,7 @@ def test_agent_reports_invalid_wind_status_without_spending_repair_budget(db, mo
 
     assert result["status"] == "failed"
     assert "不消耗自动修复轮次" in result["content"]
+    assert "插件文件" not in result["content"] and "运行环境" not in result["content"]
     assert calls == 2
     stages = [card["stage"] for card in latest_assistant_cards(session["session_id"])]
     assert "repair" not in stages

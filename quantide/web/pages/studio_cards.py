@@ -552,6 +552,13 @@ def request_content(text: str) -> Any:
     )
 
 
+def error_note(item: dict[str, Any]) -> Any:
+    """Show a tunnel error summary when no structured diagnostics were produced."""
+    if item.get("diagnostics") or not item.get("message"):
+        return None
+    return P(str(item["message"]), cls="mt-1 text-xs text-red-700")
+
+
 def card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) -> Any:
     stage = str(item.get("stage") or "")
     title = str(item.get("title") or stage)
@@ -572,6 +579,7 @@ def card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) 
         children.append(code_block(item, index))
     if stage in {"wind_tunnel", "repair"}:
         children.append(difference_note(item))
+        children.append(error_note(item))
         children.append(orthogonality(item))
         children.append(coverage_note(item))
     if stage in {"register", "sync", "backtest", "mapping"}:
