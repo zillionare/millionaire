@@ -375,7 +375,7 @@ def _check_unresolved(check: dict[str, Any]) -> bool:
     layer = check.get("layer")
     if layer in {"L1", "L3"}:
         return bool(status != "PASS")
-    return bool(layer == "L2" and status != "FAIL")
+    return False
 
 
 def _has_missing_l2_evidence(l2_fail: list[dict[str, Any]]) -> bool:
@@ -724,13 +724,17 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "sync_provider_sample",
-            "description": "把已启用（数据集, 市场）的样本窗口写入本地标准存储。",
+            "description": (
+                "把已启用（数据集, 市场）的样本窗口写入本地标准存储；"
+                "可传 assets 与起止日期仅同步一小段样本验证写入，避免全市场同步超时。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "provider_id": {"type": "string"},
                     "start": {"type": ["string", "null"]},
                     "end": {"type": ["string", "null"]},
+                    "assets": {"type": ["array", "null"], "items": {"type": "string"}},
                 },
                 "required": ["provider_id"],
             },

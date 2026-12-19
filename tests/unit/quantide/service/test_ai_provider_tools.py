@@ -514,3 +514,50 @@ def test_check_summary_marks_price_failure_as_not_minor_only():
     }
     summary = ai_provider_tools._check_summary(report)
     assert summary["minor_only"] is False
+
+
+def test_sync_provider_sample_schema_exposes_assets_and_filter_is_safe():
+    item = next(entry for entry in TOOL_SCHEMAS if entry["function"]["name"] == "sync_provider_sample")
+    properties = item["function"]["parameters"]["properties"]
+    assert properties["assets"] == {"type": ["array", "null"], "items": {"type": "string"}}
+    assert "assets" not in item["function"]["parameters"]["required"]
+    assert ai_provider_tools._asset_filter({"assets": None}) is None
+    assert ai_provider_tools._asset_filter({}) is None
+    assert ai_provider_tools._asset_filter({"assets": ["600519.SH", " 000001.SZ "]}) == [
+        "600519.SH",
+        "000001.SZ",
+    ]
+
+
+def test_check_summary_treats_l2_pass_as_resolved_and_merges_minor_fail():
+    report = {
+        "status": "FAIL",
+        "checks": [
+            {"check_id": "L1.contract", "layer": "L1", "required": True, "status": "PASS"},
+            {"check_id": "L2.SH", "layer": "L2", "required": True, "status": "PASS"},
+            {
+                "check_id": "L2.SZ",
+                "layer": "L2",
+                "required": True,
+                "status": "FAIL",
+                "message": "volume expected 1 got 1.0001",
+                "details": {
+                    "difference_summary": {
+                        "rows_compared": 500,
+                        "diff_count": 2,
+                        "diff_ratio": 0.004,
+                        "fields": {"volume": {"count": 2, "max_abs_diff": 0.01, "max_rel_diff": 0.0001}},
+                        "samples": [{"date": "2025-11-10", "asset": "000001.SZ", "field": "volume"}],
+                        "minor_only": True,
+                    }
+                },
+            },
+            {"check_id": "L3.invariants", "layer": "L3", "required": True, "status": "PASS"},
+        ],
+    }
+    summary = ai_provider_tools._check_summary(report)
+    assert summary["minor_only"] is True
+    assert summary["difference_summary"]["diff_count"] == 2
+    assert summary["difference_summary"]["rows_compared"] == 500
+    assert summary["difference_summary"]["fields"]["volume"]["count"] == 2
+    assert summary["difference_summary"]["samples"]
