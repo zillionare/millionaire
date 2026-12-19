@@ -84,7 +84,7 @@ def test_job_names_have_hover_tooltips_and_keep_description_column(db, status):
     assert "每周一 09:00" in titles["交易日历同步"]
     assert "行情数据维护" in titles["沪深 30 分钟线"]
     minute_row = soup.select_one("#minute30-sync")
-    assert "仅本次补齐全部沪深股票最近一年的数据" in minute_row.get_text()
+    assert "初始化完成后自动在后台补齐全部沪深股票最近一年的数据" in minute_row.get_text()
 
 
 def test_market_snapshot_is_not_listed_or_linked(db, status):
@@ -152,13 +152,45 @@ def test_minute30_button_hidden_after_persisted_completion(oneoff_task, status):
     assert "已完成（2026-12-17 18:30）" in row.get_text()
 
 
-def test_minute30_running_state_keeps_current_action(oneoff_task, status):
+def test_minute30_running_state_renders_disabled_running_button(oneoff_task, status):
     _service, create = oneoff_task
     create(status="running")
     status.update(minute30_running=True)
     row = BeautifulSoup(to_xml(jobs_mod._minute_row()), "html.parser")
-    assert row.find("form", action="/system/jobs/run/minute30") is not None
+    assert row.find("form", action="/system/jobs/run/minute30") is None
+    assert "立即同步" not in row.get_text()
     assert "已完成" not in row.get_text()
+    button = row.find("button")
+    assert button is not None
+    assert button.get_text(strip=True) == "同步中"
+    assert button.has_attr("disabled")
+    assert button["data-status"] == "running"
+    assert button["aria-label"] == "同步中：沪深 30 分钟线"
+
+
+def test_job_lock_held_renders_disabled_running_button(status):
+    lock = jobs_mod._JOB_LOCKS["calendar_sync"]
+    status["minute30_running"] = False
+    assert lock.acquire(blocking=False)
+    try:
+        soup = BeautifulSoup(to_xml(jobs_mod._sync_button("calendar_sync", "交易日历同步")), "html.parser")
+    finally:
+        lock.release()
+    assert soup.find("form") is None
+    assert "立即同步" not in soup.get_text()
+    button = soup.find("button")
+    assert button is not None
+    assert button.get_text(strip=True) == "同步中"
+    assert button.has_attr("disabled")
+    assert button["data-status"] == "running"
+
+    unlocked = BeautifulSoup(
+        to_xml(jobs_mod._sync_button("calendar_sync", "交易日历同步")), "html.parser"
+    )
+    form = unlocked.find("form", action="/system/jobs/run/calendar_sync")
+    assert form is not None
+    assert form.find("button", attrs={"type": "submit"}).get_text(strip=True) == "立即同步"
+    assert "onsubmit" in form.attrs
 
 
 def test_minute30_failed_or_other_origin_task_keeps_action(oneoff_task, status):

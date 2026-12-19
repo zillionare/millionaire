@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 from types import SimpleNamespace
 
@@ -658,6 +659,113 @@ async def test_a_failing_minute_download_does_not_undo_core_initialization(monke
 
 
 @pytest.mark.asyncio
+async def test_run_data_sync_enables_catch_up_when_wizard_started_after_epoch(monkeypatch):
+    fake_wizard, _pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.epoch = datetime.date(2024, 1, 1)
+    fake_wizard.state.history_start_date = datetime.date(2024, 6, 1)
+    fake_wizard.state.minute30_mode = "none"
+    observed: list[bool] = []
+    monkeypatch.setattr(
+        "quantide.web.pages.wizard_runtime.bootstrap_runtime_for_initialized_app",
+        lambda target, *, catch_up=True: observed.append(catch_up) or True,
+    )
+    app = SimpleNamespace(state=SimpleNamespace(root_app=None))
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date, app)
+    assert observed == [True]
+
+
+@pytest.mark.asyncio
+async def test_run_data_sync_skips_catch_up_when_wizard_covers_epoch(monkeypatch):
+    fake_wizard, _pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.epoch = datetime.date(2024, 1, 1)
+    fake_wizard.state.history_start_date = datetime.date(2023, 1, 1)
+    fake_wizard.state.minute30_mode = "none"
+    observed: list[bool] = []
+    monkeypatch.setattr(
+        "quantide.web.pages.wizard_runtime.bootstrap_runtime_for_initialized_app",
+        lambda target, *, catch_up=True: observed.append(catch_up) or True,
+    )
+    app = SimpleNamespace(state=SimpleNamespace(root_app=None))
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date, app)
+    assert observed == [False]
+
+
+@pytest.mark.asyncio
+async def test_run_data_sync_example_pool_success_chains_all_shsz_background_sync(monkeypatch):
+    fake_wizard, _pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.minute30_mode = "example_pool"
+    started: list[dict[str, str]] = []
+    monkeypatch.setattr(
+        wizard_sync,
+        "start_minute30_background_sync",
+        lambda **kwargs: started.append(kwargs) or True,
+    )
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
+    from quantide.web.pages.system.jobs import MINUTE30_ORIGIN
+
+    assert started == [{"mode": "all_shsz", "origin": MINUTE30_ORIGIN}]
+
+
+@pytest.mark.asyncio
+async def test_run_data_sync_none_choice_never_chains_all_shsz(monkeypatch):
+    fake_wizard, _pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.minute30_mode = "none"
+    started: list[dict[str, str]] = []
+    monkeypatch.setattr(
+        wizard_sync,
+        "start_minute30_background_sync",
+        lambda **kwargs: started.append(kwargs) or True,
+    )
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
+    assert started == []
+
+
+@pytest.mark.asyncio
+async def test_run_data_sync_failed_example_pool_does_not_chain_all_shsz(monkeypatch):
+    fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
+    fake_wizard.state.minute30_mode = "example_pool"
+    started: list[dict[str, str]] = []
+    monkeypatch.setattr(
+        wizard_sync,
+        "start_minute30_background_sync",
+        lambda **kwargs: started.append(kwargs) or True,
+    )
+
+    def _create(params):
+        if params.include_minute:
+            raise RuntimeError("minute source unavailable")
+        return SimpleNamespace(task_id="wizard-test")
+
+    pipeline.create_task.side_effect = _create
+    await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
+    assert started == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_example_pool_job_does_not_chain_all_shsz(monkeypatch):
+    started: list[dict[str, str]] = []
+    monkeypatch.setattr(
+        wizard_sync,
+        "start_minute30_background_sync",
+        lambda **kwargs: started.append(kwargs) or True,
+    )
+
+    async def _cancelled(*_args, **_kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(wizard_sync, "wait_for_sync", _cancelled)
+    owner = "cancel-owner"
+    previous_owner = wizard_sync._minute30_owner_id
+    wizard_sync._minute30_owner_id = owner
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await wizard_sync._drive_minute30_job("task-1", owner, chain_all_shsz=True)
+    finally:
+        wizard_sync._minute30_owner_id = previous_owner
+    assert started == []
+
+
+@pytest.mark.asyncio
 async def test_run_data_sync_fails_when_daily_basic_fails(monkeypatch):
     fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch, error="daily_basic: mv failed")
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
@@ -685,6 +793,9 @@ def _mock_wizard_pipeline(monkeypatch, error=""):
         error=error, message="完成", progress=100, status="failed" if error else "done"
     )
     monkeypatch.setattr(wizard_sync, "data_sync_service", pipeline)
+    # A successful example_pool run chains the all-market background sync; keep
+    # tests from spawning a real background task unless they assert on it.
+    monkeypatch.setattr(wizard_sync, "start_minute30_background_sync", lambda **kw: False)
     return fake_wizard, pipeline
 
 

@@ -274,9 +274,27 @@ def _announce_minute30(request: object) -> None:
     )
 
 
-async def _drive_minute30_job(task_id: str, owner_id: str) -> None:
-    """Run one detached 30-minute backfill job to completion without page-timeout cancellation."""
+def _start_all_shsz_follow_up() -> bool:
+    """Continue the wizard's example-pool choice with a full background backfill."""
+    from quantide.web.pages.system.jobs import MINUTE30_ORIGIN
+
+    started = start_minute30_background_sync(mode="all_shsz", origin=MINUTE30_ORIGIN)
+    if started:
+        wizard_state._sync_status["minute30_message"] = (
+            "示例标的 30 分钟线已下载完成，全部沪深标的 30 分钟线正在后台补齐"
+        )
+    return started
+
+
+async def _drive_minute30_job(task_id: str, owner_id: str, *, chain_all_shsz: bool = False) -> None:
+    """Run one detached 30-minute backfill job to completion without page-timeout cancellation.
+
+    ``chain_all_shsz`` continues the wizard's ``example_pool`` choice with the
+    full Shanghai/Shenzhen backfill once the sample pool succeeded and its owner
+    was released.  A failed or cancelled sample run never triggers the follow-up.
+    """
     status = wizard_state._sync_status
+    succeeded = False
 
     def _owned_progress(task: DataSyncTask | None) -> None:
         if _minute30_owner_id == owner_id:
@@ -284,6 +302,7 @@ async def _drive_minute30_job(task_id: str, owner_id: str) -> None:
 
     try:
         await wait_for_sync(task_id, _owned_progress, data_sync_service)
+        succeeded = True
         if _minute30_owner_id == owner_id:
             status["minute30_done"] = True
             status["minute30_message"] = "30 分钟线后台下载已完成"
@@ -299,6 +318,8 @@ async def _drive_minute30_job(task_id: str, owner_id: str) -> None:
             status["minute30_error"] = "30 分钟线未下载完成，可在数据任务中重试"
     finally:
         _release_minute30_owner(owner_id)
+        if succeeded and chain_all_shsz:
+            _start_all_shsz_follow_up()
 
 
 def _build_minute30_params(
@@ -351,12 +372,15 @@ async def _run_minute30_sync(
     observe_timeout: float | None = MINUTE30_SYNC_TIMEOUT_SECONDS,
     owner_id: str | None = None,
     origin: str = "",
+    chain_all_shsz: bool = False,
 ) -> None:
     """Download the optional 30-minute window *after* core initialization.
 
     The durable background job is decoupled from page observation: hitting
     ``observe_timeout`` stops waiting for the wizard page without cancelling the
     underlying backfill task, so ``all_shsz`` can keep running to completion.
+    ``chain_all_shsz`` starts the full all-market background sync after a
+    successful ``example_pool`` download has released its owner.
     """
     request = request if request is not None else _minute30_request(state)
     if not request.downloads:
@@ -390,7 +414,9 @@ async def _run_minute30_sync(
         _background_tasks.discard(done_task)
         _release_minute30_owner(owner_id)
 
-    job = asyncio.create_task(_drive_minute30_job(task.task_id, owner_id))
+    job = asyncio.create_task(
+        _drive_minute30_job(task.task_id, owner_id, chain_all_shsz=chain_all_shsz)
+    )
     _background_tasks.add(job)
     job.add_done_callback(_on_job_done)
     if observe_timeout is None:
@@ -474,8 +500,9 @@ async def _run_data_sync(
         # history start precedes it) so wizard, settings and scheduled jobs agree.
         epoch = getattr(state, "epoch", None) or get_settings().epoch
         start = min(start_date or state.history_start_date or epoch, end)
+        effective_start = max(start, epoch)
         params = SyncParams(
-            max(start, epoch),
+            effective_start,
             end,
             index_codes=list(MAJOR_INDICES),
             include_minute=False,
@@ -495,9 +522,19 @@ async def _run_data_sync(
         minute_owner = _claim_minute30_for_request(minute_request)
         try:
             _update_sync_status(100, "初始化数据下载完成", "初始化数据下载完成", completed=True)
-            await _complete_first_install(app)
+            # Only when this run started later than the configured history floor
+            # is earlier history still missing, so the background maintenance
+            # catch-up pass must take over the backfill immediately.
+            await _complete_first_install(app, catch_up=effective_start > epoch)
             if minute_owner is not None:
-                await _run_minute30_sync(state, start, end, minute_request, owner_id=minute_owner)
+                await _run_minute30_sync(
+                    state,
+                    start,
+                    end,
+                    minute_request,
+                    owner_id=minute_owner,
+                    chain_all_shsz=getattr(minute_request, "mode", "") == "example_pool",
+                )
         except BaseException:
             if minute_owner is not None:
                 _release_minute30_owner(minute_owner)
@@ -515,7 +552,7 @@ async def _run_data_sync(
             wizard_state._sync_status["is_running"] = False
 
 
-async def _complete_first_install(app: Any | None) -> None:
+async def _complete_first_install(app: Any | None, *, catch_up: bool = False) -> None:
     """Mount the maintenance schedule at first-install completion, idempotently.
 
     A brand-new install reaches the download-complete page without restarting or
@@ -524,6 +561,10 @@ async def _complete_first_install(app: Any | None) -> None:
     a normal boot uses, whose app-state marker makes a repeat call idempotent and
     retries a transient failure.  Without an app reference (direct callers) there
     is no runtime to attach to, so nothing is registered.
+
+    ``catch_up`` is set when the wizard downloaded only a recent window (its
+    start is later than ``epoch``), so the background maintenance task
+    immediately backfills the remaining history instead of waiting for 17:35.
     """
     if app is None:
         logger.debug("首次安装完成时缺少应用引用，跳过调度任务注册")
@@ -531,6 +572,6 @@ async def _complete_first_install(app: Any | None) -> None:
     from quantide.web.pages.wizard_runtime import bootstrap_runtime_for_initialized_app
 
     root_app = getattr(getattr(app, "state", None), "root_app", None) or app
-    # The core pipeline just ran, so register the recurring schedule without an
-    # immediate duplicate catch-up pass.
-    bootstrap_runtime_for_initialized_app(root_app, catch_up=False)
+    # When the core pipeline already covered the full [epoch, end] window, skip
+    # the immediate duplicate catch-up pass and only register the schedule.
+    bootstrap_runtime_for_initialized_app(root_app, catch_up=catch_up)

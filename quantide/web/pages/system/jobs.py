@@ -114,10 +114,10 @@ LEGACY_JOB_NAMES = {
     "日终快照": "资产快照",
 }
 
-#: Tooltip for the one-off all-market 30-minute backfill row.
+#: Tooltip for the all-market 30-minute backfill row.
 MINUTE30_TOOLTIP = (
-    "一次性补齐全部沪深股票最近一年的 30 分钟线，只在需要时手动运行；"
-    "日常的 30 分钟线更新由「行情数据维护」负责。"
+    "初始化完成后自动在后台补齐全部沪深股票最近一年的 30 分钟线，"
+    "如中途中断可在此继续；日常更新由「行情数据维护」负责。"
 )
 
 
@@ -593,7 +593,29 @@ def _build_history_table(history: list[JobHistoryRecord]) -> Table:
     )
 
 
+#: Turns a submitted sync button into a disabled running state to block double clicks.
+_SYNC_ONSUBMIT = (
+    "const b=this.querySelector('button[type=submit]');"
+    "if(b){b.textContent='同步中';b.disabled=true;}"
+)
+
+
+def _sync_running_button(name: str, aria_label: str) -> Any:
+    """Render the disabled ``同步中`` button shown while a sync owns its slot."""
+    return fh.Button(
+        "同步中",
+        type="button",
+        disabled=True,
+        cls="q-btn q-btn--sm q-settings-action opacity-60 cursor-not-allowed",
+        data_status="running",
+        aria_label=aria_label,
+    )
+
+
 def _sync_button(job_id: str, name: str) -> Any:
+    lock = _JOB_LOCKS.get(job_id)
+    if lock is not None and lock.locked():
+        return _sync_running_button(name, f"同步中：{name}")
     return fh.Form(
         fh.Button(
             "立即同步",
@@ -603,6 +625,7 @@ def _sync_button(job_id: str, name: str) -> Any:
         ),
         method="post",
         action=f"/system/jobs/run/{job_id}",
+        onsubmit=_SYNC_ONSUBMIT,
         cls="inline-flex m-0",
     )
 
@@ -623,17 +646,25 @@ def _minute30_done_label(finished_at: datetime.datetime | None) -> Any:
 
 
 def _minute_row(completion: tuple[bool, datetime.datetime | None] | None = None) -> Any:
-    done, finished_at = _minute30_completion() if completion is None else completion
-    action = (
-        _minute30_done_label(finished_at) if done else _sync_button("minute30", "沪深 30 分钟线")
-    )
+    """Render the all-market 30-minute row: running, completed or clickable sync."""
+    from quantide.web.pages import wizard_state
+
+    if wizard_state._sync_status.get("minute30_running"):
+        action: Any = _sync_running_button("沪深 30 分钟线", "同步中：沪深 30 分钟线")
+    else:
+        done, finished_at = _minute30_completion() if completion is None else completion
+        action = (
+            _minute30_done_label(finished_at)
+            if done
+            else _sync_button("minute30", "沪深 30 分钟线")
+        )
     return Tr(
         Td(
             Span("沪深 30 分钟线", title=MINUTE30_TOOLTIP, cls="cursor-help"),
             cls="px-4 py-3 text-sm font-medium",
         ),
         Td(
-            "仅本次补齐全部沪深股票最近一年的数据，不改变自动同步范围。",
+            "初始化完成后自动在后台补齐全部沪深股票最近一年的数据；如中途中断可在此继续。",
             colspan=4,
             cls="px-4 py-3 text-sm text-gray-500",
         ),
