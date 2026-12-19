@@ -45,6 +45,7 @@ from quantide.data.datasets.errors import (
 )
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest
 from quantide.data.datasets.registry import (
+    USABLE_STATUSES,
     ProviderRegistryError,
     currentness_reason,
     enable_provider,
@@ -57,6 +58,7 @@ from quantide.data.datasets.registry import (
 )
 from quantide.data.datasets.samples import SampleManifest, load_manifest, read_sample
 from quantide.data.datasets.schema import DatasetId, exchange_for_market, normalize_market
+from quantide.data.datasets.scope import requests_for as _scope_requests_for
 from quantide.data.datasets.wind_tunnel import (
     CHECKER_VERSION,
     CoverageReport,
@@ -66,7 +68,6 @@ from quantide.data.datasets.wind_tunnel import (
     compose_verdict,
     evaluate_provider,
     provider_fingerprint,
-    sample_scope_for,
 )
 from quantide.service.cli_exit import STATUS_EXIT
 
@@ -99,62 +100,11 @@ def _resolve(provider_id_or_path: str, discovery: ProviderDiscovery) -> LoadedPr
     raise ProviderRegistryError(f"找不到 Provider：{provider_id_or_path}")
 
 
-def _iso_day(value: Any) -> str:
-    if isinstance(value, dt.datetime):
-        return value.date().isoformat()
-    if isinstance(value, dt.date):
-        return value.isoformat()
-    return str(value)[:10]
-
-
-def _slice_bounds(expected: Any) -> tuple[str | None, str | None]:
-    """Return the ISO date window of a sample slice, or ``(None, None)``."""
-    if expected.is_empty() or "date" not in expected.columns:
-        return None, None
-    values = expected["date"].drop_nulls()
-    if values.is_empty():
-        return None, None
-    return _iso_day(values.min()), _iso_day(values.max())
-
-
-def _sample_request(
-    capability: DatasetCapability, market: str, sample_frames: dict[DatasetId, Any]
-) -> DatasetRequest:
-    request = DatasetRequest(
-        dataset=capability.dataset, markets=(market,), interval=capability.interval
-    )
-    expected = sample_scope_for(capability, request, sample_frames)
-    assets: tuple[str, ...] = ()
-    if "asset" in expected.columns and not expected.is_empty():
-        assets = tuple(sorted(expected["asset"].drop_nulls().unique().to_list()))
-    start, end = _slice_bounds(expected)
-    return DatasetRequest(
-        dataset=capability.dataset,
-        markets=(market,),
-        assets=assets,
-        start=start if start is not None else capability.start,
-        end=end if end is not None else capability.end,
-        interval=capability.interval,
-    )
-
-
 def _requests_for(
     capability: DatasetCapability, sample_frames: dict[DatasetId, Any]
 ) -> list[DatasetRequest]:
     """One request per declared market, carrying the sample assets and window."""
-    markets = sorted(capability.normalized_markets())
-    if capability.dataset == "security_list":
-        return [
-            DatasetRequest(
-                dataset=capability.dataset,
-                markets=(market,),
-                start=capability.start,
-                end=capability.end,
-                interval=capability.interval,
-            )
-            for market in markets
-        ]
-    return [_sample_request(capability, market, sample_frames) for market in markets]
+    return _scope_requests_for(capability, sample_frames)
 
 
 def _merge_coverage(items: list[CoverageReport]) -> CoverageReport:
@@ -439,6 +389,145 @@ def _difference_from_payload(payload: Any) -> Difference | None:
     )
 
 
+def accept_provider_differences(
+    provider_id: str,
+    *,
+    directory: str | Path | None = None,
+    now: dt.datetime | None = None,
+    isolated: bool = True,
+) -> CheckOutcome:
+    """Accept a FAIL verdict that contains only minor volume/amount rounding diffs.
+
+    A human-only action: re-runs (or reuses the isolated) wind tunnel, strictly
+    requires all L1/L3 checks to PASS with no INCONCLUSIVE/missing checks, at
+    least one L2 difference and every L2 difference flagged ``minor_only``, then
+    persists ``status="ACCEPTED"`` bound to the exact report fingerprint so any
+    source/capability/sample/checker change immediately becomes STALE.
+    """
+    outcome, metadata = _accept_check(provider_id, directory=directory, now=now, isolated=isolated)
+    summary = _require_minor_only(outcome)
+    metadata = _require_accept_metadata(metadata)
+    sample_version, sample_digest, checker_version, problem = sample_gate()
+    if problem is not None:
+        raise ProviderError(problem)
+    current = provider_fingerprint(
+        source_hash=metadata.source_hash,
+        capabilities=metadata.capabilities,
+        sample_version=sample_version,
+        sample_digest=sample_digest,
+        checker_version=checker_version,
+    )
+    if current != outcome.report.fingerprint:
+        raise ProviderError(
+            "Provider 源码或样本集在检查期间发生变化，旧结论不能作为新证据；请重新检查"
+        )
+    accepted = {
+        "fingerprint": current,
+        "accepted_at": (now or dt.datetime.now(dt.UTC)).isoformat(),
+        "summary": summary,
+    }
+    try:
+        record_check(
+            provider_id=metadata.provider_id,
+            version=metadata.version,
+            source_hash=metadata.source_hash,
+            sample_version=sample_version,
+            sample_digest=sample_digest,
+            checker_version=checker_version,
+            fingerprint=current,
+            status="ACCEPTED",
+            capabilities=metadata.capabilities,
+            source_path=Path(metadata.path),
+            expect_current_sample=True,
+            now=now,
+            accepted_differences=accepted,
+        )
+    except ProviderRegistryError as exc:
+        raise ProviderError(str(exc)) from exc
+    return outcome
+
+
+def _accept_check(
+    provider_id: str,
+    *,
+    directory: str | Path | None,
+    now: dt.datetime | None,
+    isolated: bool,
+) -> tuple[CheckOutcome, Any]:
+    if isolated:
+        return _isolated_check(provider_id, directory=directory)
+    outcome, provider = _check_in_process(provider_id, directory=directory, now=now)
+    return outcome, provider_metadata(provider)
+
+
+def _validate_accept_checks(checks: tuple[WindTunnelCheck, ...]) -> list[dict[str, Any]]:
+    """Return L2 difference summaries when only minor L2 diffs remain, else raise."""
+    l2_fail = [check for check in checks if check.layer == "L2" and check.status is Status.FAIL]
+    unresolved = [check for check in checks if check.status not in {Status.PASS, Status.FAIL}]
+    blocking = [
+        check
+        for check in checks
+        if check.layer in {"L1", "L3"} and check.required and check.status is not Status.PASS
+    ]
+    if unresolved or blocking or not l2_fail:
+        raise ProviderRegistryError(
+            "只有 L1/L3 全部 PASS 且仅存在轻微 L2 成交量/成交额取整差异时才可接受；"
+            "当前报告不满足条件，请先修正 Provider 并重新检查"
+        )
+    summaries: list[dict[str, Any]] = []
+    for check in l2_fail:
+        summary = dict(check.details.get("difference_summary") or {})
+        if not summary:
+            raise ProviderRegistryError(
+                "L2 差异缺少结构化摘要（difference_summary），无法确认是否仅为轻微取整差异"
+            )
+        if summary.get("minor_only") is not True:
+            raise ProviderRegistryError(
+                "L2 差异不满足轻微取整条件（需仅为成交量/成交额有限正数差异、"
+                "最大相对误差 ≤ 0.1% 且差异占比 ≤ 2%），已拒绝接受"
+            )
+        summaries.append(summary)
+    return summaries
+
+
+def _summary_max_rel(summaries: list[dict[str, Any]]) -> float:
+    values = [
+        float(bucket["max_rel_diff"])
+        for item in summaries
+        for bucket in (item.get("fields") or {}).values()
+        if isinstance(bucket, dict) and bucket.get("max_rel_diff") is not None
+    ]
+    return max(values, default=0.0)
+
+
+def _require_minor_only(outcome: CheckOutcome) -> dict[str, Any]:
+    """Validate the report strictly: only minor L2 differences, L1/L3 PASS."""
+    summaries = _validate_accept_checks(outcome.report.checks)
+    diff_count = sum(int(item.get("diff_count") or 0) for item in summaries)
+    rows = max((int(item.get("rows_compared") or 0) for item in summaries), default=0)
+    if diff_count <= 0:
+        raise ProviderRegistryError("没有可接受的 L2 差异")
+    return {
+        "minor_only": True,
+        "diff_count": diff_count,
+        "rows_compared": rows,
+        "diff_ratio": (diff_count / rows) if rows else 0.0,
+        "max_rel_diff": _summary_max_rel(summaries),
+        "checks": summaries,
+    }
+
+
+def _require_accept_metadata(metadata: Any) -> Any:
+    if (
+        metadata is None
+        or not metadata.capabilities
+        or not metadata.source_hash
+        or not metadata.path
+    ):
+        raise ProviderError("Provider 风洞未返回可验证的声明元数据，已拒绝接受；请重新检查")
+    return metadata
+
+
 def register_provider(
     provider_id: str,
     *,
@@ -625,9 +714,10 @@ def _require_current_pass(provider_id: str, directory: str | Path | None) -> str
     record = state.providers.get(provider_id)
     if record is None:
         return None  # enable_provider reports the missing registration.
-    if record.status != Status.PASS.value:
+    if record.status not in USABLE_STATUSES:
         raise ProviderRegistryError(
-            f"Provider {provider_id} 的当前风洞状态为 {record.status}，只有 PASS 可启用"
+            f"Provider {provider_id} 的当前风洞状态为 {record.status}，"
+            "只有 PASS 或已接受轻微差异（ACCEPTED）可启用"
         )
     path = provider_dir(directory) / f"{provider_id}.py"
     if not path.is_file():

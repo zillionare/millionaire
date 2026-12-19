@@ -127,3 +127,226 @@ def test_stock_and_index_declaration_compares_index_rows_too() -> None:
     assert coverage.rows_compared >= rows
     assert coverage.days_compared >= days
     assert all(check.status.value == "PASS" for check in checks)
+
+
+def test_isolated_runner_carries_sample_assets_and_window():
+    """Isolated path plan uses the same sample-scope assets/window as in-process."""
+    from quantide.service import provider_runner
+
+    frames = _sample_frames()
+    capability = DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d")
+    in_process = _requests_for(capability, frames)[0]
+    isolated_spec = provider_runner._requests_from_scope(
+        [capability],
+        {
+            "bars:1d": [
+                {
+                    "date": row["date"].isoformat(),
+                    "asset": row["asset"],
+                    "sec_type": row["sec_type"],
+                }
+                for row in frames["bars:1d"].iter_rows(named=True)
+            ]
+        },
+    )[0]
+    assert tuple(isolated_spec["assets"]) == in_process.assets
+    assert isolated_spec["start"] == in_process.start
+    assert isolated_spec["end"] == in_process.end
+    assert isolated_spec["assets"]
+
+
+def test_accept_provider_differences_persists_accepted_and_invalidates_on_edit(monkeypatch):
+    import datetime as dt
+    import textwrap
+
+    import pytest
+
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.data.datasets.registry import (
+        ProviderRegistryError,
+        enable_provider,
+        load_registry,
+        registry_path,
+    )
+    from quantide.data.datasets.samples import read_sample
+    from quantide.service.provider_service import accept_provider_differences
+    from quantide.service.provider_sync import sync_provider
+    from quantide.service import provider_service
+    from tests.support.provider_fixture import write_dataset_parquet
+
+    tmp_path = __import__("pathlib").Path(
+        __import__("tempfile").mkdtemp(prefix="accept-provider-")
+    )
+    config = tmp_path / "config"
+    market = tmp_path / "market"
+    previous = set_app_config_dir_override(config)
+    monkeypatch.setenv("QUANTIDE_DATA_HOME", str(market))
+    directory = config / "providers"
+    directory.mkdir(parents=True)
+    frame = read_sample("st_status")
+    # One tiny non-zero diff would exceed exact tolerance; use bars:1d with a
+    # volume rounding offset within 0.1% on <=2% of sample rows.
+    bars = read_sample("bars:1d")
+    stock_sh = bars.filter(
+        (pl.col("sec_type") == "stock") & pl.col("asset").str.ends_with(".SH")
+    )
+    first_date = stock_sh["date"].min()
+    adjusted = bars.with_columns(
+        pl.when((pl.col("date") == first_date) & (pl.col("asset") == "600519.SH"))
+        .then(pl.col("volume") + 0.02)
+        .otherwise(pl.col("volume"))
+        .alias("volume")
+    )
+    write_dataset_parquet(directory, "bars:1d", adjusted)
+    (directory / "minor_bars.py").write_text(
+        textwrap.dedent(
+            """
+import pathlib
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+
+_HERE = pathlib.Path(__file__).resolve().parent
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    frame = pl.read_parquet(_HERE / "bars_1d.parquet")
+    if request.markets:
+        frame = frame.filter(
+            pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
+        )
+    return frame
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="minor_bars",
+    capabilities=(
+        DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d"),
+    ),
+    read=read,
+)
+"""
+        ),
+        encoding="utf-8",
+    )
+    try:
+        outcome = accept_provider_differences("minor_bars", directory=directory, isolated=False)
+        assert outcome.status.value == "FAIL"
+        record = load_registry().providers["minor_bars"]
+        assert record.status == "ACCEPTED"
+        assert record.accepted_differences is not None
+        assert record.accepted_differences["fingerprint"] == record.fingerprint
+        assert record.accepted_differences["summary"]["minor_only"] is True
+
+        # ACCEPTED enables and syncs through the same current-fingerprint gate.
+        assert provider_service.enable(
+            "minor_bars",
+            dataset="bars:1d",
+            market="SH",
+            interval="1d",
+            directory=directory,
+        ) == "bars:1d|SH|1d"
+        plan = sync_provider(
+            "minor_bars",
+            start="2024-01-01",
+            end="2024-01-31",
+            directory=directory,
+        )
+        assert plan.results and plan.results[0].rows_written > 0
+
+        # Any source edit immediately makes the ACCEPTED record STALE.
+        provider_file = directory / "minor_bars.py"
+        provider_file.write_text(provider_file.read_text() + "\n# edited\n", encoding="utf-8")
+        with pytest.raises(ProviderRegistryError, match="STALE"):
+            provider_service.enable(
+                "minor_bars",
+                dataset="bars:1d",
+                market="SH",
+                interval="1d",
+                directory=directory,
+            )
+        listing = provider_service.list_providers(directory)
+        entry = next(item for item in listing["providers"] if item["provider_id"] == "minor_bars")
+        assert entry["status"] == "STALE"
+    finally:
+        set_app_config_dir_override(previous)
+
+
+def test_accept_provider_differences_rejects_non_minor_and_unit_errors():
+    import textwrap
+
+    import pytest
+
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.data.datasets.registry import ProviderRegistryError, load_registry
+    from quantide.data.datasets.samples import read_sample
+    from quantide.service.provider_service import accept_provider_differences
+    from tests.support.provider_fixture import write_dataset_parquet
+
+    root = __import__("pathlib").Path(__import__("tempfile").mkdtemp(prefix="reject-provider-"))
+    config = root / "config"
+    previous = set_app_config_dir_override(config)
+    directory = config / "providers"
+    directory.mkdir(parents=True)
+    bars = read_sample("bars:1d").filter(pl.col("sec_type") == "stock")
+    write_dataset_parquet(directory, "bars:1d", bars.with_columns(
+        (pl.col("volume") * 100).alias("volume")
+    ))
+    (directory / "unit_bars.py").write_text(
+        textwrap.dedent(
+            """
+import pathlib
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+
+_HERE = pathlib.Path(__file__).resolve().parent
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    return pl.read_parquet(_HERE / "bars_1d.parquet")
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="unit_bars",
+    capabilities=(DatasetCapability(dataset="bars:1d", markets=("SH", "SZ"), interval="1d"),),
+    read=read,
+)
+"""
+        ),
+        encoding="utf-8",
+    )
+    # Also a price mismatch case (not minor).
+    price_bars = read_sample("bars:1d").filter(pl.col("sec_type") == "stock")
+    write_dataset_parquet(directory, "bars_price", price_bars.with_columns(
+        (pl.col("close") + 0.01).alias("close")
+    ))
+    (directory / "price_bars.py").write_text(
+        textwrap.dedent(
+            """
+import pathlib
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+
+_HERE = pathlib.Path(__file__).resolve().parent
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    return pl.read_parquet(_HERE / "bars_price.parquet")
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="price_bars",
+    capabilities=(DatasetCapability(dataset="bars:1d", markets=("SH", "SZ"), interval="1d"),),
+    read=read,
+)
+"""
+        ),
+        encoding="utf-8",
+    )
+    try:
+        with pytest.raises(ProviderRegistryError, match="轻微"):
+            accept_provider_differences("unit_bars", directory=directory, isolated=False)
+        with pytest.raises(ProviderRegistryError, match="轻微"):
+            accept_provider_differences("price_bars", directory=directory, isolated=False)
+        assert load_registry().providers == {}
+    finally:
+        set_app_config_dir_override(previous)

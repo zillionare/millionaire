@@ -76,6 +76,47 @@ def difference_note(item: dict[str, Any]) -> Any:
     )
 
 
+def _summary_fields(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    return {str(name): dict(bucket) for name, bucket in raw.items() if isinstance(bucket, dict)}
+
+
+def minor_difference_note(item: dict[str, Any]) -> Any:
+    """Summarize minor-only provider diffs: count, ratio, max error, samples."""
+    if item.get("minor_only") is not True:
+        return None
+    summary = item.get("difference_summary")
+    if not isinstance(summary, dict):
+        summary = {}
+    diff_count = int(summary.get("diff_count") or 0)
+    ratio = float(summary.get("diff_ratio") or 0.0)
+    fields = _summary_fields(summary.get("fields"))
+    max_rel = max(
+        (
+            float(bucket["max_rel_diff"])
+            for bucket in fields.values()
+            if bucket.get("max_rel_diff") is not None
+        ),
+        default=0.0,
+    )
+    samples = [s for s in summary.get("samples") or [] if isinstance(s, dict)][:3]
+    sample_text = "；".join(
+        f"{s.get('date') or '—'} {s.get('asset') or '—'} {s.get('field')} "
+        f"期望 {s.get('expected')} / 实际 {s.get('got')}"
+        for s in samples
+    )
+    return Div(
+        P(
+            f"轻微跨源取整差异：{diff_count} 行（占比 {ratio * 100:.2f}%），"
+            f"最大相对误差 {max_rel * 100:.4f}%；非单位或公式错误。",
+            cls="mt-1 text-xs text-amber-800",
+            data_minor_difference="1",
+        ),
+        P(f"代表样例：{sample_text}", cls="mt-1 text-xs text-gray-600") if sample_text else None,
+    )
+
+
 def code_block(item: dict[str, Any], index: int = 0) -> Any:
     code = str(item.get("code") or "")
     if not code:
@@ -578,6 +619,7 @@ def card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) 
         children.append(smoke_check_note(item, index))
         children.append(code_block(item, index))
     if stage in {"wind_tunnel", "repair"}:
+        children.append(minor_difference_note(item))
         children.append(difference_note(item))
         children.append(error_note(item))
         children.append(orthogonality(item))

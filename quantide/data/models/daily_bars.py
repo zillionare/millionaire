@@ -142,6 +142,12 @@ class DailyBars(ParquetStorage):
             exprs.append(pl.col("volume").cast(pl.Float64).alias("volume"))
         if "is_st" in columns:
             exprs.append(pl.col("is_st").fill_null(False).cast(pl.Boolean).alias("is_st"))
+        if "adjust" in columns:
+            exprs.append(pl.col("adjust").cast(pl.Float64).fill_null(1.0).alias("adjust"))
+        else:
+            # Provider-synced daily bars may predate adj_factor; raw prices are
+            # their own unit basis, so an absent factor is 1.0 for qfq/hfq.
+            exprs.append(pl.lit(1.0, dtype=pl.Float64).alias("adjust"))
 
         if exprs:
             frame = frame.with_columns(exprs)

@@ -450,3 +450,67 @@ def test_missing_module_that_is_not_an_safe_identifier_is_not_installed(workbenc
     with pytest.raises(AIToolError) as exc:
         ai_provider_tools.run_provider_wind_tunnel({"provider_id": "ai_st"})
     assert exc.value.code == "provider_load_failed"
+
+
+def test_check_summary_exposes_minor_only_and_merged_difference_summary():
+    report = {
+        "status": "FAIL",
+        "provider_id": "ai_st",
+        "fingerprint": "fp",
+        "sample_version": "v3",
+        "first_difference": {"field": "volume"},
+        "coverage": {"rows_compared": 1000},
+        "checks": [
+            {"check_id": "L1.contract", "layer": "L1", "required": True, "status": "PASS"},
+            {
+                "check_id": "L2.sample",
+                "layer": "L2",
+                "required": True,
+                "status": "FAIL",
+                "message": "volume expected 1 got 1.0001",
+                "details": {
+                    "difference_summary": {
+                        "rows_compared": 500,
+                        "diff_count": 2,
+                        "diff_ratio": 0.004,
+                        "fields": {"volume": {"count": 2, "max_abs_diff": 0.01, "max_rel_diff": 0.0001}},
+                        "samples": [{"date": "2024-05-06", "asset": "600519.SH", "field": "volume", "expected": 1.0, "got": 1.0001}],
+                        "minor_only": True,
+                    }
+                },
+            },
+            {"check_id": "L3.invariants", "layer": "L3", "required": True, "status": "PASS"},
+        ],
+    }
+    summary = ai_provider_tools._check_summary(report)
+    assert summary["minor_only"] is True
+    assert summary["difference_summary"]["diff_count"] == 2
+    assert summary["difference_summary"]["rows_compared"] == 500
+    assert summary["difference_summary"]["samples"]
+
+
+def test_check_summary_marks_price_failure_as_not_minor_only():
+    report = {
+        "status": "FAIL",
+        "checks": [
+            {"check_id": "L1.contract", "layer": "L1", "required": True, "status": "PASS"},
+            {
+                "check_id": "L2.sample",
+                "layer": "L2",
+                "required": True,
+                "status": "FAIL",
+                "details": {
+                    "difference_summary": {
+                        "rows_compared": 100,
+                        "diff_count": 1,
+                        "fields": {"close": {"count": 1, "max_abs_diff": 0.01, "max_rel_diff": 0.001}},
+                        "samples": [],
+                        "minor_only": False,
+                    }
+                },
+            },
+            {"check_id": "L3.invariants", "layer": "L3", "required": True, "status": "PASS"},
+        ],
+    }
+    summary = ai_provider_tools._check_summary(report)
+    assert summary["minor_only"] is False

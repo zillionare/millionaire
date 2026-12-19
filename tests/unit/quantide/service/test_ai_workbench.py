@@ -613,3 +613,101 @@ def test_legacy_strategy_retries_resolve_original_stem(studio_db, monkeypatch):
     system = round_messages(key,"继续")[0]["content"]
     assert "original-version" in system and stem in system
     assert PROFILES["strategy"].active_id({"strategy_id":name},{"strategy_id":stem}) == stem
+
+
+def test_provider_minor_difference_summarizes_without_consuming_repair_rounds(
+    studio_db, monkeypatch
+):
+    """minor_only FAIL lets the model summarize; a repeated tunnel is stopped."""
+    session_id = _session("data_provider")
+    summary = {
+        "diff_count": 3,
+        "rows_compared": 1000,
+        "diff_ratio": 0.003,
+        "fields": {"volume": {"count": 3, "max_abs_diff": 0.02, "max_rel_diff": 0.00002}},
+        "samples": [
+            {
+                "date": "2024-05-06",
+                "asset": "600519.SH",
+                "field": "volume",
+                "expected": 17349.69,
+                "got": 17349.71,
+            }
+        ],
+        "minor_only": True,
+    }
+    executor = _Scripted(
+        [
+            {
+                "ok": True,
+                "provider_id": "ai_st",
+                "source_hash": "hash1",
+                "smoke_check": {"passed": True},
+            },
+            {
+                "ok": False,
+                "status": "FAIL",
+                "minor_only": True,
+                "provider_id": "ai_st",
+                "difference_summary": summary,
+                "first_difference": {"field": "volume"},
+                "diagnostics": [],
+            },
+        ]
+    )
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    responses = [
+        _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "X"})]),
+        _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _text_response("仅有轻微跨源取整差异，建议在页面确认接受。"),
+    ]
+    register_transport(session_id, httpx.MockTransport(lambda request: responses.pop(0)))
+    try:
+        result = run_agent_round(session_id, "接入数据源", _config(max_repair_rounds=3))
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+
+    assert result["status"] == "completed"
+    assert "轻微" in result["content"]
+    wind_calls = [name for name, _ in executor.calls if name == "run_provider_wind_tunnel"]
+    assert len(wind_calls) == 1
+    cards = latest_assistant_cards(session_id)
+    assert not any(card.get("stage") == "repair" for card in cards)
+    wind = next(card for card in cards if card.get("stage") == "wind_tunnel")
+    assert wind["minor_only"] is True
+    assert wind["difference_summary"]["diff_count"] == 3
+
+
+def test_provider_minor_difference_repeat_call_stops_without_loop(studio_db, monkeypatch):
+    session_id = _session("data_provider")
+    script = [
+        {
+            "ok": True,
+            "provider_id": "ai_st",
+            "source_hash": "hash1",
+            "smoke_check": {"passed": True},
+        },
+        {
+            "ok": False,
+            "status": "FAIL",
+            "minor_only": True,
+            "provider_id": "ai_st",
+            "difference_summary": {"diff_count": 1, "rows_compared": 100, "minor_only": True},
+        },
+    ]
+    executor = _Scripted(script)
+    monkeypatch.setattr(ai_agent, "_execute", executor)
+    responses = [
+        _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "X"})]),
+        _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
+        _text_response("should not be reached"),
+    ]
+    register_transport(session_id, httpx.MockTransport(lambda request: responses.pop(0)))
+    try:
+        result = run_agent_round(session_id, "接入数据源", _config(max_repair_rounds=3))
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+    assert result["status"] == "completed"
+    assert "停止重复校验" in result["content"]
+    assert [name for name, _ in executor.calls].count("run_provider_wind_tunnel") == 1

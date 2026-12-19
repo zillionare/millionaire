@@ -317,9 +317,93 @@ def _sync_worker(payload: dict[str, Any]) -> dict[str, Any]:
         payload["provider_id"],
         start=payload.get("start"),
         end=payload.get("end"),
+        assets=payload.get("assets") or None,
         directory=payload["directory"],
     )
     return plan.as_dict()
+
+
+def _merge_field_bucket(target: dict[str, Any], bucket: dict[str, Any]) -> None:
+    target["count"] += int(bucket.get("count") or 0)
+    for key in ("max_abs_diff", "max_rel_diff"):
+        value = bucket.get(key)
+        if value is not None and (target[key] is None or value > target[key]):
+            target[key] = value
+
+
+def _merge_summary_fields(fields: dict[str, dict[str, Any]], items: list[dict[str, Any]]) -> None:
+    for item in items:
+        for name, bucket in (item.get("fields") or {}).items():
+            if not isinstance(bucket, dict):
+                continue
+            target = fields.setdefault(
+                str(name), {"count": 0, "max_abs_diff": None, "max_rel_diff": None}
+            )
+            _merge_field_bucket(target, bucket)
+
+
+def _collect_summary_samples(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    samples: list[dict[str, Any]] = []
+    for item in items:
+        for sample in item.get("samples") or []:
+            if len(samples) < 5 and isinstance(sample, dict):
+                samples.append(dict(sample))
+    return samples
+
+
+def _merge_difference_summaries(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge per-dataset L2 summaries into one bounded report-level view."""
+    fields: dict[str, dict[str, Any]] = {}
+    _merge_summary_fields(fields, items)
+    diff_count = sum(int(item.get("diff_count") or 0) for item in items)
+    rows_compared = max((int(item.get("rows_compared") or 0) for item in items), default=0)
+    return {
+        "rows_compared": rows_compared,
+        "diff_count": diff_count,
+        "diff_ratio": (diff_count / rows_compared) if rows_compared else 0.0,
+        "fields": fields,
+        "samples": _collect_summary_samples(items),
+    }
+
+
+def _check_unresolved(check: dict[str, Any]) -> bool:
+    status = check.get("status")
+    if status not in {"PASS", "FAIL"}:
+        return True
+    if not check.get("required"):
+        return False
+    layer = check.get("layer")
+    if layer in {"L1", "L3"}:
+        return bool(status != "PASS")
+    return bool(layer == "L2" and status != "FAIL")
+
+
+def _has_missing_l2_evidence(l2_fail: list[dict[str, Any]]) -> bool:
+    markers = ("未返回", "缺少关键 case", "交集")
+    for check in l2_fail:
+        message = str(check.get("message") or "")
+        if any(marker in message for marker in markers):
+            return True
+    return False
+
+
+def _minor_only_summary(report: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
+    """Return (minor_only, summary) when only minor L2 volume/amount diffs remain."""
+    checks = [item for item in report.get("checks") or [] if isinstance(item, dict)]
+    l2_fail = [
+        check for check in checks if check.get("layer") == "L2" and check.get("status") == "FAIL"
+    ]
+    summaries = [
+        dict((check.get("details") or {}).get("difference_summary") or {}) for check in l2_fail
+    ]
+    merged = _merge_difference_summaries(summaries) if summaries else None
+    if not l2_fail or not all(item.get("minor_only") is True for item in summaries):
+        return False, merged
+    unresolved = any(_check_unresolved(check) for check in checks)
+    minor = (
+        not unresolved and not _has_missing_l2_evidence(l2_fail) and report.get("status") == "FAIL"
+    )
+    return minor, merged
 
 
 def _check_summary(report: dict[str, Any]) -> dict[str, Any]:
@@ -335,6 +419,7 @@ def _check_summary(report: dict[str, Any]) -> dict[str, Any]:
                 "details": check.get("details") or {},
             }
         )
+    minor_only, difference_summary = _minor_only_summary(report)
     return {
         "ok": report.get("status") == "PASS",
         "provider_id": report.get("provider_id"),
@@ -343,6 +428,8 @@ def _check_summary(report: dict[str, Any]) -> dict[str, Any]:
         "sample_version": report.get("sample_version"),
         "first_difference": report.get("first_difference"),
         "coverage": report.get("coverage") or {},
+        "minor_only": minor_only,
+        "difference_summary": difference_summary,
         "diagnostics": diagnostics,
         "report": report,
     }
@@ -422,6 +509,14 @@ def register_provider(
     return summary
 
 
+def _asset_filter(args: dict[str, Any]) -> list[str] | None:
+    raw = args.get("assets")
+    if not isinstance(raw, (list, tuple)):
+        return None
+    assets = [str(item).strip() for item in raw if str(item).strip()]
+    return assets or None
+
+
 def sync_provider_sample(
     arguments: dict[str, Any] | None = None,
     *,
@@ -443,6 +538,7 @@ def sync_provider_sample(
             "directory": str(target.parent),
             "start": start.isoformat(),
             "end": end.isoformat(),
+            "assets": _asset_filter(args),
         },
         timeout=SYNC_BUDGET_SECONDS,
         cancel=cancel,

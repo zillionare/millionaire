@@ -17,6 +17,7 @@ import polars as pl
 from quantide.data.datasets.discovery import LoadedProvider, discover_providers
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest
 from quantide.data.datasets.registry import (
+    USABLE_STATUSES,
     ProviderRegistryError,
     RegistryState,
     currentness_reason,
@@ -24,7 +25,7 @@ from quantide.data.datasets.registry import (
     load_registry,
 )
 from quantide.data.datasets.schema import DatasetId, normalize_market, schema_for
-from quantide.data.datasets.store import AUX_DATASETS, SyncResult, write_aux
+from quantide.data.datasets.store import AUX_DATASETS, SyncResult, write_aux, write_daily_bars
 from quantide.data.datasets.validation import validate_frame
 
 
@@ -88,9 +89,10 @@ def _registered(provider: LoadedProvider) -> None:
             f"Provider {provider.provider_id} 的结论已过期（STALE）：{reason}；"
             "请重新 check 与 register"
         )
-    if record.status != "PASS":
+    if record.status not in USABLE_STATUSES:
         raise SyncRefused(
-            f"Provider {provider.provider_id} 的当前状态为 {record.status}，只有 PASS 可同步"
+            f"Provider {provider.provider_id} 的当前状态为 {record.status}，"
+            "只有 PASS 或已接受轻微差异（ACCEPTED）可同步"
         )
 
 
@@ -171,10 +173,12 @@ def _write_dataset(
     start: dt.date | None,
     end: dt.date | None,
     home: str | Path | None,
+    assets: tuple[str, ...] = (),
 ) -> SyncResult:
     request = DatasetRequest(
         dataset=capability.dataset,
         markets=(market,),
+        assets=assets,
         start=start.isoformat() if start else None,
         end=end.isoformat() if end else None,
         interval=capability.interval,
@@ -193,7 +197,10 @@ def _write_dataset(
         return SyncResult(
             capability.dataset, written, 0, written, refused, rows_received=frame.height
         )
-    # R-16: bars/calendar/security_list are not written by the provider sync path,
+    if capability.dataset == "bars:1d":
+        written = write_daily_bars(frame, home)
+        return SyncResult("bars:1d", written, written, 0, refused, rows_received=frame.height)
+    # R-16: bars:30m/calendar/security_list are not written by the provider sync path,
     # so report zero rows written (not the supplied height) and mark it clearly.
     return SyncResult(
         capability.dataset,
@@ -253,17 +260,22 @@ def sync_provider(
     end: str | None = None,
     datasets: list[str] | None = None,
     markets: list[str] | None = None,
+    assets: list[str] | tuple[str, ...] | None = None,
     directory: str | Path | None = None,
     home: str | Path | None = None,
 ) -> SyncPlan:
-    """Run a gated, scoped sync and report per-dataset write counts."""
+    """Run a gated, scoped sync and report per-dataset write counts.
+
+    ``assets`` optionally narrows reads to the listed securities; omitting it
+    keeps the full-market semantics (``assets=()`` on the provider request).
+    """
     provider = discover_providers(directory).get(provider_id)
     if provider is None:
         raise ProviderRegistryError(f"找不到 Provider：{provider_id}")
     _registered(provider)
     plan = plan_sync(provider, datasets=datasets, markets=markets)
     results, written_slices, failed_slices = _run_writes(
-        provider, plan, _date_bounds(start, end), home
+        provider, plan, _date_bounds(start, end), home, tuple(assets or ())
     )
     return SyncPlan(
         allowed=plan.allowed,
@@ -306,6 +318,7 @@ def sync_provider_isolated(
     end: str | None = None,
     datasets: list[str] | None = None,
     markets: list[str] | None = None,
+    assets: list[str] | tuple[str, ...] | None = None,
     directory: str | Path | None = None,
     data_home: str | Path | None = None,
     timeout: float | None = None,
@@ -330,6 +343,7 @@ def sync_provider_isolated(
         end=end,
         datasets=datasets,
         markets=markets,
+        assets=list(assets or []) or None,
         timeout=SYNC_TIMEOUT_SECONDS if timeout is None else timeout,
         cancel=cancel,
     )
@@ -412,10 +426,11 @@ def _execute_slice(
     bounds: tuple[dt.date | None, dt.date | None],
     home: str | Path | None,
     has_prior_progress: bool,
+    assets: tuple[str, ...] = (),
 ) -> tuple[SyncResult | None, dict[str, Any] | None]:
     key = enable_key(capability.dataset, market, capability.interval)
     try:
-        result = _write_dataset(provider, capability, market, bounds[0], bounds[1], home)
+        result = _write_dataset(provider, capability, market, bounds[0], bounds[1], home, assets)
         return result, None
     except SyncRefused:
         if not has_prior_progress:
@@ -440,6 +455,7 @@ def _run_writes(
     plan: SyncPlan,
     bounds: tuple[dt.date | None, dt.date | None],
     home: str | Path | None,
+    assets: tuple[str, ...] = (),
 ) -> tuple[list[SyncResult], list[dict[str, Any]], list[dict[str, Any]]]:
     results: list[SyncResult] = []
     written_slices: list[dict[str, Any]] = []
@@ -449,7 +465,9 @@ def _run_writes(
         for market in owned:
             key = enable_key(capability.dataset, market, capability.interval)
             prior = bool(written_slices or failed_slices or results)
-            result, failed = _execute_slice(provider, capability, market, bounds, home, prior)
+            result, failed = _execute_slice(
+                provider, capability, market, bounds, home, prior, assets
+            )
             if failed is not None:
                 failed_slices.append(failed)
                 continue

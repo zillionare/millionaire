@@ -405,3 +405,46 @@ def test_record_check_refuses_evidence_for_a_moved_sample_set(env):
         )
     assert load_registry().providers == {}
     _assert_registry_untouched()
+
+
+def test_accepted_differences_record_survives_reload_and_enables(env):
+    """ProviderRecord deserialises accepted_differences and stays backward compatible."""
+    from quantide.data.datasets.registry import USABLE_STATUSES
+    from quantide.data.datasets.registry import registry_path as _path
+
+    directory, _ = env
+    assert "ACCEPTED" in USABLE_STATUSES and "PASS" in USABLE_STATUSES
+    source_hash = source_hash_for(directory / "good_st.py")
+    caps = _capabilities()
+    digest = load_manifest().sample_digest
+    accepted = {
+        "fingerprint": provider_fingerprint(
+            source_hash=source_hash,
+            capabilities=caps,
+            sample_version=SAMPLE_VERSION,
+            sample_digest=digest,
+            checker_version=CHECKER_VERSION,
+        ),
+        "accepted_at": "2026-12-19T00:00:00+00:00",
+        "summary": {"minor_only": True, "diff_count": 1},
+    }
+    record_check(
+        provider_id="good_st",
+        version="1.0.0",
+        source_hash=source_hash,
+        sample_version=SAMPLE_VERSION,
+        sample_digest=digest,
+        checker_version=CHECKER_VERSION,
+        fingerprint=accepted["fingerprint"],
+        status="ACCEPTED",
+        capabilities=caps,
+        accepted_differences=accepted,
+    )
+    record = load_registry().providers["good_st"]
+    assert record.status == "ACCEPTED"
+    assert record.accepted_differences == accepted
+    assert record.as_dict()["accepted_differences"]["fingerprint"] == accepted["fingerprint"]
+    assert _enable(directory) == "st_status|SH|-"
+    assert load_registry().enabled["st_status|SH|-"] == "good_st"
+    # Deterministic path used by the fixture.
+    assert _path().exists()

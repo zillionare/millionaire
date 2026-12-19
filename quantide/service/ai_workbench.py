@@ -100,6 +100,8 @@ PROVIDER_PROMPT = """你是 Millionaire 的 A 股数据源接入助手。你必�
    或改用文档中其他可用接口后重检。
 4. 只有当前指纹风洞 PASS 后，才可调用 register_provider，需要启用时调用
    enable_provider，再调用 sync_provider_sample 把已启用（数据集, 市场）写入本地标准存储。
+   若风洞仅存在极轻微的跨源取整差异（minor_only 为真，非单位或公式错误），不要强行凑数破坏正确换算，
+   应如实向用户列出差异行数、占比、最大误差和代表样例，并建议用户在页面确认接受轻微差异完成注册。
 5. 缺失值必须写 NULL 并给出 *_status 原因，禁止用 0 / 1.0 / False 表示“未知”。
    成交量单位为手（股÷100），成交额为千元（元÷1000），价格不四舍五入。
 6. 密钥只经沙箱环境变量注入：你只能看到变量名（env_requirements），
@@ -328,6 +330,8 @@ def _provider_card(name: str, result: dict[str, Any], arguments: dict[str, Any])
         status_text=result.get("status"),
         fingerprint=result.get("fingerprint"),
         first_difference=result.get("first_difference"),
+        minor_only=bool(result.get("minor_only")),
+        difference_summary=result.get("difference_summary"),
         rows_written=result.get("rows_written"),
         diagnostics=result.get("diagnostics") or [],
         message=result.get("message"),

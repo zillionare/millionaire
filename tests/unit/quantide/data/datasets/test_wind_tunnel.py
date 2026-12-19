@@ -386,3 +386,71 @@ def test_returned_ok_row_where_sample_is_suspended_is_a_mismatch():
     checks, _, first = _evaluate(lambda request: traded, sample=sample)
     assert compose_verdict(checks) is Status.FAIL
     assert first is not None
+
+
+def _diff(field: str = "volume", expected=1000.0, got=1000.3, date=DAY, asset="600519.SH"):
+    from quantide.data.datasets.compare import Difference
+
+    return Difference(
+        dataset="bars:1d",
+        asset=asset,
+        date=date.isoformat(),
+        field=field,
+        expected=expected,
+        got=got,
+        case="normal",
+        hint="hint",
+    )
+
+
+def test_summarize_differences_marks_tiny_volume_rounding_as_minor_only():
+    from quantide.data.datasets.wind_tunnel import summarize_differences
+
+    summary = summarize_differences([_diff(), _diff(date=DAY + dt.timedelta(days=1))], 200)
+    assert summary["rows_compared"] == 200
+    assert summary["diff_count"] == 2
+    assert summary["diff_ratio"] == pytest.approx(0.01)
+    assert summary["minor_only"] is True
+    assert summary["fields"]["volume"]["count"] == 2
+    assert summary["fields"]["volume"]["max_abs_diff"] == pytest.approx(0.3)
+    assert summary["fields"]["volume"]["max_rel_diff"] == pytest.approx(0.3 / 1000.3)
+    assert len(summary["samples"]) == 2
+    assert set(summary["samples"][0]) == {"date", "asset", "field", "expected", "got"}
+
+
+@pytest.mark.parametrize(
+    ("differences", "rows"),
+    [
+        ([_diff(field="close", expected=10.0, got=10.01)], 200),  # price diff
+        ([_diff(field="price_status", expected="ok", got="suspended")], 200),  # status
+        ([_diff(field="volume", expected=None, got=1000.0)], 200),  # null side
+        ([_diff(field="volume", expected=1000.0, got=1002.0)], 200),  # 0.2% > 0.1%
+        ([_diff(expected=1000.0, got=1000.1)] * 5, 200),  # 2.5% > 2%
+        ([_diff(expected=1000.0, got=1000.1)], 0),  # no compared rows
+        ([], 200),  # no differences
+    ],
+)
+def test_summarize_differences_rejects_non_minor_cases(differences, rows):
+    from quantide.data.datasets.wind_tunnel import summarize_differences
+
+    assert summarize_differences(differences, rows)["minor_only"] is False
+
+
+def test_l2_minor_difference_still_fails_and_carries_summary():
+    sample = _bars()
+    # Only the first row (1/250 = 0.4% <= 2%) has a tiny volume rounding diff.
+    frame = sample.with_columns(
+        pl.when(pl.int_range(pl.len()) == 0)
+        .then(pl.col("volume") + 0.02)
+        .otherwise(pl.col("volume"))
+        .alias("volume")
+    )
+
+    checks, _, first = _evaluate(lambda request: frame, sample=sample)
+    assert compose_verdict(checks) is Status.FAIL
+    l2 = next(check for check in checks if check.check_id == "L2.sample")
+    assert l2.status is Status.FAIL
+    summary = l2.details["difference_summary"]
+    assert summary["minor_only"] is True
+    assert summary["diff_count"] == 1
+    assert "轻微" in (first.hint or "")

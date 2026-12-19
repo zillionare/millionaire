@@ -75,6 +75,111 @@ def aux_root(dataset: DatasetId, home: str | Path | None = None) -> Path:
     return data_home_path(home) / "data" / "aux" / dataset.replace(":", "_")
 
 
+#: Auxiliary columns stored on a daily bar row; never overwritten by bars sync.
+DAILY_PRESERVED_AUX_COLUMNS: tuple[str, ...] = (
+    "adjust",
+    "is_st",
+    "up_limit",
+    "down_limit",
+    "st_status",
+    "limit_status",
+    "adj_status",
+)
+_DAILY_CASTS: dict[str, Any] = {
+    **dict(schema_for("bars:1d").columns),
+    "adjust": pl.Float64,
+    "is_st": pl.Boolean,
+    "up_limit": pl.Float64,
+    "down_limit": pl.Float64,
+    "st_status": pl.Utf8,
+    "limit_status": pl.Utf8,
+    "adj_status": pl.Utf8,
+}
+_DAILY_ORDER: tuple[str, ...] = (*_DAILY_CASTS,)
+
+
+def daily_bars_root(home: str | Path | None = None) -> Path:
+    """Return the merged daily bar directory under the configured data home."""
+    return data_home_path(home) / "data" / "bars" / "daily"
+
+
+def _canonical_daily(frame: pl.DataFrame) -> pl.DataFrame:
+    """Keep standard daily/aux columns with canonical dtypes, dropping metadata.
+
+    Preserved aux columns are always present (NULL when a provider sync did not
+    supply them) so every year/month partition shares one scan schema.
+    """
+    present = [name for name in _DAILY_ORDER if name in frame.columns]
+    if not present:
+        return frame
+    projection = frame.select(present)
+    expressions = [
+        pl.col(name).cast(dtype).alias(name)
+        for name, dtype in _DAILY_CASTS.items()
+        if name in present
+    ]
+    projection = projection.with_columns(expressions)
+    missing_aux = [name for name in DAILY_PRESERVED_AUX_COLUMNS if name not in projection.columns]
+    if missing_aux:
+        projection = projection.with_columns(
+            [pl.lit(None, dtype=_DAILY_CASTS[name]).alias(name) for name in missing_aux]
+        )
+    return projection
+
+
+def _upsert_daily(existing: pl.DataFrame, incoming: pl.DataFrame) -> pl.DataFrame:
+    """Replace matching keys' bar core columns while keeping existing aux columns."""
+    keys = ["date", "asset"]
+    if not {"date", "asset"} <= set(existing.columns) or not {"date", "asset"} <= set(
+        incoming.columns
+    ):
+        combined = pl.concat([existing, incoming], how="diagonal_relaxed")
+        key_columns = [name for name in keys if name in combined.columns]
+        return combined.unique(subset=key_columns, keep="last")
+    incoming_keys = incoming.select(keys).unique()
+    unmatched_existing = existing.join(incoming_keys, on=keys, how="anti")
+    matched_existing = existing.join(incoming_keys, on=keys, how="semi")
+    update_columns = [
+        name
+        for name in incoming.columns
+        if name not in keys and name not in DAILY_PRESERVED_AUX_COLUMNS
+    ]
+    matched_incoming = incoming.join(existing.select(keys).unique(), on=keys, how="semi")
+    matched_incoming = matched_incoming.drop(
+        [name for name in DAILY_PRESERVED_AUX_COLUMNS if name in matched_incoming.columns]
+    )
+    preserved = matched_existing.drop(
+        [name for name in update_columns if name in matched_existing.columns]
+    )
+    matched = matched_incoming.join(preserved, on=keys, how="left")
+    fresh = incoming.join(existing.select(keys).unique(), on=keys, how="anti")
+    combined = pl.concat([unmatched_existing, matched, fresh], how="diagonal_relaxed")
+    return combined.unique(subset=keys, keep="last", maintain_order=True)
+
+
+def write_daily_bars(frame: pl.DataFrame, home: str | Path | None = None) -> int:
+    """Upsert daily bars into year/month partitions, preserving existing aux columns.
+
+    Returns the number of incoming rows written (including updates of existing
+    keys).  Existing rows keep ``adjust``/``is_st``/``up_limit``/``down_limit``
+    and their status columns; only daily bar core columns are updated.
+    """
+    root = daily_bars_root(home)
+    canonical = _canonical_daily(frame)
+    written = 0
+    for (year, month), chunk in _partition_dirs(canonical, "date").items():
+        target = _partition_file(root, year, month)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        existing = _canonical_daily(pl.read_parquet(target)) if target.exists() else None
+        merged = chunk if existing is None else _upsert_daily(existing, chunk)
+        sort_keys = [name for name in ("date", "asset") if name in merged.columns]
+        if sort_keys:
+            merged = merged.sort(sort_keys)
+        write_parquet(merged, target)
+        written += chunk.height
+    return written
+
+
 def _partition_dirs(frame: pl.DataFrame, date_column: str) -> dict[tuple[int, int], pl.DataFrame]:
     if frame.is_empty():
         return {}

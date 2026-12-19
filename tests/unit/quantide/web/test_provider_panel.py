@@ -54,6 +54,7 @@ def test_panel_shows_another_owner():
     ("status", "label"),
     [
         ("PASS", "通过"),
+        ("ACCEPTED", "已接受轻微差异"),
         ("FAIL", "未通过"),
         ("INCONCLUSIVE", "证据不足"),
         ("STALE", "已过期"),

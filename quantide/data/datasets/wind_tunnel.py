@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import math
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal, Protocol
@@ -22,9 +23,9 @@ from quantide.data.datasets.samples import SampleManifest
 from quantide.data.datasets.schema import (
     CORE_DATASETS,
     DatasetId,
-    normalize_market,
     schema_for,
 )
+from quantide.data.datasets.scope import sample_scope_for
 from quantide.data.datasets.static_scan import SCAN_VERSION
 from quantide.data.datasets.validation import Violation, validate_frame
 
@@ -229,89 +230,6 @@ def _declared_dates(capability: DatasetCapability) -> tuple[dt.date | None, dt.d
     return start, end
 
 
-def _intersect(sample: pl.DataFrame, capability: DatasetCapability) -> pl.DataFrame:
-    if sample.is_empty() or "date" not in sample.columns:
-        return sample
-    start, end = _declared_dates(capability)
-    frame = sample
-    if start is not None:
-        frame = frame.filter(pl.col("date").cast(pl.Date) >= start)
-    if end is not None:
-        frame = frame.filter(pl.col("date").cast(pl.Date) <= end)
-    return frame
-
-
-def _market_filter(sample: pl.DataFrame, capability: DatasetCapability) -> pl.DataFrame:
-    markets = capability.normalized_markets()
-    if not markets or sample.is_empty():
-        return sample
-    if "asset" in sample.columns:
-        suffixes = pl.col("asset").str.to_uppercase().str.split(".").list.last()
-        return sample.filter(suffixes.is_in(sorted(markets)))
-    if "exchange" in sample.columns:
-        from quantide.data.datasets.schema import exchange_for_market
-
-        exchanges = [exchange_for_market(market) for market in sorted(markets)]
-        return sample.filter(pl.col("exchange").is_in(exchanges))
-    return sample
-
-
-def _sec_type_filter(sample: pl.DataFrame, capability: DatasetCapability) -> pl.DataFrame:
-    """Keep only sample rows whose ``sec_type`` the capability declares."""
-    if (
-        sample.is_empty()
-        or "sec_type" not in sample.columns
-        or capability.dataset not in {"bars:1d", "bars:30m"}
-    ):
-        return sample
-    allowed = list(capability.sec_types or ("stock",))
-    return sample.filter(pl.col("sec_type").is_in(allowed))
-
-
-def sample_scope_for(
-    capability: DatasetCapability,
-    request: DatasetRequest,
-    sample_frames: dict[DatasetId, pl.DataFrame],
-) -> pl.DataFrame:
-    """Return expected sample rows for one request, without sample-only metadata.
-
-    The slice honours the request's market, asset and date window and the
-    capability's ``sec_types``.  ``sec_type`` is dropped for bar datasets so it
-    stays a selection key rather than a compared field; ``security_list`` keeps
-    it because there it is part of the published contract.
-    """
-    dataset = capability.dataset
-    scope = _request_scope(capability, request)
-    sample = sample_frames.get(dataset, pl.DataFrame())
-    expected = _sec_type_filter(_market_filter(_intersect(sample, scope), scope), capability)
-    if not expected.is_empty() and request.assets and "asset" in expected.columns:
-        expected = expected.filter(pl.col("asset").is_in(list(request.assets)))
-    if dataset in {"bars:1d", "bars:30m"} and "sec_type" in expected.columns:
-        expected = expected.drop("sec_type")
-    return expected
-
-
-def _request_scope(capability: DatasetCapability, request: DatasetRequest) -> DatasetCapability:
-    """Narrow the capability to the markets this request actually asked for."""
-    if not request.markets:
-        return capability
-    requested = tuple(normalize_market(market) for market in request.markets)
-    return DatasetCapability(
-        dataset=capability.dataset,
-        markets=requested,
-        sec_types=capability.sec_types,
-        interval=capability.interval,
-        start=request.start if request.start is not None else capability.start,
-        end=request.end if request.end is not None else capability.end,
-        fields=capability.fields,
-        units=capability.units,
-        timezone=capability.timezone,
-        pit=capability.pit,
-        rate_limit=capability.rate_limit,
-        permission=capability.permission,
-    )
-
-
 def _required_cases(dataset: DatasetId, capability: DatasetCapability) -> tuple[str, ...]:
     markets = capability.normalized_markets()
     required: list[str] = []
@@ -350,6 +268,92 @@ def _coverage(
         },
     )
     return report, missing
+
+
+#: Only volume/amount may qualify as a minor cross-source rounding difference.
+_MINOR_FIELDS = frozenset({"volume", "amount"})
+_MINOR_MAX_RELATIVE = 1e-3
+_MINOR_MAX_RATIO = 0.02
+_SUMMARY_SAMPLE_LIMIT = 5
+
+
+def _finite_positive(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
+
+
+def _difference_metrics(
+    difference: Difference,
+) -> tuple[float | None, float | None, bool]:
+    """Return (abs_diff, rel_diff, is_minor_candidate) for one mismatch."""
+    expected = _finite_positive(difference.expected)
+    got = _finite_positive(difference.got)
+    if expected is None or got is None:
+        return None, None, False
+    abs_diff = abs(got - expected)
+    rel_diff = abs_diff / max(abs(expected), abs(got), 1e-12)
+    minor = difference.field in _MINOR_FIELDS and rel_diff <= _MINOR_MAX_RELATIVE
+    return abs_diff, rel_diff, minor
+
+
+def _empty_bucket() -> dict[str, Any]:
+    return {"count": 0, "max_abs_diff": None, "max_rel_diff": None}
+
+
+def _merge_bucket(bucket: dict[str, Any], abs_diff: float | None, rel_diff: float | None) -> None:
+    bucket["count"] += 1
+    for key, value in (("max_abs_diff", abs_diff), ("max_rel_diff", rel_diff)):
+        if value is not None and (bucket[key] is None or value > bucket[key]):
+            bucket[key] = value
+
+
+def _sample_row(item: Difference) -> dict[str, Any]:
+    return {
+        "date": item.date,
+        "asset": item.asset,
+        "field": item.field,
+        "expected": item.expected,
+        "got": item.got,
+    }
+
+
+def summarize_differences(differences: list[Difference], rows_compared: int) -> dict[str, Any]:
+    """Summarise L2 mismatches and whether they are only minor volume/amount rounding.
+
+    ``minor_only`` is intentionally strict: positive count/rows, only volume or
+    amount, every pair finite and positive, max relative error within 0.1%, and at
+    most 2% of compared rows.  The L2 verdict itself still stays ``FAIL``.
+    """
+    diff_count = len(differences)
+    ratio = (diff_count / rows_compared) if rows_compared > 0 else 0.0
+    fields: dict[str, dict[str, Any]] = {}
+    samples: list[dict[str, Any]] = []
+    all_minor = diff_count > 0 and rows_compared > 0
+    max_relative = 0.0
+    for item in differences:
+        abs_diff, rel_diff, candidate = _difference_metrics(item)
+        all_minor = all_minor and candidate
+        max_relative = max(max_relative, rel_diff or 0.0)
+        bucket = fields.setdefault(item.field, _empty_bucket())
+        _merge_bucket(bucket, abs_diff, rel_diff)
+        if len(samples) < _SUMMARY_SAMPLE_LIMIT:
+            samples.append(_sample_row(item))
+    minor_only = all_minor and max_relative <= _MINOR_MAX_RELATIVE and ratio <= _MINOR_MAX_RATIO
+    return {
+        "rows_compared": rows_compared,
+        "diff_count": diff_count,
+        "diff_ratio": ratio,
+        "fields": fields,
+        "samples": samples,
+        "minor_only": minor_only,
+    }
 
 
 def _l1_check(dataset: DatasetId, frame: pl.DataFrame) -> WindTunnelCheck:
@@ -403,6 +407,7 @@ def _l2_check(
                 details={
                     "differences": len(differences),
                     "hint": first.hint,
+                    "difference_summary": summarize_differences(differences, got.height),
                 },
             ),
             first,

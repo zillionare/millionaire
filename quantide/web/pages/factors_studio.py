@@ -65,6 +65,7 @@ from quantide.web.pages.ai_config_views import (
 )
 from quantide.web.pages.studio_cards import card, request_content
 from quantide.web.pages.studio_markdown import markdown_source, studio_markdown_assets
+from quantide.web.pages.studio_provider_accept import provider_accept_panel
 from quantide.web.pages.studio_quotes import observe, quote_panel, saved_quote_menu
 from quantide.web.pages.studio_status import (
     phase_cell,
@@ -500,6 +501,7 @@ def _conversation_content(session: dict[str, Any], sidebar_version: str = "") ->
         if legacy_study(cards)
         else None,
         _continue_repair(session, cards, running, messages),
+        provider_accept_panel(session, cards, running),
         url_confirmation_panel(session),
         quote_view,
         cls="pb-2",
@@ -970,11 +972,25 @@ def _confirm_urls(session_id: str, req: Request, action: str) -> str:
     return "approved"
 
 
+@rt("/sessions/{session_id}/provider/accept-differences", methods=["POST"])
+async def accept_provider_differences_route(session_id: str, req: Request) -> Any:
+    from quantide.web.pages.studio_provider_accept import accept_differences_response
+
+    return await accept_differences_response(session_id, req)
+
+
 @rt("/sessions/{session_id}/url-confirm/{action}", methods=["POST"])
 async def url_confirm_action(session_id: str, action: str, req: Request) -> RedirectResponse:
     if action in {"approve", "reject", "diagnose"}:
         await asyncio.to_thread(_confirm_urls, session_id, req, action)
     return RedirectResponse(f"/factors/studio/?session_id={session_id}", status_code=303)
+
+
+def _provider_accept_panel_for_test(
+    session: dict[str, Any], cards: list[dict[str, Any]], running: bool
+) -> Any:
+    """Test seam re-exporting the provider minor-difference accept panel."""
+    return provider_accept_panel(session, cards, running)
 
 
 __all__ = ["factors_studio_app"]

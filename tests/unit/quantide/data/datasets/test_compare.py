@@ -158,3 +158,45 @@ def test_empty_expected_produces_no_differences():
     other = _bar()
     assert compare_frames("bars:1d", pl.DataFrame(), other, ["date", "asset"]) == []
     assert compare_frames("bars:1d", other, pl.DataFrame(), ["date", "asset"]) == []
+
+
+def test_tolerance_constants_are_unchanged():
+    """Decision 3: tolerances stay exact; hints/summary never relax them."""
+    from quantide.data.datasets import compare
+
+    assert compare.PRICE_ABS_TOLERANCE == 1e-9
+    assert compare.VOLUME_ABS_TOLERANCE == 1e-9
+    assert compare.AMOUNT_RELATIVE_TOLERANCE == 1e-6
+
+
+@pytest.mark.parametrize(
+    ("field", "expected", "got", "hint_part"),
+    [
+        ("volume", 1_000.0, 1_000.02, "轻微跨源取整差异"),
+        ("volume", 1_000.0, 1_000.4, "轻微跨源取整差异"),
+        ("volume", 1_000.0, 1_050.0, "与基准样本不一致"),
+        ("volume", 100.0, 10_000.0, "单位不是手"),
+        ("volume", 10_000.0, 100.0, "单位不是手"),
+        ("amount", 1_000_000.0, 1_000_300.0, "轻微跨源取整差异"),
+        ("amount", 1_000_000.0, 1_100_000.0, "与基准样本不一致"),
+        ("amount", 1_000_000.0, 5_000_000.0, "单位不是千元"),
+        ("amount", 1_000_000.0, 100_000.0, "单位不是千元"),
+    ],
+)
+def test_volume_amount_hints_distinguish_rounding_from_unit_errors(
+    field, expected, got, hint_part
+):
+    base = _bar().with_columns(pl.lit(expected).alias(field))
+    other = _bar(**{field: got})
+    differences = compare_frames("bars:1d", base, other, ["date", "asset"])
+    assert differences and differences[0].field == field
+    assert hint_part in (differences[0].hint or "")
+
+
+def test_volume_and_amount_non_positive_differences_are_not_unit_hints():
+    base = _bar(volume=0.0, amount=0.0)
+    other = _bar(volume=1.0, amount=1.0)
+    differences = compare_frames("bars:1d", base, other, ["date", "asset"])
+    hints = {item.field: item.hint for item in differences}
+    assert "单位不是" not in (hints["volume"] or "")
+    assert "单位不是" not in (hints["amount"] or "")

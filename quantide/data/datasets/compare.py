@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -50,12 +51,17 @@ SIGN_ONLY_FIELDS = frozenset({"adjust"})
 IGNORED_FIELDS = frozenset({"name", "pinyin", "case", "layer", "collected_at", "mapping_version"})
 
 _HINTS: dict[str, str] = {
-    "volume": "成交量疑似单位不是手（股→手应除以 100）",
-    "amount": "成交额疑似单位不是千元（元→千元应除以 1000）",
     "up_limit": "涨跌停价疑似被推算或舍入，必须使用供应商权威值",
     "down_limit": "涨跌停价疑似被推算或舍入，必须使用供应商权威值",
     "is_st": "疑似用当前名称或当前快照回填历史 ST 状态",
 }
+
+_VOLUME_UNIT_HINT = "成交量疑似单位不是手（股→手应除以 100）"
+_VOLUME_MINOR_HINT = "成交量存在轻微跨源取整差异（非单位错误）"
+_VOLUME_MISMATCH_HINT = "成交量与基准样本不一致"
+_AMOUNT_UNIT_HINT = "成交额疑似单位不是千元（元→千元应除以 1000）"
+_AMOUNT_MINOR_HINT = "成交额存在轻微跨源取整差异（非单位错误）"
+_AMOUNT_MISMATCH_HINT = "成交额与基准样本不一致"
 
 
 @dataclass(frozen=True)
@@ -87,7 +93,53 @@ class Difference:
         }
 
 
+def _positive_pair(expected: Any, got: Any) -> tuple[float, float] | None:
+    """Return the two values only when both are finite and strictly positive."""
+    if isinstance(expected, bool) or isinstance(got, bool):
+        return None
+    left, right = _to_float(expected), _to_float(got)
+    if left is None or right is None:
+        return None
+    if not (math.isfinite(left) and math.isfinite(right)) or left <= 0 or right <= 0:
+        return None
+    return left, right
+
+
+def _relative_error(left: float, right: float) -> float:
+    return abs(left - right) / max(abs(left), abs(right), 1e-12)
+
+
+def _volume_hint(expected: Any, got: Any) -> str:
+    pair = _positive_pair(expected, got)
+    if pair is None:
+        return _VOLUME_MISMATCH_HINT
+    left, right = pair
+    ratio = right / left
+    if ratio >= 10 or ratio <= 0.1:
+        return _VOLUME_UNIT_HINT
+    if abs(right - left) <= 0.05 or _relative_error(left, right) <= 1e-3:
+        return _VOLUME_MINOR_HINT
+    return _VOLUME_MISMATCH_HINT
+
+
+def _amount_hint(expected: Any, got: Any) -> str:
+    pair = _positive_pair(expected, got)
+    if pair is None:
+        return _AMOUNT_MISMATCH_HINT
+    left, right = pair
+    ratio = right / left
+    if ratio >= 5 or ratio <= 0.2:
+        return _AMOUNT_UNIT_HINT
+    if _relative_error(left, right) <= 1e-3:
+        return _AMOUNT_MINOR_HINT
+    return _AMOUNT_MISMATCH_HINT
+
+
 def _hint(field: str, expected: Any, got: Any) -> str | None:
+    if field in VOLUME_FIELDS:
+        return _volume_hint(expected, got)
+    if field in AMOUNT_FIELDS:
+        return _amount_hint(expected, got)
     base = _HINTS.get(field)
     if base:
         return base

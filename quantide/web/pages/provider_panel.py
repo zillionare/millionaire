@@ -15,6 +15,7 @@ from quantide.data.datasets.schema import CORE_DATASETS, OPTIONAL_DATASETS, Data
 
 _STATUS_TONES = {
     "PASS": "bg-emerald-50 text-emerald-700 border-emerald-200",
+    "ACCEPTED": "bg-emerald-50 text-emerald-700 border-emerald-200",
     "FAIL": "bg-red-50 text-red-700 border-red-200",
     "INCONCLUSIVE": "bg-amber-50 text-amber-700 border-amber-200",
     "STALE": "bg-slate-100 text-slate-700 border-slate-300",
@@ -22,6 +23,7 @@ _STATUS_TONES = {
 }
 _STATUS_LABELS = {
     "PASS": "通过",
+    "ACCEPTED": "已接受轻微差异",
     "FAIL": "未通过",
     "INCONCLUSIVE": "证据不足",
     "STALE": "已过期",

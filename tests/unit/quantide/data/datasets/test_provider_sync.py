@@ -410,11 +410,11 @@ PROVIDER_PLUGIN = ProviderPlugin(
 
 
 def test_non_writable_dataset_reports_zero_rows(env):
-    """R-16: bars:1d is not written by provider sync → rows_written=0, not_writable."""
+    """R-16: bars:30m is still not written by provider sync → not_writable."""
     directory, _ = env
     _write(
         directory,
-        "bars_st",
+        "minute_st",
         """
 import pathlib
 
@@ -425,28 +425,32 @@ _HERE = pathlib.Path(__file__).resolve().parent
 
 
 def read(request: DatasetRequest) -> pl.DataFrame:
-    return pl.read_parquet(_HERE / "bars_1d.parquet")
+    return pl.read_parquet(_HERE / "bars_30m.parquet")
 
 
 PROVIDER_PLUGIN = ProviderPlugin(
-    provider_id="bars_st",
+    provider_id="minute_st",
     capabilities=(
-        DatasetCapability(dataset="bars:1d", markets=("SH", "SZ"), interval="1d"),
+        DatasetCapability(dataset="bars:30m", markets=("SH", "SZ"), interval="30m"),
     ),
     read=read,
 )
 """,
     )
-    _register_dataset(directory, "bars_st", "bars:1d", "1d")
-    enable_provider("bars_st", dataset="bars:1d", market="SH", interval="1d")
-    plan = sync_provider("bars_st", start="2024-01-01", end="2024-12-31", directory=directory)
+    from quantide.data.datasets.samples import read_sample
+    from tests.support.provider_fixture import write_dataset_parquet
+
+    write_dataset_parquet(directory, "bars:30m", read_sample("bars:30m"))
+    _register_dataset(directory, "minute_st", "bars:30m", "30m")
+    enable_provider("minute_st", dataset="bars:30m", market="SH", interval="30m")
+    plan = sync_provider("minute_st", start="2024-01-01", end="2024-12-31", directory=directory)
     assert all(result.rows_written == 0 for result in plan.results)
     assert any("not_writable" in result.skipped for result in plan.results)
 
     from quantide.service.provider_sync import sync_provider_isolated
 
     outcome = sync_provider_isolated(
-        "bars_st", start="2024-01-01", end="2024-12-31", directory=directory
+        "minute_st", start="2024-01-01", end="2024-12-31", directory=directory
     )
     assert outcome.status == "not_writable"
     assert outcome.ok is False
@@ -520,3 +524,122 @@ PROVIDER_PLUGIN = ProviderPlugin(
     assert len(outcome.plan.failed_slices) == 1
     assert outcome.plan.failed_slices[0]["market"] == "SZ"
     assert not read_aux("st_status", market).is_empty()
+
+
+def test_bars_1d_sync_writes_daily_bars_preserving_existing_aux_columns_and_reads_back(env):
+    """bars:1d writes data/bars/daily, keeps existing aux columns, and is factor-ready."""
+    import datetime as dt
+
+    import polars as pl
+
+    from quantide.data.datasets.samples import read_sample
+    from quantide.data.datasets.store import daily_bars_root
+    from quantide.data.models.daily_bars import DailyBars
+    from quantide.factors import compute_alpha_features
+
+    directory, market = env
+    sample = read_sample("bars:1d")
+    write_dataset_parquet(directory, "bars:1d", sample)
+    _write(
+        directory,
+        "bars_st",
+        """
+import pathlib
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+
+_HERE = pathlib.Path(__file__).resolve().parent
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    frame = pl.read_parquet(_HERE / "bars_1d.parquet")
+    if request.markets:
+        frame = frame.filter(
+            pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
+        )
+    return frame
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="bars_st",
+    capabilities=(
+        DatasetCapability(dataset="bars:1d", markets=("SH", "SZ"), interval="1d"),
+    ),
+    read=read,
+)
+""",
+    )
+    _register_dataset(directory, "bars_st", "bars:1d", "1d")
+    enable_provider("bars_st", dataset="bars:1d", market="SH", interval="1d")
+
+    # Seed one existing partition row with auxiliary columns that must survive.
+    root = daily_bars_root(market)
+    target = root / "partition_key_year=2024" / "partition_key_month=05" / "part-0.parquet"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing_date = sample.filter(
+        (pl.col("asset") == "600519.SH") & (pl.col("date") == dt.date(2024, 5, 6))
+    )["date"][0]
+    pl.DataFrame(
+        [
+            {
+                "date": existing_date,
+                "asset": "600519.SH",
+                "open": 1.0,
+                "high": 1.0,
+                "low": 1.0,
+                "close": 1.0,
+                "volume": 1.0,
+                "amount": 1.0,
+                "price_status": "ok",
+                "adjust": 2.5,
+                "is_st": True,
+                "up_limit": 11.0,
+                "down_limit": 9.0,
+                "st_status": "ok",
+                "limit_status": "ok",
+                "adj_status": "ok",
+            }
+        ]
+    ).with_columns(pl.col("date").cast(pl.Date)).write_parquet(target)
+
+    plan = sync_provider("bars_st", start="2024-01-01", end="2024-12-31", directory=directory)
+    result = plan.results[0]
+    assert result.dataset == "bars:1d"
+    assert result.rows_written > 0
+    assert result.rows_merged_into_daily == result.rows_written
+    assert result.rows_written_to_aux == 0
+    assert "not_writable" not in result.skipped
+
+    # Existing aux columns survive while the daily core columns are updated.
+    stored = pl.read_parquet(target)
+    row = stored.filter(
+        (pl.col("asset") == "600519.SH") & (pl.col("date") == existing_date)
+    ).row(0, named=True)
+    assert row["adjust"] == 2.5
+    assert row["is_st"] is True
+    assert row["up_limit"] == 11.0
+    assert row["down_limit"] == 9.0
+    expected = sample.filter(
+        (pl.col("asset") == "600519.SH") & (pl.col("date") == existing_date)
+    ).row(0, named=True)
+    assert row["close"] == expected["close"]
+
+    # Real DailyBars reads the partitions back and built-in factors compute.
+    calendar_path = market / "data" / "calendar.parquet"
+    calendar_path.parent.mkdir(parents=True, exist_ok=True)
+    dates = sorted(set(sample["date"].to_list()))
+    pl.DataFrame({"date": dates}).with_columns(
+        pl.col("date").cast(pl.Date), pl.lit(1, dtype=pl.Int64).alias("is_open")
+    ).write_parquet(calendar_path)
+    reader = DailyBars()
+    reader.connect(root, calendar_path, fetch_missing=False)
+    frame = reader.get_bars_in_range(dt.date(2024, 1, 1), dt.date(2024, 12, 31), adjust=None)
+    assert not frame.is_empty()
+    assert "adjust" in frame.columns
+    assert frame.filter(pl.col("asset") == "600519.SH").height > 0
+
+    stock = frame.filter(pl.col("asset").str.starts_with("600")).sort(["asset", "date"])
+    features = compute_alpha_features(stock)
+    assert not features.is_empty()
+    assert "ma10_slope" in features.columns
+    assert features["close"].is_not_null().any()

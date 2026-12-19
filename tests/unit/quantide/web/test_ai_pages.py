@@ -612,3 +612,122 @@ def test_empty_provider_sessions_prompt_for_public_docs_or_github_urls() -> None
             if kind == "data_provider":
                 assert "本地 CSV" not in placeholder and "从本地 CSV" not in text
                 assert "确认前不会读取" in text
+
+
+def test_provider_accept_button_is_ghost_and_hidden_once_accepted(tmp_path, monkeypatch) -> None:
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.service import provider_service
+    from quantide.web.pages.factors_studio import _provider_accept_panel_for_test
+
+    previous = set_app_config_dir_override(tmp_path)
+    try:
+        session = {
+            "session_id": "s1",
+            "artifact_kind": "data_provider",
+            "active_factor_id": "ai_st",
+        }
+        cards = [
+            {
+                "stage": "wind_tunnel",
+                "status": "failed",
+                "provider_id": "ai_st",
+                "status_text": "FAIL",
+                "minor_only": True,
+                "difference_summary": {
+                    "diff_count": 3,
+                    "rows_compared": 1000,
+                    "diff_ratio": 0.003,
+                    "fields": {"volume": {"count": 3, "max_rel_diff": 0.00002}},
+                },
+            }
+        ]
+        monkeypatch.setattr(
+            provider_service,
+            "list_providers_isolated",
+            lambda *_a, **_k: {"providers": [{"provider_id": "ai_st", "status": "FAIL"}]},
+        )
+        panel = _provider_accept_panel_for_test(session, cards, False)
+        html = to_xml(panel)
+        assert "接受轻微差异并注册" in html
+        assert "q-btn q-btn--sm q-btn--ghost" in html
+        assert "3 行" in html and "0.0020%" in html
+        assert "/factors/studio/sessions/s1/provider/accept-differences" in html
+
+        monkeypatch.setattr(
+            provider_service,
+            "list_providers_isolated",
+            lambda *_a, **_k: {"providers": [{"provider_id": "ai_st", "status": "ACCEPTED"}]},
+        )
+        assert _provider_accept_panel_for_test(session, cards, False) is None
+    finally:
+        set_app_config_dir_override(previous)
+
+
+def test_provider_accept_route_requires_admin_and_records_confirmation(tmp_path, monkeypatch) -> None:
+    from quantide.service import provider_service
+    from quantide.service.ai_studio_store import list_messages
+    from quantide.web.pages import studio_provider_accept
+
+    class _Outcome:
+        report = type(
+            "R",
+            (),
+            {
+                "checks": [
+                    type(
+                        "C",
+                        (),
+                        {
+                            "layer": "L2",
+                            "status": type("S", (), {"value": "FAIL"})(),
+                            "details": {"difference_summary": {"diff_count": 4}},
+                        },
+                    )()
+                ]
+            },
+        )()
+
+    with system_settings_e2e_session() as session:
+        created = create_session("数据源", artifact_kind="data_provider")
+        sid = str(created["session_id"])
+        append_message(sid, "user", "接入数据源")
+        append_message(
+            sid,
+            "assistant",
+            "",
+            step_cards=[{"stage": "wind_tunnel", "provider_id": "ai_st", "minor_only": True}],
+        )
+        update_session(sid, status="completed")
+        monkeypatch.setattr(
+            provider_service,
+            "accept_provider_differences",
+            lambda provider_id, **_kwargs: _Outcome(),
+        )
+        response = session.client.post(
+            f"/factors/studio/sessions/{sid}/provider/accept-differences",
+            follow_redirects=False,
+        )
+        assert response.status_code == 303
+        messages = list_messages(sid)
+        assert "已确认接受 ai_st" in str(messages[-1]["content"])
+        assert "4 行差异" in str(messages[-1]["content"])
+
+
+def test_provider_accept_route_denies_non_admin_without_writing(tmp_path) -> None:
+    import asyncio
+
+    from quantide.service.ai_studio_store import list_messages
+    from quantide.web.pages import studio_provider_accept
+
+    class _Req:
+        scope: dict = {}
+
+    with system_settings_e2e_session() as session:
+        created = create_session("数据源", artifact_kind="data_provider")
+        sid = str(created["session_id"])
+        append_message(sid, "user", "接入数据源")
+        req = _Req()
+        response = asyncio.run(studio_provider_accept.accept_differences_response(sid, req))
+        assert response.status_code == 403
+        messages = list_messages(sid)
+        assert all("已确认接受" not in str(row.get("content") or "") for row in messages)

@@ -25,9 +25,7 @@ duties, not an OS security sandbox (D-50).
 from __future__ import annotations
 
 import hashlib
-import json
 import os
-import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,6 +39,15 @@ from quantide.service.process_runner import (
     TIMEOUT,
     isolated_cwd,
     run_isolated,
+)
+from quantide.service.provider_request_plan import (
+    _canonical_request,
+    _requests_from_scope,
+    _run_scope,
+    portable_filename,
+    request_digest,
+    request_identity,
+    request_key,
 )
 
 if TYPE_CHECKING:
@@ -106,67 +113,6 @@ def _prepare_child(payload: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Request identity and portable artefact names.
-# ---------------------------------------------------------------------------
-
-#: Anything that is not an ASCII letter/digit is replaced in the readable part
-#: of a file name.  ``:`` is invalid on Windows, so it must never appear.
-_UNSAFE = re.compile(r"[^A-Za-z0-9]+")
-
-
-def request_identity(
-    dataset: str,
-    market: str | None,
-    interval: str | None,
-    start: str | None,
-    end: str | None,
-) -> dict[str, Any]:
-    """Return the canonical identity of one complete provider request."""
-    return {
-        "dataset": dataset,
-        "market": market,
-        "interval": interval,
-        "start": start,
-        "end": end,
-    }
-
-
-def request_digest(spec: RequestSpec) -> str:
-    """Stable digest over the full request identity (window included)."""
-    canonical = json.dumps(
-        {
-            "dataset": spec["dataset"],
-            "market": spec.get("market"),
-            "interval": spec.get("interval"),
-            "start": spec.get("start"),
-            "end": spec.get("end"),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
-
-
-def request_key(spec: RequestSpec) -> str:
-    """Build a stable key for one complete request (dataset/market/interval/window)."""
-    return request_digest(spec)
-
-
-def portable_filename(spec: RequestSpec) -> str:
-    """Allocate a Windows-safe, unique file name for one request.
-
-    The readable stem strips ``:`` and other non-alphanumerics (so ``bars:1d``
-    becomes ``bars_1d``); the digest disambiguates windows and guarantees the
-    name is unique and portable across filesystems.
-    """
-    dataset = _UNSAFE.sub("_", str(spec["dataset"])).strip("_") or "dataset"
-    market = _UNSAFE.sub("_", str(spec.get("market") or "all")).strip("_") or "all"
-    interval = _UNSAFE.sub("_", str(spec.get("interval") or "na")).strip("_") or "na"
-    return f"{dataset}_{market}_{interval}__{request_digest(spec)}.parquet"
-
-
-# ---------------------------------------------------------------------------
 # Produce child: import the provider, write one file per parent-allocated plan.
 # ---------------------------------------------------------------------------
 
@@ -198,6 +144,7 @@ def _write_one_shard(provider: Any, spec: RequestSpec, target: Path) -> dict[str
     request = DatasetRequest(
         dataset=spec["dataset"],
         markets=(spec["market"],) if spec.get("market") else (),
+        assets=tuple(spec.get("assets") or ()),
         start=spec.get("start"),
         end=spec.get("end"),
         interval=spec.get("interval"),
@@ -253,25 +200,20 @@ def _produce_inside(payload: dict[str, Any]) -> dict[str, Any]:
     # read is authorised, so the provider never chooses a read location.
     out_dir = Path(payload["out_dir"])
     written: list[dict[str, Any]] = []
-    for capability in provider.capabilities:
-        markets = tuple(sorted(capability.normalized_markets())) or (None,)
-        for market in markets:
-            spec = request_identity(
-                capability.dataset, market, capability.interval, capability.start, capability.end
-            )
-            target = out_dir / portable_filename(spec)
-            result = _write_one_shard(provider, spec, target)
-            if result["status"] != "ok":
-                return result
-            written.append(
-                {
-                    "key": request_key(spec),
-                    "request": spec,
-                    "path": str(target),
-                    "rows": result["rows"],
-                    "bytes": result["bytes"],
-                }
-            )
+    for spec in _requests_from_scope(provider.capabilities, payload.get("scope")):
+        target = out_dir / portable_filename(spec)
+        result = _write_one_shard(provider, spec, target)
+        if result["status"] != "ok":
+            return result
+        written.append(
+            {
+                "key": request_key(spec),
+                "request": spec,
+                "path": str(target),
+                "rows": result["rows"],
+                "bytes": result["bytes"],
+            }
+        )
     return {
         "status": "produced",
         "provider_id": provider.provider_id,
@@ -374,6 +316,7 @@ def _evaluate_one_shard(
     request = DatasetRequest(
         dataset=spec["dataset"],
         markets=markets,
+        assets=tuple(spec.get("assets") or ()),
         start=spec.get("start"),
         end=spec.get("end"),
         interval=spec.get("interval"),
@@ -598,33 +541,39 @@ def _report_payload(
 # ---------------------------------------------------------------------------
 
 
-def _plan_requests(metadata: dict[str, Any], work_dir: Path) -> list[dict[str, Any]]:
+def _plan_requests(
+    metadata: dict[str, Any],
+    work_dir: Path,
+    scope_payload: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """List every complete request the parent expects, with a portable target path.
 
     The parent — not the provider — decides the artefact names, so the compare
-    child only ever reads paths the parent allocated.  The window is part of the
-    identity, so two legal declarations over different windows get two keys.
+    child only ever reads paths the parent allocated.  The window and sample
+    assets are part of the identity, so two legal declarations over different
+    windows (or sample asset sets) get two keys.
     """
+    capabilities = [
+        capability
+        for entry in metadata.get("capabilities") or []
+        if (capability := _capability_from(entry)) is not None
+    ]
+    plan: list[dict[str, Any]] = []
+    for spec in _requests_from_scope(capabilities, scope_payload):
+        plan.append(
+            {
+                "key": request_key(spec),
+                "request": spec,
+                "path": str(work_dir / portable_filename(spec)),
+            }
+        )
+    return plan
+
+
+def _capability_from(entry: Any) -> Any:
     from quantide.data.datasets.discovery import capability_from_payload
 
-    plan: list[dict[str, Any]] = []
-    for entry in metadata.get("capabilities") or []:
-        capability = capability_from_payload(entry)
-        if capability is None:
-            continue
-        markets = tuple(sorted(capability.normalized_markets())) or (None,)
-        for market in markets:
-            spec = request_identity(
-                capability.dataset, market, capability.interval, capability.start, capability.end
-            )
-            plan.append(
-                {
-                    "key": request_key(spec),
-                    "request": spec,
-                    "path": str(work_dir / portable_filename(spec)),
-                }
-            )
-    return plan
+    return capability_from_payload(entry)
 
 
 def _verify_plan(plan: list[dict[str, Any]], produced: list[dict[str, Any]]) -> str | None:
@@ -649,7 +598,9 @@ def _verify_artifacts(plan: list[dict[str, Any]], produced: list[dict[str, Any]]
     total_rows = 0
     for planned in plan:
         got = by_key[planned["key"]]
-        if got.get("request") != planned["request"]:
+        if _canonical_request(dict(got.get("request") or {})) != _canonical_request(
+            planned["request"]
+        ):
             return f"产出请求元数据不匹配：{planned['key']}，不能记 PASS"
         if str(got.get("path")) != str(planned["path"]):
             return f"产出工件位置与父端分配不一致：{planned['key']}，不能记 PASS"
@@ -696,8 +647,9 @@ def _run_produce(
     memory_bytes: int | None,
     cancel: Any,
     boundary_record: str | None = None,
+    scope_payload: dict[str, Any] | None = None,
 ) -> IsolatedOutcome:
-    payload = {**_payload(provider, directory), "out_dir": out_dir}
+    payload = {**_payload(provider, directory), "out_dir": out_dir, "scope": scope_payload}
     if boundary_record:
         payload["boundary_record"] = boundary_record
     return _finish(
@@ -762,6 +714,10 @@ def run_provider_check(
     compare_record = (boundary_record or {}).get("compare")
     work_dir = Path(tempfile.mkdtemp(prefix="quantide-tunnel-"))
     try:
+        scoped = _run_scope(cancel)
+        if not scoped.ok:
+            return scoped
+        scope_payload = dict((scoped.value or {}).get("scope") or {})
         produced = _run_produce(
             provider,
             directory=directory,
@@ -770,11 +726,16 @@ def run_provider_check(
             memory_bytes=memory_bytes,
             cancel=cancel,
             boundary_record=produce_record,
+            scope_payload=scope_payload,
         )
         if not produced.ok:
             return produced
         return _finish_check(
-            dict(produced.value or {}), work_dir, cancel=cancel, compare_record=compare_record
+            dict(produced.value or {}),
+            work_dir,
+            cancel=cancel,
+            compare_record=compare_record,
+            scope_payload=scope_payload,
         )
     finally:
         import shutil
@@ -788,6 +749,7 @@ def _finish_check(
     *,
     cancel: Any,
     compare_record: str | None,
+    scope_payload: dict[str, Any] | None = None,
 ) -> IsolatedOutcome:
     """Verify the produced plan and run the compare child, or return a non-PASS."""
     metadata = dict(body.get("metadata") or {})
@@ -809,7 +771,7 @@ def _finish_check(
     if body.get("status") == "error":
         return IsolatedOutcome(SUCCEEDED, value=body)
 
-    plan = _plan_requests(metadata, work_dir)
+    plan = _plan_requests(metadata, work_dir, scope_payload)
     shards = list(body.get("shards") or [])
     problem = _verify_plan(plan, shards)
     if problem is not None:
@@ -891,6 +853,7 @@ def run_provider_sync(
     end: str | None = None,
     datasets: list[str] | None = None,
     markets: list[str] | None = None,
+    assets: list[str] | None = None,
     timeout: float = SYNC_TIMEOUT_SECONDS,
     memory_bytes: int | None = DEFAULT_MEMORY_BYTES,
     cancel: Any = None,
@@ -910,6 +873,7 @@ def run_provider_sync(
         "end": end,
         "datasets": list(datasets or []),
         "markets": list(markets or []),
+        "assets": list(assets or []),
     }
     return _finish(
         run_isolated(
@@ -965,6 +929,7 @@ def _sync_child(payload: dict[str, Any]) -> dict[str, Any]:
                 end=payload.get("end"),
                 datasets=payload.get("datasets") or None,
                 markets=payload.get("markets") or None,
+                assets=payload.get("assets") or None,
                 directory=payload.get("directory"),
                 home=data_home or None,
             )

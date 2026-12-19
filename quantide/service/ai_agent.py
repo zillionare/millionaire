@@ -223,6 +223,8 @@ class _RoundState:
     ic_done: bool = False
     smoke_failed: bool = False
     recheck_only: bool = False
+    #: A minor-only provider diff was already shown; stop looping the tunnel.
+    minor_diff_shown: bool = False
     # A one-click repair round gets a fresh budget instead of the global limit.
     repair_budget: int = 0
     replay: Repair | None = None
@@ -333,9 +335,32 @@ def _provider_wind_error(
     return _repair_after_wind(state, result)
 
 
+def _provider_minor_diff(
+    state: _RoundState, result: dict[str, Any], arguments: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Let the model explain a minor-only FAIL instead of spending repair rounds."""
+    if state.minor_diff_shown:
+        return _finish_state(
+            state,
+            "completed",
+            "风洞仅有轻微跨源取整差异，已停止重复校验；请查看差异摘要并在页面确认接受。",
+        )
+    state.minor_diff_shown = True
+    state.active_factor_id = state.profile.active_id(result, arguments) or state.active_factor_id
+    # Returning None lets the next model turn summarize the differences for the
+    # trader; the prompt asks it not to call the tunnel again merely to force PASS.
+    return None
+
+
 def _wind_followup(
     state: _RoundState, result: dict[str, Any], arguments: dict[str, Any]
 ) -> dict[str, Any] | None:
+    if (
+        state.profile.kind == "data_provider"
+        and result.get("status") == "FAIL"
+        and result.get("minor_only") is True
+    ):
+        return _provider_minor_diff(state, result, arguments)
     if result.get("status") not in state.profile.verdicts:
         if state.profile.kind == "data_provider":
             return _provider_wind_error(state, result, arguments)
@@ -466,6 +491,16 @@ def _run_tool_call(state: _RoundState, call: dict[str, Any]) -> dict[str, Any] |
     if state.cancel.is_set():
         return _finish_state(state, "cancelled", "已停止本轮 AI 工作。")
     name, call_id, arguments, argument_error = _tool_call_parts(call)
+    if (
+        state.minor_diff_shown
+        and state.profile.kind == "data_provider"
+        and name == state.profile.wind_tool
+    ):
+        return _finish_state(
+            state,
+            "completed",
+            "风洞仅有轻微跨源取整差异，已停止重复校验；请查看差异摘要并在页面确认接受。",
+        )
     if state.smoke_failed and name in state.profile.smoke_gated:
         blocked = smoke_blocked_result(state.profile, arguments)
         if not _persist_tool_result(state, name, call_id, arguments, blocked):
