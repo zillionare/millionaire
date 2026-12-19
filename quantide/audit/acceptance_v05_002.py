@@ -131,7 +131,7 @@ _V05_002_EVIDENCE: dict[str, tuple[str, ...]] = {
     + _nodes(
         f"{_D}/test_sample_case_coverage.py",
         "test_every_required_bars_case_exists_for_every_market",
-        "test_beijing_suspension_is_the_only_uncovered_bars_cell",
+        "test_suspension_cases_are_no_longer_required",
     ),
     "AC-5216": _nodes(
         f"{_D}/test_provider_cli.py",

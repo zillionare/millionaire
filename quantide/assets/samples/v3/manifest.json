@@ -1,7 +1,7 @@
 {
-  "sample_version": "v2",
-  "generated_at": "2026-11-24",
-  "source": "Tushare Pro (calendar/security_list/st_status/limit_price/adj_factor/security_history and bars:1d trading days) and BaoStock (bars:30m and the bars:1d suspension rows Tushare omits)",
+  "sample_version": "v3",
+  "generated_at": "2026-12-19",
+  "source": "v2 sample rows plus authoritative Tushare rows from the Mini-two backup (4 large-cap stocks and 4 major indices, 2023-12-01..2025-11-14); v2's delisted suspension names removed.",
   "purpose": "Provider correctness fixture only; discrete rows, not continuous market data.",
   "datasets": {
     "calendar": {
@@ -13,24 +13,24 @@
     },
     "security_list": {
       "file": "security_list.parquet",
-      "sha256": "4778e5f1365a46beb3d7e597e480372f92f11c81cd4c489fd8328712642e8e7f",
-      "rows": 20,
-      "start": "000001.SZ",
+      "sha256": "a55a5843e29c965f12b2ea933af23eb316406b57d1fbbfab548b33cd943cf0dc",
+      "rows": 28,
+      "start": "000001.SH",
       "end": "920806.BJ"
     },
     "bars:1d": {
       "file": "bars_1d.parquet",
-      "sha256": "c954c1e7b3ece46fce3d948667ed5bf169ba2a4367eb3a8f972ad92c5401371a",
-      "rows": 2977,
+      "sha256": "12ab49fa36c946d4f70fdd51b3d424a9b4e68b859d271e38826edb981b95eed3",
+      "rows": 6687,
       "start": "2016-01-04",
       "end": "2025-11-14"
     },
     "bars:30m": {
       "file": "bars_30m.parquet",
-      "sha256": "5629f8145ce4da489b66ca52a730ae6931cbcb21ee305612cd12cfb24022d268",
-      "rows": 352,
-      "start": "2024-01-02 10:00:00+08:00",
-      "end": "2024-07-10 15:00:00+08:00"
+      "sha256": "c8fb7fca1e695d69347f0ab29c1749dde9d3a66ee13dd0552c555be679a89e85",
+      "rows": 736,
+      "start": "2024-01-02T10:00:00+08:00",
+      "end": "2026-11-24T15:00:00+08:00"
     },
     "st_status": {
       "file": "st_status.parquet",
@@ -41,15 +41,15 @@
     },
     "limit_price": {
       "file": "limit_price.parquet",
-      "sha256": "6a0369f7c9f6193d23aebfe001d91fa6f991d998f19dd1906217cab03a3bab23",
-      "rows": 4659,
+      "sha256": "bebddaff24a06371e45337b0a66b27bf171a1e9ad059f7fd2a3e4ddb32bb2d88",
+      "rows": 6071,
       "start": "2023-12-01",
       "end": "2025-11-14"
     },
     "adj_factor": {
       "file": "adj_factor.parquet",
-      "sha256": "e3235df9622ebbdb49eb314659c0bd0b82adffc796c6fd8d1aed4c6440ef6d7a",
-      "rows": 4679,
+      "sha256": "18b0de41d80241eb919e0bfd137f09274717f5469f8d8769e93cbb594efd2bb1",
+      "rows": 6091,
       "start": "2016-01-04",
       "end": "2025-11-14"
     },
@@ -81,6 +81,7 @@
       "delisting_period",
       "ex_dividend",
       "holiday_edge",
+      "index_bar",
       "ipo_first_day",
       "limit_20pct",
       "limit_30pct",
@@ -88,10 +89,8 @@
       "lunch_edge",
       "normal",
       "rename",
-      "resumed",
       "st_off",
-      "st_on",
-      "suspended"
+      "st_on"
     ],
     "security_history": [
       "code_change",

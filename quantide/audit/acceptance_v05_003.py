@@ -51,7 +51,7 @@ _V05_003_EVIDENCE: dict[str, tuple[str, ...]] = {
     ),
     "AC-5307": _nodes(
         f"{_D}/test_minute_daily_consistency.py",
-        "test_real_sample_v2_warns_only_on_000040_suspension_mismatch",
+        "test_explicit_suspension_mismatch_warns_and_real_sample_is_clean",
         "test_open_and_close_half_tick_tolerance_and_label_hint",
         "test_high_and_low_inclusion_flags_out_of_bounds_only",
         "test_volume_relative_tolerance_and_shares_unit_hint",

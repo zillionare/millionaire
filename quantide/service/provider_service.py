@@ -66,6 +66,7 @@ from quantide.data.datasets.wind_tunnel import (
     compose_verdict,
     evaluate_provider,
     provider_fingerprint,
+    sample_scope_for,
 )
 from quantide.service.cli_exit import STATUS_EXIT
 
@@ -98,18 +99,62 @@ def _resolve(provider_id_or_path: str, discovery: ProviderDiscovery) -> LoadedPr
     raise ProviderRegistryError(f"找不到 Provider：{provider_id_or_path}")
 
 
-def _requests_for(capability: DatasetCapability) -> list[DatasetRequest]:
-    """One request per declared market so market filters are exercised."""
-    return [
-        DatasetRequest(
-            dataset=capability.dataset,
-            markets=(market,),
-            start=capability.start,
-            end=capability.end,
-            interval=capability.interval,
-        )
-        for market in sorted(capability.normalized_markets())
-    ]
+def _iso_day(value: Any) -> str:
+    if isinstance(value, dt.datetime):
+        return value.date().isoformat()
+    if isinstance(value, dt.date):
+        return value.isoformat()
+    return str(value)[:10]
+
+
+def _slice_bounds(expected: Any) -> tuple[str | None, str | None]:
+    """Return the ISO date window of a sample slice, or ``(None, None)``."""
+    if expected.is_empty() or "date" not in expected.columns:
+        return None, None
+    values = expected["date"].drop_nulls()
+    if values.is_empty():
+        return None, None
+    return _iso_day(values.min()), _iso_day(values.max())
+
+
+def _sample_request(
+    capability: DatasetCapability, market: str, sample_frames: dict[DatasetId, Any]
+) -> DatasetRequest:
+    request = DatasetRequest(
+        dataset=capability.dataset, markets=(market,), interval=capability.interval
+    )
+    expected = sample_scope_for(capability, request, sample_frames)
+    assets: tuple[str, ...] = ()
+    if "asset" in expected.columns and not expected.is_empty():
+        assets = tuple(sorted(expected["asset"].drop_nulls().unique().to_list()))
+    start, end = _slice_bounds(expected)
+    return DatasetRequest(
+        dataset=capability.dataset,
+        markets=(market,),
+        assets=assets,
+        start=start if start is not None else capability.start,
+        end=end if end is not None else capability.end,
+        interval=capability.interval,
+    )
+
+
+def _requests_for(
+    capability: DatasetCapability, sample_frames: dict[DatasetId, Any]
+) -> list[DatasetRequest]:
+    """One request per declared market, carrying the sample assets and window."""
+    markets = sorted(capability.normalized_markets())
+    if capability.dataset == "security_list":
+        return [
+            DatasetRequest(
+                dataset=capability.dataset,
+                markets=(market,),
+                start=capability.start,
+                end=capability.end,
+                interval=capability.interval,
+            )
+            for market in markets
+        ]
+    return [_sample_request(capability, market, sample_frames) for market in markets]
 
 
 def _merge_coverage(items: list[CoverageReport]) -> CoverageReport:
@@ -172,7 +217,7 @@ def _run_checks(
         return frame
 
     for capability in provider.capabilities:
-        for request in _requests_for(capability):
+        for request in _requests_for(capability, frames):
             cap_checks, coverage, difference = evaluate_provider(
                 provider_id=provider.provider_id,
                 capability=capability,

@@ -25,7 +25,7 @@ DAY = dt.date(2024, 5, 15)
 
 
 #: Every required recent-layer case for `bars:1d` on a SH-only provider.
-_REQUIRED_CASES = ("ex_dividend", "ipo_first_day", "suspended", "resumed", "limit_20pct")
+_REQUIRED_CASES = ("ex_dividend", "ipo_first_day", "limit_20pct")
 
 
 def _bars(count: int = 250, *, close: float = 100.5) -> pl.DataFrame:
@@ -304,3 +304,85 @@ def test_calendar_uses_its_own_lower_floor():
         lambda request: frame, capability=_capability("calendar"), sample=frame
     )
     assert compose_verdict(checks) is Status.PASS
+
+
+def _suspension_sample() -> pl.DataFrame:
+    """A recent sample with one suspended day plus 250 normal days."""
+    frame = _bars(count=251)
+    return frame.with_columns(
+        pl.when(pl.int_range(pl.len()) == 0)
+        .then(pl.lit("suspended"))
+        .otherwise(pl.col("price_status"))
+        .alias("price_status"),
+        pl.when(pl.int_range(pl.len()) == 0)
+        .then(pl.lit(None, dtype=pl.Float64))
+        .otherwise(pl.col("open"))
+        .alias("open"),
+        pl.when(pl.int_range(pl.len()) == 0)
+        .then(pl.lit(None, dtype=pl.Float64))
+        .otherwise(pl.col("high"))
+        .alias("high"),
+        pl.when(pl.int_range(pl.len()) == 0)
+        .then(pl.lit(None, dtype=pl.Float64))
+        .otherwise(pl.col("low"))
+        .alias("low"),
+        pl.when(pl.int_range(pl.len()) == 0)
+        .then(pl.lit(None, dtype=pl.Float64))
+        .otherwise(pl.col("close"))
+        .alias("close"),
+        pl.when(pl.int_range(pl.len()) == 0)
+        .then(pl.lit(None, dtype=pl.Float64))
+        .otherwise(pl.col("volume"))
+        .alias("volume"),
+        pl.when(pl.int_range(pl.len()) == 0)
+        .then(pl.lit(None, dtype=pl.Float64))
+        .otherwise(pl.col("amount"))
+        .alias("amount"),
+    )
+
+
+def test_missing_suspended_row_is_not_counted_as_a_missing_key():
+    """External endpoints omit suspended days; omitting that row stays PASS."""
+    sample = _suspension_sample()
+    checks, coverage, first = _evaluate(
+        lambda request: sample.filter(pl.col("price_status") == "ok"), sample=sample
+    )
+    assert first is None
+    assert compose_verdict(checks) is Status.PASS
+    assert coverage.rows_compared == 250
+
+
+def test_fabricated_price_on_a_suspended_day_still_fails():
+    """A suspended row that carries a price is rejected, never ignored."""
+    sample = _suspension_sample()
+    fabricated = sample.with_columns(
+        pl.when(pl.col("price_status") == "suspended")
+        .then(pl.lit(100.0))
+        .otherwise(pl.col("close"))
+        .alias("close")
+    )
+    checks, _, first = _evaluate(lambda request: fabricated, sample=sample)
+    assert compose_verdict(checks) is Status.FAIL
+    assert first is None
+    assert any("停牌行" in check.message for check in checks if check.status is Status.FAIL)
+
+
+def test_returned_ok_row_where_sample_is_suspended_is_a_mismatch():
+    """If the provider returns the day as traded, the row is still compared."""
+    sample = _suspension_sample()
+    traded = sample.with_columns(
+        pl.when(pl.col("price_status") == "suspended")
+        .then(pl.lit("ok"))
+        .otherwise(pl.col("price_status"))
+        .alias("price_status"),
+        *[
+            pl.when(pl.col("price_status") == "suspended")
+            .then(pl.lit(100.0))
+            .otherwise(pl.col(name))
+            .alias(name)
+            for name in ("open", "high", "low", "close", "volume", "amount")
+        ],
+    )
+    checks, _, first = _evaluate(lambda request: traded, sample=sample)
+    assert compose_verdict(checks) is Status.FAIL
+    assert first is not None

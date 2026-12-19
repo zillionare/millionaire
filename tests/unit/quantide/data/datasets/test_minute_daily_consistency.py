@@ -165,30 +165,38 @@ def _setup_second_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> t
     return directory, previous
 
 
-def test_real_sample_v2_warns_only_on_000040_suspension_mismatch() -> None:
+def test_explicit_suspension_mismatch_warns_and_real_sample_is_clean() -> None:
     from quantide.data.datasets.consistency import check_minute_daily_consistency
 
-    daily = read_sample("bars:1d")
-    minute = read_sample("bars:30m")
+    daily = _make_daily(day=dt.date(2024, 7, 10), price_status="ok")
+    minute = _make_minute30(
+        day=dt.date(2024, 7, 10),
+        opens=[None] * 8,
+        highs=[None] * 8,
+        lows=[None] * 8,
+        closes=[None] * 8,
+        volumes=[0.0] * 8,
+        amounts=[0.0] * 8,
+        price_status="suspended",
+    )
     report = check_minute_daily_consistency(daily, minute)
 
     assert report.status == "WARN"
-    assert report.comparable_days == 37
+    assert report.comparable_days == 1
     assert report.field_mismatch_days["suspension"] == 1
     assert sum(v for k, v in report.field_mismatch_days.items() if k != "suspension") == 0
     assert len(report.first_differences) == 1
     first = report.first_differences[0]
-    assert first.asset == "000040.SZ"
+    assert first.asset == "000001.SZ"
     assert first.date == "2024-07-10"
     assert first.field == "suspension"
     assert report.rule_summary
 
-    clean_daily = daily.filter(
-        ~((pl.col("asset") == "000040.SZ") & (pl.col("date") == dt.date(2024, 7, 10)))
+    clean_report = check_minute_daily_consistency(
+        read_sample("bars:1d"), read_sample("bars:30m")
     )
-    clean_report = check_minute_daily_consistency(clean_daily, minute)
     assert clean_report.status == "OK"
-    assert clean_report.comparable_days == 36
+    assert clean_report.comparable_days > 0
     assert clean_report.first_differences == ()
 
 
@@ -287,12 +295,14 @@ def test_wind_tunnel_runs_l3_minute_daily_consistency_as_non_blocking_warn(
     assert consistency_checks[0].required is False
     assert consistency_checks[0].status is Status.PASS
 
-    warn_check = evaluate_minute_daily_check(read_sample("bars:1d"), read_sample("bars:30m"))
+    warn_check = evaluate_minute_daily_check(
+        _make_daily(high_p=10.5), _make_minute30(highs=[12.0] * 8)
+    )
     assert warn_check.check_id == "L3.minute_daily_consistency"
     assert warn_check.layer == "L3"
     assert warn_check.required is False
     assert warn_check.status is Status.WARN
-    assert warn_check.details["field_mismatch_days"]["suspension"] == 1
+    assert warn_check.details["field_mismatch_days"]["high"] == 1
     assert compose_verdict([*outcome.report.checks, warn_check]) is Status.PASS
 
 

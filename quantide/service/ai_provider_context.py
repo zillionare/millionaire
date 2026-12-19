@@ -65,7 +65,8 @@ def provider_contract() -> str:
         "禁止用占位代码、主动抛异常或导入时请求网络来探查接口。先用文档和已给列名实现，",
         "只在无法判定业务含义时询问用户，不让用户设计字段映射、环境变量或日期范围。",
         "DatasetRequest(dataset, markets=(), assets=(), start=None, end=None, interval=None)。",
-        "风洞按声明逐市场请求；assets=() 表示未指定证券，不是零只。起止日期可为空，",
+        "风洞按声明逐市场并携带样本 assets 与起止日期范围请求；全量同步时 assets=() "
+        "表示拉取该市场全部证券，不是零只。起止日期可为空，",
         "使用声明的真实覆盖范围。证券必须带后缀，如 600000.SH、000001.SZ、920001.BJ。",
         "比对行数为零时，核实市场、时间范围和证券格式；仍无可比数据则说明原因，不要反复试写。",
         'DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d")；',

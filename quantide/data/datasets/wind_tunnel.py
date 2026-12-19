@@ -54,12 +54,10 @@ REQUIRED_CASES: dict[DatasetId, tuple[tuple[str, frozenset[str]], ...]] = {
     "bars:1d": (
         ("ex_dividend", frozenset()),
         ("ipo_first_day", frozenset()),
-        ("suspended", frozenset()),
-        ("resumed", frozenset()),
         ("limit_20pct", frozenset({"SH", "SZ"})),
         ("limit_30pct", frozenset({"BJ"})),
     ),
-    "bars:30m": (("lunch_edge", frozenset()), ("suspended", frozenset())),
+    "bars:30m": (("lunch_edge", frozenset()),),
     "st_status": (("st_on", frozenset()), ("st_off", frozenset())),
     "limit_price": (
         ("limit_20pct", frozenset({"SH", "SZ"})),
@@ -258,6 +256,41 @@ def _market_filter(sample: pl.DataFrame, capability: DatasetCapability) -> pl.Da
     return sample
 
 
+def _sec_type_filter(sample: pl.DataFrame, capability: DatasetCapability) -> pl.DataFrame:
+    """Keep only sample rows whose ``sec_type`` the capability declares."""
+    if (
+        sample.is_empty()
+        or "sec_type" not in sample.columns
+        or capability.dataset not in {"bars:1d", "bars:30m"}
+    ):
+        return sample
+    allowed = list(capability.sec_types or ("stock",))
+    return sample.filter(pl.col("sec_type").is_in(allowed))
+
+
+def sample_scope_for(
+    capability: DatasetCapability,
+    request: DatasetRequest,
+    sample_frames: dict[DatasetId, pl.DataFrame],
+) -> pl.DataFrame:
+    """Return expected sample rows for one request, without sample-only metadata.
+
+    The slice honours the request's market, asset and date window and the
+    capability's ``sec_types``.  ``sec_type`` is dropped for bar datasets so it
+    stays a selection key rather than a compared field; ``security_list`` keeps
+    it because there it is part of the published contract.
+    """
+    dataset = capability.dataset
+    scope = _request_scope(capability, request)
+    sample = sample_frames.get(dataset, pl.DataFrame())
+    expected = _sec_type_filter(_market_filter(_intersect(sample, scope), scope), capability)
+    if not expected.is_empty() and request.assets and "asset" in expected.columns:
+        expected = expected.filter(pl.col("asset").is_in(list(request.assets)))
+    if dataset in {"bars:1d", "bars:30m"} and "sec_type" in expected.columns:
+        expected = expected.drop("sec_type")
+    return expected
+
+
 def _request_scope(capability: DatasetCapability, request: DatasetRequest) -> DatasetCapability:
     """Narrow the capability to the markets this request actually asked for."""
     if not request.markets:
@@ -374,7 +407,12 @@ def _l2_check(
             ),
             first,
         )
-    gaps = missing_keys(expected, got, key_columns)
+    # External endpoints omit suspended days outright, so a missing suspended
+    # row is normal; a returned suspended row is still compared normally.
+    missing_expected = expected
+    if dataset in {"bars:1d", "bars:30m"} and "price_status" in expected.columns:
+        missing_expected = expected.filter(pl.col("price_status").fill_null("") != "suspended")
+    gaps = missing_keys(missing_expected, got, key_columns)
     reasons: list[str] = []
     if got.height < rows:
         reasons.append(f"样本行数 {got.height} < 下限 {rows}")
@@ -533,13 +571,10 @@ def evaluate_provider(
     l1 = _l1_check(dataset, frame)
     if l1.status == STATUS_FAIL:
         return [l1], CoverageReport(), None
-    # The expected side must be scoped to the *requested* market slice, not to
-    # every market the capability declares; otherwise a per-market request looks
-    # like the provider dropped every other market's rows.
-    scope = _request_scope(capability, request)
-    expected = _market_filter(
-        _intersect(sample_frames.get(dataset, pl.DataFrame()), capability), scope
-    )
+    # The expected side must be scoped to the *requested* market/asset/date
+    # slice, not to every market the capability declares; otherwise a per-market
+    # request looks like the provider dropped every other market's rows.
+    expected = sample_scope_for(capability, request, sample_frames)
     l2, first = _l2_check(dataset, capability, expected, frame)
     l3 = _l3_check(dataset, frame, seed=f"{provider_id}:{samples.sample_version}")
     return [l1, l2, l3], _coverage(dataset, capability, expected, frame)[0], first

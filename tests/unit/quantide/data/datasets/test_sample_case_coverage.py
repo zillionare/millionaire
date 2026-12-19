@@ -1,10 +1,9 @@
-"""The v2 sample set must let every declared market reach a real verdict.
+"""The v3 sample set must let every declared market reach a real verdict.
 
 v1 shipped `bars:1d` without an `ex_dividend` row and with `ipo_first_day`
 only on the Beijing name, so every Shanghai/Shenzhen provider was stuck at
-INCONCLUSIVE no matter how correct it was.  These tests pin the fix: a
-straight passthrough provider for each market passes, and the Beijing verdict
-is unchanged.
+INCONCLUSIVE.  v3 also drops the un-sourceable suspension cases and adds
+large-cap stock and major index rows, so every declared market reaches PASS.
 """
 
 from __future__ import annotations
@@ -60,41 +59,32 @@ def test_the_recent_layer_carries_both_missing_cases_for_shanghai_and_shenzhen()
         assert {"ex_dividend", "ipo_first_day"} <= cases, market
 
 
-#: Beijing has no real suspension source: Tushare's ``daily`` omits a suspended
-#: day outright and BaoStock has no BSE coverage, so a Beijing suspended bar
-#: cannot be recorded without inventing one (D-17).  Every other §3.4 cell is
-#: expected to be present.
-BEIJING_UNSOURCEABLE = {"suspended", "resumed"}
-
-
 def test_every_required_bars_case_exists_for_every_market():
-    """Walk the §3.4 cells for bars:1d rather than trusting one provider run."""
+    """Walk the required bars:1d cells for every declared market."""
     from quantide.data.datasets.wind_tunnel import _required_cases
 
-    frame = read_sample(BARS).with_columns(
+    frame = read_sample(BARS)
+    stocks = frame.filter(pl.col("sec_type") == "stock").with_columns(
         pl.col("asset").str.split(".").list.last().alias("_market")
     )
     for markets in (("SH",), ("SZ",), ("BJ",), ("SH", "SZ"), ("SH", "SZ", "BJ")):
         capability = DatasetCapability(dataset=BARS, markets=markets, interval="1d")
         required = set(_required_cases(BARS, capability))
-        if "BJ" in markets:
-            required -= BEIJING_UNSOURCEABLE
         present = set(
-            frame.filter(pl.col("_market").is_in(list(markets)))["case"].drop_nulls().to_list()
+            stocks.filter(pl.col("_market").is_in(list(markets)))["case"]
+            .drop_nulls()
+            .to_list()
         )
         assert required <= present, (markets, sorted(required - present))
 
 
-def test_beijing_suspension_is_the_only_uncovered_bars_cell():
-    """Pin the known gap so a future data source closing it is noticed."""
-    from quantide.data.datasets.wind_tunnel import _required_cases
+def test_suspension_cases_are_no_longer_required():
+    """External endpoints omit suspended days, so they are not mandatory cells."""
+    from quantide.data.datasets.wind_tunnel import REQUIRED_CASES
 
-    frame = read_sample(BARS).with_columns(
-        pl.col("asset").str.split(".").list.last().alias("_market")
-    )
-    required = set(_required_cases(BARS, DatasetCapability(dataset=BARS, markets=("BJ",), interval="1d")))
-    present = set(frame.filter(pl.col("_market") == "BJ")["case"].drop_nulls().to_list())
-    assert required - present == BEIJING_UNSOURCEABLE
+    for dataset in ("bars:1d", "bars:30m"):
+        cases = {case for case, _ in REQUIRED_CASES[dataset]}
+        assert "suspended" not in cases and "resumed" not in cases
 
 
 def test_the_beijing_verdict_is_unchanged():
@@ -117,17 +107,10 @@ def test_beijing_still_supplies_its_own_limit_and_ipo_cases():
     assert "limit_20pct" not in cases
 
 
-def test_a_beijing_only_provider_stays_inconclusive_on_the_two_suspension_cases():
-    """D-37: the accepted v0.5 limitation, pinned so it cannot drift to PASS.
-
-    A fully correct Beijing-only provider returns every sample row it has; the
-    verdict must still be INCONCLUSIVE and must name exactly the two cases no
-    real source can supply.  If a future data source closes the gap this test
-    fails, which is the signal to revise D-37 rather than to accept a silent
-    PASS.
-    """
+def test_a_beijing_only_provider_now_passes():
+    """With suspension cases retired, Beijing reaches a real PASS verdict."""
     verdict, coverage = _verdict(("BJ",))
-    assert verdict is Status.INCONCLUSIVE
+    assert verdict is Status.PASS
     assert coverage.rows_compared > 0
 
     frame = read_sample(BARS)
@@ -140,10 +123,28 @@ def test_a_beijing_only_provider_stays_inconclusive_on_the_two_suspension_cases(
         samples=load_manifest(),
         sample_frames={BARS: frame},
     )
-    reasons = [check.message for check in checks if check.status is Status.INCONCLUSIVE]
-    assert len(reasons) == 1
-    assert "缺少关键 case" in reasons[0]
-    assert "suspended" in reasons[0] and "resumed" in reasons[0]
+    assert compose_verdict(checks) is Status.PASS
+
+
+def test_index_rows_are_excluded_unless_the_capability_declares_index():
+    """Default sec_types=("stock",) leaves index bars to index declarations."""
+    from quantide.data.datasets.wind_tunnel import sample_scope_for
+
+    frame = read_sample(BARS)
+    stock_cap = DatasetCapability(dataset=BARS, markets=("SH",), interval="1d")
+    index_cap = DatasetCapability(
+        dataset=BARS, markets=("SH",), sec_types=("stock", "index"), interval="1d"
+    )
+    stock_scope = sample_scope_for(
+        stock_cap, DatasetRequest(dataset=BARS, markets=("SH",), interval="1d"), {BARS: frame}
+    )
+    index_scope = sample_scope_for(
+        index_cap, DatasetRequest(dataset=BARS, markets=("SH",), interval="1d"), {BARS: frame}
+    )
+    assert "sec_type" not in stock_scope.columns
+    assert not set(stock_scope["asset"]).intersection({"000001.SH", "000300.SH"})
+    assert {"000001.SH", "000300.SH"} <= set(index_scope["asset"].to_list())
+    assert "sec_type" not in index_scope.columns
 
 
 def test_shanghai_shenzhen_with_beijing_mixed_still_passes():

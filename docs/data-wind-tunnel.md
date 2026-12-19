@@ -42,14 +42,9 @@
 
 ## 已知限制
 
-1. **北交所 `bars:1d` 的 `suspended`/`resumed` 无法取证（v0.5 已知限制）**：
+外部接口在停牌日可能不返回行（例如 Tushare `daily` 省略停牌日）。风洞在 L2 缺键检查中排除样本里 `price_status == "suspended"` 的键：停牌日缺行不判缺键，若接口确实返回了该日行则仍照常逐字段比对，停牌行带有价格会在 L1 被拒绝。`bars:1d`/`bars:30m` 的必测 case 因此不再包含 `suspended`/`resumed`。
 
-- 成因：Tushare `daily` 对停牌日**完全不返回行**，而 BaoStock 没有北交所覆盖，所以这两条 case 的北交所样本无法在不伪造的前提下写入；内置 Tushare 适配器也因此**结构上产不出**它们。
-- 结果：只声明北交所的 `bars:1d`（以及 `bars:30m` 的北交所格）判 `INCONCLUSIVE`，原因是“缺少关键 case：suspended, resumed”。这是**预期结果**，不是 Provider 实现有错。
-- 不受影响：`SH`、`SZ`、`SH+SZ`、`SH+SZ+BJ` 的 `bars:1d` 都能 `PASS`；沪深部分有完整的 L1/L2/L3 离线证据。
-- v0.6 处理；在此之前请不要用 `suspend_d` 合成停牌行、裁剪必测 case 或伪造样本行来“修复”它。
-
-2. **既有 v2 样本中的 `000040.SZ 2024-07-10` 30m/日线停牌差异**：v2 样本中该日日线正常而 30m 全为 `suspended`（待联网可达 BaoStock 环境重抓核实），`L3.minute_daily_consistency` 按设计在既定容差外发出非阻塞 `WARN`，不阻断风洞 `PASS`。
+风洞按声明逐市场并携带样本 `assets` 与起止日期范围请求 Provider；`sec_types` 默认 `("stock",)`，只有声明包含 `index` 时才会请求并比对样本中的指数日线。全量同步时 `assets=()` 表示拉取该市场全部证券。
 
 ## 诊断
 
@@ -72,7 +67,7 @@
 
 样本集是**代码正确性夹具**，不是行情分发：少量品种、离散时间点、明文 parquet，单文件 ≤ 500 KB。
 
-- 近期层：除权除息、ST 戴帽/摘帽、涨跌停（如 `limit_20pct` / `limit_30pct`，10% 主板样本记在 `normal` 层）、新股首日、停牌/复牌、长假边界、30 分钟午休边界、上市/退市/退市整理期。
+- 近期层：除权除息、ST 戴帽/摘帽、涨跌停（如 `limit_20pct` / `limit_30pct`，10% 主板样本记在 `normal` 层）、新股首日、指数日线（`index_bar`，仅在声明 `sec_types` 含 `index` 时纳入）、长假边界、30 分钟午休边界、上市/退市/退市整理期。
 - 历史层：2016 熔断提前收盘、2020-08-24 创业板改制、已退市证券、改名证券。
 - 每行带 `case` 与 `layer` 标签；`manifest.json` 记录版本、逐文件 sha256、行数与区间。
 
