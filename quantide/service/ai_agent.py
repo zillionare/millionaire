@@ -569,12 +569,16 @@ def _model_turn(
     if state.model_rounds >= model_limit or time.monotonic() >= state.deadline:
         return None, _summary_stop(state, MODEL_BUDGET_STOP)
     state.model_rounds += 1
+    started = time.monotonic()
     try:
         message = client.chat(state.messages, cancel=cancel)
     except AIClientError as exc:
         if exc.code == "cancelled" or cancel.is_set():
             return None, _finish_state(state, "cancelled", "已停止本轮 AI 工作。")
         return None, _summary_stop(state, f"模型调用失败：{exc}")
+    # `_ROUND_BUDGET_SECONDS` bounds tool workflow time, not HTTP latency;
+    # timeout_seconds already bounds each model request.
+    state.deadline += max(0.0, time.monotonic() - started)
     if cancel.is_set():
         return None, _finish_state(state, "cancelled", "已停止本轮 AI 工作。")
     return message, None

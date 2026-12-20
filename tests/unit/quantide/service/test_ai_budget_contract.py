@@ -107,6 +107,53 @@ def test_http_timeout_is_not_the_total_tool_workflow_budget(db, monkeypatch):
     assert now[0] == 1040.0
 
 
+def test_slow_model_requests_do_not_consume_tool_workflow_budget(db, monkeypatch):
+    """The 300s workflow clock excludes model HTTP latency (bounded per request)."""
+    from types import SimpleNamespace
+
+    ensure_ai_studio_tables()
+    session_id = create_session("slow local model")["session_id"]
+    now = [1000.0]
+    monkeypatch.setattr(ai_agent, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def execute(name, arguments, cancel):
+        now[0] += 20.0
+        return {"ok": True}
+
+    monkeypatch.setattr(ai_agent, "_execute", execute)
+    requests = 0
+
+    def handler(request):
+        nonlocal requests
+        requests += 1
+        now[0] += 280.0
+        message = {"role": "assistant", "content": "completed"}
+        if requests <= 2:
+            message = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [_call("inspect_market_schema", "{}")],
+            }
+        return httpx.Response(200, json={"choices": [{"message": message}]})
+
+    config = AIAssistantConfig(
+        provider_preset="custom",
+        base_url="http://127.0.0.1:9/v1",
+        model="mock-slow-model",
+        api_key="test-budget-key",
+        timeout_seconds=300,
+        max_tool_steps=4,
+    )
+    ai_agent.register_transport(session_id, httpx.MockTransport(handler))
+    try:
+        result = ai_agent.run_agent_round(session_id, "slow model two tools", config)
+    finally:
+        ai_agent._TRANSPORTS.pop(session_id, None)
+    assert result["status"] == "completed"
+    assert requests == 3
+    assert now[0] == 1000.0 + 3 * 280.0 + 2 * 20.0
+
+
 def test_workflow_clock_budget_still_blocks_another_model_request(db, monkeypatch):
     from types import SimpleNamespace
 
