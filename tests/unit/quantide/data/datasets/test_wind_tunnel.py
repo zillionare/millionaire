@@ -53,7 +53,11 @@ def _bars(count: int = 250, *, close: float = 100.5) -> pl.DataFrame:
 
 
 def _capability(dataset: str = "bars:1d", **overrides) -> DatasetCapability:
-    payload = {"dataset": dataset, "markets": ("SH",), "interval": "1d" if dataset.startswith("bars:") else None}
+    payload = {
+        "dataset": dataset,
+        "markets": ("SH",),
+        "interval": "1d" if dataset.startswith("bars:") else None,
+    }
     payload.update(overrides)
     return DatasetCapability(**payload)
 
@@ -77,6 +81,22 @@ def test_matching_provider_is_pass():
     assert first is None
     assert compose_verdict(checks) is Status.PASS
     assert coverage.rows_compared == 250
+
+
+def test_market_scoped_request_only_requires_its_own_limit_case():
+    """SH/SZ requests do not require the BJ 30% case from a 3-market declaration."""
+    frame = _bars()
+    capability = DatasetCapability(dataset="bars:1d", markets=("SH", "SZ", "BJ"), interval="1d")
+    checks, _, first = evaluate_provider(
+        provider_id="probe",
+        capability=capability,
+        request=DatasetRequest(dataset="bars:1d", markets=("SH",), interval="1d"),
+        read=lambda request: frame,
+        samples=load_manifest(),
+        sample_frames={"bars:1d": frame},
+    )
+    assert first is None
+    assert compose_verdict(checks) is Status.PASS
 
 
 def test_bar_is_st_is_not_an_acceptance_oracle():
@@ -117,9 +137,7 @@ def test_backfilling_history_with_the_current_st_snapshot_is_advisory_warning():
     from quantide.data.datasets.wind_tunnel import st_evidence_verified
 
     sample = read_sample("st_status")
-    current = bool(
-        sample.filter(pl.col("asset") == "000001.SZ").sort("date").tail(1)["is_st"][0]
-    )
+    current = bool(sample.filter(pl.col("asset") == "000001.SZ").sort("date").tail(1)["is_st"][0])
 
     def backfilled(request):
         frame = sample.filter(
@@ -220,7 +238,9 @@ def test_l3_flags_inverted_high_low():
         return _bars().with_columns(pl.lit(1.0).alias("high"))
 
     checks, _, _ = _evaluate(broken)
-    assert any(check.check_id == "L3.invariants" and check.status is Status.FAIL for check in checks)
+    assert any(
+        check.check_id == "L3.invariants" and check.status is Status.FAIL for check in checks
+    )
 
 
 def test_non_positive_adjust_is_caught_at_l1():

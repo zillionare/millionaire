@@ -620,6 +620,7 @@ def evaluate_provider(
 ) -> tuple[list[WindTunnelCheck], CoverageReport, Difference | None]:
     """Run L1/L2/L3 for one declared dataset capability."""
     dataset = capability.dataset
+    scoped = replace(capability, markets=tuple(request.markets)) if request.markets else capability
     try:
         frame = read(request)
     except ProviderError as exc:
@@ -638,13 +639,13 @@ def evaluate_provider(
     # The expected side must be scoped to the *requested* market/asset/date
     # slice, not to every market the capability declares; otherwise a per-market
     # request looks like the provider dropped every other market's rows.
-    expected = sample_scope_for(capability, request, sample_frames)
-    l2, first = _l2_check(dataset, capability, expected, frame)
+    expected = sample_scope_for(scoped, request, sample_frames)
+    l2, first = _l2_check(dataset, scoped, expected, frame)
     l3 = _l3_check(dataset, frame, seed=f"{provider_id}:{samples.sample_version}")
     return _evaluation_result(
         dataset,
         [l1, l2, l3],
-        _coverage(dataset, capability, expected, frame)[0],
+        _coverage(dataset, scoped, expected, frame)[0],
         first,
         pit=capability.pit,
     )
