@@ -65,8 +65,15 @@ def read_sample_frame(root: Path, key: str) -> pl.DataFrame:
     return pl.read_parquet(root / SAMPLE_FILES[key])
 
 
+def _stock_only(frame: pl.DataFrame) -> pl.DataFrame:
+    """Drop non-stock fixture rows (indices) from the tradable replay market."""
+    if frame.is_empty() or "sec_type" not in frame.columns:
+        return frame
+    return frame.filter(pl.col("sec_type").cast(pl.Utf8) == "stock")
+
+
 def daily_sessions(root: Path) -> list[dt.date]:
-    dates = read_sample_frame(root, "bars_1d")["date"].to_list()
+    dates = _stock_only(read_sample_frame(root, "bars_1d"))["date"].to_list()
     return sorted({value for value in dates if isinstance(value, dt.date)})
 
 
@@ -84,12 +91,12 @@ def monthly_sessions(root: Path) -> list[dt.date]:
 
 
 def minute_sessions(root: Path) -> list[dt.date]:
-    dates = read_sample_frame(root, "bars_30m")["date"].to_list()
+    dates = _stock_only(read_sample_frame(root, "bars_30m"))["date"].to_list()
     return sorted({value.date() for value in dates})
 
 
 def asset_sessions(root: Path, key: str, as_date: bool) -> dict[str, set[dt.date]]:
-    frame = read_sample_frame(root, key)
+    frame = _stock_only(read_sample_frame(root, key))
     grouped: dict[str, set[dt.date]] = {}
     for asset, value in zip(frame["asset"].to_list(), frame["date"].to_list(), strict=True):
         day = value.date() if as_date else value
@@ -219,10 +226,12 @@ def daily_with_aux(root: Path) -> pl.DataFrame:
     tunnel window must be tradable for every asset it can select, so limits and
     the adjustment factor are forward-filled per asset (never invented before
     an asset's first row) and only the missing ST flag defaults to ``False``.
+    Index rows exist only for provider fixture coverage; the offline market
+    keeps stocks because production index bars live in their own store.
     """
     from quantide.data.datasets.samples import read_sample
 
-    bars = read_sample("bars:1d", root=root)
+    bars = _stock_only(read_sample("bars:1d", root=root))
     if not {"up_limit", "down_limit"}.issubset(bars.columns):
         limits = read_sample_frame(root, "limit_price")
         bars = bars.join(
@@ -263,7 +272,7 @@ def daily_with_aux(root: Path) -> pl.DataFrame:
 
 def minute_window(root: Path, start: dt.date, end: dt.date) -> pl.DataFrame:
     """Return closed 30m bars with naive exchange-local timestamps."""
-    bars = read_sample_frame(root, "bars_30m")
+    bars = _stock_only(read_sample_frame(root, "bars_30m"))
     frame = bars.filter(
         (pl.col("date").dt.date() >= start) & (pl.col("date").dt.date() <= end)
     ).select(["date", "asset", "open", "high", "low", "close", "volume", "amount"])
@@ -298,7 +307,7 @@ def write_calendar(root: Path, target: Path, sessions: Sequence[dt.date] | None 
 
 
 def write_stock_list(root: Path, target: Path) -> None:
-    read_sample_frame(root, "security_list").write_parquet(target)
+    _stock_only(read_sample_frame(root, "security_list")).write_parquet(target)
 
 
 @contextmanager

@@ -265,7 +265,10 @@ def _replay_with_store(
         strategy_cls=strategy_class,
     )
     broker.settle_t1()
-    strategy = strategy_class(broker, config)
+    # Match the production shadow runner: never train in init(), and load the
+    # immutable model the scheduler would have published for each session.
+    shadow_config = {**config, "_shadow_mode": True}
+    strategy = strategy_class(broker, shadow_config)
     asyncio.run(strategy.init())
     sessions = _sessions(request)
     if on_window is not None:
@@ -280,11 +283,15 @@ def _replay_with_store(
     )
     strategy.broker = proxy
     if request.interval == "30m":
-        return _replay_intraday(strategy_class, broker, store, runtime_id, config, on_decision)
+        return _replay_intraday(
+            strategy_class, broker, store, runtime_id, shadow_config, on_decision
+        )
     if request.interval == "1M":
         return _replay_monthly(
-            strategy_class, broker, store, runtime_id, config, sessions, proxy, on_decision
+            strategy_class, broker, store, runtime_id, shadow_config, sessions, proxy, on_decision
         )
+    if sessions:
+        _seed_initial_model(strategy, sessions[0])
     previous: dt.date | None = None
     for day in sessions:
         broker._trade_date = day
@@ -423,13 +430,36 @@ def _month_frames(sessions: Sequence[dt.date]) -> list[dt.date]:
     return [frame for frame in frames if frame in allowed]
 
 
+def _seed_initial_model(strategy: BaseStrategy, day: dt.date) -> None:
+    """Publish a model trained on the prior session for the first replay day.
+
+    The production scheduler trains after the prior session's close, so the
+    first shadow session already has an effective model.  Without that seed the
+    paper replay would skip its first decision while the backtest takes it.
+    """
+    trainer = getattr(strategy, "train_model_for_day", None)
+    if not callable(trainer):
+        return
+    from quantide.data.models.calendar import calendar
+
+    try:
+        previous = calendar.day_shift(day, -1)
+    except Exception:
+        previous = day - dt.timedelta(days=1)
+    if previous >= day:
+        previous = day - dt.timedelta(days=1)
+    trainer(previous)
+
+
 def _train_if_scheduled(strategy: BaseStrategy, day: dt.date) -> None:
     """Publish a model for the next session, as the scheduler's retrain does.
 
     A paper account never trains inline: it loads whatever immutable model the
     scheduler last published. The replay has to do that publishing, or a
     strategy that is correct but has no model yet would look like it never
-    decides. ``train_model_for_day`` already persists the immutable artifact.
+    decides. ``train_model_for_day`` already persists the immutable artifact;
+    a successful run must reset the trading-day retrain cadence just like the
+    backtest path does, or the paper side would retrain every day afterwards.
     """
     trainer = getattr(strategy, "train_model_for_day", None)
     if not callable(trainer):
@@ -437,7 +467,11 @@ def _train_if_scheduled(strategy: BaseStrategy, day: dt.date) -> None:
     due = getattr(strategy, "_should_retrain", None)
     if callable(due) and not due(day):
         return
-    trainer(day)
+    if trainer(day) is False:
+        return
+    mark = getattr(strategy, "_mark_retrained", None)
+    if callable(mark):
+        mark()
 
 
 def _prepare_day(broker: _RecordingShadowBroker, previous: dt.date | None, day: dt.date) -> None:

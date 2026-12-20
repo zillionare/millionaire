@@ -7,6 +7,8 @@ compares the economic facts of every fill: asset, side, quantity, price, fee.
 
 from __future__ import annotations
 
+import datetime as dt
+
 import pytest
 
 from quantide.service.strategy_engine import build_bundle
@@ -72,6 +74,37 @@ def test_parity_costs_use_the_backtest_defaults():
     assert PARITY_COSTS["fill_mode"] == "next_open"
     assert PARITY_COSTS["commission"] == pytest.approx(1e-4)
     assert PARITY_COSTS["stamp_duty"] == pytest.approx(5e-4)
+
+
+def test_parity_retrain_schedule_resets_after_success():
+    from quantide.service.strategy_parity import _train_if_scheduled
+
+    class _CadenceStrategy:
+        def __init__(self) -> None:
+            self._model: object | None = object()
+            self._last_train_day: dt.date | None = None
+            self._days_since_train = 0
+            self.trained: list[dt.date] = []
+
+        def _should_retrain(self, day: dt.date) -> bool:
+            if self._last_train_day != day:
+                self._last_train_day = day
+                self._days_since_train += 1
+            return self._model is None or self._days_since_train >= 5
+
+        def _mark_retrained(self) -> None:
+            self._days_since_train = 0
+
+        def train_model_for_day(self, day: dt.date) -> bool:
+            self.trained.append(day)
+            self._model = object()
+            return True
+
+    strategy = _CadenceStrategy()
+    days = [dt.date(2024, 1, 2) + dt.timedelta(days=index) for index in range(12)]
+    for day in days:
+        _train_if_scheduled(strategy, day)  # type: ignore[arg-type]
+    assert strategy.trained == [days[4], days[9]]
 
 
 @pytest.mark.parametrize(
