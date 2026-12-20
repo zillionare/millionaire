@@ -406,24 +406,38 @@ def _minor_only_summary(report: dict[str, Any]) -> tuple[bool, dict[str, Any] | 
     return minor, merged
 
 
+def _diagnostic_code(diagnostics: list[dict[str, Any]]) -> str:
+    for item in diagnostics:
+        details = item.get("details")
+        if isinstance(details, dict) and details.get("code"):
+            return str(details["code"])
+    return ""
+
+
 def _check_summary(report: dict[str, Any]) -> dict[str, Any]:
     diagnostics = []
+    warnings = []
     for check in report.get("checks") or []:
-        if not isinstance(check, dict) or check.get("status") not in {"FAIL", "INCONCLUSIVE"}:
+        if not isinstance(check, dict):
             continue
-        diagnostics.append(
-            {
-                "code": check.get("check_id"),
-                "message": check.get("message"),
-                "dataset": check.get("dataset"),
-                "details": check.get("details") or {},
-            }
-        )
+        item = {
+            "code": check.get("check_id"),
+            "message": check.get("message"),
+            "dataset": check.get("dataset"),
+            "details": check.get("details") or {},
+        }
+        if check.get("status") in {"FAIL", "INCONCLUSIVE"}:
+            diagnostics.append(item)
+        elif check.get("status") == "WARN":
+            warnings.append(item)
     minor_only, difference_summary = _minor_only_summary(report)
+    error_code = _diagnostic_code(diagnostics)
     return {
         "ok": report.get("status") == "PASS",
         "provider_id": report.get("provider_id"),
         "status": report.get("status"),
+        "code": error_code,
+        "message": str(diagnostics[0]["message"]) if diagnostics else "",
         "fingerprint": report.get("fingerprint"),
         "sample_version": report.get("sample_version"),
         "first_difference": report.get("first_difference"),
@@ -431,6 +445,7 @@ def _check_summary(report: dict[str, Any]) -> dict[str, Any]:
         "minor_only": minor_only,
         "difference_summary": difference_summary,
         "diagnostics": diagnostics,
+        "warnings": warnings,
         "report": report,
     }
 

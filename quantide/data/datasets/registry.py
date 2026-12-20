@@ -56,6 +56,7 @@ class ProviderRecord:
     sample_digest: str = ""
     source_path: str = ""
     accepted_differences: dict[str, Any] | None = None
+    st_verified: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -69,6 +70,7 @@ class ProviderRecord:
             "status": self.status,
             "checked_at": self.checked_at,
             "capabilities": [capability_payload(capability) for capability in self.capabilities],
+            "st_verified": self.st_verified,
         }
         if self.source_path:
             payload["source_path"] = self.source_path
@@ -228,6 +230,7 @@ def _parse_record(key: str, entry: dict[str, Any], target: Path) -> ProviderReco
         capabilities=_parse_capabilities(caps_raw, target),
         source_path=source_path,
         accepted_differences=accepted,
+        st_verified=bool(entry.get("st_verified")),
     )
 
 
@@ -396,6 +399,7 @@ def record_check(
     path: Path | None = None,
     now: dt.datetime | None = None,
     accepted_differences: dict[str, Any] | None = None,
+    st_verified: bool = False,
 ) -> ProviderRecord:
     """Persist a wind-tunnel verdict, with the evidence re-checked under the lock.
 
@@ -406,20 +410,38 @@ def record_check(
     checker version.  ``accepted_differences`` is only written by the explicit
     human acceptance entry, bound to ``fingerprint``.
     """
-    record = _build_record(
-        provider_id=provider_id,
-        version=version,
-        source_hash=source_hash,
-        sample_version=sample_version,
-        sample_digest=sample_digest,
-        checker_version=checker_version,
-        fingerprint=fingerprint,
-        status=status,
-        capabilities=capabilities,
-        source_path=source_path,
-        accepted_differences=accepted_differences,
-        now=now,
+    return _store_record(
+        path,
+        ProviderRecord(
+            provider_id=provider_id,
+            version=version,
+            source_hash=source_hash,
+            sample_version=sample_version,
+            sample_digest=sample_digest,
+            checker_version=checker_version,
+            fingerprint=fingerprint,
+            status=status,
+            checked_at=(now or dt.datetime.now(dt.UTC)).isoformat(),
+            capabilities=capabilities,
+            source_path=(
+                str(Path(source_path).expanduser().resolve()) if source_path is not None else ""
+            ),
+            accepted_differences=(
+                dict(accepted_differences) if accepted_differences is not None else None
+            ),
+            st_verified=st_verified,
+        ),
+        expect_current_sample=expect_current_sample,
     )
+
+
+def _store_record(
+    path: Path | None,
+    record: ProviderRecord,
+    *,
+    expect_current_sample: bool,
+) -> ProviderRecord:
+    """Persist a fully built record under the lock and return it."""
     _persist_record(
         path,
         record,
@@ -427,40 +449,6 @@ def record_check(
         expect_current_sample=expect_current_sample,
     )
     return record
-
-
-def _build_record(
-    *,
-    provider_id: str,
-    version: str,
-    source_hash: str,
-    sample_version: str,
-    sample_digest: str,
-    checker_version: str,
-    fingerprint: str,
-    status: str,
-    capabilities: tuple[DatasetCapability, ...],
-    source_path: Path | None,
-    accepted_differences: dict[str, Any] | None,
-    now: dt.datetime | None,
-) -> ProviderRecord:
-    resolved_source = Path(source_path).expanduser().resolve() if source_path is not None else None
-    return ProviderRecord(
-        provider_id=provider_id,
-        version=version,
-        source_hash=source_hash,
-        sample_version=sample_version,
-        sample_digest=sample_digest,
-        checker_version=checker_version,
-        fingerprint=fingerprint,
-        status=status,
-        checked_at=(now or dt.datetime.now(dt.UTC)).isoformat(),
-        capabilities=capabilities,
-        source_path=str(resolved_source) if resolved_source is not None else "",
-        accepted_differences=(
-            dict(accepted_differences) if accepted_differences is not None else None
-        ),
-    )
 
 
 def enable_provider(

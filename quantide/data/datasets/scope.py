@@ -55,11 +55,16 @@ def _market_filter(sample: pl.DataFrame, capability: DatasetCapability) -> pl.Da
 
 
 def _sec_type_filter(sample: pl.DataFrame, capability: DatasetCapability) -> pl.DataFrame:
-    """Keep only sample rows whose ``sec_type`` the capability declares."""
+    """Keep only sample rows whose ``sec_type`` the capability declares.
+
+    ``security_list`` also honours this: the committed sample contains index
+    rows, but a provider that only lists stocks must not be failed for not
+    returning indices.  The default declaration is ``("stock",)``.
+    """
     if (
         sample.is_empty()
         or "sec_type" not in sample.columns
-        or capability.dataset not in {"bars:1d", "bars:30m"}
+        or capability.dataset not in {"security_list", "bars:1d", "bars:30m"}
     ):
         return sample
     allowed = list(capability.sec_types or ("stock",))

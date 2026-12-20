@@ -79,6 +79,18 @@ def test_matching_provider_is_pass():
     assert coverage.rows_compared == 250
 
 
+def test_bar_is_st_is_not_an_acceptance_oracle():
+    """A fused bar ST flag never decides acceptance; st_status is separate."""
+
+    def all_st(request):
+        del request
+        return _bars().with_columns(pl.lit(True).alias("is_st"))
+
+    checks, _, first = _evaluate(all_st)
+    assert first is None
+    assert compose_verdict(checks) is Status.PASS
+
+
 def test_price_rounding_is_fail_with_hint():
     def rounded(request):
         del request
@@ -99,9 +111,10 @@ def test_volume_in_shares_is_fail():
     assert first is not None and "手" in (first.hint or "")
 
 
-def test_backfilling_history_with_the_current_st_snapshot_is_fail():
-    """AC-5211: a provider that stamps today's ST flag onto old rows is caught."""
+def test_backfilling_history_with_the_current_st_snapshot_is_advisory_warning():
+    """AC-5211: today's ST flag stamped onto old rows warns but never blocks."""
     from quantide.data.datasets.samples import read_sample
+    from quantide.data.datasets.wind_tunnel import st_evidence_verified
 
     sample = read_sample("st_status")
     current = bool(
@@ -122,11 +135,12 @@ def test_backfilling_history_with_the_current_st_snapshot_is_fail():
         samples=load_manifest(),
         sample_frames={"st_status": sample},
     )
-    assert compose_verdict(checks) is Status.FAIL
-    assert first is not None
-    assert first.field == "is_st"
-    assert first.case == "st_on"
-    assert "当前快照" in (first.hint or "")
+    assert compose_verdict(checks) is Status.PASS
+    assert first is None
+    l2 = next(check for check in checks if check.check_id == "L2.sample")
+    assert l2.status is Status.WARN
+    assert l2.required is False
+    assert st_evidence_verified(checks) is False
 
 
 def test_missing_limit_filled_with_zero_is_fail_on_l1():

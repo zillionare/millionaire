@@ -10,7 +10,8 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import math
-from dataclasses import dataclass, field
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any, Literal, Protocol
 
@@ -168,6 +169,7 @@ class ProviderWindTunnelReport:
     checks: tuple[WindTunnelCheck, ...]
     first_difference: Difference | None
     generated_at: str
+    st_verified: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -183,6 +185,7 @@ class ProviderWindTunnelReport:
                 self.first_difference.as_dict() if self.first_difference is not None else None
             ),
             "generated_at": self.generated_at,
+            "st_verified": self.st_verified,
         }
 
 
@@ -387,6 +390,10 @@ def _l2_check(
     got: pl.DataFrame,
 ) -> tuple[WindTunnelCheck, Difference | None]:
     key_columns = list(schema_for(dataset).primary_key)
+    # ST is accepted only through the standalone st_status dataset.  A bar's
+    # fused is_st column is a runtime convenience and is never evidence here.
+    if dataset == "bars:1d" and "is_st" in expected.columns:
+        expected = expected.drop("is_st")
     differences = compare_frames(dataset, expected, got, key_columns)
     rows, days = L2_MINIMUMS[dataset]
     coverage, missing_cases = _coverage(dataset, capability, expected, got)
@@ -561,6 +568,47 @@ def _provider_error_check(dataset: DatasetId, exc: ProviderError) -> WindTunnelC
     )
 
 
+def advisory_st_check(check: WindTunnelCheck) -> WindTunnelCheck:
+    """Make a declared ST mismatch advisory, but never turn missing evidence into PASS."""
+    if check.status == STATUS_PASS:
+        return replace(check, required=False)
+    if check.status == STATUS_FAIL:
+        return replace(check, required=False, status=STATUS_WARN)
+    return replace(check, required=True)
+
+
+def st_evidence_verified(checks: Iterable[WindTunnelCheck]) -> bool:
+    """Return whether declared standalone ST evidence matched and passed."""
+    st_checks = [check for check in checks if check.dataset == "st_status"]
+    return bool(st_checks) and all(check.status == STATUS_PASS for check in st_checks)
+
+
+def _evaluation_result(
+    dataset: DatasetId,
+    checks: list[WindTunnelCheck],
+    coverage: CoverageReport,
+    first: Difference | None,
+    *,
+    pit: bool = True,
+) -> tuple[list[WindTunnelCheck], CoverageReport, Difference | None]:
+    if dataset != "st_status":
+        return checks, coverage, first
+    result = [advisory_st_check(check) for check in checks]
+    if not pit:
+        result.append(
+            WindTunnelCheck(
+                check_id="ST.pit",
+                layer="L2",
+                dataset="st_status",
+                required=False,
+                status=STATUS_WARN,
+                message="ST 数据未声明 PIT：不会存储 ST；回测可能包含 ST 个股。",
+                details={"code": "st_not_pit"},
+            )
+        )
+    return result, coverage, None
+
+
 def evaluate_provider(
     *,
     provider_id: str,
@@ -575,19 +623,31 @@ def evaluate_provider(
     try:
         frame = read(request)
     except ProviderError as exc:
-        return [_provider_error_check(dataset, exc)], CoverageReport(), None
+        return _evaluation_result(
+            dataset,
+            [_provider_error_check(dataset, exc)],
+            CoverageReport(),
+            None,
+            pit=capability.pit,
+        )
     if frame is None:
         frame = pl.DataFrame()
     l1 = _l1_check(dataset, frame)
     if l1.status == STATUS_FAIL:
-        return [l1], CoverageReport(), None
+        return _evaluation_result(dataset, [l1], CoverageReport(), None, pit=capability.pit)
     # The expected side must be scoped to the *requested* market/asset/date
     # slice, not to every market the capability declares; otherwise a per-market
     # request looks like the provider dropped every other market's rows.
     expected = sample_scope_for(capability, request, sample_frames)
     l2, first = _l2_check(dataset, capability, expected, frame)
     l3 = _l3_check(dataset, frame, seed=f"{provider_id}:{samples.sample_version}")
-    return [l1, l2, l3], _coverage(dataset, capability, expected, frame)[0], first
+    return _evaluation_result(
+        dataset,
+        [l1, l2, l3],
+        _coverage(dataset, capability, expected, frame)[0],
+        first,
+        pit=capability.pit,
+    )
 
 
 def evaluate_minute_daily_check(daily: pl.DataFrame, minute: pl.DataFrame) -> WindTunnelCheck:

@@ -295,7 +295,13 @@ def _provider_failure_note(result: dict[str, Any]) -> str:
     """Return a trader-friendly explanation of a provider tunnel error."""
     code = str(result.get("code") or "")
     message = str(result.get("message") or "").strip()
-    if code in {"missing_env", "missing_credential", "invalid_credential", "no_permission"}:
+    if code == "missing_env":
+        detail = message or "缺少必要的环境变量"
+        return (
+            f"{detail}。请在「系统维护 → 数据源」保存后回复“已保存”，"
+            "不要把 token 直接发在对话里；我会继续校验。"
+        )
+    if code in {"missing_credential", "invalid_credential", "no_permission"}:
         return "需要先补齐数据源所需的凭证或配置后再继续。"
     if code == "cancelled":
         return "本轮已停止，可稍后重试。"

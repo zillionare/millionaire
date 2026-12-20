@@ -42,6 +42,17 @@ def test_minimum_core_datasets_pass_and_missing_st_is_only_a_warning():
     assert DAILY_ONLY_WARNING in report["warning_texts"]
 
 
+def test_declared_st_status_removes_the_missing_st_warning():
+    frames = _frames()
+    frames["bars:1d"] = frames["bars:1d"].drop("is_st")
+    caps = (*CAPS, DatasetCapability(dataset="st_status", markets=("SH", "SZ")))
+    report = assess_provider_coverage("p", caps, frames)
+
+    assert report["approved"] is True, report
+    assert "st_missing" not in report["warnings"]
+    assert ST_WARNING_MISSING not in report["warning_texts"]
+
+
 def test_missing_or_all_null_required_daily_field_blocks_connection():
     frames = _frames()
     frames["bars:1d"] = frames["bars:1d"].drop("amount")

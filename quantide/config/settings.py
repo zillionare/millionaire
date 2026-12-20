@@ -307,6 +307,18 @@ def get_tushare_token() -> str:
     return str(getattr(state, "tushare_token", "") or "")
 
 
+def provider_environment() -> dict[str, str]:
+    """Credentials a provider child may read, passed by value only.
+
+    Providers declare the variable *names* they need.  The framework supplies
+    only values the user already saved in settings, and never logs or persists
+    this mapping.  A missing value stays absent so the wind tunnel can report a
+    configuration blocker instead of calling the upstream API.
+    """
+    token = get_tushare_token().strip()
+    return {"TUSHARE_TOKEN": token} if token else {}
+
+
 def get_dingtalk_access_token() -> str:
     """Return the configured Dingtalk access token."""
     state = _state_or_default()
@@ -366,6 +378,7 @@ __all__ = [
     "get_epoch",
     "get_data_source",
     "get_tushare_token",
+    "provider_environment",
     "get_dingtalk_access_token",
     "get_dingtalk_secret",
     "get_dingtalk_keyword",

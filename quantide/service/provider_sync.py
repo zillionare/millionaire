@@ -174,6 +174,19 @@ def _date_bounds(start: str | None, end: str | None) -> tuple[dt.date | None, dt
     )
 
 
+def _st_verified(provider_id: str) -> bool:
+    """Only a provider whose standalone st_status matched the sample may store ST."""
+    record = load_registry().providers.get(provider_id)
+    return bool(record is not None and record.st_verified)
+
+
+def _without_st(frame: pl.DataFrame) -> pl.DataFrame:
+    """Never persist unverified ST: keep the column but write NULL."""
+    if "is_st" not in frame.columns:
+        return frame
+    return frame.with_columns(pl.lit(None, dtype=pl.Boolean).alias("is_st"))
+
+
 def _write_dataset(
     provider: LoadedProvider,
     capability: DatasetCapability,
@@ -204,6 +217,12 @@ def _write_dataset(
     if violations:
         first = violations[0]
         raise SyncRefused(f"{capability.dataset} 不符合标准契约：{first.field} {first.message}")
+    if capability.dataset == "st_status" and not _st_verified(provider.provider_id):
+        return SyncResult(
+            "st_status", 0, 0, 0, (*refused, "st_unverified"), rows_received=frame.height
+        )
+    if capability.dataset == "bars:1d" and not _st_verified(provider.provider_id):
+        frame = _without_st(frame)
     if capability.dataset in AUX_DATASETS:
         written = write_aux(capability.dataset, frame, home)
         return SyncResult(

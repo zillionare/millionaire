@@ -6,8 +6,9 @@ declared capabilities and a bounded preview read:
 * required datasets: ``calendar``, ``security_list``, ``bars:1d``;
 * required daily values: date/asset + OHLCV, amount, ``adjust`` and both limit
   prices (a column that is absent or entirely NULL is missing);
-* ``is_st`` may be missing or partially NULL -> explicit warning, never a
-  silent ``False`` (the user may still connect);
+* ST is optional and accepted only through the standalone ``st_status``
+  dataset; ``bars:1d.is_st`` is a runtime convenience, not evidence. Missing
+  ``st_status`` warns but never blocks;
 * ``bars:30m`` is optional -> missing means a daily-only connection.
 
 The same assessment runs inside the isolated preview child (which imports the
@@ -30,10 +31,8 @@ REQUIRED_DAILY_FIELDS: tuple[str, ...] = tuple(
     name for name in schema_for("bars:1d").columns if name != "is_st"
 )
 ST_WARNING_MISSING = (
-    "未提供 ST 状态（is_st 缺失或全为空）：回测无法排除 ST，策略与实际投资行为可能不一致。"
-)
-ST_WARNING_PARTIAL = (
-    "部分日期或股票缺少 ST 状态（is_st 为空值）：回测无法排除 ST，策略与实际投资行为可能不一致。"
+    "未声明独立 st_status（PIT 历史 ST）：不会存储 ST；is_st 缺失或为空按非 ST 处理，"
+    "回测无法排除 ST，策略与实际投资行为可能不一致。"
 )
 DAILY_ONLY_WARNING = "未提供 30 分钟线（bars:30m）：仅接入日线数据，30 分钟策略不可用。"
 
@@ -76,32 +75,20 @@ def _declared_datasets(capabilities: Sequence[DatasetCapability]) -> list[str]:
     return sorted(declared)
 
 
-def _daily_field_gaps(frame: pl.DataFrame) -> tuple[list[str], list[str]]:
-    """Return (blocking missing fields, non-blocking ST warnings)."""
+def _daily_field_gaps(frame: pl.DataFrame) -> list[str]:
+    """Return blocking missing fields; ST is judged by the st_status declaration."""
     if frame is None or frame.is_empty():
-        return list(REQUIRED_DAILY_FIELDS), []
-    missing = [
+        return list(REQUIRED_DAILY_FIELDS)
+    return [
         name
         for name in REQUIRED_DAILY_FIELDS
         if name not in frame.columns or frame[name].null_count() == frame.height
     ]
-    warnings: list[str] = []
-    if "is_st" not in frame.columns:
-        warnings.append("st_missing")
-    else:
-        nulls = frame["is_st"].null_count()
-        if nulls == frame.height:
-            warnings.append("st_missing")
-        elif nulls > 0:
-            warnings.append("st_incomplete")
-    return missing, warnings
 
 
 def _warning_text(code: str) -> str:
     if code == "st_missing":
         return ST_WARNING_MISSING
-    if code == "st_incomplete":
-        return ST_WARNING_PARTIAL
     if code == "daily_only":
         return DAILY_ONLY_WARNING
     return code
@@ -127,7 +114,12 @@ def _assess_declaration(
     return True
 
 
-def _assess_contract(dataset: DatasetId, frame: pl.DataFrame, evidence: _Evidence) -> None:
+def _assess_contract(
+    dataset: DatasetId,
+    frame: pl.DataFrame,
+    evidence: _Evidence,
+    capabilities: Sequence[DatasetCapability],
+) -> None:
     violations = validate_frame(dataset, frame)
     if violations:
         first = violations[0]
@@ -138,11 +130,12 @@ def _assess_contract(dataset: DatasetId, frame: pl.DataFrame, evidence: _Evidenc
         return
     if dataset != "bars:1d":
         return
-    fields, st_warnings = _daily_field_gaps(frame)
+    fields = _daily_field_gaps(frame)
     evidence.missing_fields.extend(fields)
     if fields:
         evidence.blocking_reasons.append("bars:1d 缺少必需字段数据：" + "、".join(fields))
-    evidence.warnings.extend(st_warnings)
+    if not any(capability.dataset == "st_status" for capability in capabilities):
+        evidence.warnings.append("st_missing")
 
 
 def _assess_preview_dataset(
@@ -150,6 +143,7 @@ def _assess_preview_dataset(
     preview_frames: Mapping[str, pl.DataFrame],
     errors: Mapping[str, str],
     evidence: _Evidence,
+    capabilities: Sequence[DatasetCapability],
 ) -> None:
     frame = preview_frames.get(dataset)
     if frame is None or frame.is_empty():
@@ -158,7 +152,7 @@ def _assess_preview_dataset(
             evidence.missing_datasets.append(dataset)
         evidence.blocking_reasons.append(f"{dataset} 没有可用数据：{reason}")
         return
-    _assess_contract(dataset, frame, evidence)
+    _assess_contract(dataset, frame, evidence, capabilities)
 
 
 def _assess_core_datasets(
@@ -176,7 +170,7 @@ def _assess_core_datasets(
     for dataset in CORE_DATASETS:
         if not _assess_declaration(dataset, capabilities, target_markets, evidence):
             continue
-        _assess_preview_dataset(dataset, preview_frames, errors, evidence)
+        _assess_preview_dataset(dataset, preview_frames, errors, evidence, capabilities)
     return target_markets, evidence
 
 
@@ -252,7 +246,6 @@ __all__ = [
     "DAILY_ONLY_WARNING",
     "REQUIRED_DAILY_FIELDS",
     "ST_WARNING_MISSING",
-    "ST_WARNING_PARTIAL",
     "assess_provider_coverage",
     "blocking_text",
 ]

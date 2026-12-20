@@ -9,16 +9,15 @@ import polars as pl
 import pytest
 
 from quantide.config.paths import set_app_config_dir_override
-from quantide.data.datasets import discovery as discovery_module
-from quantide.data.datasets.samples import SAMPLE_VERSION, load_manifest, read_sample
 from quantide.data.datasets.registry import (
     ProviderRegistryError,
     enable_provider,
     load_registry,
     record_check,
 )
-from quantide.data.datasets.store import read_aux
+from quantide.data.datasets.samples import SAMPLE_VERSION, load_manifest, read_sample
 from quantide.data.datasets.schema import schema_for
+from quantide.data.datasets.store import read_aux
 from quantide.service.provider_sync import SyncRefused, sync_provider
 from tests.support.provider_fixture import write_dataset_parquet
 
@@ -153,6 +152,7 @@ def _register_markets(
     dataset: str,
     markets: tuple[str, ...],
     interval: str | None = None,
+    st_verified: bool = False,
 ) -> None:
     """Register a PASS matching the provider's declared markets exactly."""
     from quantide.data.datasets.ports import DatasetCapability
@@ -177,10 +177,13 @@ def _register_markets(
         ),
         status="PASS",
         capabilities=capabilities,
+        st_verified=st_verified,
     )
 
 
-def _register_current(directory: Path, provider_id: str, status="PASS") -> None:
+def _register_current(
+    directory: Path, provider_id: str, status="PASS", st_verified: bool = True
+) -> None:
     from quantide.data.datasets.ports import DatasetCapability
     from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
@@ -202,6 +205,7 @@ def _register_current(directory: Path, provider_id: str, status="PASS") -> None:
         ),
         status=status,
         capabilities=capabilities,
+        st_verified=st_verified,
     )
 
 
@@ -237,6 +241,19 @@ def test_enabled_key_is_written(env):
     assert plan.allowed == (("st_status", "SH"),)
     assert plan.as_dict()["rows_written"] > 0
     assert not read_aux("st_status", market).is_empty()
+
+
+def test_unverified_st_is_never_written(env):
+    """Only a provider whose st_status matched the sample may persist ST."""
+    directory, market = env
+    _write(directory, "good_st", _GOOD)
+    _register_current(directory, "good_st", st_verified=False)
+    enable_provider("good_st", dataset="st_status", market="SH")
+    plan = sync_provider("good_st", start="2024-01-01", end="2024-12-31", directory=directory)
+    result = plan.results[0]
+    assert result.rows_written == 0
+    assert "st_unverified" in result.skipped
+    assert read_aux("st_status", market).is_empty()
 
 
 def test_unenabled_market_is_refused_not_written(env):
@@ -404,7 +421,7 @@ PROVIDER_PLUGIN = ProviderPlugin(
 )
 """,
     )
-    _register_markets(directory, "leaky_st", "st_status", ("SH",))
+    _register_markets(directory, "leaky_st", "st_status", ("SH",), st_verified=True)
     enable_provider("leaky_st", dataset="st_status", market="SH")
     plan = sync_provider("leaky_st", start="2024-01-01", end="2024-12-31", directory=directory)
     assert any("refused_market_rows" in item for result in plan.results for item in result.skipped)
@@ -516,6 +533,7 @@ PROVIDER_PLUGIN = ProviderPlugin(
         ),
         status="PASS",
         capabilities=capabilities,
+        st_verified=True,
     )
     enable_provider("multi_partial_st", dataset="st_status", market="SH")
     enable_provider("multi_partial_st", dataset="st_status", market="SZ")
@@ -545,7 +563,9 @@ def test_bars_1d_sync_writes_daily_bars_preserving_existing_aux_columns_and_read
     from quantide.factors import compute_alpha_features
 
     directory, market = env
-    sample = read_sample("bars:1d")
+    # This provider claims ST on every bar, but only a verified st_status
+    # declaration may persist it; the physical column must stay NULL.
+    sample = read_sample("bars:1d").with_columns(pl.lit(True, dtype=pl.Boolean).alias("is_st"))
     write_dataset_parquet(directory, "bars:1d", sample)
     _write(
         directory,
@@ -625,6 +645,9 @@ PROVIDER_PLUGIN = ProviderPlugin(
     ).row(0, named=True)
     assert row["adjust"] == expected["adjust"]
     assert row["close"] == expected["close"]
+    # Unverified ST is never persisted: the physical column stays NULL.
+    assert row["is_st"] is None
+    assert expected["is_st"] is not None
 
     # Real DailyBars reads the partitions back and built-in factors compute.
     calendar_path = market / "data" / "calendar.parquet"

@@ -5,13 +5,12 @@ from __future__ import annotations
 import polars as pl
 
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest
-from quantide.data.datasets.samples import read_sample
+from quantide.data.datasets.samples import load_manifest, read_sample
 from quantide.data.datasets.wind_tunnel import (
     L2_MINIMUMS,
     evaluate_provider,
     sample_scope_for,
 )
-from quantide.data.datasets.samples import load_manifest
 from quantide.service.provider_service import _requests_for
 
 
@@ -85,7 +84,20 @@ def test_bars_scope_drops_sec_type_but_security_list_keeps_it() -> None:
 
     assert "sec_type" not in bars_scope.columns
     assert "sec_type" in list_scope.columns
-    assert set(list_scope["sec_type"].to_list()) == {"stock", "index"}
+    # The default declaration is stock-only: the index rows in the committed
+    # sample are not required from a stock list.
+    assert set(list_scope["sec_type"].to_list()) == {"stock"}
+
+
+def test_security_list_index_rows_are_compared_only_when_declared() -> None:
+    frames = _sample_frames()
+    capability = DatasetCapability(
+        dataset="security_list", markets=("SH",), sec_types=("stock", "index")
+    )
+    scope = sample_scope_for(
+        capability, DatasetRequest(dataset="security_list", markets=("SH",)), frames
+    )
+    assert set(scope["sec_type"].to_list()) == {"stock", "index"}
 
 
 def test_declared_window_intersects_the_sample_window() -> None:
@@ -155,8 +167,60 @@ def test_isolated_runner_carries_sample_assets_and_window():
     assert isolated_spec["assets"]
 
 
+def test_declared_missing_environment_is_inconclusive_without_reading(tmp_path):
+    from pathlib import Path
+
+    from quantide.data.datasets.discovery import LoadedProvider
+    from quantide.data.datasets.wind_tunnel import Status, compose_verdict
+    from quantide.service.provider_service import _run_checks
+
+    called = False
+
+    def read(request):
+        nonlocal called
+        called = True
+        return pl.DataFrame()
+
+    provider = LoadedProvider(
+        provider_id="needs_token",
+        display_name="needs token",
+        version="1.0.0",
+        path=Path(tmp_path) / "needs_token.py",
+        source_hash="hash",
+        capabilities=(
+            DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d"),
+        ),
+        read=read,
+        env_requirements=("MISSING_TOKEN",),
+    )
+    checks, coverage, first = _run_checks(provider, load_manifest())
+
+    assert called is False
+    assert first is None
+    assert coverage.rows_compared == 0
+    assert compose_verdict(checks) is Status.INCONCLUSIVE
+    assert checks[0].details["code"] == "missing_env"
+    assert checks[0].details["missing"] == ["MISSING_TOKEN"]
+
+
+def test_advisory_st_check_never_blocks():
+    from quantide.data.datasets.wind_tunnel import Status, WindTunnelCheck, advisory_st_check
+
+    check = WindTunnelCheck(
+        check_id="L2.sample",
+        layer="L2",
+        dataset="st_status",
+        required=True,
+        status=Status.FAIL,
+        message="mismatch",
+    )
+    advisory = advisory_st_check(check)
+    assert advisory.status is Status.WARN
+    assert advisory.required is False
+    assert advisory.check_id == "L2.sample"
+
+
 def test_accept_provider_differences_persists_accepted_and_invalidates_on_edit(monkeypatch):
-    import datetime as dt
     import textwrap
 
     import pytest
@@ -164,14 +228,12 @@ def test_accept_provider_differences_persists_accepted_and_invalidates_on_edit(m
     from quantide.config.paths import set_app_config_dir_override
     from quantide.data.datasets.registry import (
         ProviderRegistryError,
-        enable_provider,
         load_registry,
-        registry_path,
     )
     from quantide.data.datasets.samples import read_sample
+    from quantide.service import provider_service
     from quantide.service.provider_service import accept_provider_differences
     from quantide.service.provider_sync import sync_provider
-    from quantide.service import provider_service
     from tests.support.provider_fixture import write_dataset_parquet
 
     tmp_path = __import__("pathlib").Path(
@@ -183,7 +245,6 @@ def test_accept_provider_differences_persists_accepted_and_invalidates_on_edit(m
     monkeypatch.setenv("QUANTIDE_DATA_HOME", str(market))
     directory = config / "providers"
     directory.mkdir(parents=True)
-    frame = read_sample("st_status")
     # One tiny non-zero diff would exceed exact tolerance; use bars:1d with a
     # volume rounding offset within 0.1% on <=2% of sample rows.
     bars = read_sample("bars:1d")

@@ -65,9 +65,13 @@ def provider_contract() -> str:
         "禁止用占位代码、主动抛异常或导入时请求网络来探查接口。先用文档和已给列名实现，",
         "只在无法判定业务含义时询问用户，不让用户设计字段映射、环境变量或日期范围。",
         "DatasetRequest(dataset, markets=(), assets=(), start=None, end=None, interval=None)。",
-        "最小必需数据集为 calendar、security_list、bars:1d；可选 bars:30m。",
-        "is_st 可为空（页面会警告无法排除 ST）；",
-        "OHLCV、amount、adjust、up_limit、down_limit 缺失会被拒绝接入。",
+        "一个可接入的自定义数据源必须同时覆盖 calendar、security_list、bars:1d；",
+        "只声明真正交付的 (dataset, market, interval)，源不覆盖的市场不要声明。",
+        "calendar、security_list、bars:1d 的市场范围要一致；可选 bars:30m。",
+        "ST 是独立可选数据集 st_status：有 PIT 历史 ST 才声明，并需与 664 行样本逐键一致；",
+        "没有 PIT ST 就不要声明，bars:1d.is_st 会被忽略并写 NULL，页面只给警告，不拒绝接入。",
+        "涨跌停、OHLCV、amount、adjust 是必需项：取不到权威涨跌停就应停止并说明，不能接入；",
+        "禁止用前收盘价、OHLC 或板块百分比推算涨跌停，也不要用 99999.999/0.01 伪造。",
         "风洞按声明逐市场并携带样本 assets 与起止日期范围请求；全量同步时 assets=() "
         "表示拉取该市场全部证券，不是零只。起止日期可为空，",
         "使用声明的真实覆盖范围。证券必须带后缀，如 600000.SH、000001.SZ、920001.BJ。",
@@ -75,6 +79,9 @@ def provider_contract() -> str:
         'DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d")；',
         'bars:30m 必须用 interval="30m"，date 是上海时间的收盘时刻。',
         "价格用原始未复权价；adjust 为按日累计乘性因子。",
+        "Tushare 历史接入：token 只从 TUSHARE_TOKEN 环境变量读取；日历用 trade_cal，",
+        "股票列表用 stock_basic，日线用 daily，复权因子用 adj_factor，涨跌停用 stk_limit；",
+        "字段与单位以官方文档为准，ST 没有 PIT 依据时不要声明 st_status。",
         "schema_for(dataset).required_columns() 是方法；可用 empty_frame(dataset).schema。",
         "仅支持以下数据集，? 表示可选列；缺失值写 NULL，禁止用 0/1.0/False 冒充未知。",
     ]
@@ -84,4 +91,12 @@ def provider_contract() -> str:
             for col, dtype in schema.columns.items()
         )
         lines.append(f"{name} 主键 {','.join(schema.primary_key)} | {columns}")
+    lines.extend(
+        [
+            "calendar.exchange 只写交易所代码 SSE/SZSE/BSE，不写 SH/SZ/BJ；",
+            "security_list.exchange 写市场代码 SH/SZ/BJ；两个同名列的值域不同。",
+            "security_list 的 sec_type 至少区分 stock/index；证券列表通常只含股票，",
+            "不要把指数塞进 security_list；指数日线由 bars:1d 声明 index 能力时提供。",
+        ]
+    )
     return "\n".join(lines)

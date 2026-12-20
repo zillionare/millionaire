@@ -44,6 +44,7 @@ from quantide.data.datasets.errors import (
     classify,
 )
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest
+from quantide.data.datasets.provider_env import missing_environment
 from quantide.data.datasets.registry import (
     USABLE_STATUSES,
     ProviderRegistryError,
@@ -68,6 +69,7 @@ from quantide.data.datasets.wind_tunnel import (
     compose_verdict,
     evaluate_provider,
     provider_fingerprint,
+    st_evidence_verified,
 )
 from quantide.service.cli_exit import STATUS_EXIT
 
@@ -150,9 +152,30 @@ def _append_minute_daily_check(
         checks.append(evaluate_minute_daily_check(daily_df, minute_df))
 
 
+def _missing_environment_checks(
+    provider: LoadedProvider, missing: tuple[str, ...]
+) -> list[WindTunnelCheck]:
+    message = "缺少环境变量 " + "、".join(missing)
+    return [
+        WindTunnelCheck(
+            check_id="ENV.requirements",
+            layer="L1",
+            dataset=capability.dataset,
+            required=True,
+            status=Status.INCONCLUSIVE,
+            message=message,
+            details={"code": "missing_env", "missing": list(missing)},
+        )
+        for capability in provider.capabilities
+    ]
+
+
 def _run_checks(
     provider: LoadedProvider, manifest: SampleManifest
 ) -> tuple[list[WindTunnelCheck], CoverageReport, Any]:
+    missing = missing_environment(provider.env_requirements)
+    if missing:
+        return _missing_environment_checks(provider, missing), CoverageReport(), None
     ports = provider.ports()
     frames = _sample_frames()
     checks: list[WindTunnelCheck] = []
@@ -180,6 +203,20 @@ def _run_checks(
             coverages.append(coverage)
             if difference is not None and first is None:
                 first = difference
+    if not any(capability.dataset == "st_status" for capability in provider.capabilities):
+        checks.append(
+            WindTunnelCheck(
+                check_id="ST.optional",
+                layer="L2",
+                dataset="st_status",
+                required=False,
+                status=Status.WARN,
+                message=(
+                    "未声明独立 st_status（PIT 历史 ST）：不会存储 ST；"
+                    "is_st=NULL 按非 ST 处理，回测可能包含 ST 个股。"
+                ),
+            )
+        )
     _append_minute_daily_check(checks, provider, captured)
     return checks, _merge_coverage(coverages), first
 
@@ -317,6 +354,7 @@ def _report_outcome(
         sample_digest=manifest.sample_digest,
         checker_version=CHECKER_VERSION,
     )
+    st_verified = st_evidence_verified(checks)
     stamp = now or dt.datetime.now(dt.UTC)
     report = ProviderWindTunnelReport(
         run_id=_run_id(provider.provider_id, fingerprint, stamp),
@@ -329,6 +367,7 @@ def _report_outcome(
         checks=tuple(checks),
         first_difference=first,
         generated_at=stamp.isoformat(),
+        st_verified=st_verified,
     )
     return CheckOutcome(report=report, exit_code=STATUS_EXIT[verdict])
 
@@ -366,6 +405,7 @@ def _outcome_from_report(payload: dict[str, Any]) -> CheckOutcome:
         ),
         first_difference=_difference_from_payload(difference),
         generated_at=str(payload.get("generated_at") or ""),
+        st_verified=bool(payload.get("st_verified")),
     )
     return CheckOutcome(report=report, exit_code=STATUS_EXIT[status])
 
@@ -441,6 +481,7 @@ def accept_provider_differences(
             expect_current_sample=True,
             now=now,
             accepted_differences=accepted,
+            st_verified=outcome.report.st_verified,
         )
     except ProviderRegistryError as exc:
         raise ProviderError(str(exc)) from exc
@@ -463,7 +504,11 @@ def _accept_check(
 def _validate_accept_checks(checks: tuple[WindTunnelCheck, ...]) -> list[dict[str, Any]]:
     """Return L2 difference summaries when only minor L2 diffs remain, else raise."""
     l2_fail = [check for check in checks if check.layer == "L2" and check.status is Status.FAIL]
-    unresolved = [check for check in checks if check.status not in {Status.PASS, Status.FAIL}]
+    unresolved = [
+        check
+        for check in checks
+        if check.required and check.status not in {Status.PASS, Status.FAIL}
+    ]
     blocking = [
         check
         for check in checks
@@ -591,6 +636,7 @@ def register_provider(
             source_path=Path(metadata.path),
             expect_current_sample=True,
             now=now,
+            st_verified=outcome.report.st_verified,
         )
     except ProviderRegistryError as exc:
         # The registry lock re-hashed the source/samples and found them moved

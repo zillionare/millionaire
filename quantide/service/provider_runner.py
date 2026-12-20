@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from quantide.data.datasets.provider_env import apply_environment, missing_environment_error
 from quantide.service.process_runner import (
     CANCELLED,
     FAILED,
@@ -111,6 +112,7 @@ def _prepare_child(payload: dict[str, Any]) -> None:
     config_home = str(payload.get("config_home") or "").strip()
     if config_home:
         set_app_config_dir_override(config_home)
+    apply_environment(payload.get("provider_env"))
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +186,9 @@ def _produce_inside(payload: dict[str, Any]) -> dict[str, Any]:
             "message": f"找不到 Provider：{payload['provider']}",
         }
     meta = provider_metadata(provider).as_dict()
+    blocked = missing_environment_error(provider, meta)
+    if blocked is not None:
+        return blocked
     # Static scan (Step 1) still runs first; a hit refuses before any data.
     scan = scan_file(provider.path)
     if not scan.ok:
@@ -520,6 +525,9 @@ def _report_payload(
     digest = hashlib.sha256(
         f"{provider_id}:{fingerprint}:{dt.datetime.now(dt.UTC).isoformat()}".encode()
     ).hexdigest()
+    from quantide.data.datasets.wind_tunnel import st_evidence_verified
+
+    st_verified = st_evidence_verified(checks)
     return {
         "status": "compared",
         "report": {
@@ -533,6 +541,7 @@ def _report_payload(
             "checks": [item.as_dict() for item in checks],
             "first_difference": first.as_dict() if first is not None else None,
             "generated_at": dt.datetime.now(dt.UTC).isoformat(),
+            "st_verified": st_verified,
         },
     }
 
@@ -622,11 +631,13 @@ def _verify_artifacts(plan: list[dict[str, Any]], produced: list[dict[str, Any]]
 
 def _payload(provider: str | None, directory: str | Path | None) -> dict[str, Any]:
     from quantide.config.paths import get_app_config_dir
+    from quantide.config.settings import provider_environment
 
     return {
         "provider": provider,
         "directory": None if directory is None else str(Path(directory).expanduser().absolute()),
         "config_home": str(Path(get_app_config_dir()).expanduser().absolute()),
+        "provider_env": provider_environment(),
     }
 
 

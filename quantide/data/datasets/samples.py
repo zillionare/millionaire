@@ -171,10 +171,15 @@ def _standard_bars_1d(
 ) -> pl.DataFrame:
     """Assemble the 12-column minimum daily view from the legacy sample files.
 
-    The committed v3 sample splits adjust/limit/ST into separate files and does
-    not carry them on every historical bar.  Wind-tunnel comparisons need the
+    The committed v3 sample splits adjust/limit into separate files and does
+    not carry them on every historical bar.  Wind-tunnel comparisons need those
     fields on the bar frame; a missing sample value stays NULL and means "no
     oracle for this row", never an invented 1.0/False/0.
+
+    ST is deliberately not joined in: acceptance compares the standalone
+    ``st_status`` dataset, and a bar frame's ``is_st`` is runtime convenience
+    only.  Keeping it NULL here prevents a fused ST column from becoming an
+    accidental oracle.
     """
     from quantide.data.datasets.schema import schema_for
 
@@ -190,7 +195,6 @@ def _standard_bars_1d(
         "adjust": ("adj_factor", ("adjust",)),
         "up_limit": ("limit_price", ("up_limit", "down_limit")),
         "down_limit": ("limit_price", ("up_limit", "down_limit")),
-        "is_st": ("st_status", ("is_st",)),
     }
     for target, (dataset, fields) in sources.items():
         if target in result.columns:
@@ -207,6 +211,8 @@ def _standard_bars_1d(
             on=["date", "asset"],
             how="left",
         )
+    if "is_st" not in result.columns:
+        result = result.with_columns(pl.lit(None, dtype=pl.Boolean).alias("is_st"))
     extras = [name for name in ("sec_type", "case", "layer") if name in result.columns]
     return result.select([*columns, *extras])
 
