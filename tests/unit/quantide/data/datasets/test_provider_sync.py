@@ -643,3 +643,102 @@ PROVIDER_PLUGIN = ProviderPlugin(
     assert not features.is_empty()
     assert "ma10_slope" in features.columns
     assert features["close"].is_not_null().any()
+
+
+def test_daily_bars_scans_and_saves_across_mixed_partition_schemas(tmp_path):
+    """A wider provider-written month partition must not break Tushare scans or writes."""
+    import datetime as dt
+
+    from quantide.data.models.daily_bars import DailyBars
+
+    root = tmp_path / "daily"
+    oct_file = root / "partition_key_year=2025" / "partition_key_month=10" / "part-0.parquet"
+    nov_file = root / "partition_key_year=2025" / "partition_key_month=11" / "part-0.parquet"
+    oct_file.parent.mkdir(parents=True)
+    nov_file.parent.mkdir(parents=True)
+
+    # Legacy 12-column partition (e.g. Tushare)
+    pl.DataFrame(
+        [
+            {
+                "date": dt.date(2025, 10, 31),
+                "asset": "000001.SZ",
+                "open": 10.0,
+                "high": 10.2,
+                "low": 9.9,
+                "close": 10.1,
+                "volume": 100.0,
+                "amount": 1010.0,
+                "adjust": 1.0,
+                "is_st": False,
+                "up_limit": 11.11,
+                "down_limit": 9.09,
+            }
+        ]
+    ).write_parquet(oct_file)
+
+    # Wider 18-column partition (after write_daily_bars)
+    pl.DataFrame(
+        [
+            {
+                "date": dt.date(2025, 11, 3),
+                "asset": "000001.SZ",
+                "open": 10.1,
+                "high": 10.3,
+                "low": 10.0,
+                "close": 10.2,
+                "volume": 120.0,
+                "amount": 1224.0,
+                "price_status": "ok",
+                "turnover_rate": 0.5,
+                "turnover_status": "ok",
+                "adjust": 1.0,
+                "is_st": False,
+                "up_limit": 11.22,
+                "down_limit": 9.18,
+                "st_status": "ok",
+                "limit_status": "ok",
+                "adj_status": "ok",
+            }
+        ]
+    ).write_parquet(nov_file)
+
+    calendar_path = tmp_path / "calendar.parquet"
+    pl.DataFrame(
+        {
+            "date": [dt.date(2025, 10, 31), dt.date(2025, 11, 3), dt.date(2025, 11, 4)],
+            "is_open": [1, 1, 1],
+        }
+    ).write_parquet(calendar_path)
+
+    reader = DailyBars()
+    reader.connect(root, calendar_path, fetch_missing=False)
+    counts = reader.rec_counts_per_date()
+    assert counts == {dt.date(2025, 10, 31): 1, dt.date(2025, 11, 3): 1}
+
+    frame = reader.get_bars_in_range(dt.date(2025, 10, 1), dt.date(2025, 11, 30), adjust=None)
+    assert frame.height == 2
+
+    # Appending a 12-column row into the wider November partition preserves status columns.
+    incoming = pl.DataFrame(
+        [
+            {
+                "date": dt.date(2025, 11, 4),
+                "asset": "000001.SZ",
+                "open": 10.2,
+                "high": 10.4,
+                "low": 10.1,
+                "close": 10.3,
+                "volume": 130.0,
+                "amount": 1339.0,
+                "adjust": 1.0,
+                "is_st": False,
+                "up_limit": 11.33,
+                "down_limit": 9.27,
+            }
+        ]
+    )
+    reader._save_as_partition(incoming)
+    nov_after = pl.read_parquet(nov_file).sort("date")
+    assert nov_after.height == 2
+    assert nov_after.filter(pl.col("date") == dt.date(2025, 11, 3))["price_status"].item() == "ok"

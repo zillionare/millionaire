@@ -114,7 +114,12 @@ class PartitionOperations:
         files = self._candidate_partition_files(start, end)
         if not files:
             return None
-        lf = pl.scan_parquet(files, hive_partitioning=True)
+        lf = pl.scan_parquet(
+            files,
+            hive_partitioning=True,
+            extra_columns="ignore",
+            missing_columns="insert",
+        )
         levels = self._partition_levels or ((self._partition_by,) if self._partition_by else ())
         if not keep_partition_col:
             for level in levels:
@@ -234,7 +239,12 @@ class PartitionOperations:
         files = sorted(path.rglob("*.parquet"))
         if not files:
             return None
-        return pl.scan_parquet([str(f) for f in files], hive_partitioning=True)
+        return pl.scan_parquet(
+            [str(f) for f in files],
+            hive_partitioning=True,
+            extra_columns="ignore",
+            missing_columns="insert",
+        )
 
     def _save_as_partition(self, lf: pl.LazyFrame | pd.DataFrame) -> None:
         if isinstance(lf, pd.DataFrame):
@@ -251,7 +261,9 @@ class PartitionOperations:
             else:
                 group = [base_lf, part_lf]
             combined = (
-                pl.concat(group).unique(subset=self._id_cols, keep="last").sort(self._id_cols)
+                pl.concat(group, how="diagonal_relaxed")
+                .unique(subset=self._id_cols, keep="last")
+                .sort(self._id_cols)
             )
             partition_dir.mkdir(parents=True, exist_ok=True)
             output_file = partition_dir / "part-0.parquet"

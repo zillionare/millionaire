@@ -169,7 +169,12 @@ class ParquetStorage(PartitionOperations):
             pattern = str(self._store_path / "**/*.parquet")
             if not glob.glob(pattern, recursive=True):
                 return None
-            lf = pl.scan_parquet(self._store_path / "**/*.parquet", hive_partitioning=True)
+            lf = pl.scan_parquet(
+                self._store_path / "**/*.parquet",
+                hive_partitioning=True,
+                extra_columns="ignore",
+                missing_columns="insert",
+            )
             if not keep_partition_col:
                 lf = lf.select(pl.exclude(self._partition_by))
         return lf
