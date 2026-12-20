@@ -59,6 +59,7 @@ def optimizer_env(asset_dir):
             "down_limit": 9.0,
         }
     )
+    df["date"] = df["date"].dt.date
     df.to_parquet(year_dir / "data.parquet")
 
     yield str(tmp_path)

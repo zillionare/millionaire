@@ -9,14 +9,15 @@ from quantide.data.models.daily_bars import daily_bars as bars
 
 def test_connect(asset_dir):
     bars.connect(
-        asset_dir / "2024_bars.parquet", asset_dir / "baseline_calendar.parquet"
+        asset_dir / "canonical_2024_bars.parquet",
+        asset_dir / "baseline_calendar.parquet",
     )
     assert bars.store.start == datetime.date(2024, 1, 2)
     assert bars.store.end == datetime.date(2024, 12, 31)
 
 
 def test_get_bars_in_range(asset_dir):
-    data = asset_dir / "2024_bars_ext_cols.parquet"
+    data = asset_dir / "canonical_2024_bars_ext_cols.parquet"
     calendar = asset_dir / "baseline_calendar.parquet"
     bars.connect(data, calendar)
 
@@ -24,8 +25,8 @@ def test_get_bars_in_range(asset_dir):
     start = datetime.date(2024, 10, 1)
     end = datetime.date(2024, 12, 31)
     actual = bars.get_bars_in_range(start, end, adjust=None)
-    assert actual["date"].min().date() == datetime.date(2024, 10, 8)
-    assert actual["date"].max().date() == datetime.date(2024, 12, 31)
+    assert actual["date"].min() == datetime.date(2024, 10, 8)
+    assert actual["date"].max() == datetime.date(2024, 12, 31)
     assert "is_st" in actual.columns
     assert "st" not in actual.columns
     assert actual.schema["volume"] == pl.Float64
@@ -51,8 +52,8 @@ def test_get_bars_in_range(asset_dir):
 
     # 02 end is None
     actual = bars.get_bars_in_range(start)
-    assert actual["date"].min().date() == datetime.date(2024, 10, 8)
-    assert actual["date"].max().date() == datetime.date(2024, 12, 31)
+    assert actual["date"].min() == datetime.date(2024, 10, 8)
+    assert actual["date"].max() == datetime.date(2024, 12, 31)
 
     # 03 测试 eager_mode
     actual = bars.get_bars_in_range(
@@ -62,15 +63,15 @@ def test_get_bars_in_range(asset_dir):
 
 
 def test_get_bars(asset_dir):
-    data = asset_dir / "2024_bars_ext_cols.parquet"
+    data = asset_dir / "canonical_2024_bars_ext_cols.parquet"
     calendar = asset_dir / "baseline_calendar.parquet"
     bars.connect(data, calendar)
 
     # 01 验证 n 有效
     end = datetime.date(2024, 10, 10)
     actual = bars.get_bars(3, end, adjust=None)
-    assert actual["date"].min().date() == datetime.date(2024, 10, 8)
-    assert actual["date"].max().date() == datetime.date(2024, 10, 10)
+    assert actual["date"].min() == datetime.date(2024, 10, 8)
+    assert actual["date"].max() == datetime.date(2024, 10, 10)
     assert len(actual["date"].unique()) == 3
     no_adjust_close = actual.filter(pl.col("asset") == "000001.SZ")["close"]
 
@@ -80,13 +81,13 @@ def test_get_bars(asset_dir):
     with freeze_time("2024-12-20"):
         actual = bars.get_bars(3)
         assert len(actual["date"].unique()) == 3
-        assert actual["date"].min().date() == datetime.date(2024, 12, 17)
+        assert actual["date"].min() == datetime.date(2024, 12, 17)
 
     # 03 end = None, 取当前时间，但是是盘后
     with freeze_time("2024-12-20 16:00:00", 8):
         actual = bars.get_bars(3)
         assert len(actual["date"].unique()) == 3
-        assert actual["date"].min().date() == datetime.date(2024, 12, 18)
+        assert actual["date"].min() == datetime.date(2024, 12, 18)
 
     # 04 检查复权参数被正确传递
     actual = bars.get_bars(3, end, adjust="hfq")
@@ -107,7 +108,7 @@ def test_get_bars(asset_dir):
 
 
 def test_property(asset_dir):
-    data = asset_dir / "2024_bars_ext_cols.parquet"
+    data = asset_dir / "canonical_2024_bars_ext_cols.parquet"
     calendar = asset_dir / "baseline_calendar.parquet"
     bars.connect(data, calendar)
 

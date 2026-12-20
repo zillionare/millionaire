@@ -12,6 +12,7 @@ from quantide.core.enums import FrameType
 from quantide.core.ports import HistoricalDataFetcherPort
 from quantide.core.ports.data_fetcher import ErrorRecord
 from quantide.core.singleton import singleton
+from quantide.data.datasets.schema import schema_for
 from quantide.data.fetchers.registry import get_data_fetcher
 from quantide.data.helper import hfq_adjustment, qfq_adjustment
 from quantide.data.models.calendar import Calendar
@@ -66,6 +67,8 @@ class DailyBars(ParquetStorage):
             error_handler=None,
             partition_levels=("year", "month") if is_dir else None,
             date_as_date=True,
+            scan_schema=dict(schema_for("bars:1d").columns),
+            write_schema=dict(schema_for("bars:1d").columns),
         )
         if is_dir:
             self._migrate_legacy_partitions()
@@ -141,13 +144,12 @@ class DailyBars(ParquetStorage):
         if "volume" in columns:
             exprs.append(pl.col("volume").cast(pl.Float64).alias("volume"))
         if "is_st" in columns:
-            exprs.append(pl.col("is_st").fill_null(False).cast(pl.Boolean).alias("is_st"))
+            exprs.append(pl.col("is_st").cast(pl.Boolean).alias("is_st"))
         if "adjust" in columns:
-            exprs.append(pl.col("adjust").cast(pl.Float64).fill_null(1.0).alias("adjust"))
-        else:
-            # Provider-synced daily bars may predate adj_factor; raw prices are
-            # their own unit basis, so an absent factor is 1.0 for qfq/hfq.
-            exprs.append(pl.lit(1.0, dtype=pl.Float64).alias("adjust"))
+            exprs.append(pl.col("adjust").cast(pl.Float64).alias("adjust"))
+        # Never invent a factor or a False ST flag for an unknown value.  A
+        # missing factor is a readiness gap, not "no adjustment"; a null is_st
+        # means "ST status unknown", not "not ST".
 
         if exprs:
             frame = frame.with_columns(exprs)

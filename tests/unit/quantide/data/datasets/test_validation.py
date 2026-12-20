@@ -25,7 +25,10 @@ def _bars(**overrides) -> pl.DataFrame:
         "close": 100.5,
         "volume": 12_345.0,
         "amount": 98_765.4,
-        "price_status": "ok",
+        "adjust": 1.0,
+        "is_st": False,
+        "up_limit": 110.55,
+        "down_limit": 90.45,
     }
     row.update(overrides)
     return pl.DataFrame([row])
@@ -53,22 +56,19 @@ def test_duplicate_primary_key_is_reported():
     assert any("重复" in message for message in messages)
 
 
-def test_illegal_status_value_is_reported():
-    frame = _bars(price_status="mystery")
-    messages = [item.message for item in validate_frame("bars:1d", frame)]
-    assert any("非法取值" in message for message in messages)
+def test_null_is_st_is_allowed():
+    assert validate_frame("bars:1d", _bars(is_st=None)) == []
 
 
-def test_null_status_is_reported():
-    frame = _bars(price_status=None)
-    fields = {item.field for item in validate_frame("bars:1d", frame)}
-    assert "price_status" in fields
+def test_null_adjust_is_allowed_by_l1():
+    """L1 only checks the column and dtype; readiness decides factor coverage."""
+    assert validate_frame("bars:1d", _bars(adjust=None)) == []
 
 
-def test_ok_status_requires_values():
+def test_partial_ohlc_is_reported():
     frame = _bars(close=None)
     messages = [item.message for item in validate_frame("bars:1d", frame)]
-    assert any("空数值" in message for message in messages)
+    assert any("全部有值或全部为空" in message for message in messages)
 
 
 @pytest.mark.parametrize("status", ["unpublished", "no_permission", "not_applicable"])

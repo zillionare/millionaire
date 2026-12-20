@@ -60,6 +60,7 @@ DEFAULT_TIMEOUT_SECONDS = 60.0
 SMALL_INPUT_TIMEOUT_SECONDS = 5.0
 DISCOVERY_TIMEOUT_SECONDS = 30.0
 SYNC_TIMEOUT_SECONDS = 150.0
+PREVIEW_TIMEOUT_SECONDS = 150.0
 DEFAULT_MEMORY_BYTES = 512 * 1024 * 1024
 #: The comparison child only reads local samples and the produced frames.
 COMPARISON_TIMEOUT_SECONDS = 60.0
@@ -844,6 +845,28 @@ def run_provider_discovery(
     )
 
 
+def run_provider_preview(
+    provider: str,
+    *,
+    directory: str | Path | None,
+    data_home: str | Path | None,
+    timeout: float = PREVIEW_TIMEOUT_SECONDS,
+    memory_bytes: int | None = DEFAULT_MEMORY_BYTES,
+    cancel: Any = None,
+) -> IsolatedOutcome:
+    """Read one bounded provider preview plus local overlap evidence in a child."""
+    from quantide.service.provider_preview import run_provider_preview as _preview
+
+    return _preview(
+        provider,
+        directory=directory,
+        data_home=data_home,
+        timeout=timeout,
+        memory_bytes=memory_bytes,
+        cancel=cancel,
+    )
+
+
 def run_provider_sync(
     provider: str,
     *,
@@ -959,6 +982,7 @@ __all__ = [
     "request_key",
     "run_provider_check",
     "run_provider_discovery",
+    "run_provider_preview",
     "run_provider_sync",
     "scrub_environment",
 ]

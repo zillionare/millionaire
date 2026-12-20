@@ -43,15 +43,9 @@ def _minute_history_end(
         return None
 
 
-def resolve_minute_assets(
-    explicit: Iterable[str] | None,
-    *,
-    source: str | None = None,
-    exchanges: Iterable[str] | None = None,
-) -> list[str]:
-    """Resolve supported minute assets from user scope intersected with source capability."""
-    from quantide.data.models.stocks import stock_list
-
+def _minute_source_scope(
+    source: str | None, exchanges: Iterable[str] | None
+) -> tuple[str, Any, set[str], set[str]]:
     active_source = source
     if not active_source:
         from quantide.data.fetchers.registry import get_data_fetcher
@@ -61,36 +55,55 @@ def resolve_minute_assets(
             fetcher.minute_source_name() if hasattr(fetcher, "minute_source_name") else "baostock"
         )
     capability = SOURCE_CAPABILITIES.get(active_source, SOURCE_CAPABILITIES["baostock"])
-    requested_exchanges = {str(ex).strip().upper() for ex in (exchanges or ()) if str(ex).strip()}
-    allowed_exchanges = (
-        set(capability.exchanges) & requested_exchanges
-        if requested_exchanges
-        else set(capability.exchanges)
+    requested = {str(ex).strip().upper() for ex in (exchanges or ()) if str(ex).strip()}
+    allowed = set(capability.exchanges) & requested if requested else set(capability.exchanges)
+    return active_source, capability, requested, allowed
+
+
+def _explicit_minute_assets(explicit: Iterable[str], requested: set[str]) -> list[str]:
+    assets = list(dict.fromkeys(str(asset).strip().upper() for asset in explicit))
+    if requested:
+        assets = [asset for asset in assets if asset.rsplit(".", 1)[-1].upper() in requested]
+    return assets
+
+
+def resolve_minute_assets(
+    explicit: Iterable[str] | None,
+    *,
+    source: str | None = None,
+    exchanges: Iterable[str] | None = None,
+) -> list[str]:
+    """Resolve supported minute assets from user scope intersected with source capability."""
+    active_source, capability, requested, allowed_exchanges = _minute_source_scope(
+        source, exchanges
     )
-    if explicit:
-        assets = list(dict.fromkeys(str(asset).strip().upper() for asset in explicit))
-        if requested_exchanges:
-            assets = [
-                asset for asset in assets if asset.rsplit(".", 1)[-1].upper() in requested_exchanges
-            ]
+    explicit_assets = _explicit_minute_assets(explicit, requested) if explicit else None
+    if explicit_assets:
+        assets = explicit_assets
         for asset in assets:
             require_source_asset(active_source, asset)
-        return assets
-    if stock_list.size == 0:
-        raise RuntimeError("分钟同步需要证券列表，当前为空")
-    assets = [
-        str(asset)
-        for asset in stock_list.data["asset"].to_list()
-        if capability.supports(str(asset))
-        and str(asset).rsplit(".", 1)[-1].upper() in allowed_exchanges
-    ]
-    logger.info(
-        "分钟源 {} 覆盖市场 {}（本次过滤 {}），此次 {} 个标的",
-        active_source,
-        capability.exchanges,
-        sorted(allowed_exchanges),
-        len(assets),
-    )
+    else:
+        from quantide.data.models.stocks import stock_list
+
+        if stock_list.size == 0:
+            raise RuntimeError("分钟同步需要证券列表，当前为空")
+        assets = [
+            str(asset)
+            for asset in stock_list.data["asset"].to_list()
+            if capability.supports(str(asset))
+            and str(asset).rsplit(".", 1)[-1].upper() in allowed_exchanges
+        ]
+    from quantide.data.datasets.ownership import exclude_provider_owned_assets
+
+    assets = exclude_provider_owned_assets(assets, "bars:30m")
+    if not explicit:
+        logger.info(
+            "分钟源 {} 覆盖市场 {}（本次过滤 {}），此次 {} 个标的",
+            active_source,
+            capability.exchanges,
+            sorted(allowed_exchanges),
+            len(assets),
+        )
     return assets
 
 
@@ -269,10 +282,13 @@ class MinuteBackfill:
         frame: pd.DataFrame,
         inactive: set[datetime.date],
     ) -> None:
+        from quantide.data.datasets.ownership import market_of, provider_owned_markets
         from quantide.service.data_sync import _to_minute_bars_frame
         from quantide.service.minute_bar_aggregator import minute_bar_aggregator
         from quantide.service.minute_gaps import record_suspensions
 
+        if market_of(asset) in provider_owned_markets("bars:30m"):
+            return
         if not frame.empty and set(frame["asset"]) != {asset}:
             raise RuntimeError(f"分钟源返回了不匹配的标的: {asset}")
         if not frame.empty:

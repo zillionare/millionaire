@@ -50,15 +50,14 @@ def test_security_list_schema_accepts_hand_built_frame():
 
 
 def test_core_and_optional_dataset_split():
-    assert CORE_DATASETS == (
-        "calendar",
-        "security_list",
-        "bars:1d",
+    assert CORE_DATASETS == ("calendar", "security_list", "bars:1d")
+    assert OPTIONAL_DATASETS == (
+        "bars:30m",
         "st_status",
         "limit_price",
         "adj_factor",
+        "security_history",
     )
-    assert OPTIONAL_DATASETS == ("bars:30m", "security_history")
     assert set(ALL_DATASETS) == set(CORE_DATASETS) | set(OPTIONAL_DATASETS)
 
 
@@ -122,7 +121,10 @@ def test_suspended_bar_keeps_row_with_empty_ohlc():
             "close": [None],
             "volume": [0.0],
             "amount": [0.0],
-            "price_status": ["suspended"],
+            "adjust": [1.0],
+            "is_st": [False],
+            "up_limit": [11.0],
+            "down_limit": [9.0],
         }
     )
     assert validate_frame("bars:1d", frame) == []
@@ -139,7 +141,10 @@ def test_partial_suspended_ohlc_is_rejected():
             "close": [None],
             "volume": [0.0],
             "amount": [0.0],
-            "price_status": ["suspended"],
+            "adjust": [1.0],
+            "is_st": [False],
+            "up_limit": [11.0],
+            "down_limit": [9.0],
         }
     )
     assert validate_frame("bars:1d", frame)

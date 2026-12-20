@@ -78,6 +78,8 @@ class ParquetStorage(PartitionOperations):
         partition_levels: tuple[Literal["year", "month", "day"], ...] | None = None,
         id_cols: list[str] | None = None,
         date_as_date: bool = False,
+        scan_schema: dict[str, Any] | None = None,
+        write_schema: dict[str, Any] | None = None,
     ) -> None:
         """初始化ParquetStorage
 
@@ -96,10 +98,16 @@ class ParquetStorage(PartitionOperations):
             date_as_date: 写入时把 ``date`` 统一为 ``pl.Date``（默认保留原始类型）。
                 日线/成分等跨 fetcher 混写的数据应设为 True，避免 Date/Datetime
                 schema 冲突。
+            scan_schema: 读取时使用的显式 schema。设置后不再以第一个分区文件的
+                schema 推断整张表；缺失列按该 schema 补 null，额外列忽略。
+            write_schema: 写入时使用的显式 schema。设置后每次分区重写都会投影
+                到该 schema，避免不同写入者产生不同宽度。
         """
         self.store_name = store_name
         self._id_cols = list(id_cols) if id_cols else ["date", "asset"]
         self._date_as_date = date_as_date
+        self._scan_schema = scan_schema
+        self._write_schema = write_schema
         self._store_path = Path(store_path).expanduser()
 
         if partition_by is not None and self._store_path.suffix == ".parquet":
@@ -164,17 +172,27 @@ class ParquetStorage(PartitionOperations):
         if self._partition_by is None:
             if not self._store_path.exists():
                 return None
-            lf = pl.scan_parquet(self._store_path)
+            if self._scan_schema:
+                lf = pl.scan_parquet(
+                    self._store_path,
+                    schema=self._scan_schema,
+                    extra_columns="ignore",
+                    missing_columns="insert",
+                )
+            else:
+                lf = pl.scan_parquet(self._store_path)
         else:
             pattern = str(self._store_path / "**/*.parquet")
             if not glob.glob(pattern, recursive=True):
                 return None
-            lf = pl.scan_parquet(
-                self._store_path / "**/*.parquet",
-                hive_partitioning=True,
-                extra_columns="ignore",
-                missing_columns="insert",
-            )
+            scan_kwargs: dict[str, Any] = {
+                "hive_partitioning": True,
+                "extra_columns": "ignore",
+                "missing_columns": "insert",
+            }
+            if self._scan_schema:
+                scan_kwargs["schema"] = self._scan_schema
+            lf = pl.scan_parquet(self._store_path / "**/*.parquet", **scan_kwargs)
             if not keep_partition_col:
                 lf = lf.select(pl.exclude(self._partition_by))
         return lf

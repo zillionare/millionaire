@@ -118,7 +118,7 @@ def minute30_request(
             exchanges=("SH", "SZ"),
             start=start,
             end=window_end,
-            note="仅下载示例标的池最近 1 年的 30 分钟线。",
+            note="先下载示例标的池最近 1 年的 30 分钟线，完成后后台继续补齐全部沪深。",
         )
     return Minute30Request(
         "all_shsz",

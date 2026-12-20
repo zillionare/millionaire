@@ -41,7 +41,10 @@ def _bars(count: int = 250, *, close: float = 100.5) -> pl.DataFrame:
                 "close": close,
                 "volume": 12_345.0,
                 "amount": 98_765.4,
-                "price_status": "ok",
+                "adjust": 1.0,
+                "is_st": False,
+                "up_limit": round(close * 1.1, 2),
+                "down_limit": round(close * 0.9, 2),
                 "case": _REQUIRED_CASES[index] if index < len(_REQUIRED_CASES) else "normal",
                 "layer": "recent",
             }
@@ -306,86 +309,23 @@ def test_calendar_uses_its_own_lower_floor():
     assert compose_verdict(checks) is Status.PASS
 
 
-def _suspension_sample() -> pl.DataFrame:
-    """A recent sample with one suspended day plus 250 normal days."""
-    frame = _bars(count=251)
-    return frame.with_columns(
-        pl.when(pl.int_range(pl.len()) == 0)
-        .then(pl.lit("suspended"))
-        .otherwise(pl.col("price_status"))
-        .alias("price_status"),
-        pl.when(pl.int_range(pl.len()) == 0)
-        .then(pl.lit(None, dtype=pl.Float64))
-        .otherwise(pl.col("open"))
-        .alias("open"),
-        pl.when(pl.int_range(pl.len()) == 0)
-        .then(pl.lit(None, dtype=pl.Float64))
-        .otherwise(pl.col("high"))
-        .alias("high"),
-        pl.when(pl.int_range(pl.len()) == 0)
-        .then(pl.lit(None, dtype=pl.Float64))
-        .otherwise(pl.col("low"))
-        .alias("low"),
-        pl.when(pl.int_range(pl.len()) == 0)
-        .then(pl.lit(None, dtype=pl.Float64))
-        .otherwise(pl.col("close"))
-        .alias("close"),
-        pl.when(pl.int_range(pl.len()) == 0)
-        .then(pl.lit(None, dtype=pl.Float64))
-        .otherwise(pl.col("volume"))
-        .alias("volume"),
-        pl.when(pl.int_range(pl.len()) == 0)
-        .then(pl.lit(None, dtype=pl.Float64))
-        .otherwise(pl.col("amount"))
-        .alias("amount"),
-    )
-
-
-def test_missing_suspended_row_is_not_counted_as_a_missing_key():
-    """External endpoints omit suspended days; omitting that row stays PASS."""
-    sample = _suspension_sample()
-    checks, coverage, first = _evaluate(
-        lambda request: sample.filter(pl.col("price_status") == "ok"), sample=sample
-    )
-    assert first is None
-    assert compose_verdict(checks) is Status.PASS
-    assert coverage.rows_compared == 250
-
-
-def test_fabricated_price_on_a_suspended_day_still_fails():
-    """A suspended row that carries a price is rejected, never ignored."""
-    sample = _suspension_sample()
-    fabricated = sample.with_columns(
-        pl.when(pl.col("price_status") == "suspended")
-        .then(pl.lit(100.0))
-        .otherwise(pl.col("close"))
-        .alias("close")
-    )
-    checks, _, first = _evaluate(lambda request: fabricated, sample=sample)
-    assert compose_verdict(checks) is Status.FAIL
-    assert first is None
-    assert any("停牌行" in check.message for check in checks if check.status is Status.FAIL)
-
-
-def test_returned_ok_row_where_sample_is_suspended_is_a_mismatch():
-    """If the provider returns the day as traded, the row is still compared."""
-    sample = _suspension_sample()
-    traded = sample.with_columns(
-        pl.when(pl.col("price_status") == "suspended")
-        .then(pl.lit("ok"))
-        .otherwise(pl.col("price_status"))
-        .alias("price_status"),
+def test_omitted_suspended_row_is_not_a_missing_key():
+    """A no-trade day (all-null OHLC) may be omitted by an external endpoint."""
+    sample = _bars(count=251)
+    suspended = sample.with_columns(
         *[
-            pl.when(pl.col("price_status") == "suspended")
-            .then(pl.lit(100.0))
+            pl.when(pl.int_range(pl.len()) == 0)
+            .then(pl.lit(None, dtype=pl.Float64))
             .otherwise(pl.col(name))
             .alias(name)
             for name in ("open", "high", "low", "close", "volume", "amount")
-        ],
+        ]
     )
-    checks, _, first = _evaluate(lambda request: traded, sample=sample)
-    assert compose_verdict(checks) is Status.FAIL
-    assert first is not None
+    provider = suspended.filter(pl.int_range(pl.len()) != 0)
+    checks, coverage, first = _evaluate(lambda request: provider, sample=suspended)
+    assert first is None
+    assert compose_verdict(checks) is Status.PASS
+    assert coverage.rows_compared == 250
 
 
 def _diff(field: str = "volume", expected=1000.0, got=1000.3, date=DAY, asset="600519.SH"):
@@ -422,7 +362,7 @@ def test_summarize_differences_marks_tiny_volume_rounding_as_minor_only():
     ("differences", "rows"),
     [
         ([_diff(field="close", expected=10.0, got=10.01)], 200),  # price diff
-        ([_diff(field="price_status", expected="ok", got="suspended")], 200),  # status
+        ([_diff(field="is_st", expected=False, got=True)], 200),  # ST flag
         ([_diff(field="volume", expected=None, got=1000.0)], 200),  # null side
         ([_diff(field="volume", expected=1000.0, got=1002.0)], 200),  # 0.2% > 0.1%
         ([_diff(expected=1000.0, got=1000.1)] * 5, 200),  # 2.5% > 2%

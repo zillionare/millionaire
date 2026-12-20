@@ -446,5 +446,8 @@ def test_accepted_differences_record_survives_reload_and_enables(env):
     assert record.as_dict()["accepted_differences"]["fingerprint"] == accepted["fingerprint"]
     assert _enable(directory) == "st_status|SH|-"
     assert load_registry().enabled["st_status|SH|-"] == "good_st"
+    from quantide.data.datasets.readiness import source_gaps
+
+    assert source_gaps(load_registry(), "st_status", ("SH",)) == []
     # Deterministic path used by the fixture.
     assert _path().exists()

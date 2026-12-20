@@ -146,7 +146,15 @@ def _seed_daily_history(root: Path) -> None:
     calendar.load(calendar_path, fetch_missing=False)
     daily_bars.connect(root / "bars", calendar_path, fetch_missing=False)
     rows = [
-        {"date": day, "asset": ASSET, "close": close, "open": 10.0, "high": close, "low": 9.0}
+        {
+            "date": day,
+            "asset": ASSET,
+            "close": close,
+            "open": 10.0,
+            "high": close,
+            "low": 9.0,
+            "adjust": 1.0,
+        }
         for day, close in (
             (dt.date(2023, 12, 29), 9.0),
             (DAY, 10.0),

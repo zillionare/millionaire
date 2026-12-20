@@ -211,12 +211,27 @@ def _sample_as_raw_tushare_daily(markets: tuple[str, ...]) -> pl.DataFrame:
     )
 
 
+def _sample_as_raw_tushare_aux(dataset: str, fields: dict[str, str]) -> pl.DataFrame:
+    from quantide.data.datasets.samples import read_sample
+
+    sample = read_sample("bars:1d")
+    source = read_sample(dataset).join(
+        sample.select(["date", "asset"]).unique(), on=["date", "asset"], how="semi"
+    )
+    expressions = [
+        pl.col("asset").alias("ts_code"),
+        pl.col("date").cast(pl.Utf8).str.replace_all("-", "").alias("trade_date"),
+    ]
+    expressions.extend(pl.col(source_name).alias(target) for source_name, target in fields.items())
+    return source.select(expressions)
+
+
 @pytest.mark.parametrize("markets", [("SH",), ("SZ",), ("SH", "SZ"), ("SH", "SZ", "BJ")])
 def test_builtin_tushare_bars_passes_the_full_wind_tunnel(markets, monkeypatch):
     """AC-5225 (Shanghai/Shenzhen part): real read path, full L1/L2/L3 -> PASS.
 
-    ``fetch_tushare_bars`` is replaced with the bundled sample reshaped into
-    Tushare's raw column names; everything after the HTTP call is production
+    ``fetch_tushare_*`` are replaced with the bundled sample reshaped into
+    Tushare's raw column names; everything after the HTTP calls is production
     code.  Beijing alone is expected INCONCLUSIVE under D-37 and is pinned in
     ``test_sample_case_coverage.py`` instead.
     """
@@ -227,12 +242,34 @@ def test_builtin_tushare_bars_passes_the_full_wind_tunnel(markets, monkeypatch):
 
     raw = _sample_as_raw_tushare_daily(markets)
     monkeypatch.setattr(builtin_fetch, "fetch_tushare_bars", lambda request: raw)
+    monkeypatch.setattr(
+        builtin_fetch,
+        "fetch_tushare_adjust",
+        lambda request: _sample_as_raw_tushare_aux("adj_factor", {"adjust": "adj_factor"}),
+    )
+    monkeypatch.setattr(
+        builtin_fetch,
+        "fetch_tushare_limit",
+        lambda request: _sample_as_raw_tushare_aux(
+            "limit_price", {"up_limit": "up_limit", "down_limit": "down_limit"}
+        ),
+    )
+    monkeypatch.setattr(
+        builtin_fetch,
+        "fetch_tushare_st",
+        lambda request: _sample_as_raw_tushare_aux("st_status", {"is_st": "is_st"}).filter(
+            pl.col("is_st")
+        ),
+    )
     sample = read_sample("bars:1d")
     capability = DatasetCapability(dataset="bars:1d", markets=markets, interval="1d")
+    assets = tuple(sorted(sample["asset"].unique().to_list()))
     checks, coverage, first = evaluate_provider(
         provider_id="tushare",
         capability=capability,
-        request=DatasetRequest(dataset="bars:1d", markets=markets, interval="1d"),
+        request=DatasetRequest(
+            dataset="bars:1d", markets=markets, assets=assets, interval="1d"
+        ),
         read=builtin.tushare_read,
         samples=load_manifest(),
         sample_frames={"bars:1d": sample},

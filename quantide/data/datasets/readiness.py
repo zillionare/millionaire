@@ -30,6 +30,7 @@ from quantide.data.datasets.coverage import (
     security_list_markets,
 )
 from quantide.data.datasets.registry import (
+    USABLE_STATUSES,
     ProviderRegistryError,
     RegistryState,
     enable_key,
@@ -82,6 +83,8 @@ class ReadinessReport:
     gaps: tuple[ReadinessGap, ...] = field(default_factory=tuple)
     checked_markets: tuple[str, ...] = ()
     sources: tuple[str, ...] = ()
+    #: Non-blocking data-quality warnings, such as missing ST flags.
+    warnings: tuple[str, ...] = ()
 
     @property
     def ready(self) -> bool:
@@ -93,8 +96,67 @@ class ReadinessReport:
             "required": list(self.required),
             "checked_markets": list(self.checked_markets),
             "sources": list(self.sources),
+            "warnings": list(self.warnings),
             "gaps": [gap.as_dict() for gap in self.gaps],
         }
+
+
+def _daily_st_warning_for_frame(frame: pl.DataFrame, request: Any) -> list[str]:
+    from quantide.data.datasets.coverage import _filter_scope
+
+    frame = _filter_scope(frame, request)
+    if frame.is_empty():
+        return []
+    if "is_st" not in frame.columns:
+        return [
+            "bars:1d 本地数据缺少 is_st（或全为空）："
+            "回测无法排除 ST，策略与实际投资行为可能不一致。"
+        ]
+    nulls = int(frame["is_st"].null_count())
+    if nulls == 0:
+        return []
+    if nulls < frame.height:
+        return ["bars:1d 部分行的 is_st 为空：回测无法排除 ST，策略与实际投资行为可能不一致。"]
+    return [
+        "bars:1d 本地数据缺少 is_st（或全为空）：回测无法排除 ST，策略与实际投资行为可能不一致。"
+    ]
+
+
+def daily_st_warnings(
+    *,
+    assets: tuple[str, ...] = (),
+    markets: tuple[str, ...] = (),
+    start: dt.date | None = None,
+    end: dt.date | None = None,
+    home: str | Path | None = None,
+) -> list[str]:
+    """Warn when local daily bars cannot provide ST flags for the run scope."""
+    from quantide.data.datasets.coverage import (
+        LOCAL_PATHS,
+        CoverageRequest,
+        _read_window,
+        _window_files,
+    )
+    from quantide.data.datasets.schema import normalize_market
+
+    if start is None or end is None:
+        return []
+    root = resolve_data_home(home)
+    request = CoverageRequest(
+        dataset="bars:1d",
+        home=root,
+        assets=tuple(dict.fromkeys(str(asset).upper() for asset in assets if str(asset).strip())),
+        markets=tuple(normalize_market(market) for market in markets),
+        start=start,
+        end=end,
+    )
+    files = _window_files(root / LOCAL_PATHS["bars:1d"], start, end)
+    if not files:
+        return []
+    frame, _corrupt = _read_window(files, ("is_st",), "date", request)
+    if frame is None or frame.is_empty():
+        return []
+    return _daily_st_warning_for_frame(frame, request)
 
 
 def declared_datasets(strategy_class: type | None) -> tuple[DatasetId, ...]:
@@ -218,12 +280,15 @@ def _provider_gap(
             message=f"{dataset}|{market}|{interval or '-'} 指向未注册的 Provider {provider_id}",
             remedy="millionaire provider check <id> && millionaire provider register <id>",
         )
-    if record.status != "PASS":
+    if record.status not in USABLE_STATUSES:
         return _gap(
             "provider_not_pass",
             dataset,
             market=market,
-            message=f"Provider {provider_id} 当前状态为 {record.status}，只有 PASS 可运行",
+            message=(
+                f"Provider {provider_id} 当前状态为 {record.status}，"
+                "只有 PASS 或已接受轻微差异（ACCEPTED）可运行"
+            ),
             remedy=f"millionaire provider check {provider_id} --json",
         )
     if not _capability_covers(record, dataset, market, interval):
@@ -506,17 +571,34 @@ def _evaluate(request: _CheckRequest) -> ReadinessReport:
         )
     for dataset in request.required:
         gaps.extend(_dataset_gaps(dataset, scope, request.source, sample, sources))
+    warnings: list[str] = []
+    if "bars:1d" in request.required:
+        warnings.extend(
+            daily_st_warnings(
+                assets=resolved_assets,
+                markets=resolved_markets,
+                start=request.start,
+                end=request.end,
+                home=request.home,
+            )
+        )
     return ReadinessReport(
         required=request.required,
         gaps=tuple(gaps),
         checked_markets=resolved_markets,
         sources=tuple(dict.fromkeys(sources)),
+        warnings=tuple(warnings),
     )
 
 
 def require_ready(report: ReadinessReport) -> None:
     """Raise a single diagnostic listing every gap and its remedy."""
     if report.ready:
+        if report.warnings:
+            from loguru import logger
+
+            for warning in report.warnings:
+                logger.warning(warning)
         return
     parts = []
     for gap in report.gaps:

@@ -9,7 +9,23 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from fasthtml.common import H3, Details, Div, P, Span, Summary, Table, Tbody, Td, Th, Thead, Tr
+from fasthtml.common import (
+    H3,
+    Details,
+    Div,
+    Form,
+    Input,
+    P,
+    Span,
+    Summary,
+    Table,
+    Tbody,
+    Td,
+    Th,
+    Thead,
+    Tr,
+)
+from fasthtml.common import Button as ActionButton
 
 from quantide.data.datasets.schema import CORE_DATASETS, OPTIONAL_DATASETS, DatasetId
 
@@ -60,6 +76,21 @@ def _status_cell(provider: dict[str, Any]) -> Any:
     )
 
 
+def _connect_action(provider: dict[str, Any], owner: str | None) -> Any:
+    """Offer 接入/切换 only for a current PASS/ACCEPTED provider not already owning."""
+    if owner == provider["provider_id"] or provider.get("status") not in {"PASS", "ACCEPTED"}:
+        return ""
+    label = "切换" if owner else "接入"
+    return Form(
+        Input(type="hidden", name="provider_id", value=provider["provider_id"]),
+        ActionButton(label, type="submit", cls="q-btn q-btn--sm q-btn--ghost"),
+        action="/system/datasource/provider/connect",
+        method="post",
+        cls="inline-flex",
+        data_provider_connect=provider["provider_id"],
+    )
+
+
 def _capability_rows(
     provider: dict[str, Any], capability: dict[str, Any], enabled: dict[str, str]
 ) -> list[Any]:
@@ -81,6 +112,7 @@ def _capability_rows(
                     "已启用" if is_owner else (owner or "—"),
                     cls="px-3 py-2 text-sm text-gray-600",
                 ),
+                Td(_connect_action(provider, owner), cls="px-3 py-2 text-sm"),
             )
         )
     return rows
@@ -131,6 +163,7 @@ def provider_panel(listing: dict[str, Any]) -> Any:
                             "自定义数据源",
                             "风洞验证",
                             "启用状态",
+                            "操作",
                         )
                     ]
                 )
@@ -234,3 +267,33 @@ def enable_from_form(provider_id: str, dataset: str, market: str, interval: str 
         summary = str(consistency.get("rule_summary") or "")
         return f"已启用 {key} → {provider_id}（30m/日线一致性 {status}：{summary}）"
     return f"已启用 {key} → {provider_id}"
+
+
+def connect_from_form(provider_id: str) -> str:
+    """Run the shared preflight/rebase/enable/append-sync switch from the page."""
+    from quantide.service.provider_switch import (
+        clear_preview_cache,
+        connect_provider,
+    )
+
+    try:
+        record = connect_provider(provider_id)
+    except Exception as exc:
+        return f"接入失败：{exc}"
+    finally:
+        clear_preview_cache()
+    if record.get("status") != "succeeded":
+        message = f"接入失败：{record.get('error') or '未知原因'}"
+        if record.get("rolled_back"):
+            message += "；已回滚已写入的注册表与复权因子"
+        return message
+    factor = record.get("factor_rebase")
+    assets = factor.get("assets") if isinstance(factor, dict) else []
+    keys = record.get("enabled_keys") or []
+    message = f"已接入 {provider_id}：启用 {len(keys)} 个切片"
+    if assets:
+        message += f"，换算 {len(assets)} 个资产的复权因子"
+    sync = record.get("sync_task")
+    if isinstance(sync, dict) and sync.get("task_id"):
+        message += f"，同步任务 {sync['task_id']}"
+    return message + "。"

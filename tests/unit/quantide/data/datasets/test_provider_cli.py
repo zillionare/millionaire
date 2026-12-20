@@ -126,6 +126,29 @@ def test_init_writes_a_discoverable_template(provider_dir, capsys):
     assert [item["provider_id"] for item in listing["data"]["providers"]] == ["my_st"]
 
 
+def test_init_generates_the_declared_bar_intervals(provider_dir, capsys):
+    payload, code = _run(
+        capsys,
+        [
+            "provider",
+            "init",
+            "my_bars",
+            "--dataset",
+            "bars:1d",
+            "--dataset",
+            "bars:30m",
+            "--market",
+            "SH",
+            "--json",
+        ],
+    )
+    assert code == 0
+    source = Path(payload["data"]["path"]).read_text(encoding="utf-8")
+    assert 'DatasetCapability(dataset="bars:1d", markets=(\'SH\',), interval="1d")' in source
+    assert 'DatasetCapability(dataset="bars:30m", markets=(\'SH\',), interval="30m")' in source
+    assert "*_status" not in source
+
+
 def test_init_rejects_unknown_dataset(provider_dir, capsys):
     payload, code = _run(capsys, ["provider", "init", "my_st", "--dataset", "nope", "--json"])
     assert code == 2
@@ -1098,8 +1121,8 @@ def test_cli_entry_points_handle_structurally_corrupt_registry_without_traceback
         assert "registry.json" in msg
 
 
-def test_cli_sync_non_writable_is_not_reported_as_ok(sync_env, capsys):
-    """R-16: non-writable dataset (calendar) must not emit status=='OK' or ok=True."""
+def test_cli_sync_calendar_is_reported_as_written(sync_env, capsys):
+    """Calendar is a required core dataset and now has a writable sync path."""
     from quantide.data.datasets.samples import read_sample
     from tests.support.provider_fixture import write_dataset_parquet
 
@@ -1141,12 +1164,18 @@ PROVIDER_PLUGIN = ProviderPlugin(
         )[1]
         == 0
     )
+    assert (
+        _run(
+            capsys,
+            ["provider", "enable", "cal_cli_st", "--dataset", "calendar", "--market", "SZ", "--json"],
+        )[1]
+        == 0
+    )
     payload, code = _run(capsys, ["provider", "sync", "cal_cli_st", "--json"])
-    assert code != 0
-    assert payload["ok"] is False
-    assert payload["status"] != "OK"
-    diag_text = " ".join(item.get("message", "") for item in payload.get("diagnostics") or [])
-    assert "not_writable" in diag_text
+    assert code == 0
+    assert payload["ok"] is True
+    assert payload["status"] == "OK"
+    assert payload["data"]["rows_written"] > 0
 
 
 def test_cli_sync_partial_slice_failure_reports_written_and_failed_slices(

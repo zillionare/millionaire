@@ -1,8 +1,9 @@
 """Canonical dataset identifiers, schemas and missing-value semantics.
 
-Every dataset in the minimum quant dataset has one canonical column layout and
-one canonical meaning for an unknown value: ``NULL`` plus a ``*_status`` enum
-column.  Readers must never substitute ``0``/``1.0``/``False`` for ``NULL``.
+Every dataset in the minimum quant dataset has one canonical column layout.
+Unknown values are represented by ``NULL``; readers must never substitute
+``0``/``1.0``/``False`` for an unknown value.  The old ``*_status`` provenance
+columns are not part of the minimum market dataset.
 
 The module is the single source of truth for column names, dtypes and the
 market-code mapping used by the data wind tunnel.
@@ -26,15 +27,14 @@ DatasetId = Literal[
     "security_history",
 ]
 
-CORE_DATASETS: tuple[DatasetId, ...] = (
-    "calendar",
-    "security_list",
-    "bars:1d",
+CORE_DATASETS: tuple[DatasetId, ...] = ("calendar", "security_list", "bars:1d")
+OPTIONAL_DATASETS: tuple[DatasetId, ...] = (
+    "bars:30m",
     "st_status",
     "limit_price",
     "adj_factor",
+    "security_history",
 )
-OPTIONAL_DATASETS: tuple[DatasetId, ...] = ("bars:30m", "security_history")
 ALL_DATASETS: tuple[DatasetId, ...] = CORE_DATASETS + OPTIONAL_DATASETS
 
 STATUS_OK = "ok"
@@ -139,14 +139,16 @@ BARS_1D_SCHEMA = _schema(
         "date": pl.Date,
         "asset": pl.Utf8,
         **_OHLCV,
-        "price_status": pl.Utf8,
-        "turnover_rate": pl.Float64,
-        "turnover_status": pl.Utf8,
+        "adjust": pl.Float64,
+        "is_st": pl.Boolean,
+        "up_limit": pl.Float64,
+        "down_limit": pl.Float64,
     },
     ("date", "asset"),
-    status_column="price_status",
-    value_columns=tuple(_OHLCV),
-    optional_columns=("turnover_rate", "turnover_status"),
+    # ST data may be unavailable from a provider; the physical column is still
+    # part of the 12-column table (missing values stay NULL) but an incoming
+    # frame may omit it.  The connection gate warns instead of rejecting.
+    optional_columns=("is_st",),
 )
 
 BARS_30M_SCHEMA = _schema(
@@ -155,11 +157,10 @@ BARS_30M_SCHEMA = _schema(
         "date": MINUTE_TIME_DTYPE,
         "asset": pl.Utf8,
         **_OHLCV,
-        "price_status": pl.Utf8,
+        "amount": pl.Float64,
     },
     ("date", "asset"),
-    status_column="price_status",
-    value_columns=tuple(_OHLCV),
+    optional_columns=("amount",),
 )
 
 ST_STATUS_SCHEMA = _schema(

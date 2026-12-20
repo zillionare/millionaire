@@ -21,7 +21,8 @@ def test_three_options_are_rendered():
         DATA_INIT_FORM_FIELDS["minute30_mode"]: "example_pool",
     }
     html = str(wizard_step_views.Step5_DataSetup(state))
-    assert "仅示例标的" in html
+    assert "示例标的" in html
+    assert "完成后后台补齐全部沪深" in html
     assert "全部沪深标的" in html
     assert "暂不下载" in html
     assert "minute30_mode" in html

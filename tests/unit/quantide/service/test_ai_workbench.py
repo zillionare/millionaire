@@ -107,8 +107,6 @@ def test_every_profile_exposes_only_its_own_tool_set():
         "write_provider_plugin",
         "run_provider_wind_tunnel",
         "register_provider",
-        "enable_provider",
-        "sync_provider_sample",
     }
     assert names["strategy"] == {
         "write_strategy_plugin",
@@ -241,7 +239,6 @@ def test_provider_session_records_evidence_cards_with_the_fingerprint(studio_db,
                 "diagnostics": [],
             },
             {"ok": True, "registered": True, "provider_id": "ai_st", "status": "PASS"},
-            {"ok": True, "provider_id": "ai_st", "rows_written": 42, "allowed": ["st_status|SH"]},
         ]
     )
     monkeypatch.setattr(ai_agent, "_execute", executor)
@@ -249,8 +246,7 @@ def test_provider_session_records_evidence_cards_with_the_fingerprint(studio_db,
         _tool_response([("write_provider_plugin", {"provider_id": "ai_st", "code": "X"})]),
         _tool_response([("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
         _tool_response([("register_provider", {"provider_id": "ai_st"})]),
-        _tool_response([("sync_provider_sample", {"provider_id": "ai_st"})]),
-        _text_response("数据源已接入并通过风洞。"),
+        _text_response("数据源已注册，等待选择立即接入或稍后切换。"),
     ]
     transport = httpx.MockTransport(lambda request: responses.pop(0))
     register_transport(session_id, transport)
@@ -261,12 +257,15 @@ def test_provider_session_records_evidence_cards_with_the_fingerprint(studio_db,
 
     assert result["status"] == "completed"
     stages = [card["stage"] for card in result["cards"]]
-    assert stages == ["understand", "generate", "wind_tunnel", "register", "sync"]
+    assert stages == ["understand", "generate", "wind_tunnel", "register"]
     wind = next(card for card in result["cards"] if card["stage"] == "wind_tunnel")
     assert wind["fingerprint"] == "fp-abc"
     assert wind["status_text"] == "PASS"
-    sync = next(card for card in result["cards"] if card["stage"] == "sync")
-    assert sync["rows_written"] == 42
+    assert [name for name, _ in executor.calls] == [
+        "write_provider_plugin",
+        "run_provider_wind_tunnel",
+        "register_provider",
+    ]
 
 
 def test_failed_smoke_check_blocks_the_provider_followup_tools(studio_db, monkeypatch):

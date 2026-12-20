@@ -60,13 +60,7 @@ def test_identity_matches_the_contract():
 
 
 def test_required_datasets_are_declared():
-    assert LightGBM1MStrategy.REQUIRED_DATASETS == (
-        "bars:1d",
-        "security_list",
-        "st_status",
-        "limit_price",
-        "adj_factor",
-    )
+    assert LightGBM1MStrategy.REQUIRED_DATASETS == ("bars:1d", "security_list")
 
 
 def test_wrong_interval_is_rejected():

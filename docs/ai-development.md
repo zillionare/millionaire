@@ -13,7 +13,7 @@
 | 能力 | 网页入口（左侧菜单） | 生成目录与产物 | 自动验证门禁 | 通过（`PASS`）后可直接做什么 |
 | --- | --- | --- | --- | --- |
 | **AI 写因子** | **＋ 创建会话 → 因子**（默认，`/factors/studio`） | `factor_dir` 下的单文件因子插件 | 烟雾预检 + 五步**因子风洞** + 正交性查重 | 查看 1/3/5 日 RankIC 与十分位收益、一键**开启每日自动跟踪**、**加入因子组合做消融回测** |
-| **AI 写历史数据源** | **＋ 创建会话 → 历史数据源**（`/factors/studio/?kind=data_provider`） | `provider_dir` 下的单文件 Dataset Provider | AST 模块白名单 + L1–L3 **数据风洞** | 注册并启用自定义数据源（含 D-42 30m/日线一致性检查），自动同步样本覆盖 |
+| **AI 写历史数据源** | **＋ 创建会话 → 历史数据源**（`/factors/studio/?kind=data_provider`） | `provider_dir` 下的单文件 Dataset Provider | AST 模块白名单 + L1–L3 **数据风洞** | 风洞通过并注册后，由页面询问「立即接入」或「稍后切换」；立即接入执行必需数据覆盖预检、重叠复权因子换算、启用与仅追加新数据同步（缺失 ST 只警告，缺失其它必需数据禁止接入） |
 | **AI 接实时行情** | **＋ 创建会话 → 实时行情源**（`/factors/studio/?kind=quote_provider`） | 字段映射与单位约定，不生成可执行代码 | 离线格式检查、交易日独立采样和日线对照 | 在页面上选择下次启动使用 |
 | **AI 写策略** | **＋ 创建会话 → 策略**（`/factors/studio/?kind=strategy`） | `strategy_dir` 下的策略文件 | S1–S5 **策略风洞** | 在工作台查看回测结果与门禁状态，到策略列表完成必要的验证，满足仿真条件后从回测报告转入仿真 |
 
@@ -76,14 +76,14 @@
 如果你手头有本地 CSV、内部数据库或第三方数据，请先确认能映射到[已有标准数据集](data-providers.md)，再让 AI 接成 Dataset Provider：
 
 1. **打开数据源专用会话**：在 `/factors/studio` 左侧栏点击 **「＋ 创建会话 → 历史数据源」**（对应地址 `/factors/studio/?kind=data_provider`）。
-2. **复制输入示例提示词**（示例：把本地 `st_status` 数据接入平台）：
+2. **复制输入示例提示词**（示例：把本地历史数据整理成标准数据集插件，提供 `calendar`、`security_list`、`bars:1d` 和可选的 `bars:30m`，满足风洞后由页面决定是否接入）：
 
-   > 把本地 `/path/to/my_st_archive.csv`（包含 date、asset、is_st 三列）接入为自定义数据源插件，只提供 `st_status` 数据集，过滤非沪深标的并把当日变更统一对齐到收盘前可用，通过数据风洞与静态扫描后注册启用。
+   > 把本地 `/path/to/my_history/` 下的历史数据接入为自定义数据源插件，按标准 schema 提供 `calendar`、`security_list`、`bars:1d` 和 `bars:30m`（若缺少 30 分钟文件则只声明前三项），缺失值写 NULL，通过数据风洞与静态扫描后注册；先不要自行启用或同步，等我选择立即接入或稍后切换。
 
-3. **确认网址与验证**：历史数据源和实时行情源会话在你主动提供公开 HTTPS 网址时，会先在页面请求一次性确认（可选择生成可复制的网址安全检查诊断），确认后才读取网页并交给 AI 作为参考；网页内容不能作为验证通过证据。历史数据源另有写入、安装已声明依赖、风洞、注册、启用和样本同步等受控操作。系统会检查：
+3. **确认网址与验证**：历史数据源和实时行情源会话在你主动提供公开 HTTPS 网址时，会先在页面请求一次性确认（可选择生成可复制的网址安全检查诊断），确认后才读取网页并交给 AI 作为参考；网页内容不能作为验证通过证据。历史数据源另有写入、安装已声明依赖、风洞、注册等受控操作，**不再提供自动启用或模型触发同步工具**。系统会检查：
    - **AST 模块白名单静态扫描**：禁止插件绕道读取框架内部路径或样本答案；
    - **L1–L3 数据风洞**：在样本与日期边界上核对字段类型、时间对齐（禁止未来可见）、缺口与重复；
-   - **一致性与样本同步**：注册并启用后，若涉及 `bars:1d`/`bars:30m` 会自动附带 D-42 30m/日线一致性检查报告。完成后可到 **系统维护 → 系统设置 → 数据源** 页面统一查看状态与同步范围。
+   - **注册后的接入选择**：风洞 PASS 并注册后，会话完成面板显示「立即接入」与「稍后切换」。立即接入在隔离子进程预检三项核心数据集与日线必需字段（`is_st` 缺失仅警告“回测无法排除 ST，策略与实际投资行为可能不一致”，缺失其它必需数据会禁止接入并说明原因；30m 缺失允许仅日线），通过后换算本地旧 `adjust`、启用 Provider 并启动仅追加新数据的同步；失败会回滚。稍后可在 **系统维护 → 系统设置 → 数据源 → 自定义数据源** 点击「接入」/「切换」。涉及 `bars:1d`/`bars:30m` 时附带 D-42 30m/日线一致性检查报告。
 
 ---
 
@@ -142,14 +142,14 @@ AI 写因子和策略偶尔卡在“猜参数”或“漏掉交易约束”，�
 
 ### 2. 官方数据源接入闭环（`skills/millionaire-provider-authoring/SKILL.md`）
 
-标准流程如下（`sync` 当前支持写 `st_status`、`limit_price`、`adj_factor`、`security_history` 等扩展数据集；启用 `bars:*` 时会自动触发 D-42 30m/日线一致性检查）：
+标准流程如下（`sync` 支持写 `calendar`、`security_list`、`bars:1d`、`bars:30m` 及兼容可选的旧辅助数据集；写入受注册表归属键约束，启用 `bars:*` 时会自动触发 D-42 30m/日线一致性检查）。AI/CLI 的普通注册只接受 `PASS`；仅有轻微成交量或成交额跨源取整差异时，必须由 Web 管理员明确确认后才会产生可启用、可同步的 `ACCEPTED` 状态。AI 工坊注册后由页面选择立即接入/稍后切换，模型本身不再调用启用或同步工具：
 
 ```bash
-millionaire provider init my_st --dataset st_status --market SH,SZ --json
-millionaire provider check my_st --json
-millionaire provider register my_st --json
-millionaire provider enable my_st --dataset st_status --market SH --json
-millionaire provider sync my_st --start 2024-01-01 --end 2024-12-31 --json
+millionaire provider init my_source --dataset bars:1d --market SH,SZ --json
+millionaire provider check my_source --json
+millionaire provider register my_source --json
+millionaire provider enable my_source --dataset bars:1d --market SH --interval 1d --json
+millionaire provider sync my_source --dataset bars:1d --start 2024-01-01 --end 2024-12-31 --json
 ```
 
 字段语义与时间对齐规则见[数据集与 Provider](data-providers.md)，校验细则见[数据风洞](data-wind-tunnel.md)。

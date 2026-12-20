@@ -95,15 +95,69 @@ def test_panel_never_renders_a_token():
     assert "token" not in html.lower()
 
 
-def test_dataset_order_matches_the_contract():
+def test_panel_dataset_order_matches_the_contract():
     assert DATASET_ORDER[:6] == (
         "calendar",
         "security_list",
         "bars:1d",
+        "bars:30m",
         "st_status",
         "limit_price",
-        "adj_factor",
     )
+
+
+def test_panel_offers_ghost_connect_or_switch_only_when_not_owned():
+    listing = _listing()
+    html = _html(provider_panel(listing))
+    assert "接入" in html
+    assert "/system/datasource/provider/connect" in html
+    assert "q-btn q-btn--sm q-btn--ghost" in html
+
+    switched = _listing(enabled={"st_status|SH|-": "other_st"})
+    html = _html(provider_panel(switched))
+    assert "切换" in html and "接入" in html
+
+    owned = _listing(
+        enabled={"st_status|SH|-": "good_st", "st_status|SZ|-": "good_st"}
+    )
+    assert "/system/datasource/provider/connect" not in _html(provider_panel(owned))
+
+    stale = _html(provider_panel(_listing("STALE")))
+    assert "/system/datasource/provider/connect" not in stale
+
+
+def test_connect_from_form_reuses_switch_service(monkeypatch):
+    from quantide.service import provider_switch
+    from quantide.web.pages.provider_panel import connect_from_form
+
+    monkeypatch.setattr(
+        provider_switch,
+        "connect_provider",
+        lambda provider_id: {
+            "status": "succeeded",
+            "enabled_keys": ["bars:1d|SH|1d"],
+            "factor_rebase": {"assets": [{"asset": "600000.SH", "multiplier": 2.0}]},
+            "sync_task": {"task_id": "task-9"},
+        },
+    )
+    monkeypatch.setattr(provider_switch, "clear_preview_cache", lambda: None)
+    message = connect_from_form("good_st")
+    assert "已接入 good_st" in message
+    assert "复权因子" in message and "task-9" in message
+
+    monkeypatch.setattr(
+        provider_switch,
+        "connect_provider",
+        lambda provider_id: {
+            "status": "failed",
+            "error": "缺少必需数据集 calendar",
+            "rolled_back": True,
+            "sync_task": None,
+        },
+    )
+    failed = connect_from_form("good_st")
+    assert failed.startswith("接入失败")
+    assert "缺少必需数据集 calendar" in failed and "已回滚" in failed
 
 
 def test_enable_from_form_rejects_unknown_provider(tmp_path, monkeypatch):

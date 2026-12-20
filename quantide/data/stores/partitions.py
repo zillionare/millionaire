@@ -11,6 +11,7 @@ import pandas as pd
 import polars as pl
 
 from quantide.core.atomic_files import write_parquet
+from quantide.data.schema_projection import project_schema as _project_schema
 from quantide.data.store_lock import locked_store
 
 
@@ -268,6 +269,7 @@ class PartitionOperations:
             partition_dir.mkdir(parents=True, exist_ok=True)
             output_file = partition_dir / "part-0.parquet"
             write_df = combined.collect()
+            write_df = _project_schema(write_df, getattr(self, "_write_schema", None))
             for level in levels:
                 if level in write_df.columns:
                     write_df = write_df.drop(level)

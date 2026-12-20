@@ -192,6 +192,25 @@ def _append_source_errors(result: Any, errors: ErrorRecord) -> Any:
     return result
 
 
+def _exclude_provider_owned_pandas(frame: pd.DataFrame, dataset: str) -> pd.DataFrame:
+    """Drop rows already owned by an enabled extension provider.
+
+    Built-in sources must stop writing provider-owned slices while leaving
+    other markets to the built-in fetcher.  The local store is shared, so the
+    provider's rows remain untouched in the same files.
+    """
+    from quantide.data.datasets.ownership import market_of, provider_owned_markets
+
+    owned = provider_owned_markets(dataset)  # type: ignore[arg-type]
+    if not owned or frame is None or len(frame) == 0 or "asset" not in frame.columns:
+        return frame
+    markets = frame["asset"].astype(str).map(market_of)
+    keep = ~markets.isin(owned).to_numpy(dtype=bool)
+    if keep.all():
+        return frame
+    return frame.loc[keep].reset_index(drop=True)
+
+
 def _empty_source_result(empty: Any, errors: ErrorRecord) -> Any:
     if isinstance(empty, tuple):
         return empty[0], [*errors, *(empty[1] or [])]
@@ -497,10 +516,16 @@ class MultiSourceDataFetcher:
     ) -> tuple[pd.DataFrame, ErrorRecord]:
         result = self._call(stage, method, *args, empty=(pd.DataFrame(), []), **kwargs)
         if isinstance(result, pd.DataFrame):
-            return result, []
-        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], pd.DataFrame):
-            return result[0], result[1]
-        raise TypeError(f"{stage}.{method} returned an invalid historical data result")
+            frame, errors = result, []
+        elif isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], pd.DataFrame):
+            frame, errors = result[0], result[1]
+        else:
+            raise TypeError(f"{stage}.{method} returned an invalid historical data result")
+        if stage == "daily_bars":
+            frame = _exclude_provider_owned_pandas(frame, "bars:1d")
+        elif stage == "minute_bars":
+            frame = _exclude_provider_owned_pandas(frame, "bars:30m")
+        return frame, errors
 
     # ------------------------------------------------------------------
     # 日线与辅助字段
@@ -528,7 +553,10 @@ class MultiSourceDataFetcher:
         )
 
     def fetch_stock_list(self) -> pd.DataFrame | None:
-        return cast(pd.DataFrame | None, self._call("stock_list", "fetch_stock_list", empty=None))
+        frame = cast(pd.DataFrame | None, self._call("stock_list", "fetch_stock_list", empty=None))
+        if frame is None or not isinstance(frame, pd.DataFrame) or frame.empty:
+            return frame
+        return _exclude_provider_owned_pandas(frame, "security_list")
 
     def fetch_adjust_factor(
         self, dates: Iterable[datetime.date] | datetime.date

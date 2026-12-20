@@ -409,7 +409,7 @@ def test_ai_enable_provider_tool_returns_consistency_report(
     directory, previous = _setup_second_provider(tmp_path, monkeypatch)
     try:
         register_provider("dual_bars", directory=directory)
-        assert "enable_provider" in ai_provider_tools.TOOL_HANDLERS
+        assert "enable_provider" not in ai_provider_tools.TOOL_HANDLERS
         result = ai_provider_tools.execute_tool(
             "enable_provider",
             {
@@ -419,9 +419,15 @@ def test_ai_enable_provider_tool_returns_consistency_report(
                 "interval": "30m",
             },
         )
-        assert result["ok"] is True
-        assert result["key"] == "bars:30m|SH|30m"
-        assert result["consistency"]["status"] == "WARN"
+        assert result["ok"] is False
+        assert result["code"] == "unknown_tool"
+        from quantide.service.provider_service import enable_with_consistency
+
+        key, consistency = enable_with_consistency(
+            "dual_bars", dataset="bars:30m", market="SH", interval="30m", directory=directory
+        )
+        assert key == "bars:30m|SH|30m"
+        assert consistency["status"] == "WARN"
     finally:
         set_app_config_dir_override(previous)
 

@@ -41,7 +41,12 @@ from quantide.web.components.data_source_comparison import (
     tushare_homepage_link,
 )
 from quantide.web.layouts.main import MainLayout
-from quantide.web.pages.provider_panel import enable_from_form, provider_listing, provider_panel
+from quantide.web.pages.provider_panel import (
+    connect_from_form,
+    enable_from_form,
+    provider_listing,
+    provider_panel,
+)
 from quantide.web.pages.system._flash import flash_banner, flash_banners
 from quantide.web.theme import AppTheme
 
@@ -152,7 +157,7 @@ def _build_config_card(config: dict[str, Any], *, viewer_is_admin: bool = True) 
     mode = config.get("minute30_mode") or "example_pool"
     source = "Tushare Pro" if str(config.get("tushare_token") or "").strip() else "BaoStock"
     choices = (
-        ("example_pool", "仅示例股票（约 30 只）"),
+        ("example_pool", "示例标的（完成后后台补齐全部沪深）"),
         ("all_shsz", "全部沪深股票"),
         ("none", "不自动下载"),
     )
@@ -296,6 +301,34 @@ async def enable_provider(req: Request) -> Any:
     config = await run_blocking(_load_datasource_config)
     listing = await run_blocking(provider_listing)
     failed = message.startswith("启用失败")
+    return _render_page(
+        req,
+        config,
+        success_message=None if failed else message,
+        error_message=message if failed else None,
+        listing=listing,
+    )
+
+
+@rt("/provider/connect", methods=["POST"])
+async def connect_provider(req: Request) -> Any:
+    """Preflight, rebase factors, enable and append-sync from the data-source page."""
+    from quantide.service.background import run_blocking
+    from quantide.web.pages.system._auth import require_admin
+
+    denied = require_admin(req)
+    if denied is not None:
+        return denied
+    form = await req.form()
+    provider_id = str(form.get("provider_id", "")).strip()
+    if not provider_id:
+        config = await run_blocking(_load_datasource_config)
+        listing = await run_blocking(provider_listing)
+        return _render_page(req, config, error_message="缺少要接入的自定义数据源", listing=listing)
+    message = await run_blocking(connect_from_form, provider_id)
+    config = await run_blocking(_load_datasource_config)
+    listing = await run_blocking(provider_listing)
+    failed = message.startswith("接入失败")
     return _render_page(
         req,
         config,

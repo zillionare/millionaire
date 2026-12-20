@@ -21,13 +21,7 @@ import polars as pl
 
 from quantide.data.datasets.schema import DatasetId
 
-REQUIRED_DATASETS_1M: tuple[DatasetId, ...] = (
-    "bars:1d",
-    "security_list",
-    "st_status",
-    "limit_price",
-    "adj_factor",
-)
+REQUIRED_DATASETS_1M: tuple[DatasetId, ...] = ("bars:1d", "security_list")
 DEFAULT_MONTH_WINDOW = 60
 MIN_RANK_SAMPLE = 2
 

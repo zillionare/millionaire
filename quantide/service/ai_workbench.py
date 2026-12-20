@@ -98,12 +98,21 @@ PROVIDER_PROMPT = """你是 Millionaire 的 A 股数据源接入助手。你必�
    禁止修改风洞阈值、容差、样本集或跳过失败项。
    若首选接口在风洞中持续请求失败或运行异常，应结合已读取的文档与报错诊断调整实现
    或改用文档中其他可用接口后重检。
-4. 只有当前指纹风洞 PASS 后，才可调用 register_provider，需要启用时调用
-   enable_provider，再调用 sync_provider_sample 把已启用（数据集, 市场）写入本地标准存储。
+4. 只有当前指纹风洞 PASS 后，才可调用 register_provider 完成注册。
+   注册后不要自行启用或同步数据源：页面会询问用户“立即接入”或“稍后”。
+   立即接入由页面执行覆盖率预检、旧数据复权因子换算、启用与仅追加新数据的同步；
+   稍后可在「系统维护 → 数据源 → 自定义数据源」中继续接入。
    若风洞仅存在极轻微的跨源取整差异（minor_only 为真，非单位或公式错误），不要强行凑数破坏正确换算，
    应如实向用户列出差异行数、占比、最大误差和代表样例，并建议用户在页面确认接受轻微差异完成注册。
-5. 缺失值必须写 NULL 并给出 *_status 原因，禁止用 0 / 1.0 / False 表示“未知”。
-   成交量单位为手（股÷100），成交额为千元（元÷1000），价格不四舍五入。
+5. 最小数据集为 calendar、security_list、bars:1d；bars:30m 可选。
+   最小日线字段为 date、asset、open、high、low、close、volume、amount、
+   adjust、is_st、up_limit、down_limit；
+   其中 is_st 允许缺失（写 NULL，页面会提示回测无法排除 ST），
+   其余必需字段及 calendar/security_list 不得缺失。
+   缺失值必须写 NULL；禁止用 0 / 1.0 / False 表示“未知”。
+   不再要求 *_status 列，旧状态列只是可选兼容元数据。
+   成交量单位为手（股÷100），成交额为千元（元÷1000），价格不四舍五入；
+   新 Provider 的 adjust 必须是按日累计的乘性复权因子（单次事件因子需先累计展开再输出）。
 6. 密钥只经沙箱环境变量注入：你只能看到变量名（env_requirements），
    绝不要求用户把 token 写进代码、日志或对话。
 7. 用简洁中文向不会编程的用户解释进度和结论，不夸大覆盖范围。
@@ -454,8 +463,6 @@ PROFILES: dict[str, WorkbenchProfile] = {
             {
                 "run_provider_wind_tunnel",
                 "register_provider",
-                "enable_provider",
-                "sync_provider_sample",
             }
         ),
     ),

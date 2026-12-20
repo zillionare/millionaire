@@ -21,7 +21,8 @@ def setup(asset_dir: Path):
     cfg.TIMEZONE = DEFAULT_TIMEZONE  # type: ignore[attr-defined]
     stock_list.load(asset_dir / "stock_list.parquet")
     daily_bars.connect(
-        asset_dir / "2024_bars_ext_cols.parquet", asset_dir / "baseline_calendar.parquet"
+        asset_dir / "canonical_2024_bars_ext_cols.parquet",
+        asset_dir / "baseline_calendar.parquet",
     )
 
 

@@ -157,19 +157,88 @@ def verify_samples(root: Path | None = None) -> SampleManifest:
     return manifest
 
 
+def _sample_file(
+    directory: Path, manifest: SampleManifest, dataset: DatasetId
+) -> pl.DataFrame | None:
+    item = manifest.datasets.get(dataset)
+    if item is None:
+        return None
+    return pl.read_parquet(directory / item.file)
+
+
+def _standard_bars_1d(
+    frame: pl.DataFrame, directory: Path, manifest: SampleManifest
+) -> pl.DataFrame:
+    """Assemble the 12-column minimum daily view from the legacy sample files.
+
+    The committed v3 sample splits adjust/limit/ST into separate files and does
+    not carry them on every historical bar.  Wind-tunnel comparisons need the
+    fields on the bar frame; a missing sample value stays NULL and means "no
+    oracle for this row", never an invented 1.0/False/0.
+    """
+    from quantide.data.datasets.schema import schema_for
+
+    columns = list(schema_for("bars:1d").columns)
+    result = frame.drop(
+        [
+            name
+            for name in ("price_status", "turnover_rate", "turnover_status")
+            if name in frame.columns
+        ]
+    )
+    sources: dict[str, tuple[DatasetId, tuple[str, ...]]] = {
+        "adjust": ("adj_factor", ("adjust",)),
+        "up_limit": ("limit_price", ("up_limit", "down_limit")),
+        "down_limit": ("limit_price", ("up_limit", "down_limit")),
+        "is_st": ("st_status", ("is_st",)),
+    }
+    for target, (dataset, fields) in sources.items():
+        if target in result.columns:
+            continue
+        extra = _sample_file(directory, manifest, dataset)
+        if extra is None or "date" not in extra.columns or "asset" not in extra.columns:
+            result = result.with_columns(
+                pl.lit(None, dtype=schema_for("bars:1d").columns[target]).alias(target)
+            )
+            continue
+        selected = [name for name in ("date", "asset", *fields) if name in extra.columns]
+        result = result.join(
+            extra.select(selected).unique(["date", "asset"], keep="last"),
+            on=["date", "asset"],
+            how="left",
+        )
+    extras = [name for name in ("sec_type", "case", "layer") if name in result.columns]
+    return result.select([*columns, *extras])
+
+
+def _standard_bars_30m(frame: pl.DataFrame) -> pl.DataFrame:
+    """Project the 30-minute sample onto date/asset/OHLCV/amount."""
+    from quantide.data.datasets.schema import schema_for
+
+    columns = list(schema_for("bars:30m").columns)
+    result = frame.drop([name for name in ("price_status",) if name in frame.columns])
+    if "amount" not in result.columns:
+        result = result.with_columns(pl.lit(None, dtype=pl.Float64).alias("amount"))
+    extras = [name for name in ("sec_type", "case", "layer") if name in result.columns]
+    return result.select([*columns, *extras])
+
+
 def read_sample(
     dataset: DatasetId,
     root: Path | None = None,
     *,
     layer: str | None = None,
 ) -> pl.DataFrame:
-    """Read one sample dataset, optionally filtered to a single layer."""
+    """Read one sample dataset in its current canonical comparison shape."""
     directory = root or bundled_sample_dir()
     manifest = load_manifest(directory)
-    item = manifest.datasets.get(dataset)
-    if item is None:
+    frame = _sample_file(directory, manifest, dataset)
+    if frame is None:
         return pl.DataFrame()
-    frame = pl.read_parquet(directory / item.file)
+    if dataset == "bars:1d":
+        frame = _standard_bars_1d(frame, directory, manifest)
+    elif dataset == "bars:30m":
+        frame = _standard_bars_30m(frame)
     if layer and "layer" in frame.columns:
         frame = frame.filter(pl.col("layer") == layer)
     return frame

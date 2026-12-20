@@ -142,7 +142,7 @@ _V05_002_EVIDENCE: dict[str, tuple[str, ...]] = {
     ),
     "AC-5217": _nodes(
         f"{_S}/test_ai_provider_tools.py",
-        "test_tool_set_is_exactly_the_five_provider_tools",
+        "test_tool_set_is_exactly_the_four_provider_tools",
         "test_no_shell_path_or_url_tool_is_exposed",
         "test_wind_tunnel_passes_a_correct_provider",
         "test_tools_never_place_a_token_in_the_result",

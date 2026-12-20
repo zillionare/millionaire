@@ -159,14 +159,7 @@ def _strategy(minutes, daily, assets, **overrides):
 def test_contract_declares_30m_and_the_full_dataset_set():
     assert LightGBM30mStrategy.BAR_INTERVAL == "30m"
     assert LightGBM30mStrategy.STRATEGY_ID == "LightGBM30mStrategy"
-    assert set(REQUIRED_DATASETS_30M) == {
-        "bars:1d",
-        "bars:30m",
-        "security_list",
-        "st_status",
-        "limit_price",
-        "adj_factor",
-    }
+    assert set(REQUIRED_DATASETS_30M) == {"bars:1d", "bars:30m", "security_list"}
 
 
 def test_default_pool_is_the_example_pool():

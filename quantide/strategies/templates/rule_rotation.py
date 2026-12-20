@@ -25,7 +25,7 @@ class RuleRotationStrategy(BaseStrategy):
     VERSION = "1.0.0"
     DISPLAY_NAME = "多标的动量轮动模板"
     fill_mode = "next_open"
-    REQUIRED_DATASETS = ("bars:1d", "security_list", "st_status", "limit_price", "adj_factor")
+    REQUIRED_DATASETS = ("bars:1d", "security_list")
     PARAMS: dict[str, Any] = {
         "pool": ["600519.SH", "000001.SZ", "600036.SH"],
         "top_k": 2,

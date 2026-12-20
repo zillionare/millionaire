@@ -80,4 +80,36 @@ def url_confirmation_panel(session: dict[str, Any]) -> Any:
     )
 
 
-__all__ = ["url_confirmation_panel"]
+def confirm_pending_urls(
+    session_id: str,
+    action: str,
+    *,
+    configured: bool,
+    running: Any,
+    start_agent: Any,
+) -> str:
+    """Apply one URL-confirmation action after the page has checked admin scope."""
+    from quantide.service import source_url_confirm as confirm
+    from quantide.service.ai_studio_store import append_message, get_session, update_session
+
+    session = get_session(session_id)
+    if not session:
+        return ""
+    if action == "diagnose":
+        return confirm.diagnose_pending(session_id)
+    if action == "reject":
+        confirm.reject_pending(session_id)
+        update_session(session_id, status="cancelled")
+        append_message(
+            session_id,
+            "assistant",
+            "已中止：没有读取该网址，也未生成或修改数据源。",
+        )
+        return "rejected"
+    message, _ = confirm.approve_pending(session_id)
+    if message and configured and not running(session_id):
+        start_agent(session_id, message, resume=True)
+    return "approved"
+
+
+__all__ = ["confirm_pending_urls", "url_confirmation_panel"]

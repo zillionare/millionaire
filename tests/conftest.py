@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
+import polars as pl
 import pyarrow.parquet as pq
 import pytest
 
@@ -72,12 +73,23 @@ def clean_failed_tasks(db):
     db.execute("DELETE FROM retry_logs")
 
 
+def _write_canonical_bars_copy(source: Path, target: Path) -> None:
+    """Copy a legacy bars fixture in the current 12-column daily schema."""
+    from quantide.data.datasets.schema import schema_for
+    from quantide.data.schema_projection import project_schema
+
+    frame = pl.read_parquet(source).with_columns(pl.col("date").cast(pl.Date))
+    project_schema(frame, dict(schema_for("bars:1d").columns)).write_parquet(target)
+
+
 @pytest.fixture(scope="session")
 def asset_dir():
     with tempfile.TemporaryDirectory() as tmpdir:
         src = Path(__file__).parent / "assets"
         dst = Path(tmpdir) / "assets"
         shutil.copytree(src, dst)
+        for name in ("2024_bars.parquet", "2024_bars_ext_cols.parquet"):
+            _write_canonical_bars_copy(dst / name, dst / f"canonical_{name}")
         stock_list_src = (
             Path(__file__).resolve().parent.parent
             / "tests"

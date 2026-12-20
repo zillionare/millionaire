@@ -663,6 +663,197 @@ def test_provider_accept_button_is_ghost_and_hidden_once_accepted(tmp_path, monk
         set_app_config_dir_override(previous)
 
 
+def test_provider_connect_panel_offers_immediate_or_defer_with_warnings_and_blocker(
+    tmp_path, monkeypatch
+) -> None:
+    from quantide.config.paths import set_app_config_dir_override
+    from quantide.data.datasets.provider_coverage import ST_WARNING_MISSING
+    from quantide.service import provider_service, provider_switch
+    from quantide.web.pages.factors_studio import _provider_connect_panel_for_test
+
+    previous = set_app_config_dir_override(tmp_path)
+    try:
+        session = {
+            "session_id": "s1",
+            "artifact_kind": "data_provider",
+            "active_factor_id": "ai_st",
+        }
+        monkeypatch.setattr(
+            provider_service,
+            "list_providers_isolated",
+            lambda *_a, **_k: {
+                "providers": [{"provider_id": "ai_st", "status": "PASS"}]
+            },
+        )
+        monkeypatch.setattr(provider_switch, "latest_switch", lambda *_a, **_k: None)
+        monkeypatch.setattr(
+            provider_switch,
+            "preview_provider",
+            lambda *_a, **_k: {
+                "status": "ok",
+                "coverage": {
+                    "approved": True,
+                    "warning_texts": [ST_WARNING_MISSING],
+                },
+                "factor": {"ok": True, "assets": []},
+            },
+        )
+        panel = _provider_connect_panel_for_test(session, [], False)
+        html = to_xml(panel)
+        assert "立即接入" in html and "稍后切换" in html
+        assert "回测无法排除 ST，策略与实际投资行为可能不一致" in html
+        assert "q-btn q-btn--sm q-btn--ghost" in html
+        assert "onsubmit=" in html
+        assert "/factors/studio/sessions/s1/provider/connect" in html
+        assert "/factors/studio/sessions/s1/provider/defer" in html
+
+        monkeypatch.setattr(
+            provider_switch,
+            "preview_provider",
+            lambda *_a, **_k: {
+                "status": "ok",
+                "coverage": {
+                    "approved": False,
+                    "blocking_reasons": ["缺少必需数据集 calendar"],
+                    "warning_texts": [],
+                },
+                "factor": {"ok": True, "assets": []},
+            },
+        )
+        blocked = to_xml(_provider_connect_panel_for_test(session, [], False))
+        assert "不能接入" in blocked and "缺少必需数据集 calendar" in blocked
+        assert "/provider/connect" not in blocked
+        assert "/provider/defer" in blocked
+
+        monkeypatch.setattr(
+            provider_switch,
+            "latest_switch",
+            lambda *_a, **_k: {"status": "deferred"},
+        )
+        assert _provider_connect_panel_for_test(session, [], False) is None
+
+        monkeypatch.setattr(
+            provider_switch,
+            "latest_switch",
+            lambda *_a, **_k: {"status": "succeeded"},
+        )
+        assert _provider_connect_panel_for_test(session, [], False) is None
+
+        monkeypatch.setattr(
+            provider_service,
+            "list_providers_isolated",
+            lambda *_a, **_k: {
+                "providers": [{"provider_id": "ai_st", "status": "FAIL"}]
+            },
+        )
+        assert _provider_connect_panel_for_test(session, [], False) is None
+    finally:
+        set_app_config_dir_override(previous)
+
+
+def test_provider_connect_and_defer_routes_report_in_chat(monkeypatch) -> None:
+    from quantide.service import provider_switch
+    from quantide.service.ai_studio_store import list_messages
+
+    with system_settings_e2e_session() as session:
+        created = create_session("数据源", artifact_kind="data_provider")
+        sid = str(created["session_id"])
+        append_message(sid, "user", "接入数据源")
+        append_message(
+            sid,
+            "assistant",
+            "",
+            step_cards=[{"stage": "register", "provider_id": "ai_st", "status": "passed"}],
+        )
+        update_session(sid, status="completed", active_factor_id="ai_st")
+
+        def _connect(provider_id, **_kwargs):
+            assert provider_id == "ai_st"
+            return {
+                "status": "succeeded",
+                "enabled_keys": ["bars:1d|SH|1d"],
+                "factor_rebase": {
+                    "assets": [{"asset": "600000.SH", "multiplier": 2.0}],
+                },
+                "coverage": {"warning_texts": ["回测无法排除 ST，策略与实际投资行为可能不一致"]},
+                "sync_task": {"task_id": "task-1", "launched": True},
+            }
+
+        monkeypatch.setattr(provider_switch, "connect_provider", _connect)
+        monkeypatch.setattr(provider_switch, "clear_preview_cache", lambda: None)
+        response = session.client.post(
+            f"/factors/studio/sessions/{sid}/provider/connect",
+            follow_redirects=False,
+        )
+        assert response.status_code == 303
+        content = str(list_messages(sid)[-1]["content"])
+        assert "已接入 ai_st" in content and "复权因子" in content
+        assert "task-1" in content and "回测无法排除 ST" in content
+
+        response = session.client.post(
+            f"/factors/studio/sessions/{sid}/provider/defer",
+            follow_redirects=False,
+        )
+        assert response.status_code == 303
+        deferred = str(list_messages(sid)[-1]["content"])
+        assert "稍后切换" in deferred and "自定义数据源" in deferred
+        assert provider_switch.latest_switch("ai_st")["status"] == "deferred"
+
+
+def test_provider_connect_route_denies_non_admin_without_writing() -> None:
+    import asyncio
+
+    from quantide.service.ai_studio_store import list_messages
+    from quantide.web.pages import studio_provider_connect
+
+    class _Req:
+        scope: dict = {}
+
+    with system_settings_e2e_session():
+        created = create_session("数据源", artifact_kind="data_provider")
+        sid = str(created["session_id"])
+        append_message(sid, "user", "接入数据源")
+        response = asyncio.run(studio_provider_connect.connect_response(sid, _Req()))
+        assert response.status_code == 403
+        messages = list_messages(sid)
+        assert all("已接入" not in str(row.get("content") or "") for row in messages)
+
+
+def test_provider_connect_route_reports_provider_error_in_chat(monkeypatch) -> None:
+    from quantide.service import provider_switch
+    from quantide.service.ai_studio_store import list_messages
+
+    with system_settings_e2e_session() as session:
+        created = create_session("数据源", artifact_kind="data_provider")
+        sid = str(created["session_id"])
+        append_message(sid, "user", "接入数据源")
+        append_message(
+            sid,
+            "assistant",
+            "",
+            step_cards=[{"stage": "register", "provider_id": "ai_st", "status": "passed"}],
+        )
+        update_session(sid, status="completed", active_factor_id="ai_st")
+        monkeypatch.setattr(
+            provider_switch,
+            "connect_provider",
+            lambda *_a, **_k: {
+                "status": "failed",
+                "error": "缺少必需数据集 calendar",
+                "rolled_back": True,
+            },
+        )
+        monkeypatch.setattr(provider_switch, "clear_preview_cache", lambda: None)
+        response = session.client.post(
+            f"/factors/studio/sessions/{sid}/provider/connect",
+            follow_redirects=False,
+        )
+        assert response.status_code == 303
+        content = str(list_messages(sid)[-1]["content"])
+        assert "接入失败" in content and "缺少必需数据集 calendar" in content
+        assert "已回滚" in content
+
+
 def test_provider_accept_route_requires_admin_and_records_confirmation(tmp_path, monkeypatch) -> None:
     from quantide.service import provider_service
     from quantide.service.ai_studio_store import list_messages
@@ -711,6 +902,39 @@ def test_provider_accept_route_requires_admin_and_records_confirmation(tmp_path,
         messages = list_messages(sid)
         assert "已确认接受 ai_st" in str(messages[-1]["content"])
         assert "4 行差异" in str(messages[-1]["content"])
+
+
+def test_provider_accept_route_reports_provider_error_in_chat(tmp_path, monkeypatch) -> None:
+    from quantide.data.datasets.errors import ProviderError
+    from quantide.service import provider_service
+    from quantide.service.ai_studio_store import create_session, list_messages
+
+    with system_settings_e2e_session() as session:
+        created = create_session("数据源", artifact_kind="data_provider")
+        sid = str(created["session_id"])
+        append_message(sid, "user", "接入数据源")
+        append_message(
+            sid,
+            "assistant",
+            "",
+            step_cards=[{"stage": "wind_tunnel", "provider_id": "ai_st", "minor_only": True}],
+        )
+        update_session(sid, status="completed")
+        monkeypatch.setattr(
+            provider_service,
+            "accept_provider_differences",
+            lambda provider_id, **_kwargs: (_ for _ in ()).throw(
+                ProviderError("差异不止轻微取整，不能接受")
+            ),
+        )
+        response = session.client.post(
+            f"/factors/studio/sessions/{sid}/provider/accept-differences",
+            follow_redirects=False,
+        )
+        assert response.status_code == 303
+        messages = list_messages(sid)
+        assert "接受失败" in str(messages[-1]["content"])
+        assert "轻微取整" in str(messages[-1]["content"])
 
 
 def test_provider_accept_route_denies_non_admin_without_writing(tmp_path) -> None:

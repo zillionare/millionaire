@@ -79,6 +79,8 @@ class SyncParams:
     daily_refetch_dates: list[datetime.date] = field(default_factory=list)
     #: Entry point that created the task (e.g. the jobs-page one-off minute backfill).
     origin: str = ""
+    #: Owning provider when a switch/append sync task runs for an extension provider.
+    provider_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """转成可 JSON 序列化的字典。"""
@@ -93,6 +95,7 @@ class SyncParams:
             "stages": list(self.stages),
             "daily_refetch_dates": [day.isoformat() for day in self.daily_refetch_dates],
             "origin": self.origin,
+            "provider_id": self.provider_id,
         }
 
     @staticmethod
@@ -116,6 +119,7 @@ class SyncParams:
             stages=stages,
             daily_refetch_dates=refetch,
             origin=str(payload.get("origin") or ""),
+            provider_id=str(payload.get("provider_id") or ""),
         )
 
     def selected_stages(self) -> tuple[str, ...]:
@@ -135,6 +139,42 @@ def _publish(payload: dict[str, Any]) -> None:
         msg_hub.publish(topic=SYNC_PROGRESS_TOPIC, msg_content=payload)
     except Exception:  # pragma: no cover - 消息总线异常不影响同步
         pass
+
+
+def _next_daily_start(start: datetime.date) -> datetime.date:
+    """Start an append-only daily provider sync after the local last date."""
+    from quantide.data.datasets.store import read_daily_bars
+
+    try:
+        local = read_daily_bars()
+    except Exception:
+        return start
+    if local is None or local.is_empty():
+        return start
+    last = local["date"].max()
+    if isinstance(last, datetime.datetime):
+        last = last.date()
+    if isinstance(last, datetime.date):
+        return max(start, last + datetime.timedelta(days=1))
+    return start
+
+
+def _run_provider_sync(
+    provider_id: str, dataset: str, start: datetime.date, end: datetime.date
+) -> None:
+    from quantide.service.provider_sync import sync_provider_isolated
+
+    outcome = sync_provider_isolated(
+        provider_id,
+        start=start.isoformat(),
+        end=end.isoformat(),
+        datasets=[dataset],
+        data_home=None,
+    )
+    if not outcome.ok:
+        raise RuntimeError(
+            f"扩展数据源 {provider_id} 同步 {dataset} 失败：{outcome.error or outcome.status}"
+        )
 
 
 class DataSyncService:
@@ -211,6 +251,61 @@ class DataSyncService:
         """是否有任务在执行。"""
         with self._lock:
             return self._running_task_id is not None
+
+    @property
+    def running_task_id(self) -> str | None:
+        """Return the task id currently holding the shared runner, if any."""
+        with self._lock:
+            return self._running_task_id
+
+    def _provider_sync(self, dataset: str, params: SyncParams) -> bool:
+        """Route one dataset stage to every enabled extension provider.
+
+        Returns ``True`` when at least one extension provider owns ``dataset``.
+        Provider sync runs in its isolated child; append-only datasets start
+        after the last locally stored date so converted old rows are untouched.
+        """
+        from quantide.data.datasets.ownership import provider_owners_for
+
+        owners = provider_owners_for(dataset)  # type: ignore[arg-type]
+        if not owners:
+            return False
+        start = params.start_date
+        end = params.end_date
+        if dataset == "bars:1d":
+            start = _next_daily_start(start)
+            if start > end:
+                return True
+        for provider_id in owners:
+            _run_provider_sync(provider_id, dataset, start, end)
+        return True
+
+    @staticmethod
+    def _builtin_markets(stage: str) -> set[str]:
+        from quantide.data.fetchers.capabilities import SOURCE_CAPABILITIES
+        from quantide.data.fetchers.registry import get_data_fetcher
+
+        try:
+            fetcher = get_data_fetcher()
+            active = (
+                fetcher.active_sources_for(stage) if hasattr(fetcher, "active_sources_for") else []
+            )
+        except Exception:
+            active = []
+        markets: set[str] = set()
+        for name in active:
+            capability = SOURCE_CAPABILITIES.get(str(name))
+            if capability is not None:
+                markets.update(capability.exchanges)
+        return markets or {"SH", "SZ"}
+
+    def _all_builtin_markets_owned(self, dataset: str, stage: str) -> bool:
+        from quantide.data.datasets.ownership import provider_owned_markets
+
+        owned = provider_owned_markets(dataset)  # type: ignore[arg-type]
+        if not owned:
+            return False
+        return self._builtin_markets(stage) <= set(owned)
 
     def cancel(self, task_id: str | None = None) -> bool:
         """请求取消当前任务。
@@ -408,13 +503,16 @@ class DataSyncService:
         如果按本次同步的 ``start_date`` 拉取并覆盖，会把历史日历截断，
         导致 ``day_shift`` 在回测起始日附近算出错误的上一交易日。
         """
-        _ = params
+        if self._provider_sync("calendar", params):
+            return
         from quantide.data.models.calendar import calendar
 
         calendar.update()
 
     def _sync_stock_list(self, params: SyncParams) -> None:
         """同步证券主数据。"""
+        if self._provider_sync("security_list", params):
+            return
         from quantide.data.fetchers.registry import get_data_fetcher
         from quantide.data.models.stocks import stock_list
 
@@ -435,6 +533,9 @@ class DataSyncService:
         """
         from quantide.data.models.daily_bars import daily_bars
 
+        provider_owned = self._provider_sync("bars:1d", params)
+        if provider_owned and self._all_builtin_markets_owned("bars:1d", "daily_bars"):
+            return
         refetch = sorted(set(params.daily_refetch_dates))
         if refetch and params.selected_stages() == ("daily_bars",):
             # A field-upgrade window only refetches its stored dates explicitly;
@@ -548,6 +649,9 @@ class DataSyncService:
 
     def _sync_minute_bars(self, params: SyncParams, task_id: str | None = None) -> None:
         """Backfill supported minutes and evict only committed, verified intervals."""
+        provider_owned = self._provider_sync("bars:30m", params)
+        if provider_owned and self._all_builtin_markets_owned("bars:30m", "minute_bars"):
+            return
         if params.include_minute or params.minute_assets:
 
             def publish(payload: dict[str, Any]) -> None:

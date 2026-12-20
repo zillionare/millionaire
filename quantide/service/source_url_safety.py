@@ -42,7 +42,14 @@ def redact_url(url: str) -> str:
     host = parsed.hostname or ""
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    netloc = host + (f":{parsed.port}" if parsed.port and parsed.port != 443 else "")
+    # ``urlsplit`` defers port parsing; malformed or out-of-range ports raise
+    # here. Diagnostics must still render a redacted URL and report the syntax
+    # problem instead of turning the page into a 500.
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = host + (f":{port}" if port and port != 443 else "")
     query = "[已隐藏查询参数]" if parsed.query else ""
     fragment = "[已隐藏片段]" if parsed.fragment else ""
     return urlunsplit((parsed.scheme, netloc, parsed.path, query, fragment))
@@ -252,8 +259,8 @@ def diagnose_url(
 ) -> dict[str, Any]:
     """Collect available local facts and plain-language risk hints for one URL."""
     text = str(url or "").strip()
-    display = redact_url(text) if text else ""
     error = url_syntax_error(text)
+    display = redact_url(text) if text else ""
     parsed = None if error else urlsplit(text)
     host = (parsed.hostname or "") if parsed else ""
     risks = [f"网址不合规：{error}读取该网址会被拒绝。"] if error else []

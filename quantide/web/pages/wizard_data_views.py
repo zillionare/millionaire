@@ -194,7 +194,7 @@ def HistoryConfirmation(state: Any) -> Any:
         "baostock": "内置 BaoStock（未配置 Tushare，免 Token）",
     }
     minute_modes = {
-        "example_pool": "仅示例标的（约 30 只沪深标的、最近 1 年）",
+        "example_pool": "示例标的（约 30 只沪深标的、最近 1 年；完成后后台补齐全部沪深）",
         "all_shsz": "全部沪深标的（后台下载，可中断续传）",
         "none": "暂不下载（后续可在系统设置中打开）",
     }

@@ -18,6 +18,7 @@ from quantide.data.datasets.registry import (
     record_check,
 )
 from quantide.data.datasets.store import read_aux
+from quantide.data.datasets.schema import schema_for
 from quantide.service.provider_sync import SyncRefused, sync_provider
 from tests.support.provider_fixture import write_dataset_parquet
 
@@ -147,13 +148,18 @@ def _register_dataset(
 
 
 def _register_markets(
-    directory: Path, provider_id: str, dataset: str, markets: tuple[str, ...]
+    directory: Path,
+    provider_id: str,
+    dataset: str,
+    markets: tuple[str, ...],
+    interval: str | None = None,
 ) -> None:
     """Register a PASS matching the provider's declared markets exactly."""
     from quantide.data.datasets.ports import DatasetCapability
     from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
-    capabilities = (DatasetCapability(dataset=dataset, markets=markets),)
+    kwargs = {"interval": interval} if interval else {}
+    capabilities = (DatasetCapability(dataset=dataset, markets=markets, **kwargs),)
     source_hash = _current_hash(directory, provider_id)
     record_check(
         provider_id=provider_id,
@@ -351,25 +357,24 @@ def test_calendar_window_filters_returned_rows_without_changing_the_snapshot(env
         {"exchange": ["SSE"], "date": [dt.date(2020, 1, 2)], "is_open": [True]}
     )
     seed_snapshot.write_parquet(snapshot_path)
-    before_bytes = snapshot_path.read_bytes()
 
     full = sync_provider("cal_st", directory=directory)
     windowed = sync_provider(
         "cal_st", start="2024-01-01", end="2024-06-30", directory=directory
     )
-    # R-16: calendar is not written by provider sync, so rows_written is 0 and the
-    # result is marked not_writable, while rows_received reflects the narrowed window.
-    assert all(result.rows_written == 0 for result in full.results)
-    assert all("not_writable" in result.skipped for result in windowed.results)
+    assert full.results[0].rows_written > 0
+    assert windowed.results[0].rows_written > 0
     assert full.results[0].rows_received > windowed.results[0].rows_received > 0
-    assert snapshot_path.read_bytes() == before_bytes
-    # The window is a view of the same snapshot, so re-running it is stable.
+    merged = pl.read_parquet(snapshot_path)
+    assert dt.date(2020, 1, 2) in merged["date"].to_list()
+    assert merged["date"].max() >= dt.date(2024, 1, 1)
+    # The window is an upsert, so re-running it is stable.
+    before_again = snapshot_path.read_bytes()
     again = sync_provider(
         "cal_st", start="2024-01-01", end="2024-06-30", directory=directory
     )
-    assert all(result.rows_written == 0 for result in again.results)
-    assert again.results[0].rows_received == windowed.results[0].rows_received
-    assert snapshot_path.read_bytes() == before_bytes
+    assert again.results[0].rows_written > 0
+    assert snapshot_path.read_bytes() == before_again
 
 
 def test_out_of_market_rows_are_refused_not_written(env):
@@ -409,8 +414,8 @@ PROVIDER_PLUGIN = ProviderPlugin(
     assert frame.filter(pl.col("asset").str.ends_with(".SZ")).is_empty()
 
 
-def test_non_writable_dataset_reports_zero_rows(env):
-    """R-16: bars:30m is still not written by provider sync → not_writable."""
+def test_minute_dataset_is_written_to_the_minute_store(env):
+    """bars:30m is optional but writable; it lands in data/bars/minute30."""
     directory, _ = env
     _write(
         directory,
@@ -444,16 +449,18 @@ PROVIDER_PLUGIN = ProviderPlugin(
     _register_dataset(directory, "minute_st", "bars:30m", "30m")
     enable_provider("minute_st", dataset="bars:30m", market="SH", interval="30m")
     plan = sync_provider("minute_st", start="2024-01-01", end="2024-12-31", directory=directory)
-    assert all(result.rows_written == 0 for result in plan.results)
-    assert any("not_writable" in result.skipped for result in plan.results)
+    assert plan.results[0].rows_written > 0
+    assert "not_writable" not in plan.results[0].skipped
+    minute_root = env[1] / "data" / "bars" / "minute30"
+    assert any(minute_root.rglob("*.parquet"))
 
     from quantide.service.provider_sync import sync_provider_isolated
 
     outcome = sync_provider_isolated(
         "minute_st", start="2024-01-01", end="2024-12-31", directory=directory
     )
-    assert outcome.status == "not_writable"
-    assert outcome.ok is False
+    assert outcome.status == "succeeded"
+    assert outcome.ok is True
 
 
 def test_multi_slice_partial_failure_is_reported_not_succeeded(env):
@@ -572,7 +579,7 @@ PROVIDER_PLUGIN = ProviderPlugin(
     _register_dataset(directory, "bars_st", "bars:1d", "1d")
     enable_provider("bars_st", dataset="bars:1d", market="SH", interval="1d")
 
-    # Seed one existing partition row with auxiliary columns that must survive.
+    # Seed one existing partition row that the provider sync must upsert.
     root = daily_bars_root(market)
     target = root / "partition_key_year=2024" / "partition_key_month=05" / "part-0.parquet"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -590,14 +597,10 @@ PROVIDER_PLUGIN = ProviderPlugin(
                 "close": 1.0,
                 "volume": 1.0,
                 "amount": 1.0,
-                "price_status": "ok",
                 "adjust": 2.5,
                 "is_st": True,
                 "up_limit": 11.0,
                 "down_limit": 9.0,
-                "st_status": "ok",
-                "limit_status": "ok",
-                "adj_status": "ok",
             }
         ]
     ).with_columns(pl.col("date").cast(pl.Date)).write_parquet(target)
@@ -610,18 +613,17 @@ PROVIDER_PLUGIN = ProviderPlugin(
     assert result.rows_written_to_aux == 0
     assert "not_writable" not in result.skipped
 
-    # Existing aux columns survive while the daily core columns are updated.
+    # The incoming minimum daily row replaces the seeded row; the partition is
+    # rewritten in the single 12-column physical layout.
     stored = pl.read_parquet(target)
+    assert stored.columns == list(schema_for("bars:1d").columns)
     row = stored.filter(
         (pl.col("asset") == "600519.SH") & (pl.col("date") == existing_date)
     ).row(0, named=True)
-    assert row["adjust"] == 2.5
-    assert row["is_st"] is True
-    assert row["up_limit"] == 11.0
-    assert row["down_limit"] == 9.0
     expected = sample.filter(
         (pl.col("asset") == "600519.SH") & (pl.col("date") == existing_date)
     ).row(0, named=True)
+    assert row["adjust"] == expected["adjust"]
     assert row["close"] == expected["close"]
 
     # Real DailyBars reads the partitions back and built-in factors compute.
@@ -645,8 +647,71 @@ PROVIDER_PLUGIN = ProviderPlugin(
     assert features["close"].is_not_null().any()
 
 
-def test_daily_bars_scans_and_saves_across_mixed_partition_schemas(tmp_path):
-    """A wider provider-written month partition must not break Tushare scans or writes."""
+def test_asset_scope_is_enforced_even_when_provider_ignores_it(env):
+    """A one-asset sample sync must not write the provider's whole market."""
+    import datetime as dt
+
+    directory, market = env
+    sample = read_sample("bars:1d")
+    write_dataset_parquet(directory, "bars:1d", sample)
+    _write(
+        directory,
+        "leaky_bars",
+        """
+import pathlib
+
+import polars as pl
+from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+
+_HERE = pathlib.Path(__file__).resolve().parent
+
+
+def read(request: DatasetRequest) -> pl.DataFrame:
+    frame = pl.read_parquet(_HERE / "bars_1d.parquet")
+    if request.markets:
+        frame = frame.filter(
+            pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
+        )
+    # Deliberately ignore request.assets: the framework must still filter.
+    return frame
+
+
+PROVIDER_PLUGIN = ProviderPlugin(
+    provider_id="leaky_bars",
+    capabilities=(
+        DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d"),
+    ),
+    read=read,
+)
+""",
+    )
+    _register_markets(directory, "leaky_bars", "bars:1d", ("SH",), "1d")
+    enable_provider("leaky_bars", dataset="bars:1d", market="SH", interval="1d")
+
+    plan = sync_provider(
+        "leaky_bars",
+        start="2024-01-01",
+        end="2024-12-31",
+        assets=["600519.SH"],
+        directory=directory,
+    )
+    result = plan.results[0]
+    assert any(item.startswith("refused_assets:") for item in result.skipped)
+    frame = pl.read_parquet(
+        market
+        / "data"
+        / "bars"
+        / "daily"
+        / "partition_key_year=2024"
+        / "partition_key_month=05"
+        / "part-0.parquet"
+    )
+    assert set(frame["asset"].unique().to_list()) == {"600519.SH"}
+    assert frame.filter(pl.col("date") >= dt.date(2024, 1, 1)).height > 0
+
+
+def test_daily_bars_scans_and_saves_across_provider_and_legacy_schemas(tmp_path):
+    """Every read/write partition keeps the single 12-column physical schema."""
     import datetime as dt
 
     from quantide.data.models.daily_bars import DailyBars
@@ -741,4 +806,5 @@ def test_daily_bars_scans_and_saves_across_mixed_partition_schemas(tmp_path):
     reader._save_as_partition(incoming)
     nov_after = pl.read_parquet(nov_file).sort("date")
     assert nov_after.height == 2
-    assert nov_after.filter(pl.col("date") == dt.date(2025, 11, 3))["price_status"].item() == "ok"
+    assert nov_after.columns == list(schema_for("bars:1d").columns)
+    assert nov_after.filter(pl.col("date") == dt.date(2025, 11, 3))["adjust"].item() == 1.0

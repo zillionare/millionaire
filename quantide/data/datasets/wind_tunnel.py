@@ -412,11 +412,16 @@ def _l2_check(
             ),
             first,
         )
-    # External endpoints omit suspended days outright, so a missing suspended
-    # row is normal; a returned suspended row is still compared normally.
+    # External endpoints omit suspended/no-trade days outright.  A sample row
+    # with all-null OHLC is such a day; it is not a required key.  A returned
+    # all-null row is still contract-valid but carries no price to compare.
     missing_expected = expected
-    if dataset in {"bars:1d", "bars:30m"} and "price_status" in expected.columns:
-        missing_expected = expected.filter(pl.col("price_status").fill_null("") != "suspended")
+    if dataset in {"bars:1d", "bars:30m"}:
+        ohlc = [name for name in ("open", "high", "low", "close") if name in expected.columns]
+        if len(ohlc) == 4:
+            missing_expected = expected.filter(
+                ~pl.all_horizontal(pl.col(name).is_null() for name in ohlc)
+            )
     gaps = missing_keys(missing_expected, got, key_columns)
     reasons: list[str] = []
     if got.height < rows:

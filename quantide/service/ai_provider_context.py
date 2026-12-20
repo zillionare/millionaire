@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from quantide.data.datasets.schema import SCHEMAS, STATUS_VALUES
+from quantide.data.datasets.schema import SCHEMAS
 from quantide.service.ai_quote_selection import replacement_request
 
 REALTIME_GUIDANCE = """你说的是**实时行情**。历史数据插件不能为仿真账户提供实时报价。
@@ -65,14 +65,18 @@ def provider_contract() -> str:
         "禁止用占位代码、主动抛异常或导入时请求网络来探查接口。先用文档和已给列名实现，",
         "只在无法判定业务含义时询问用户，不让用户设计字段映射、环境变量或日期范围。",
         "DatasetRequest(dataset, markets=(), assets=(), start=None, end=None, interval=None)。",
+        "最小必需数据集为 calendar、security_list、bars:1d；可选 bars:30m。",
+        "is_st 可为空（页面会警告无法排除 ST）；",
+        "OHLCV、amount、adjust、up_limit、down_limit 缺失会被拒绝接入。",
         "风洞按声明逐市场并携带样本 assets 与起止日期范围请求；全量同步时 assets=() "
         "表示拉取该市场全部证券，不是零只。起止日期可为空，",
         "使用声明的真实覆盖范围。证券必须带后缀，如 600000.SH、000001.SZ、920001.BJ。",
         "比对行数为零时，核实市场、时间范围和证券格式；仍无可比数据则说明原因，不要反复试写。",
         'DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d")；',
-        'bars:30m 必须用 interval="30m"，date 是上海时间的收盘时刻。价格用原始未复权价。',
+        'bars:30m 必须用 interval="30m"，date 是上海时间的收盘时刻。',
+        "价格用原始未复权价；adjust 为按日累计乘性因子。",
         "schema_for(dataset).required_columns() 是方法；可用 empty_frame(dataset).schema。",
-        "仅支持以下数据集，? 表示可选列；状态取值：" + ", ".join(sorted(STATUS_VALUES)),
+        "仅支持以下数据集，? 表示可选列；缺失值写 NULL，禁止用 0/1.0/False 冒充未知。",
     ]
     for name, schema in SCHEMAS.items():
         columns = ", ".join(

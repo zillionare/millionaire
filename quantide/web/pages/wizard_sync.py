@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from quantide.service.minute30_plan import Minute30Request
 from quantide.web.pages.wizard_state import _set_download_error, _update_sync_status
 
-_background_tasks: set[asyncio.Task[None]] = set()
+_background_tasks: set[asyncio.Task[Any]] = set()
 #: Active owner token for the single 30-minute background download slot.
 _minute30_owner_id: str | None = None
 #: Active owner token for the single core initialization pipeline slot.
@@ -274,24 +274,39 @@ def _announce_minute30(request: object) -> None:
     )
 
 
-def _start_all_shsz_follow_up() -> bool:
-    """Continue the wizard's example-pool choice with a full background backfill."""
+async def _start_all_shsz_follow_up(
+    state: object, start: datetime.date, end: datetime.date
+) -> None:
+    """Continue the wizard's example-pool choice with a full background backfill.
+
+    The follow-up is awaited inside the same 30-minute phase so the wizard's
+    history catch-up cannot start while this task is still holding the shared
+    data-sync slot.
+    """
+    from quantide.service.minute30_plan import minute30_request
     from quantide.web.pages.system.jobs import MINUTE30_ORIGIN
 
-    started = start_minute30_background_sync(mode="all_shsz", origin=MINUTE30_ORIGIN)
-    if started:
-        wizard_state._sync_status["minute30_message"] = (
-            "示例标的 30 分钟线已下载完成，全部沪深标的 30 分钟线正在后台补齐"
-        )
-    return started
+    wizard_state._sync_status["minute30_message"] = (
+        "示例标的 30 分钟线已下载完成，全部沪深标的 30 分钟线正在后台补齐"
+    )
+    await _run_minute30_sync(
+        state,
+        start,
+        end,
+        minute30_request("all_shsz", end=end),
+        observe_timeout=None,
+        origin=MINUTE30_ORIGIN,
+        chain_all_shsz=False,
+    )
 
 
-async def _drive_minute30_job(task_id: str, owner_id: str, *, chain_all_shsz: bool = False) -> None:
-    """Run one detached 30-minute backfill job to completion without page-timeout cancellation.
+async def _drive_minute30_job(task_id: str, owner_id: str) -> bool:
+    """Run one detached 30-minute backfill job to completion.
 
-    ``chain_all_shsz`` continues the wizard's ``example_pool`` choice with the
-    full Shanghai/Shenzhen backfill once the sample pool succeeded and its owner
-    was released.  A failed or cancelled sample run never triggers the follow-up.
+    Returns ``True`` only when the underlying persisted task finished as
+    ``done``.  The caller decides whether to chain the all-market follow-up;
+    doing that here would release the phase before the follow-up starts and
+    reopen the race with the wizard's history catch-up.
     """
     status = wizard_state._sync_status
     succeeded = False
@@ -318,8 +333,7 @@ async def _drive_minute30_job(task_id: str, owner_id: str, *, chain_all_shsz: bo
             status["minute30_error"] = "30 分钟线未下载完成，可在数据任务中重试"
     finally:
         _release_minute30_owner(owner_id)
-        if succeeded and chain_all_shsz:
-            _start_all_shsz_follow_up()
+    return succeeded
 
 
 def _build_minute30_params(
@@ -363,6 +377,43 @@ def _build_minute30_params(
     )
 
 
+def _create_minute30_task(
+    state: object,
+    start: datetime.date,
+    end: datetime.date,
+    request: "Minute30Request",
+    origin: str,
+    owner_id: str,
+) -> Any | None:
+    epoch = getattr(state, "epoch", None)
+    history_start = getattr(state, "history_start_date", None)
+    try:
+        params = _build_minute30_params(
+            request, start, end, epoch=epoch, history_start=history_start
+        )
+        if origin:
+            params.origin = origin
+        return data_sync_service.create_task(params)
+    except Exception:
+        logger.exception("创建 30 分钟线下载任务失败；核心初始化不受影响")
+        if _minute30_owner_id == owner_id:
+            wizard_state._sync_status["minute30_error"] = "30 分钟线未下载完成，可在数据任务中重试"
+        return None
+
+
+async def _observe_minute30_job(
+    job: asyncio.Task[bool], observe_timeout: float | None
+) -> bool | None:
+    """Return completion, or None when the page stops observing a live job."""
+    if observe_timeout is None:
+        return await job
+    try:
+        return await asyncio.wait_for(asyncio.shield(job), timeout=observe_timeout)
+    except TimeoutError:
+        logger.info("30 分钟线后台下载仍在继续运行（页面已停止阻塞等待）")
+        return None
+
+
 async def _run_minute30_sync(
     state: object,
     start: datetime.date,
@@ -393,39 +444,21 @@ async def _run_minute30_sync(
             return
     elif _minute30_owner_id == owner_id:
         _announce_minute30(request)
-    status = wizard_state._sync_status
-    epoch = getattr(state, "epoch", None)
-    history_start = getattr(state, "history_start_date", None)
-    try:
-        params = _build_minute30_params(
-            request, start, end, epoch=epoch, history_start=history_start
-        )
-        if origin:
-            params.origin = origin
-        task = data_sync_service.create_task(params)
-    except Exception:
-        logger.exception("创建 30 分钟线下载任务失败；核心初始化不受影响")
-        if _minute30_owner_id == owner_id:
-            status["minute30_error"] = "30 分钟线未下载完成，可在数据任务中重试"
+    task = _create_minute30_task(state, start, end, request, origin, owner_id)
+    if task is None:
         _release_minute30_owner(owner_id)
         return
 
-    def _on_job_done(done_task: asyncio.Task[None]) -> None:
+    def _on_job_done(done_task: asyncio.Task[bool]) -> None:
         _background_tasks.discard(done_task)
         _release_minute30_owner(owner_id)
 
-    job = asyncio.create_task(
-        _drive_minute30_job(task.task_id, owner_id, chain_all_shsz=chain_all_shsz)
-    )
+    job = asyncio.create_task(_drive_minute30_job(task.task_id, owner_id))
     _background_tasks.add(job)
     job.add_done_callback(_on_job_done)
-    if observe_timeout is None:
-        await job
-        return
-    try:
-        await asyncio.wait_for(asyncio.shield(job), timeout=observe_timeout)
-    except TimeoutError:
-        logger.info("30 分钟线后台下载仍在继续运行（页面已停止阻塞等待）")
+    completed = await _observe_minute30_job(job, observe_timeout)
+    if completed and chain_all_shsz:
+        await _start_all_shsz_follow_up(state, start, end)
 
 
 def minute30_status_payload() -> dict[str, Any]:
@@ -471,6 +504,45 @@ def sync_should_finish() -> bool:
     return not bool(status.get("minute30_running"))
 
 
+def _wizard_sync_window(
+    state: object, start_date: datetime.date | None, end: datetime.date
+) -> tuple[datetime.date, datetime.date, bool]:
+    epoch = getattr(state, "epoch", None) or get_settings().epoch
+    history_start = getattr(state, "history_start_date", None)
+    start = min(start_date or history_start or epoch, end)
+    effective_start = max(start, epoch)
+    return start, effective_start, effective_start > epoch
+
+
+async def _run_minute30_phase(
+    state: object,
+    start: datetime.date,
+    end: datetime.date,
+    minute_request: "Minute30Request",
+    minute_owner: str | None,
+) -> None:
+    if minute_owner is None:
+        return
+    from quantide.web.pages.system.jobs import MINUTE30_ORIGIN
+
+    mode = str(getattr(minute_request, "mode", "") or "")
+    _update_sync_status(
+        95,
+        "核心数据下载完成",
+        "核心数据下载完成，正在补齐 30 分钟线",
+    )
+    await _run_minute30_sync(
+        state,
+        start,
+        end,
+        minute_request,
+        observe_timeout=None,
+        owner_id=minute_owner,
+        origin=MINUTE30_ORIGIN if mode == "all_shsz" else "",
+        chain_all_shsz=mode == "example_pool",
+    )
+
+
 async def _run_data_sync(
     start_date: datetime.date | None = None,
     app: object | None = None,
@@ -498,9 +570,7 @@ async def _run_data_sync(
         end = published_history_end(raw_end) or raw_end
         # The window is clipped to the shared history floor (epoch when the saved
         # history start precedes it) so wizard, settings and scheduled jobs agree.
-        epoch = getattr(state, "epoch", None) or get_settings().epoch
-        start = min(start_date or state.history_start_date or epoch, end)
-        effective_start = max(start, epoch)
+        start, effective_start, catch_up = _wizard_sync_window(state, start_date, end)
         params = SyncParams(
             effective_start,
             end,
@@ -516,25 +586,19 @@ async def _run_data_sync(
         # external owner (e.g. System Settings) keeps its status untouched.
         minute_request = clamp_request(
             _minute30_request(state),
-            epoch=epoch,
+            epoch=getattr(state, "epoch", None) or get_settings().epoch,
             history_start=getattr(state, "history_start_date", None),
         )
         minute_owner = _claim_minute30_for_request(minute_request)
         try:
+            # Wait for the whole 30-minute phase (including the example-pool
+            # all-market follow-up) before starting the history catch-up.
+            await _run_minute30_phase(state, start, end, minute_request, minute_owner)
             _update_sync_status(100, "初始化数据下载完成", "初始化数据下载完成", completed=True)
             # Only when this run started later than the configured history floor
             # is earlier history still missing, so the background maintenance
             # catch-up pass must take over the backfill immediately.
-            await _complete_first_install(app, catch_up=effective_start > epoch)
-            if minute_owner is not None:
-                await _run_minute30_sync(
-                    state,
-                    start,
-                    end,
-                    minute_request,
-                    owner_id=minute_owner,
-                    chain_all_shsz=getattr(minute_request, "mode", "") == "example_pool",
-                )
+            await _complete_first_install(app, catch_up=catch_up)
         except BaseException:
             if minute_owner is not None:
                 _release_minute30_owner(minute_owner)

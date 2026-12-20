@@ -8,7 +8,7 @@ SQEP 是本项目统一行情数据约定的名称，涵盖字段、证券编码
 
 | 数据 | 内置/扩展来源 | 范围与前提 |
 | --- | --- | --- |
-| 证券列表、交易日历、日线及辅助字段 | Tushare / BaoStock（内置）及自定义 [Dataset Provider](data-providers.md) | Tushare 覆盖沪深北（依赖账号权限）；BaoStock 免 token 覆盖沪深 `calendar`/`security_list`/`bars:1d`/`st_status`/`adj_factor`（不含 `limit_price`/`daily_basic`/指数）；自定义 Provider 经数据风洞后支持 6 核心 + 2 可选规范数据集 |
+| 证券列表、交易日历、日线及辅助字段 | Tushare / BaoStock（内置）及自定义 [Dataset Provider](data-providers.md) | Tushare 覆盖沪深北（依赖账号权限）；BaoStock 免 token 覆盖沪深 `calendar`/`security_list`/`bars:1d`/`st_status`/`adj_factor`（不含 `limit_price`/`daily_basic`/指数）；自定义 Provider 经数据风洞后支持 3 项核心（`calendar`/`security_list`/`bars:1d`）与可选 `bars:30m`（旧辅助数据集兼容可选） |
 | 30 分钟历史 | BaoStock 分钟路径 / 自定义 `bars:30m` Provider | 沪深历史回补起点为 2020-01-02；北交所分钟线需通过自定义 Dataset Provider 扩展 |
 | 盘中实时行情 | Tushare `rt_k`、用户扩展或可选腾讯演示 | Tushare 股票快照每 60 秒，需独立权限与当日限价；腾讯默认关闭，一次 30 天，覆盖全部 A 股和主要指数，约每 30 秒刷新一轮，仅交易时段运行 |
 
@@ -29,7 +29,7 @@ SQEP 是本项目统一行情数据约定的名称，涵盖字段、证券编码
 | `up_limit/down_limit` | 当日涨跌停价；必须保留缺失含义，不能自行统一推算为 10% |
 | `*_status`（含 `price_status`） | 缺失状态枚举：`ok` / `suspended` / `no_permission` / `unpublished` / `not_applicable`；缺失值写 `NULL` 而不伪造为 `0`/`1.0`/`False`，`price_status == "suspended"` 或 `volume <= 0` 在回测撮合会被拒单 |
 
-v0.5 规范数据集体系（6 项核心：`calendar`、`security_list`、`bars:1d`、`st_status`、`limit_price`、`adj_factor`；2 项可选：`bars:30m`、`security_history`）完整字段与校验规则见[数据集与 Provider](data-providers.md)与[数据风洞](data-wind-tunnel.md)。
+v0.5 规范数据集体系（3 项核心：`calendar`、`security_list`、`bars:1d`；可选：`bars:30m`；`st_status`、`limit_price`、`adj_factor`、`security_history` 保留为兼容可选数据集）完整字段与校验规则见[数据集与 Provider](data-providers.md)与[数据风洞](data-wind-tunnel.md)。
 
 Tushare 日线（`daily`）的 `vol`（手）与 `amount`（千元）为规范口径；Tushare `rt_k`、BaoStock 的股/元以及腾讯实时快照的万元成交额（`* 10`）均在适配路径中转换为手/千元（注意腾讯科创板 `688`/`689` 源成交量口径为股）。直接调用原供应商适配器时仍须确认其原始口径。日线附带的 ST、限价和复权因子不是每个原始分钟响应都自带，按对应存储/视图补充，不能只检查 OHLC 列存在就认为执行所需数据齐全。
 

@@ -101,17 +101,16 @@ def workbench(tmp_path, monkeypatch):
     set_app_config_dir_override(previous)
 
 
-def test_tool_set_is_exactly_the_five_provider_tools():
+def test_tool_set_is_exactly_the_four_provider_tools():
     names = {item["function"]["name"] for item in TOOL_SCHEMAS}
     assert names == {
         "install_provider_dependencies",
         "write_provider_plugin",
         "run_provider_wind_tunnel",
         "register_provider",
-        "enable_provider",
-        "sync_provider_sample",
     }
     assert set(TOOL_HANDLERS) == names
+    assert "enable_provider" not in names and "sync_provider_sample" not in names
 
 
 def test_no_shell_path_or_url_tool_is_exposed():
@@ -516,11 +515,10 @@ def test_check_summary_marks_price_failure_as_not_minor_only():
     assert summary["minor_only"] is False
 
 
-def test_sync_provider_sample_schema_exposes_assets_and_filter_is_safe():
-    item = next(entry for entry in TOOL_SCHEMAS if entry["function"]["name"] == "sync_provider_sample")
-    properties = item["function"]["parameters"]["properties"]
-    assert properties["assets"] == {"type": ["array", "null"], "items": {"type": "string"}}
-    assert "assets" not in item["function"]["parameters"]["required"]
+def test_sync_provider_sample_is_not_exposed_to_the_model_but_assets_filter_is_safe():
+    names = {entry["function"]["name"] for entry in TOOL_SCHEMAS}
+    assert "sync_provider_sample" not in names
+    assert "enable_provider" not in names
     assert ai_provider_tools._asset_filter({"assets": None}) is None
     assert ai_provider_tools._asset_filter({}) is None
     assert ai_provider_tools._asset_filter({"assets": ["600519.SH", " 000001.SZ "]}) == [

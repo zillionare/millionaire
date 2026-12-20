@@ -61,9 +61,6 @@ REQUIRED_DATASETS_30M: tuple[DatasetId, ...] = (
     "bars:1d",
     "bars:30m",
     "security_list",
-    "st_status",
-    "limit_price",
-    "adj_factor",
 )
 #: Pool-size bounds from FR-5302.2; out-of-range is rejected, never truncated.
 POOL_MIN = 20

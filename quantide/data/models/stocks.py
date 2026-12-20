@@ -77,6 +77,11 @@ class StockList:
 
     def update(self, df: pd.DataFrame | None = None) -> None:
         """更新股票列表"""
+        from quantide.data.datasets.ownership import dataset_has_provider_owner
+
+        if dataset_has_provider_owner("security_list"):
+            logger.info("证券列表由已启用的自定义数据源提供，内置证券列表同步跳过写入")
+            return
         df = df if df is not None else get_data_fetcher().fetch_stock_list()
         if df is None or df.empty:
             logger.warning("未获取到股票列表数据")

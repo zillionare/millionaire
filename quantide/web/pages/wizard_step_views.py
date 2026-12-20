@@ -423,7 +423,7 @@ def _data_source_description(source: Any) -> Any:
 
 
 _MINUTE30_OPTIONS = (
-    ("example_pool", "仅示例标的（默认勾选，约 30 只沪深标的、最近 1 年）"),
+    ("example_pool", "示例标的（默认勾选，约 30 只沪深标的、最近 1 年；完成后后台补齐全部沪深）"),
     ("all_shsz", "全部沪深标的（最近 1 年，后台下载，可中断续传；北交所不在覆盖内）"),
     ("none", "暂不下载（后续可在系统设置中打开）"),
 )
@@ -458,8 +458,9 @@ def _minute30_form_row(values: dict[str, Any]) -> Any:
         ),
         required=False,
         tooltip=(
-            "30 分钟线默认拉取最近 1 年：仅示例标的量小、可很快完成，足以展示 30 分钟策略；"
-            "全部沪深标的在后台执行，不阻塞向导完成；暂不下载时后续可在系统设置中打开。"
+            "30 分钟线默认拉取最近 1 年：示例标的量小、可很快完成，足以展示 30 分钟策略；"
+            "完成后会在后台继续补齐全部沪深标的；全部沪深标的也在后台执行，不阻塞向导完成；"
+            "暂不下载时后续可在系统设置中打开。"
         ),
     )
     if _tushare_has_verified_minute_permission(values):

@@ -271,6 +271,11 @@ class Calendar(CalendarFrameOperations):
 
     def update(self) -> None:
         """更新日历数据并重建帧。"""
+        from quantide.data.datasets.ownership import dataset_has_provider_owner
+
+        if dataset_has_provider_owner("calendar"):
+            logger.info("交易日历由已启用的自定义数据源提供，内置日历同步跳过写入")
+            return
         configured_start = _calendar_fetch_start()
         earliest = calendar_earliest_date(self._data, self.day_frames)
         fetch_start = min(configured_start, earliest) if earliest is not None else configured_start

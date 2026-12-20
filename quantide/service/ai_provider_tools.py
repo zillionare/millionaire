@@ -693,49 +693,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "register_provider",
-            "description": "仅当当前指纹风洞 PASS 时注册 Provider 并记录指纹。",
+            "description": (
+                "仅当当前指纹风洞 PASS 时注册 Provider 并记录指纹；"
+                "注册后由页面询问用户是否立即接入，不要自行启用或同步。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {"provider_id": {"type": "string"}},
-                "required": ["provider_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "enable_provider",
-            "description": (
-                "启用已通过当前风洞的 Provider 切片，并在存在 1d/30m 数据时返回一致性检查结果。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "provider_id": {"type": "string"},
-                    "dataset": {"type": "string"},
-                    "market": {"type": "string"},
-                    "interval": {"type": ["string", "null"]},
-                },
-                "required": ["provider_id", "dataset", "market"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "sync_provider_sample",
-            "description": (
-                "把已启用（数据集, 市场）的样本窗口写入本地标准存储；"
-                "可传 assets 与起止日期仅同步一小段样本验证写入，避免全市场同步超时。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "provider_id": {"type": "string"},
-                    "start": {"type": ["string", "null"]},
-                    "end": {"type": ["string", "null"]},
-                    "assets": {"type": ["array", "null"], "items": {"type": "string"}},
-                },
                 "required": ["provider_id"],
             },
         },
@@ -747,16 +711,12 @@ TOOL_HANDLERS: dict[str, Any] = {
     "write_provider_plugin": write_provider_plugin,
     "run_provider_wind_tunnel": run_provider_wind_tunnel,
     "register_provider": register_provider,
-    "enable_provider": enable_provider,
-    "sync_provider_sample": sync_provider_sample,
 }
 
 _CANCELLABLE = {
     "install_provider_dependencies",
     "run_provider_wind_tunnel",
     "register_provider",
-    "enable_provider",
-    "sync_provider_sample",
 }
 
 

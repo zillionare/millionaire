@@ -25,7 +25,15 @@ from quantide.data.datasets.registry import (
     load_registry,
 )
 from quantide.data.datasets.schema import DatasetId, normalize_market, schema_for
-from quantide.data.datasets.store import AUX_DATASETS, SyncResult, write_aux, write_daily_bars
+from quantide.data.datasets.store import (
+    AUX_DATASETS,
+    SyncResult,
+    write_aux,
+    write_calendar,
+    write_daily_bars,
+    write_minute_bars,
+    write_security_list,
+)
 from quantide.data.datasets.validation import validate_frame
 
 
@@ -186,12 +194,16 @@ def _write_dataset(
     frame = provider.ports().read(request)
     if frame is None or frame.is_empty():
         return SyncResult(capability.dataset, 0, 0, 0, ("empty_response",))
+    frame, refused_market = _restrict_market(frame, market)
+    frame, refused_assets = _restrict_assets(frame, assets)
+    frame = _restrict(frame, capability.dataset, start, end)
+    refused = (*refused_market, *refused_assets)
+    if frame.is_empty():
+        return SyncResult(capability.dataset, 0, 0, 0, (*refused, "empty_after_scope"))
     violations = validate_frame(capability.dataset, frame)
     if violations:
         first = violations[0]
         raise SyncRefused(f"{capability.dataset} 不符合标准契约：{first.field} {first.message}")
-    frame, refused = _restrict_market(frame, market)
-    frame = _restrict(frame, capability.dataset, start, end)
     if capability.dataset in AUX_DATASETS:
         written = write_aux(capability.dataset, frame, home)
         return SyncResult(
@@ -200,8 +212,15 @@ def _write_dataset(
     if capability.dataset == "bars:1d":
         written = write_daily_bars(frame, home)
         return SyncResult("bars:1d", written, written, 0, refused, rows_received=frame.height)
-    # R-16: bars:30m/calendar/security_list are not written by the provider sync path,
-    # so report zero rows written (not the supplied height) and mark it clearly.
+    if capability.dataset == "bars:30m":
+        written = write_minute_bars(frame, home)
+        return SyncResult("bars:30m", written, 0, 0, refused, rows_received=frame.height)
+    if capability.dataset == "calendar":
+        written = write_calendar(frame, home)
+        return SyncResult("calendar", written, 0, 0, refused, rows_received=frame.height)
+    if capability.dataset == "security_list":
+        written = write_security_list(frame, home)
+        return SyncResult("security_list", written, 0, 0, refused, rows_received=frame.height)
     return SyncResult(
         capability.dataset,
         0,
@@ -237,6 +256,29 @@ def _restrict_market(frame: pl.DataFrame, market: str) -> tuple[pl.DataFrame, tu
     refused = frame.filter(~pl.Series(mask))
     markets = sorted({str(asset).rsplit(".", 1)[-1] for asset in refused["asset"].to_list()})
     return kept, (f"refused_market_rows:{len(refused)}:{','.join(markets)}",)
+
+
+def _restrict_assets(
+    frame: pl.DataFrame, assets: tuple[str, ...]
+) -> tuple[pl.DataFrame, tuple[str, ...]]:
+    """Enforce the caller's asset scope before anything is written.
+
+    A provider may ignore ``DatasetRequest.assets`` (it is a scope hint, not a
+    trusted guarantee), so the framework must filter the returned frame itself.
+    Otherwise a one-asset sample sync can silently write the whole market.
+    """
+    wanted = {str(asset).strip().upper() for asset in assets if str(asset).strip()}
+    if not wanted or "asset" not in frame.columns:
+        return frame, ()
+    normalized = frame["asset"].cast(pl.Utf8).str.to_uppercase()
+    keep = normalized.is_in(wanted)
+    if keep.all():
+        return frame, ()
+    kept = frame.filter(keep)
+    refused = frame.filter(~keep)
+    names = sorted({str(asset) for asset in refused["asset"].to_list()})
+    preview = ",".join(names[:5])
+    return kept, (f"refused_assets:{refused.height}:{preview}",)
 
 
 def _restrict(

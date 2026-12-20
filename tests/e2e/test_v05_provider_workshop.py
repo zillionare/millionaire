@@ -228,8 +228,7 @@ def test_web_provider_studio_closed_loop_with_mock_model() -> None:
         _assistant(calls=[("write_provider_plugin", {"provider_id": "ai_st", "code": good})]),
         _assistant(calls=[("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
         _assistant(calls=[("register_provider", {"provider_id": "ai_st"})]),
-        _assistant(calls=[("sync_provider_sample", {"provider_id": "ai_st"})]),
-        _assistant(content="数据源已接入、注册；尚未启用任何键，同步被拒。"),
+        _assistant(content="数据源已注册；等待用户选择立即接入或稍后切换。"),
     ]
     with OpenAIStub(responses) as server, system_settings_e2e_session() as session:
         _save_ai_config(session, server.base_url, server.api_key)
@@ -260,7 +259,6 @@ def test_web_provider_studio_closed_loop_with_mock_model() -> None:
             "generate",
             "wind_tunnel",
             "register",
-            "sync",
         ]
         failed = next(card for card in cards if card.get("stage") == "wind_tunnel" and card["status"] == "failed")
         assert (failed.get("first_difference") or {}).get("field") == "is_st"
@@ -268,12 +266,9 @@ def test_web_provider_studio_closed_loop_with_mock_model() -> None:
         passed = next(card for card in cards if card.get("stage") == "wind_tunnel" and card["status"] == "passed")
         assert passed.get("fingerprint")
         assert next(card for card in cards if card["stage"] == "register")["registered"] is True
-        # No key is enabled yet, so sync must refuse rather than write silently.
-        first_sync = next(card for card in cards if card["stage"] == "sync")
-        assert first_sync["status"] == "failed"
-        assert any(item["code"] == "not_enabled" for item in first_sync["diagnostics"])
+        assert not any(card.get("stage") == "sync" for card in cards)
 
-        # The model saw the four provider tools and never a token value.
+        # The model saw the four provider tools (plus URL reading) and never a token value.
         payloads = [json.dumps(request, ensure_ascii=False) for request in server.state.requests]
         assert all(_PROVIDER_TOKEN not in payload for payload in payloads)
         tool_names = {item["function"]["name"] for item in server.state.requests[0]["tools"]}
@@ -283,8 +278,6 @@ def test_web_provider_studio_closed_loop_with_mock_model() -> None:
             "write_provider_plugin",
             "run_provider_wind_tunnel",
             "register_provider",
-            "enable_provider",
-            "sync_provider_sample",
         }
         assert not any(
             name in tool_names for name in ("run_shell", "read_file", "fetch_url")
@@ -292,8 +285,9 @@ def test_web_provider_studio_closed_loop_with_mock_model() -> None:
 
         panel = session.client.get(f"/factors/studio/sessions/{session_id}/panel")
         assert panel.status_code == 200
-        for text in ("数据风洞体检", "注册数据源", "写入本地样本", "指纹"):
+        for text in ("数据风洞体检", "注册数据源", "指纹", "立即接入", "稍后切换", "不能接入"):
             assert text in panel.text
+        assert "缺少必需数据集" in panel.text
 
         # Enabling is the user's action on the data-source page; once the key is
         # enabled, the same sync tool writes the sample window.  Driving the tool

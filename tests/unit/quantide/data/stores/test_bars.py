@@ -8,7 +8,7 @@ from quantide.data.models.daily_bars import DailyBars
 @pytest.fixture
 def store(asset_dir, tmp_path):
     """Create a DailyBars instance connected to test fixtures."""
-    data = asset_dir / "2024_bars_ext_cols.parquet"
+    data = asset_dir / "canonical_2024_bars_ext_cols.parquet"
     calendar_path = asset_dir / "baseline_calendar.parquet"
 
     bars = DailyBars()

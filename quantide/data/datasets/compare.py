@@ -178,8 +178,14 @@ def _within_numeric(field: str, expected: Any, got: Any) -> bool:
 
 
 def _within(field: str, expected: Any, got: Any) -> bool:
-    if expected is None or got is None:
-        return expected is None and got is None
+    # A sparse sample may not carry an oracle for every field/row (for example
+    # the historical layer has no limit-price rows).  A missing expectation is
+    # "not checked"; a missing provider value where the sample does have one is
+    # still a difference.
+    if expected is None:
+        return True
+    if got is None:
+        return False
     numeric = field in SIGN_ONLY_FIELDS or field in PRICE_FIELDS
     numeric = numeric or field in VOLUME_FIELDS or field in AMOUNT_FIELDS
     if numeric:

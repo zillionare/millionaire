@@ -30,8 +30,8 @@ from quantide.service.research_cli import envelope
 _TEMPLATE = '''"""Millionaire dataset provider: {provider_id}.
 
 Declare what you provide in DatasetCapability and implement ``read``. Return a
-frame matching the canonical schema; use NULL plus a *_status column when a
-value is unknown. Never write 0/1.0/False to mean "unknown".
+frame matching the canonical schema; use NULL for unknown values. Never write
+0/1.0/False to mean "unknown".
 """
 
 from __future__ import annotations
@@ -68,7 +68,11 @@ PROVIDER_PLUGIN = ProviderPlugin(
 def _capability_lines(datasets: list[str], markets: list[str]) -> str:
     lines = []
     for dataset in datasets:
-        interval = ', interval="1d"' if dataset.startswith("bars:") else ""
+        interval = (
+            ', interval="30m"'
+            if dataset == "bars:30m"
+            else (', interval="1d"' if dataset == "bars:1d" else "")
+        )
         lines.append(
             f'        DatasetCapability(dataset="{dataset}", markets={tuple(markets)!r}{interval}),'
         )

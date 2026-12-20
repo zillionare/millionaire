@@ -65,7 +65,14 @@ from quantide.web.pages.ai_config_views import (
 )
 from quantide.web.pages.studio_cards import card, request_content
 from quantide.web.pages.studio_markdown import markdown_source, studio_markdown_assets
-from quantide.web.pages.studio_provider_accept import provider_accept_panel
+from quantide.web.pages.studio_provider_accept import (
+    accept_differences_response,
+    provider_accept_panel,
+)
+from quantide.web.pages.studio_provider_connect import (
+    provider_connect_panel,
+    register_provider_routes,
+)
 from quantide.web.pages.studio_quotes import observe, quote_panel, saved_quote_menu
 from quantide.web.pages.studio_status import (
     phase_cell,
@@ -75,7 +82,10 @@ from quantide.web.pages.studio_status import (
     thread_view,
     understood_requests,
 )
-from quantide.web.pages.studio_url_confirm import url_confirmation_panel
+from quantide.web.pages.studio_url_confirm import (
+    confirm_pending_urls,
+    url_confirmation_panel,
+)
 from quantide.web.theme import AppTheme
 
 _STUDIO_LAYOUT = Style("""
@@ -502,6 +512,7 @@ def _conversation_content(session: dict[str, Any], sidebar_version: str = "") ->
         else None,
         _continue_repair(session, cards, running, messages),
         provider_accept_panel(session, cards, running),
+        provider_connect_panel(session, cards, running),
         url_confirmation_panel(session),
         quote_view,
         cls="pb-2",
@@ -954,28 +965,18 @@ async def action_preset(session_id: str, req: Request) -> RedirectResponse:
 
 
 def _confirm_urls(session_id: str, req: Request, action: str) -> str:
-    from quantide.service import source_url_confirm as confirm
-
-    session = get_session(session_id)
-    if not session:
-        return ""
-    if action == "diagnose":
-        return confirm.diagnose_pending(session_id)
-    if action == "reject":
-        confirm.reject_pending(session_id)
-        update_session(session_id, status="cancelled")
-        append_message(session_id, "assistant", "已中止：没有读取该网址，也未生成或修改数据源。")
-        return "rejected"
-    message, _ = confirm.approve_pending(session_id)
-    if message and _configured() and not is_session_running(session_id):
-        start_agent_round(session_id, message, resume=True)
-    return "approved"
+    del req
+    return confirm_pending_urls(
+        session_id,
+        action,
+        configured=_configured(),
+        running=is_session_running,
+        start_agent=start_agent_round,
+    )
 
 
 @rt("/sessions/{session_id}/provider/accept-differences", methods=["POST"])
 async def accept_provider_differences_route(session_id: str, req: Request) -> Any:
-    from quantide.web.pages.studio_provider_accept import accept_differences_response
-
     return await accept_differences_response(session_id, req)
 
 
@@ -986,11 +987,9 @@ async def url_confirm_action(session_id: str, action: str, req: Request) -> Redi
     return RedirectResponse(f"/factors/studio/?session_id={session_id}", status_code=303)
 
 
-def _provider_accept_panel_for_test(
-    session: dict[str, Any], cards: list[dict[str, Any]], running: bool
-) -> Any:
-    """Test seam re-exporting the provider minor-difference accept panel."""
-    return provider_accept_panel(session, cards, running)
-
+#: Test seams re-exporting the provider acceptance and connect panels.
+_provider_accept_panel_for_test = provider_accept_panel
+_provider_connect_panel_for_test = provider_connect_panel
+register_provider_routes(rt)
 
 __all__ = ["factors_studio_app"]

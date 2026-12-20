@@ -115,6 +115,30 @@ def _suspended_ok(frame: pl.DataFrame, schema: DatasetSchema) -> list[Violation]
     return []
 
 
+def _partial_ohlc(frame: pl.DataFrame, schema: DatasetSchema) -> list[Violation]:
+    """Require all OHLC values or none on a bar (a suspended/no-trade row).
+
+    The minimum dataset no longer carries a ``price_status`` column, so partial
+    OHLC cannot be explained by a status value and is always corrupt.
+    """
+    if schema.dataset not in {"bars:1d", "bars:30m"}:
+        return []
+    ohlc = [name for name in ("open", "high", "low", "close") if name in frame.columns]
+    if len(ohlc) != 4 or frame.is_empty():
+        return []
+    nulls = frame.select(pl.sum_horizontal(pl.col(name).is_null() for name in ohlc)).to_series()
+    bad = frame.filter((nulls > 0) & (nulls < len(ohlc)))
+    if bad.is_empty():
+        return []
+    return [
+        Violation(
+            ",".join(ohlc),
+            "OHLC 必须全部有值或全部为空（停牌行）",
+            hint="禁止写入部分为空的 bar",
+        )
+    ]
+
+
 def _status_value_consistency(frame: pl.DataFrame, schema: DatasetSchema) -> list[Violation]:
     """`ok` requires values; every other status requires NULL."""
     status_column = schema.status_column
@@ -182,6 +206,7 @@ def validate_frame(dataset: DatasetId, frame: pl.DataFrame) -> list[Violation]:
     violations.extend(_check_primary_key(frame, schema))
     violations.extend(_check_status_values(frame, schema))
     violations.extend(_suspended_ok(frame, schema))
+    violations.extend(_partial_ohlc(frame, schema))
     violations.extend(_status_value_consistency(frame, schema))
     violations.extend(_numeric_domain(frame))
     return violations

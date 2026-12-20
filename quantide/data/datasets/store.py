@@ -1,18 +1,16 @@
 """Write canonical provider data into the local standard storage.
 
-Two destinations, one schema:
-
-* the merged daily partition (``data/bars/daily``) carries auxiliary columns
-  when the bar row exists, so existing consumers keep reading one file; and
-* ``data/aux/<dataset>`` holds rows whose daily bar is absent, so a provider
-  that only serves one auxiliary dataset can still persist.
-
-The read merge is deterministic and status-aware; see ``merge_aux``.
+The daily bar table (``data/bars/daily``) has exactly the 12-column minimum
+daily schema declared by ``schema_for("bars:1d")``; every partition shares that
+one physical layout.  Optional legacy auxiliary datasets still live under
+``data/aux/<dataset>`` for providers that publish them separately, but the daily
+table no longer depends on them.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,8 +26,11 @@ from quantide.data.datasets.schema import (
     DatasetId,
     schema_for,
 )
+from quantide.data.schema_projection import project_schema as _canonical_columns
 
-#: Auxiliary dataset -> (value columns, status column) in the merged daily row.
+#: Legacy auxiliary dataset -> (value columns, status column) in the old merged row.
+#: Kept for the optional compatibility datasets; the minimum daily table does not
+#: use these columns.
 DAILY_AUX_COLUMNS: dict[str, tuple[tuple[str, ...], str]] = {
     "st_status": (("is_st",), "st_status"),
     "limit_price": (("up_limit", "down_limit"), "limit_status"),
@@ -75,60 +76,135 @@ def aux_root(dataset: DatasetId, home: str | Path | None = None) -> Path:
     return data_home_path(home) / "data" / "aux" / dataset.replace(":", "_")
 
 
-#: Auxiliary columns stored on a daily bar row; never overwritten by bars sync.
-DAILY_PRESERVED_AUX_COLUMNS: tuple[str, ...] = (
-    "adjust",
-    "is_st",
-    "up_limit",
-    "down_limit",
-    "st_status",
-    "limit_status",
-    "adj_status",
-)
-_DAILY_CASTS: dict[str, Any] = {
-    **dict(schema_for("bars:1d").columns),
-    "adjust": pl.Float64,
-    "is_st": pl.Boolean,
-    "up_limit": pl.Float64,
-    "down_limit": pl.Float64,
-    "st_status": pl.Utf8,
-    "limit_status": pl.Utf8,
-    "adj_status": pl.Utf8,
-}
-_DAILY_ORDER: tuple[str, ...] = (*_DAILY_CASTS,)
+#: Daily columns that are never overwritten by a bars sync.  The minimum
+#: contract has no auxiliary columns, so this is intentionally empty; optional
+#: legacy datasets are stored separately.
+DAILY_PRESERVED_AUX_COLUMNS: tuple[str, ...] = ()
+_DAILY_CASTS: dict[str, Any] = dict(schema_for("bars:1d").columns)
+_DAILY_ORDER: tuple[str, ...] = tuple(_DAILY_CASTS)
 
 
 def daily_bars_root(home: str | Path | None = None) -> Path:
-    """Return the merged daily bar directory under the configured data home."""
+    """Return the daily bar directory under the configured data home."""
     return data_home_path(home) / "data" / "bars" / "daily"
 
 
 def _canonical_daily(frame: pl.DataFrame) -> pl.DataFrame:
-    """Keep standard daily/aux columns with canonical dtypes, dropping metadata.
+    """Project a daily frame onto the exact 12-column physical schema.
 
-    Preserved aux columns are always present (NULL when a provider sync did not
-    supply them) so every year/month partition shares one scan schema.
+    Missing columns are added as typed NULLs so every year/month partition has
+    one width and one field set.  Extra metadata columns are dropped.
     """
+    if frame.is_empty() and not frame.columns:
+        return schema_for("bars:1d").empty()
     present = [name for name in _DAILY_ORDER if name in frame.columns]
-    if not present:
-        return frame
-    projection = frame.select(present)
+    projection = frame.select(present) if present else frame.clear()
     expressions = [
         pl.col(name).cast(dtype).alias(name)
         for name, dtype in _DAILY_CASTS.items()
-        if name in present
+        if name in projection.columns
     ]
-    projection = projection.with_columns(expressions)
-    missing_aux = [name for name in DAILY_PRESERVED_AUX_COLUMNS if name not in projection.columns]
-    if missing_aux:
+    if expressions:
+        projection = projection.with_columns(expressions)
+    missing = [name for name in _DAILY_ORDER if name not in projection.columns]
+    if missing:
         projection = projection.with_columns(
-            [pl.lit(None, dtype=_DAILY_CASTS[name]).alias(name) for name in missing_aux]
+            [pl.lit(None, dtype=_DAILY_CASTS[name]).alias(name) for name in missing]
         )
-    return projection
+    return projection.select(_DAILY_ORDER)
+
+
+def read_daily_bars(home: str | Path | None = None) -> pl.DataFrame:
+    """Read every daily partition with the canonical 12-column projection."""
+    root = daily_bars_root(home)
+    files = sorted(root.rglob("*.parquet")) if root.exists() else []
+    if not files:
+        return schema_for("bars:1d").empty()
+    frames = [_canonical_daily(pl.read_parquet(path)) for path in files]
+    combined = pl.concat(frames, how="vertical")
+    return (
+        combined.unique(["date", "asset"], keep="last", maintain_order=True).sort(["date", "asset"])
+        if not combined.is_empty()
+        else combined
+    )
+
+
+def _rebase_partition(
+    path: Path,
+    index: int,
+    multipliers: dict[str, float],
+    backup_root: Path | None,
+    backups: dict[str, str],
+) -> dict[str, int]:
+    """Rewrite one partition's ``adjust`` after recording its backup bytes."""
+    from quantide.data.datasets.factor_switch import apply_multipliers
+
+    updated, changed = apply_multipliers(_canonical_daily(pl.read_parquet(path)), multipliers)
+    if not changed:
+        return {}
+    if backup_root is not None:
+        target = backup_root / f"{index:04d}-{path.name}"
+        target.write_bytes(path.read_bytes())
+        backups[str(path)] = str(target)
+    write_parquet(updated.sort(["date", "asset"]), path)
+    return changed
+
+
+def rebase_daily_adjust(
+    multipliers: dict[str, float],
+    home: str | Path | None = None,
+    *,
+    backup_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Multiply old daily ``adjust`` values by per-asset constants atomically.
+
+    Only ``adjust`` is changed; all other columns and values stay untouched.
+    When ``backup_dir`` is given, every touched partition is copied there before
+    the rewrite so a later switch failure can restore the exact original bytes.
+    Returns rewritten row counts per asset and the backup mapping.
+    """
+    root = daily_bars_root(home)
+    files = sorted(root.rglob("*.parquet")) if root.exists() else []
+    counts: dict[str, int] = {}
+    backups: dict[str, str] = {}
+    if not files or not multipliers:
+        return {"rewritten_rows": {}, "touched_files": 0, "backups": backups}
+    backup_root = Path(backup_dir) if backup_dir is not None else None
+    if backup_root is not None:
+        backup_root.mkdir(parents=True, exist_ok=True)
+    try:
+        for index, path in enumerate(files):
+            changed = _rebase_partition(path, index, multipliers, backup_root, backups)
+            for asset, count in changed.items():
+                counts[asset] = counts.get(asset, 0) + int(count)
+    except Exception:
+        restore_daily_backups(backups)
+        raise
+    return {
+        "rewritten_rows": counts,
+        "touched_files": len(backups) if backup_root is not None else sum(1 for _ in counts),
+        "backups": backups,
+    }
+
+
+def restore_daily_backups(backups: Mapping[str, str]) -> int:
+    """Restore partition files from a rebase backup mapping."""
+    restored = 0
+    for original, backup in backups.items():
+        source = Path(backup)
+        if not source.is_file():
+            continue
+        target = Path(original)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_suffix(target.suffix + ".restore.tmp")
+        temporary.write_bytes(source.read_bytes())
+        temporary.replace(target)
+        restored += 1
+    return restored
 
 
 def _upsert_daily(existing: pl.DataFrame, incoming: pl.DataFrame) -> pl.DataFrame:
-    """Replace matching keys' bar core columns while keeping existing aux columns."""
+    """Replace matching keys with the incoming rows, keeping all other keys."""
     keys = ["date", "asset"]
     if not {"date", "asset"} <= set(existing.columns) or not {"date", "asset"} <= set(
         incoming.columns
@@ -136,33 +212,16 @@ def _upsert_daily(existing: pl.DataFrame, incoming: pl.DataFrame) -> pl.DataFram
         combined = pl.concat([existing, incoming], how="diagonal_relaxed")
         key_columns = [name for name in keys if name in combined.columns]
         return combined.unique(subset=key_columns, keep="last")
-    incoming_keys = incoming.select(keys).unique()
-    unmatched_existing = existing.join(incoming_keys, on=keys, how="anti")
-    matched_existing = existing.join(incoming_keys, on=keys, how="semi")
-    update_columns = [
-        name
-        for name in incoming.columns
-        if name not in keys and name not in DAILY_PRESERVED_AUX_COLUMNS
-    ]
-    matched_incoming = incoming.join(existing.select(keys).unique(), on=keys, how="semi")
-    matched_incoming = matched_incoming.drop(
-        [name for name in DAILY_PRESERVED_AUX_COLUMNS if name in matched_incoming.columns]
-    )
-    preserved = matched_existing.drop(
-        [name for name in update_columns if name in matched_existing.columns]
-    )
-    matched = matched_incoming.join(preserved, on=keys, how="left")
-    fresh = incoming.join(existing.select(keys).unique(), on=keys, how="anti")
-    combined = pl.concat([unmatched_existing, matched, fresh], how="diagonal_relaxed")
+    unmatched = existing.join(incoming.select(keys).unique(), on=keys, how="anti")
+    combined = pl.concat([unmatched, incoming], how="diagonal_relaxed")
     return combined.unique(subset=keys, keep="last", maintain_order=True)
 
 
 def write_daily_bars(frame: pl.DataFrame, home: str | Path | None = None) -> int:
-    """Upsert daily bars into year/month partitions, preserving existing aux columns.
+    """Upsert daily bars into year/month partitions using the 12-column schema.
 
     Returns the number of incoming rows written (including updates of existing
-    keys).  Existing rows keep ``adjust``/``is_st``/``up_limit``/``down_limit``
-    and their status columns; only daily bar core columns are updated.
+    keys).  Every partition is rewritten in the same canonical layout.
     """
     root = daily_bars_root(home)
     canonical = _canonical_daily(frame)
@@ -197,6 +256,79 @@ def _partition_dirs(frame: pl.DataFrame, date_column: str) -> dict[tuple[int, in
 def _partition_file(root: Path, year: int, month: int) -> Path:
     year_dir = root / f"partition_key_year={year}"
     return year_dir / f"partition_key_month={month:02d}" / "part-0.parquet"
+
+
+def write_minute_bars(frame: pl.DataFrame, home: str | Path | None = None) -> int:
+    """Upsert 30-minute bars into year partitions using the 8-column schema."""
+    root = data_home_path(home) / "data" / "bars" / "minute30"
+    schema = dict(schema_for("bars:30m").columns)
+    canonical = _canonical_columns(frame, schema)
+    written = 0
+    for (year, _month), chunk in _partition_dirs(canonical, "date").items():
+        target = root / f"partition_key_year={year}" / "part-0.parquet"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        existing = _canonical_columns(pl.read_parquet(target), schema) if target.exists() else None
+        merged = chunk if existing is None else _upsert(existing, chunk, ["date", "asset"])
+        write_parquet(merged.sort(["date", "asset"]), target)
+        written += chunk.height
+    return written
+
+
+def write_calendar(frame: pl.DataFrame, home: str | Path | None = None) -> int:
+    """Merge a provider calendar into ``data/calendar.parquet``.
+
+    The legacy Calendar model reads a ``date``/``is_open`` table (with an
+    optional ``prev`` column); provider rows carry the richer dataset schema.
+    Conflicting ``is_open`` values for the same date are refused rather than
+    silently choosing one exchange.
+    """
+    schema = dict(schema_for("calendar").columns)
+    incoming = _canonical_columns(frame, schema)
+    if incoming.is_empty():
+        return 0
+    target = data_home_path(home) / "data" / "calendar.parquet"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing: pl.DataFrame | None = None
+    if target.exists():
+        existing = pl.read_parquet(target)
+    merged = incoming
+    if existing is not None and "date" in existing.columns:
+        if "exchange" in existing.columns:
+            existing = existing.select(
+                [name for name in ("date", "is_open") if name in existing.columns]
+            ).unique("date")
+        merged = _upsert(existing, incoming.select(["date", "is_open"]), ["date"])
+    merged = _canonical_columns(merged, {"date": pl.Date, "is_open": pl.Boolean})
+    merged = merged.with_columns(pl.col("is_open").cast(pl.Boolean)).sort("date")
+    if merged["date"].is_duplicated().any():
+        conflicts = (
+            merged.group_by("date")
+            .agg(pl.col("is_open").n_unique().alias("variants"))
+            .filter(pl.col("variants") > 1)
+        )
+        if not conflicts.is_empty():
+            raise SyncError("日历在多个交易所的 is_open 冲突")
+        merged = merged.unique("date", keep="first")
+    write_parquet(merged, target)
+    return incoming.height
+
+
+def write_security_list(frame: pl.DataFrame, home: str | Path | None = None) -> int:
+    """Merge a provider security list into ``data/stock_list.parquet``."""
+    schema = dict(schema_for("security_list").columns)
+    incoming = _canonical_columns(frame, schema)
+    if incoming.is_empty():
+        return 0
+    target = data_home_path(home) / "data" / "stock_list.parquet"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing = pl.read_parquet(target) if target.exists() else None
+    merged = (
+        incoming
+        if existing is None
+        else _upsert(_canonical_columns(existing, schema), incoming, ["asset"])
+    )
+    write_parquet(merged.sort("asset"), target)
+    return incoming.height
 
 
 def write_aux(dataset: DatasetId, frame: pl.DataFrame, home: str | Path | None = None) -> int:

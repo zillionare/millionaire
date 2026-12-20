@@ -606,7 +606,7 @@ def _sync_running_button(name: str, aria_label: str) -> Any:
         "同步中",
         type="button",
         disabled=True,
-        cls="q-btn q-btn--sm q-settings-action opacity-60 cursor-not-allowed",
+        cls="q-btn q-btn--sm q-btn--ghost opacity-60 cursor-not-allowed",
         data_status="running",
         aria_label=aria_label,
     )
@@ -620,7 +620,7 @@ def _sync_button(job_id: str, name: str) -> Any:
         fh.Button(
             "立即同步",
             type="submit",
-            cls="q-btn q-btn--sm q-settings-action",
+            cls="q-btn q-btn--sm q-btn--ghost",
             aria_label=f"立即同步：{name}",
         ),
         method="post",

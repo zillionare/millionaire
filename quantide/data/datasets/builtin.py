@@ -146,23 +146,10 @@ def map_tushare_daily(frame: pl.DataFrame) -> pl.DataFrame:
         *[_float(name).alias(name) for name in ("open", "high", "low", "close")],
         _float("vol").alias("volume"),
         _float("amount").alias("amount"),
-    ).with_columns(
-        pl.when(_float("vol") == 0.0)
-        .then(pl.lit("suspended"))
-        .otherwise(pl.lit(STATUS_OK))
-        .alias("price_status"),
-        pl.lit(None, dtype=pl.Float64).alias("turnover_rate"),
-        pl.lit(None, dtype=pl.Utf8).alias("turnover_status"),
-    )
-    # A suspended day keeps the row but must not carry a fabricated price.
-    mapped = mapped.with_columns(
-        *[
-            pl.when(pl.col("price_status") == "suspended")
-            .then(pl.lit(None, dtype=pl.Float64))
-            .otherwise(pl.col(name))
-            .alias(name)
-            for name in ("open", "high", "low", "close")
-        ]
+        pl.lit(None, dtype=pl.Float64).alias("adjust"),
+        pl.lit(None, dtype=pl.Boolean).alias("is_st"),
+        pl.lit(None, dtype=pl.Float64).alias("up_limit"),
+        pl.lit(None, dtype=pl.Float64).alias("down_limit"),
     )
     return (
         mapped.select(list(empty_frame("bars:1d").columns))
@@ -264,7 +251,6 @@ def map_baostock_minute(frame: pl.DataFrame, *, asset: str, interval: str = "30m
         *[_float(name).alias(name) for name in ("open", "high", "low", "close")],
         (_float("volume") / 100.0).alias("volume"),
         (_float("amount") / 1000.0).alias("amount"),
-        pl.lit(STATUS_OK).alias("price_status"),
     )
     return (
         mapped.select(list(empty_frame(dataset).columns))
@@ -273,11 +259,50 @@ def map_baostock_minute(frame: pl.DataFrame, *, asset: str, interval: str = "30m
     )
 
 
-def tushare_read(request: DatasetRequest) -> pl.DataFrame:
-    """Fetch one Tushare dataset and map it; raises classified errors."""
+def _tushare_daily_with_extras(request: DatasetRequest) -> pl.DataFrame:
+    """Attach adjust/limit/ST to daily bars for explicit sample assets."""
     from quantide.data.datasets.builtin_fetch import (
         fetch_tushare_adjust,
         fetch_tushare_bars,
+        fetch_tushare_limit,
+        fetch_tushare_st,
+    )
+
+    daily = map_tushare_daily(fetch_tushare_bars(request))
+    if not request.assets:
+        return daily
+    # The minimum daily contract carries adjust/is_st/limits on the bar.
+    # Fetch the auxiliary endpoints for the requested assets and attach
+    # them; a missing vendor value stays NULL.
+    extras = daily.drop(["adjust", "is_st", "up_limit", "down_limit"])
+    adjust = map_tushare_adjust(fetch_tushare_adjust(request))
+    limits = map_tushare_limit(fetch_tushare_limit(request))
+    status = map_tushare_st(fetch_tushare_st(request))
+    return (
+        extras.join(adjust.select(["date", "asset", "adjust"]), on=["date", "asset"], how="left")
+        .join(
+            limits.select(["date", "asset", "up_limit", "down_limit"]),
+            on=["date", "asset"],
+            how="left",
+        )
+        .join(
+            status.select(["date", "asset", "is_st"]).unique(["date", "asset"]),
+            on=["date", "asset"],
+            how="left",
+        )
+        .with_columns(pl.col("is_st").fill_null(False).cast(pl.Boolean))
+        .select(list(empty_frame("bars:1d").columns))
+        .sort(["date", "asset"])
+    )
+
+
+def tushare_read(request: DatasetRequest) -> pl.DataFrame:
+    """Fetch one Tushare dataset and map it; raises classified errors."""
+    if request.dataset == "bars:1d":
+        return _tushare_daily_with_extras(request)
+
+    from quantide.data.datasets.builtin_fetch import (
+        fetch_tushare_adjust,
         fetch_tushare_calendar,
         fetch_tushare_limit,
         fetch_tushare_security_list,
@@ -287,7 +312,6 @@ def tushare_read(request: DatasetRequest) -> pl.DataFrame:
     mappers = {
         "calendar": (fetch_tushare_calendar, map_tushare_calendar),
         "security_list": (fetch_tushare_security_list, map_tushare_security_list),
-        "bars:1d": (fetch_tushare_bars, map_tushare_daily),
         "st_status": (fetch_tushare_st, map_tushare_st),
         "limit_price": (fetch_tushare_limit, map_tushare_limit),
         "adj_factor": (fetch_tushare_adjust, map_tushare_adjust),

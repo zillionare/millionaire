@@ -223,6 +223,25 @@ def test_builtin_source_covers_a_default_installation(tmp_path):
     assert "builtin:tushare" in report.sources
 
 
+def test_missing_st_warns_without_blocking_readiness(tmp_path):
+    _seed_complete(tmp_path)
+    report = check_readiness(
+        required=("bars:1d",),
+        markets=("SH",),
+        start=START,
+        end=END,
+        home=tmp_path,
+        state=RegistryState(),
+        source="tushare",
+    )
+    assert report.ready, report.as_dict()
+    assert any(
+        "回测无法排除 ST，策略与实际投资行为可能不一致" in warning
+        for warning in report.warnings
+    )
+    assert report.as_dict()["warnings"] == list(report.warnings)
+
+
 def test_missing_local_data_is_reported_per_dataset(tmp_path):
     report = check_readiness(
         required=("bars:1d",),
@@ -564,11 +583,13 @@ def test_saved_registry_round_trips_for_readiness(tmp_path, monkeypatch):
     assert [gap.code for gap in report.gaps] == ["provider_missing"]
 
 
-def test_coverage_summary_reports_merged_daily_aux(tmp_path):
+def test_coverage_summary_reports_minimum_datasets(tmp_path):
     _write_daily(tmp_path, ("600000.SH",))
     summary = coverage_summary(tmp_path)
     assert summary["bars:1d"] is True
-    assert summary["st_status"] is False
+    # st_status/limit_price/adj_factor are optional compatibility datasets now,
+    # not part of the minimum coverage summary.
+    assert "st_status" not in summary
 
 
 def test_example_pool_has_thirty_shsz_names():

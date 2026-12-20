@@ -192,6 +192,18 @@ def test_extract_urls_and_redact_preserve_plain_text():
     assert redact_url("https://u:p@x.org:443/a?q=1#f") == "https://x.org/a?[已隐藏查询参数]#[已隐藏片段]"
 
 
+@pytest.mark.parametrize(
+    "url", ["https://example.org:abc/x", "https://example.org:99999/x"]
+)
+def test_malformed_port_is_reported_without_raising(url):
+    """Diagnostics must not 500 on a URL whose port fails urlsplit parsing."""
+    assert redact_url(url)
+    result = diagnose_url(url)
+    assert result["valid"] is False
+    assert any("端口" in risk for risk in result["risks"])
+    assert "example.org" in result["url"]
+
+
 def test_url_message_waits_for_page_confirmation_before_any_model_or_tool_call(monkeypatch):
     from quantide.service import ai_url_gate
     from quantide.service.ai_studio_store import get_session

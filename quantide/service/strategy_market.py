@@ -220,24 +220,29 @@ def daily_with_aux(root: Path) -> pl.DataFrame:
     the adjustment factor are forward-filled per asset (never invented before
     an asset's first row) and only the missing ST flag defaults to ``False``.
     """
-    bars = read_sample_frame(root, "bars_1d")
-    limits = read_sample_frame(root, "limit_price")
-    factors = read_sample_frame(root, "adj_factor")
-    status = read_sample_frame(root, "st_status")
-    merged = (
-        bars.join(
+    from quantide.data.datasets.samples import read_sample
+
+    bars = read_sample("bars:1d", root=root)
+    if not {"up_limit", "down_limit"}.issubset(bars.columns):
+        limits = read_sample_frame(root, "limit_price")
+        bars = bars.join(
             limits.select(["date", "asset", "up_limit", "down_limit"]),
             on=["date", "asset"],
             how="left",
         )
-        .join(factors.select(["date", "asset", "adjust"]), on=["date", "asset"], how="left")
-        .join(
+    if "adjust" not in bars.columns:
+        factors = read_sample_frame(root, "adj_factor")
+        bars = bars.join(
+            factors.select(["date", "asset", "adjust"]), on=["date", "asset"], how="left"
+        )
+    if "is_st" not in bars.columns:
+        status = read_sample_frame(root, "st_status")
+        bars = bars.join(
             status.select(["date", "asset", "is_st"]).unique(["date", "asset"]),
             on=["date", "asset"],
             how="left",
         )
-        .sort(["asset", "date"])
-    )
+    merged = bars.sort(["asset", "date"])
     merged = merged.with_columns(
         *(
             pl.col(name).forward_fill().backward_fill().over("asset")
