@@ -196,6 +196,40 @@ def test_stk_mins_probe_marks_exhausted_daily_trial_on_first_call_as_denied():
     assert report["minute_source"] == "baostock"
 
 
+def test_stk_mins_probe_treats_frequency_limit_as_unusable_and_routes_baostock():
+    client = AccessClient(
+        failures={
+            "stk_mins": RuntimeError("抱歉，您访问接口(stk_mins)频率超限(1次/分钟)")
+        }
+    )
+    report = access.check_tushare_access("secret", "2024-01-02", client=client)
+    stk_row = next(row for row in report["checks"] if row["endpoint"] == "stk_mins")
+    assert stk_row["status"] == "denied"
+    assert report["minute_ready"] is False
+    assert report["minute_source"] == "baostock"
+
+
+def test_stk_mins_rate_limited_report_still_routes_baostock(tmp_path, monkeypatch):
+    monkeypatch.setattr(access, "ensure_app_config_dir", lambda: tmp_path)
+    monkeypatch.setattr("quantide.config.settings.get_data_source", lambda: "tushare")
+    monkeypatch.setattr("quantide.config.settings.get_tushare_token", lambda: "tok-rl")
+    (tmp_path / "data-source-check.json").write_text(
+        json.dumps(
+            {
+                "source": "tushare",
+                "checked_at": "2026-12-20T15:30:14+00:00",
+                "token_fingerprint": access.token_fingerprint("tok-rl"),
+                "checks": [{"endpoint": "stk_mins", "status": "rate_limited"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    from quantide.data.fetchers.multi import resolve_active_stages
+
+    assert access.known_tushare_minute_denial("tok-rl") is True
+    assert resolve_active_stages()["minute_bars"] == ["baostock"]
+
+
 def test_stk_mins_probe_unknown_status_reports_tushare_unconfirmed():
     client = AccessClient(failures={"stk_mins": TimeoutError("network timeout")})
     report = access.check_tushare_access("secret", "2024-01-02", client=client)

@@ -135,10 +135,12 @@ def _failure_status(error: BaseException, endpoint: str = "") -> tuple[str, str]
     if classify_source_error(error) is DataSourceErrorKind.AUTH_ERROR:
         return "invalid_token", "访问密钥无效，请重新填写 Token。"
     text = str(error).casefold()
-    if endpoint == "stk_mins" and any(word in text for word in _DAILY_TRIAL_KEYWORDS):
+    if endpoint == "stk_mins" and (
+        any(word in text for word in _DAILY_TRIAL_KEYWORDS) or "频率超限" in text
+    ):
         return (
             "denied",
-            "账号仅具备每日有限试用次数，未开通正式 30 分钟权限；将自动使用 BaoStock。",
+            "账号仅具备有限试用或受限频次，未开通正式 30 分钟权限；将自动使用 BaoStock。",
         )
     if any(word in text for word in ("频率", "频次", "限流", "最多访问", "rate limit", "too many")):
         return "rate_limited", "请求受限，请稍后重试。"
@@ -295,8 +297,8 @@ def token_fingerprint(token: str) -> str:
     return hashlib.sha256(f"tushare-token\0{token}".encode()).hexdigest()
 
 
-def _stk_mins_check_permission(report: dict[str, Any]) -> bool | None:
-    """Resolve tri-state permission from ``stk_mins`` check: True / False / None (unknown)."""
+def _stk_mins_check_status(report: dict[str, Any]) -> str | None:
+    """Return the stored ``stk_mins`` check status, lower-cased when present."""
     checks = report.get("checks")
     if not isinstance(checks, list):
         return None
@@ -306,7 +308,12 @@ def _stk_mins_check_permission(report: dict[str, Any]) -> bool | None:
     )
     if row is None:
         return None
-    status = str(row.get("status") or "").strip().lower()
+    return str(row.get("status") or "").strip().lower()
+
+
+def _stk_mins_check_permission(report: dict[str, Any]) -> bool | None:
+    """Resolve tri-state permission from ``stk_mins`` check: True / False / None (unknown)."""
+    status = _stk_mins_check_status(report)
     if status == "ok":
         return True
     if status == "denied":
@@ -364,7 +371,7 @@ def known_tushare_minute_denial(token: str) -> bool:
     trial account back to Tushare and stalled every minute asset on retries.
     """
     report = _matching_tushare_report(token)
-    return _stk_mins_check_permission(report or {}) is False
+    return _stk_mins_check_status(report or {}) in {"denied", "rate_limited"}
 
 
 def cached_quote_access(token: str) -> bool:
@@ -513,7 +520,7 @@ def check_tushare_access(
     minute_ready = stk_status == "ok"
     if stk_status == "ok":
         minute_source = "tushare"
-    elif stk_status == "denied":
+    elif stk_status in {"denied", "rate_limited"}:
         minute_source = "baostock"
     else:
         minute_source = "tushare_unconfirmed"

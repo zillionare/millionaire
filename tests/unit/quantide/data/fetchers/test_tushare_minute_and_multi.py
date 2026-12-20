@@ -306,6 +306,38 @@ def test_multi_source_minute_rate_limit_falls_back_once_and_sticks():
     assert baostock.calls == ["000001.SZ", "000002.SZ"]
 
 
+def test_tushare_minute_rate_limit_falls_back_without_cooldown(monkeypatch):
+    import quantide.data.fetchers.tushare_minute as tm
+
+    class _Clock:
+        def __init__(self):
+            self.now = 1000.0
+            self.sleeps = []
+
+        def __call__(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.sleeps.append(seconds)
+            self.now += seconds
+
+    clock = _Clock()
+    pacer = tm.RequestPacer(clock=clock, sleep=clock.sleep)
+    monkeypatch.setattr(tm, "_MINUTE_PACER", pacer)
+    pro = _FakePro(error=RuntimeError("抱歉，您访问接口(stk_mins)频率超限(1次/分钟)"))
+    frame, errors = fetch_tushare_minute_bars(
+        "000001.SZ",
+        datetime.date(2024, 1, 2),
+        datetime.date(2024, 1, 5),
+        period="30",
+        pro=pro,
+    )
+    assert frame.empty
+    assert len(pro.calls) == 1
+    assert errors and errors[0][2].kind == DataSourceErrorKind.RATE_LIMITED
+    assert clock.sleeps == []
+
+
 def test_tushare_daily_trial_phrase_classifies_quota_not_rate_limit():
     from quantide.data.fetchers.budget import classify_source_error
 

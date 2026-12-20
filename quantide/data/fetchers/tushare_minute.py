@@ -216,6 +216,9 @@ def _fetch_minute_chunk(
             ),
             pacer=_MINUTE_PACER,
             label="stk_mins",
+            # A minute rejection falls back to BaoStock instead of blocking the
+            # whole backfill on one-minute Tushare cooldowns.
+            attempts=1,
         )
     except Exception as exc:
         if classify_source_error(exc) is DataSourceErrorKind.AUTH_ERROR:
