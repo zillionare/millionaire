@@ -32,7 +32,6 @@ from quantide.core.ports.data_fetcher import (
     ErrorRecord,
 )
 from quantide.data.fetchers.budget import (
-    DAILY_TRIAL_KEYWORDS,
     DataSourceBudget,
     DataSourceErrorKind,
     NoQuotaBudget,
@@ -74,7 +73,10 @@ _DATASET_TO_STAGE: dict[str, str] = {
 def resolve_active_stages() -> dict[str, list[str]]:
     """Resolve active per-dataset routing from current settings and probe cache."""
     from quantide.config.settings import get_data_source, get_tushare_token
-    from quantide.service.data_source_access import cached_tushare_minute_permission
+    from quantide.service.data_source_access import (
+        cached_tushare_minute_permission,
+        known_tushare_minute_denial,
+    )
 
     source = str(get_data_source() or "").strip().lower()
     token = str(get_tushare_token() or "").strip()
@@ -98,8 +100,10 @@ def resolve_active_stages() -> dict[str, list[str]]:
     # Keep baostock as fallback even when a single-sample stk_mins probe passed:
     # Tushare allows a small daily trial count on stk_mins for accounts without
     # a paid minute subscription, so bulk backfill must fall back cleanly if
-    # that daily trial quota is hit.
-    minute_stage = ["baostock"] if minute_perm is False else ["tushare", "baostock"]
+    # that daily trial quota is hit.  A stored credential-bound denial outlives
+    # the short display cache so long backfills keep routing to BaoStock.
+    denied = minute_perm is False or known_tushare_minute_denial(token)
+    minute_stage = ["baostock"] if denied else ["tushare", "baostock"]
 
     return {
         "calendar": ["tushare"],
@@ -278,11 +282,8 @@ def _normalized_minute_result(result: Any) -> tuple[pd.DataFrame | None, ErrorRe
     return result[0], result[1] if len(result) > 1 else []
 
 
-_DAILY_TRIAL_HINTS = DAILY_TRIAL_KEYWORDS
-
-
 def _errors_allow_minute_fallback(errors: ErrorRecord) -> bool:
-    """Return True when Tushare errors show permission/quota exhaustion without auth failure."""
+    """Return True when Tushare minute errors permit a BaoStock fallback."""
     if not errors or _errors_include_auth_error(errors):
         return False
     for item in errors:
@@ -290,11 +291,11 @@ def _errors_allow_minute_fallback(errors: ErrorRecord) -> bool:
         kind = getattr(msg, "kind", None)
         if not isinstance(kind, DataSourceErrorKind):
             kind = source_error_kind(str(msg))
-        if kind in {DataSourceErrorKind.PERMISSION_DENIED, DataSourceErrorKind.QUOTA_EXHAUSTED}:
-            return True
-        if kind == DataSourceErrorKind.RATE_LIMITED and any(
-            hint in str(msg).casefold() for hint in _DAILY_TRIAL_HINTS
-        ):
+        if kind in {
+            DataSourceErrorKind.PERMISSION_DENIED,
+            DataSourceErrorKind.QUOTA_EXHAUSTED,
+            DataSourceErrorKind.RATE_LIMITED,
+        }:
             return True
     return False
 

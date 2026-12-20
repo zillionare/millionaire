@@ -408,6 +408,62 @@ def test_r8_cached_tushare_minute_permission_tri_state_and_expiry(tmp_path):
         set_app_config_dir_override(prev)
 
 
+def test_expired_denied_minute_report_keeps_routing_to_baostock_for_same_token(
+    tmp_path, monkeypatch
+):
+    prev = set_app_config_dir_override(tmp_path)
+    try:
+        now = datetime.datetime.now(datetime.UTC)
+        expired = (now - datetime.timedelta(seconds=access.CACHE_SECONDS + 60)).isoformat()
+        path = tmp_path / "data-source-check.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "source": "tushare",
+                    "checked_at": expired,
+                    "token_fingerprint": access.token_fingerprint("tok-denied"),
+                    "checks": [{"endpoint": "stk_mins", "status": "denied"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("quantide.config.settings.get_data_source", lambda: "tushare")
+        monkeypatch.setattr(
+            "quantide.config.settings.get_tushare_token", lambda: "tok-denied"
+        )
+        from quantide.data.fetchers.multi import resolve_active_stages
+
+        assert access.cached_tushare_minute_permission("tok-denied") is None
+        assert access.known_tushare_minute_denial("tok-denied") is True
+        assert resolve_active_stages()["minute_bars"] == ["baostock"]
+
+        # A different credential or a new ok probe restores normal routing.
+        monkeypatch.setattr(
+            "quantide.config.settings.get_tushare_token", lambda: "tok-other"
+        )
+        assert access.known_tushare_minute_denial("tok-other") is False
+        assert resolve_active_stages()["minute_bars"] == ["tushare", "baostock"]
+
+        monkeypatch.setattr(
+            "quantide.config.settings.get_tushare_token", lambda: "tok-denied"
+        )
+        path.write_text(
+            json.dumps(
+                {
+                    "source": "tushare",
+                    "checked_at": now.isoformat(),
+                    "token_fingerprint": access.token_fingerprint("tok-denied"),
+                    "checks": [{"endpoint": "stk_mins", "status": "ok"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert access.known_tushare_minute_denial("tok-denied") is False
+        assert resolve_active_stages()["minute_bars"] == ["tushare", "baostock"]
+    finally:
+        set_app_config_dir_override(prev)
+
+
 # ---------------------------------------------------------------------------
 # R9: Missing vol/amount must not raise AttributeError; missing OHLC gives structured error
 # ---------------------------------------------------------------------------

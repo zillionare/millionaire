@@ -314,8 +314,8 @@ def _stk_mins_check_permission(report: dict[str, Any]) -> bool | None:
     return None
 
 
-def _cached_tushare_report(token: str) -> dict[str, Any] | None:
-    """Read fresh evidence for this credential only; never probe in a consumer."""
+def _matching_tushare_report(token: str) -> dict[str, Any] | None:
+    """Read a stored report bound to this exact credential, ignoring its age."""
     normalized = str(token or "").strip()
     if not normalized:
         return None
@@ -330,18 +330,41 @@ def _cached_tushare_report(token: str) -> dict[str, Any] | None:
             return None
         if report.get("token_fingerprint") != token_fingerprint(normalized):
             return None
+        return report
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _cached_tushare_report(token: str) -> dict[str, Any] | None:
+    """Read fresh evidence for this credential only; never probe in a consumer."""
+    report = _matching_tushare_report(token)
+    if report is None:
+        return None
+    try:
         checked = datetime.datetime.fromisoformat(str(report["checked_at"]))
         age = (datetime.datetime.now(datetime.UTC) - checked).total_seconds()
         if not (0 <= age < CACHE_SECONDS):
             return None
         return report
-    except (OSError, ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError):
         return None
 
 
 def cached_tushare_minute_permission(token: str) -> bool | None:
     """Return cached Tushare ``stk_mins`` permission for ``token``, or ``None`` if unknown/stale."""
     return _stk_mins_check_permission(_cached_tushare_report(token) or {})
+
+
+def known_tushare_minute_denial(token: str) -> bool:
+    """Keep a credential-bound ``stk_mins`` denial effective beyond the UI cache TTL.
+
+    The 15-minute cache freshness only governs status-page display.  A detected
+    denial is a durable fact for that token until a fresh probe overwrites the
+    report or the credential changes; letting it expire mid-backfill routed a
+    trial account back to Tushare and stalled every minute asset on retries.
+    """
+    report = _matching_tushare_report(token)
+    return _stk_mins_check_permission(report or {}) is False
 
 
 def cached_quote_access(token: str) -> bool:

@@ -234,6 +234,89 @@ def test_multi_source_minute_does_not_mask_invalid_tushare_token():
     assert errors and errors[0][2].kind == DataSourceErrorKind.AUTH_ERROR
 
 
+def test_multi_source_minute_rate_limit_falls_back_once_and_sticks():
+    class _RateLimitedTushare:
+        def __init__(self):
+            self.calls = 0
+
+        def fetch_minute_bars(self, *args, **kwargs):
+            self.calls += 1
+            return (
+                pd.DataFrame(columns=STANDARD_MINUTE_BAR_COLUMNS),
+                [
+                    [
+                        "stk_mins",
+                        "000001.SZ",
+                        SourceErrorMessage("stk_mins: 请求受限", DataSourceErrorKind.RATE_LIMITED),
+                    ]
+                ],
+            )
+
+    class _OkBaostock:
+        def __init__(self):
+            self.calls = []
+
+        def fetch_minute_bars(self, asset, start_date, end_date, period="30", count=320):
+            self.calls.append(asset)
+            return (
+                pd.DataFrame(
+                    [
+                        {
+                            "date": pd.Timestamp("2024-01-02 10:00:00"),
+                            "asset": asset,
+                            "open": 10.0,
+                            "high": 10.5,
+                            "low": 9.9,
+                            "close": 10.2,
+                            "volume": 100.0,
+                            "amount": 1020.0,
+                        }
+                    ]
+                )[STANDARD_MINUTE_BAR_COLUMNS],
+                [],
+            )
+
+    tushare = _RateLimitedTushare()
+    baostock = _OkBaostock()
+    multi = MultiSourceDataFetcher(
+        fetchers={"tushare": tushare, "baostock": baostock},
+        stages={"minute_bars": ["tushare", "baostock"]},
+    )
+    frame, errors = multi.fetch_minute_bars(
+        "000001.SZ",
+        start_date=datetime.date(2024, 1, 2),
+        end_date=datetime.date(2024, 1, 3),
+        period="30",
+    )
+    assert errors == []
+    assert len(frame) == 1
+    assert tushare.calls == 1
+    assert baostock.calls == ["000001.SZ"]
+    assert multi.minute_source_name() == "baostock"
+
+    frame2, errors2 = multi.fetch_minute_bars(
+        "000002.SZ",
+        start_date=datetime.date(2024, 1, 2),
+        end_date=datetime.date(2024, 1, 3),
+        period="30",
+    )
+    assert errors2 == []
+    assert len(frame2) == 1
+    assert tushare.calls == 1
+    assert baostock.calls == ["000001.SZ", "000002.SZ"]
+
+
+def test_tushare_daily_trial_phrase_classifies_quota_not_rate_limit():
+    from quantide.data.fetchers.budget import classify_source_error
+
+    for message in (
+        "抱歉，您今天最多访问该接口2次",
+        "抱歉，您今日最多访问该接口2次",
+        "抱歉，您本日最多访问该接口2次",
+    ):
+        assert classify_source_error(message) is DataSourceErrorKind.QUOTA_EXHAUSTED
+
+
 def test_access_checks_probe_stk_mins_and_baostock_minute30():
     class _FakeProbeClient:
         def query(self, endpoint: str, *, fields: str, **params: object) -> pd.DataFrame:
