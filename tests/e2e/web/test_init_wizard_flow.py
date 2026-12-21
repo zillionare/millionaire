@@ -183,7 +183,12 @@ def test_init_wizard_download_success_reports_completed_progress():
         assert payload["stage"] == "初始化数据下载完成"
         from quantide.data.models.sync_task import SYNC_STAGES
 
-        assert stages == list(SYNC_STAGES)
+        expected_stages = list(SYNC_STAGES)
+        # Entering the runtime starts the independent low-priority maintenance
+        # task. Its mocked stage callback may append concurrently, so assert the
+        # initialization pipeline remains an ordered subsequence of the calls.
+        cursor = iter(stages)
+        assert all(any(stage == expected for stage in cursor) for expected in expected_stages)
 
         state = init_wizard.get_state(force_refresh=True)
         assert state.init_completed is True
