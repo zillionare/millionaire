@@ -13,44 +13,113 @@ import os
 import sys
 from pathlib import Path
 
+import polars as pl
 import pytest
 
+from quantide.data.datasets.ports import DatasetCapability
 from quantide.data.datasets.registry import load_registry, record_check, source_hash_for
 from quantide.data.datasets.samples import SAMPLE_VERSION
+from quantide.data.datasets.schema import schema_for
 from quantide.service.cli_exit import EXIT_OK
 from quantide.service.provider_service import check_provider
 
 pytestmark = [pytest.mark.e2e]
 
+_PARQUET_FILES = {
+    "calendar": "calendar.parquet",
+    "security_list": "security_list.parquet",
+    "bars:1d": "bars_1d.parquet",
+    "adj_factor": "adj_factor.parquet",
+    "limit_price": "limit_price.parquet",
+    "st_status": "st_status.parquet",
+}
+
 _PROVIDER = '''
+import datetime as dt
 import os
 from pathlib import Path
 
 import polars as pl
 
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+from quantide.data.datasets.schema import empty_frame
 
 _HERE = Path(__file__).resolve().parent
+_EXCHANGES = {{"SH": "SSE", "SZ": "SZSE", "BJ": "BSE"}}
 Path({marker!r}).write_text(str(os.getpid()))
 
 
-def read(request: DatasetRequest) -> pl.DataFrame:
-    frame = pl.read_parquet(_HERE / "st_status.parquet")
+def _filter(frame: pl.DataFrame, request: DatasetRequest) -> pl.DataFrame:
+    if frame.is_empty():
+        return frame
     if request.markets:
-        frame = frame.filter(
-            pl.col("asset").str.split(".").list.last().is_in(list(request.markets))
-        )
+        if "exchange" in frame.columns and "asset" not in frame.columns:
+            wanted = [_EXCHANGES.get(m.upper(), m.upper()) for m in request.markets]
+            frame = frame.filter(pl.col("exchange").is_in(wanted))
+        elif "asset" in frame.columns:
+            wanted = [m.upper() for m in request.markets]
+            frame = frame.filter(pl.col("asset").str.split(".").list.last().is_in(wanted))
+    if request.assets and "asset" in frame.columns:
+        frame = frame.filter(pl.col("asset").is_in(list(request.assets)))
+    if request.start and "date" in frame.columns:
+        start = dt.date.fromisoformat(str(request.start)[:10])
+        frame = frame.filter(pl.col("date").cast(pl.Date) >= start)
+    if request.end and "date" in frame.columns:
+        end = dt.date.fromisoformat(str(request.end)[:10])
+        frame = frame.filter(pl.col("date").cast(pl.Date) <= end)
     return frame
+
+
+class _IsolatedProvider:
+    def read_calendar(self, request: DatasetRequest) -> pl.DataFrame:
+        return _filter(pl.read_parquet(_HERE / "calendar.parquet"), request)
+
+    def read_security_list(self, request: DatasetRequest) -> pl.DataFrame:
+        return _filter(pl.read_parquet(_HERE / "security_list.parquet"), request)
+
+    def read_bars_1d(self, request: DatasetRequest) -> pl.DataFrame:
+        return _filter(pl.read_parquet(_HERE / "bars_1d.parquet"), request)
+
+    def read_adj_factor(self, request: DatasetRequest) -> pl.DataFrame:
+        return _filter(pl.read_parquet(_HERE / "adj_factor.parquet"), request)
+
+    def read_limit_price(self, request: DatasetRequest) -> pl.DataFrame:
+        return _filter(pl.read_parquet(_HERE / "limit_price.parquet"), request)
+
+    def read_bars_30m(self, request: DatasetRequest) -> pl.DataFrame:
+        return empty_frame("bars:30m")
+
+    def read_st_status(self, request: DatasetRequest) -> pl.DataFrame:
+        return _filter(pl.read_parquet(_HERE / "st_status.parquet"), request)
 
 
 PROVIDER_PLUGIN = ProviderPlugin(
     provider_id={provider_id!r},
     display_name={provider_id!r},
     version="1.0.0",
-    capabilities=(DatasetCapability(dataset="st_status", markets=("SH",)),),
-    read=read,
+    capabilities=(
+        DatasetCapability(dataset="calendar", markets=("SH",)),
+        DatasetCapability(dataset="security_list", markets=("SH",)),
+        DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d"),
+        DatasetCapability(dataset="adj_factor", markets=("SH",)),
+        DatasetCapability(dataset="limit_price", markets=("SH",)),
+        DatasetCapability(dataset="st_status", markets=("SH",)),
+    ),
+    provider=_IsolatedProvider(),
+    unavailable_reasons={{"bars:30m": "no 30m bars in fixture"}},
 )
 '''
+
+
+def _capabilities() -> tuple[DatasetCapability, ...]:
+    return (
+        DatasetCapability(dataset="calendar", markets=("SH",)),
+        DatasetCapability(dataset="security_list", markets=("SH",)),
+        DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d"),
+        DatasetCapability(dataset="adj_factor", markets=("SH",)),
+        DatasetCapability(dataset="limit_price", markets=("SH",)),
+        DatasetCapability(dataset="st_status", markets=("SH",)),
+    )
 
 
 def _write_provider(directory: Path, provider_id: str) -> tuple[Path, Path]:
@@ -59,24 +128,28 @@ def _write_provider(directory: Path, provider_id: str) -> tuple[Path, Path]:
     path.write_text(
         _PROVIDER.format(marker=str(marker), provider_id=provider_id), encoding="utf-8"
     )
-    _seed_st_parquet(directory)
+    _seed_parquets(directory)
     return path, marker
 
 
-def _seed_st_parquet(directory: Path) -> None:
-    """Seed the st_status frame beside the provider (R-03 forbids the sample API)."""
+def _seed_parquets(directory: Path) -> None:
+    """Seed the six sample frames beside the provider (R-03 forbids the sample API)."""
     from quantide.data.datasets.samples import read_sample
 
     directory.mkdir(parents=True, exist_ok=True)
-    read_sample("st_status").write_parquet(directory / "st_status.parquet")
+    for dataset, filename in _PARQUET_FILES.items():
+        frame = read_sample(dataset)  # type: ignore[arg-type]
+        if dataset == "bars:1d" and "sec_type" in frame.columns:
+            frame = frame.filter(pl.col("sec_type") == "stock")
+        columns = list(schema_for(dataset).columns)  # type: ignore[arg-type]
+        frame.select(columns).write_parquet(directory / filename)
 
 
 def _record_pass(provider_id: str, path: Path, *, sample_digest: str | None = None) -> None:
-    from quantide.data.datasets.ports import DatasetCapability
     from quantide.data.datasets.samples import load_manifest
     from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
-    capabilities = (DatasetCapability(dataset="st_status", markets=("SH",)),)
+    capabilities = _capabilities()
     source_hash = source_hash_for(path)
     digest = load_manifest().sample_digest if sample_digest is None else sample_digest
     record_check(

@@ -144,6 +144,34 @@ def test_quote_last_step_requires_current_checked_draft(db, profile, monkeypatch
         assert not tools.checked_draft_summary("quote_" + key, [])
 
 
+def test_quote_check_pass_at_last_step_allows_one_summary_turn(db, profile):
+    key = create_session(artifact_kind="quote_provider")["session_id"]
+    calls = []
+
+    def send(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        if len(calls) == 1:
+            return _tool_response([("write_quote_plan", {"plan": json.dumps(PLAN)})])
+        if len(calls) == 2:
+            return _tool_response([("check_quote_schema", {})])
+        last = body["messages"][-1]
+        assert last["role"] == "tool" and last["name"] == "check_quote_schema"
+        assert json.loads(last["content"])["status"] == "PASS"
+        return _text_response("离线通过，请安排一日观察。")
+
+    ai_agent.register_transport(key, httpx.MockTransport(send))
+    try:
+        result = ai_agent.run_agent_round(
+            key, "实时行情要过期了，请开发替代品", _config(max_tool_steps=2)
+        )
+    finally:
+        ai_agent._TRANSPORTS.pop(key, None)
+    assert result["status"] == "completed", result
+    assert result["content"] == "离线通过，请安排一日观察。"
+    assert len(calls) == 3
+
+
 def test_no_quote_completion_from_stale_or_failed_evidence(profile, monkeypatch):
     digest = write_wire(monkeypatch)
     write = {

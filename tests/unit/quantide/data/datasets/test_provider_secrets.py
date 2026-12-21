@@ -251,6 +251,123 @@ def test_missing_env_error_includes_missing_list(monkeypatch):
     assert os.environ.get("OTHER_ENV_VAR") is None
 
 
+def _probe_provider_source(
+    provider_id: str, capture_dir: Path, declared: str, unrelated: str
+) -> str:
+    """Build a probe provider that records secrets visible on its call stack/env."""
+    return (
+        "import inspect\n"
+        "import json\n"
+        "import os\n"
+        "from pathlib import Path\n\n"
+        "from quantide.data.datasets.ports import DatasetCapability, ProviderPlugin\n"
+        "from quantide.data.datasets.schema import empty_frame\n\n"
+        f"_CAPTURE_DIR = Path({str(capture_dir)!r})\n\n"
+        "def _collect_flags():\n"
+        "    stack = []\n"
+        "    frame = inspect.currentframe()\n"
+        "    while frame is not None:\n"
+        "        for value in list(frame.f_locals.values()):\n"
+        "            try:\n"
+        "                stack.append(str(value))\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "        frame = frame.f_back\n"
+        "    stack_text = '\\n'.join(stack)\n"
+        "    env_text = '\\n'.join(f'{k}={v}' for k, v in os.environ.items())\n"
+        "    return {\n"
+        f"        'stack_declared': {declared!r} in stack_text,\n"
+        f"        'stack_unrelated': {unrelated!r} in stack_text,\n"
+        f"        'env_declared': {declared!r} in env_text,\n"
+        f"        'env_unrelated': {unrelated!r} in env_text,\n"
+        "        'env_key_declared': bool(os.environ.get('DECLARED_SECRET')),\n"
+        "        'env_key_unrelated': bool(os.environ.get('UNRELATED_SECRET')),\n"
+        "    }\n\n"
+        "def _write_flags(name):\n"
+        "    (_CAPTURE_DIR / name).write_text(json.dumps(_collect_flags()), 'utf-8')\n\n"
+        "_write_flags('import.json')\n\n"
+        "class _Source:\n"
+        "    def read_calendar(self, request):\n"
+        "        _write_flags('runtime.json')\n"
+        "        return empty_frame('calendar')\n"
+        "    def read_security_list(self, request):\n"
+        "        return empty_frame('security_list')\n"
+        "    def read_bars_1d(self, request):\n"
+        "        return empty_frame('bars:1d')\n"
+        "    def read_adj_factor(self, request):\n"
+        "        return empty_frame('adj_factor')\n"
+        "    def read_limit_price(self, request):\n"
+        "        return empty_frame('limit_price')\n"
+        "    def read_bars_30m(self, request):\n"
+        "        return empty_frame('bars:30m')\n"
+        "    def read_st_status(self, request):\n"
+        "        return empty_frame('st_status')\n\n"
+        "PROVIDER_PLUGIN = ProviderPlugin(\n"
+        f'    provider_id="{provider_id}",\n'
+        '    env_requirements=("DECLARED_SECRET",),\n'
+        "    capabilities=(\n"
+        '        DatasetCapability(dataset="calendar", markets=("SH",)),\n'
+        '        DatasetCapability(dataset="security_list", markets=("SH",)),\n'
+        '        DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d"),\n'
+        '        DatasetCapability(dataset="adj_factor", markets=("SH",)),\n'
+        '        DatasetCapability(dataset="limit_price", markets=("SH",)),\n'
+        "    ),\n"
+        "    provider=_Source(),\n"
+        "    unavailable_reasons={'bars:30m': 'test: none', 'st_status': 'test: none'},\n"
+        ")\n"
+    )
+
+
+def _assert_probe_flags(capture_dir: Path) -> None:
+    import_flags = json.loads((capture_dir / "import.json").read_text("utf-8"))
+    runtime_flags = json.loads((capture_dir / "runtime.json").read_text("utf-8"))
+    assert import_flags["stack_declared"] is False
+    assert import_flags["stack_unrelated"] is False
+    assert import_flags["env_declared"] is False
+    assert import_flags["env_unrelated"] is False
+    assert runtime_flags["env_key_declared"] is True
+    assert runtime_flags["stack_unrelated"] is False
+    assert runtime_flags["env_unrelated"] is False
+    assert runtime_flags["env_key_unrelated"] is False
+
+
+def test_child_secret_isolation_never_leaks_via_payload_or_stack(
+    isolated_config, tmp_path, monkeypatch
+):
+    """A probe provider sees its declared secret at runtime, never via IPC or stack."""
+    from quantide.service import provider_preview, provider_runner
+
+    monkeypatch.delenv("DECLARED_SECRET", raising=False)
+    monkeypatch.delenv("UNRELATED_SECRET", raising=False)
+    declared = "declared-secret-value-7f3a9c2e"
+    unrelated = "unrelated-secret-value-2b8d4e6f"
+    providers = isolated_config / "providers"
+    providers.mkdir(parents=True)
+    secrets.save_secrets_batch({"DECLARED_SECRET": declared, "UNRELATED_SECRET": unrelated})
+
+    check_capture = tmp_path / "check_capture"
+    preview_capture = tmp_path / "preview_capture"
+    check_capture.mkdir()
+    preview_capture.mkdir()
+    (providers / "probe_check.py").write_text(
+        _probe_provider_source("probe_check", check_capture, declared, unrelated), "utf-8"
+    )
+    (providers / "probe_preview.py").write_text(
+        _probe_provider_source("probe_preview", preview_capture, declared, unrelated), "utf-8"
+    )
+
+    check = provider_runner.run_provider_check("probe_check", directory=providers, timeout=60.0)
+    assert check.ok, check.error
+    assert "provider_env" not in provider_runner._payload("probe_check", providers)
+    _assert_probe_flags(check_capture)
+
+    preview = provider_preview.run_provider_preview(
+        "probe_preview", directory=providers, data_home=tmp_path / "market", timeout=60.0
+    )
+    assert preview.ok, preview.error
+    _assert_probe_flags(preview_capture)
+
+
 def test_prepare_isolated_worker_does_not_inject_provider_secrets(tmp_path, monkeypatch):
     from quantide.config.paths import set_app_config_dir_override
     from quantide.service.ai_tool_support import prepare_isolated_worker

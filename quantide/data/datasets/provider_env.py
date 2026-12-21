@@ -1,9 +1,10 @@
 """Credential plumbing shared by provider child processes.
 
-A provider declares only environment variable *names*.  Values come from the
-user's saved credentials, travel by value in the child payload, and are never
-logged or persisted.  Missing values stay absent so the wind tunnel reports a
-configuration blocker before any upstream request.
+A provider declares only environment variable *names*.  Values are loaded in
+the child process only after provider resolution and only for its declared
+``env_requirements``, so unrelated secrets never enter the child payload,
+stack frames or environment.  Missing values stay absent so the wind tunnel
+reports a configuration blocker before any upstream request.
 """
 
 from __future__ import annotations
@@ -50,4 +51,25 @@ def apply_environment(
             os.environ.setdefault(name, value)
 
 
-__all__ = ["apply_environment", "missing_environment", "missing_environment_error"]
+def apply_provider_environment(provider: Any) -> None:
+    """Load and inject only the credentials ``provider.env_requirements`` declared."""
+    requirements = tuple(getattr(provider, "env_requirements", ()) or ())
+    if not requirements:
+        return
+    if "TUSHARE_TOKEN" in requirements:
+        from quantide.config.paths import get_app_db_path
+        from quantide.data.sqlite import db
+
+        if not db._initialized and (db_path := get_app_db_path()).is_file():
+            db.init(db_path)
+    from quantide.config.settings import provider_environment
+
+    apply_environment(provider_environment(required=requirements), allowed=requirements)
+
+
+__all__ = [
+    "apply_environment",
+    "apply_provider_environment",
+    "missing_environment",
+    "missing_environment_error",
+]

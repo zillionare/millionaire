@@ -602,6 +602,17 @@ def _summary_stop(state: _RoundState, message: str) -> dict[str, Any]:
     return _fail_state(state, message)
 
 
+def _allow_quote_summary_turn(state: _RoundState, model_limit: int) -> bool:
+    """Allow one plain-text summary after the last quote schema check passed."""
+    return (
+        state.profile.kind == "quote_provider"
+        and state.model_rounds == model_limit
+        and bool(state.cards)
+        and state.cards[-1].get("stage") == "wind_tunnel"
+        and state.cards[-1].get("status") == "passed"
+    )
+
+
 def _model_turn(
     state: _RoundState,
     client: AIChatClient,
@@ -610,7 +621,9 @@ def _model_turn(
     if cancel.is_set():
         return None, _finish_state(state, "cancelled", "已停止本轮 AI 工作。")
     model_limit = max(1, int(state.config.max_tool_steps))
-    if state.model_rounds >= model_limit or time.monotonic() >= state.deadline:
+    if (
+        state.model_rounds >= model_limit and not _allow_quote_summary_turn(state, model_limit)
+    ) or time.monotonic() >= state.deadline:
         return None, _summary_stop(state, MODEL_BUDGET_STOP)
     state.model_rounds += 1
     started = time.monotonic()
@@ -699,7 +712,8 @@ def _run_loop(
         return _finish_state(state, "completed", REALTIME_GUIDANCE)
     if retry_wind and profile.kind == "factor":
         return _retry_wind(state)
-    while state.used_steps < config.max_tool_steps:
+    model_limit = max(1, int(config.max_tool_steps))
+    while state.used_steps < config.max_tool_steps or _allow_quote_summary_turn(state, model_limit):
         message, terminal = _model_turn(state, client, cancel)
         if terminal is not None:
             return terminal

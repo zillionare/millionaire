@@ -18,9 +18,10 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
+import polars as pl
 import pytest
 
-from quantide.service import ai_agent
+from quantide.data.datasets.schema import REQUIRED_DATASETS, schema_for
 from quantide.service.ai_studio_store import get_session, latest_assistant_cards
 from tests.e2e.support.openai_stub import OpenAIStub, _assistant
 from tests.e2e.support.system_settings_session import system_settings_e2e_session
@@ -28,45 +29,112 @@ from tests.e2e.support.system_settings_session import system_settings_e2e_sessio
 pytestmark = [pytest.mark.e2e, pytest.mark.release_gate]
 
 _PROVIDER_TOKEN = "sk-provider-e2e-secret-7777"
+_DECLARED_DATASETS = (*REQUIRED_DATASETS, "st_status")
+_PARQUET_FILES = {
+    "calendar": "calendar.parquet",
+    "security_list": "security_list.parquet",
+    "bars:1d": "bars_1d.parquet",
+    "adj_factor": "adj_factor.parquet",
+    "limit_price": "limit_price.parquet",
+    "st_status": "st_status.parquet",
+}
 
-#: A provider that backfills historical ST from today's snapshot: every row is
-#: marked ST, which the wind tunnel must reject with the ST hint.  It reads a
-#: parquet seeded beside it (R-03 forbids importing the sample API).
-_BAD_UNITS = """
+#: A 7-method provider that reads parquets seeded beside it (R-03 forbids
+#: importing the sample API).  The bad variant multiplies daily volume by 100
+#: (shares instead of lots) so the wind tunnel must reject it with the unit hint.
+_PROVIDER_TEMPLATE = """
+import datetime as dt
 import pathlib
 
 import polars as pl
+
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, ProviderPlugin
+from quantide.data.datasets.schema import empty_frame
 
 _HERE = pathlib.Path(__file__).resolve().parent
+_EXCHANGES = {{"SH": "SSE", "SZ": "SZSE", "BJ": "BSE"}}
 
 
-def read(request: DatasetRequest) -> pl.DataFrame:
-    frame = pl.read_parquet(_HERE / "st_status.parquet")
-    return frame.with_columns(pl.lit(True).alias("is_st"))
+def _filter_frame(frame: pl.DataFrame, request: DatasetRequest) -> pl.DataFrame:
+    if frame.is_empty():
+        return frame
+    if request.markets:
+        if "exchange" in frame.columns and "asset" not in frame.columns:
+            wanted = [_EXCHANGES.get(m.upper(), m.upper()) for m in request.markets]
+            frame = frame.filter(pl.col("exchange").is_in(wanted))
+        elif "asset" in frame.columns:
+            wanted = [m.upper() for m in request.markets]
+            frame = frame.filter(pl.col("asset").str.split(".").list.last().is_in(wanted))
+    if request.assets and "asset" in frame.columns:
+        frame = frame.filter(pl.col("asset").is_in(list(request.assets)))
+    if request.start and "date" in frame.columns:
+        start = dt.date.fromisoformat(str(request.start)[:10])
+        frame = frame.filter(pl.col("date").cast(pl.Date) >= start)
+    if request.end and "date" in frame.columns:
+        end = dt.date.fromisoformat(str(request.end)[:10])
+        frame = frame.filter(pl.col("date").cast(pl.Date) <= end)
+    return frame
+
+
+class _SampleProvider:
+    def read_calendar(self, request: DatasetRequest) -> pl.DataFrame:
+        return _filter_frame(pl.read_parquet(_HERE / "calendar.parquet"), request)
+
+    def read_security_list(self, request: DatasetRequest) -> pl.DataFrame:
+        return _filter_frame(pl.read_parquet(_HERE / "security_list.parquet"), request)
+
+    def read_bars_1d(self, request: DatasetRequest) -> pl.DataFrame:
+        frame = _filter_frame(pl.read_parquet(_HERE / "bars_1d.parquet"), request)
+{bars_transform}
+
+    def read_adj_factor(self, request: DatasetRequest) -> pl.DataFrame:
+        return _filter_frame(pl.read_parquet(_HERE / "adj_factor.parquet"), request)
+
+    def read_limit_price(self, request: DatasetRequest) -> pl.DataFrame:
+        return _filter_frame(pl.read_parquet(_HERE / "limit_price.parquet"), request)
+
+    def read_bars_30m(self, request: DatasetRequest) -> pl.DataFrame:
+        return empty_frame("bars:30m")
+
+    def read_st_status(self, request: DatasetRequest) -> pl.DataFrame:
+        return _filter_frame(pl.read_parquet(_HERE / "st_status.parquet"), request)
 
 
 PROVIDER_PLUGIN = ProviderPlugin(
-    provider_id="skill_st",
-    display_name="Skill st_status",
+    provider_id={provider_id!r},
+    display_name="Skill Core Provider",
     version="1.0.0",
-    capabilities=(DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
-    read=read,
+    capabilities=(
+        DatasetCapability(dataset="calendar", markets=("SH", "SZ")),
+        DatasetCapability(dataset="security_list", markets=("SH", "SZ")),
+        DatasetCapability(dataset="bars:1d", markets=("SH", "SZ"), interval="1d"),
+        DatasetCapability(dataset="adj_factor", markets=("SH", "SZ")),
+        DatasetCapability(dataset="limit_price", markets=("SH", "SZ")),
+        DatasetCapability(dataset="st_status", markets=("SH", "SZ")),
+    ),
+    provider=_SampleProvider(),
+    unavailable_reasons={{"bars:30m": "sample source does not provide 30m bars"}},
 )
 """
 
-_GOOD = _BAD_UNITS.replace(
-    '    return frame.with_columns(pl.lit(True).alias("is_st"))',
-    "    return frame",
-)
+_BAD_BARS = '        return frame.with_columns((pl.col("volume") * 100.0).alias("volume"))'
+_GOOD_BARS = "        return frame"
+
+_BAD_UNITS = _PROVIDER_TEMPLATE.format(provider_id="skill_core", bars_transform=_BAD_BARS)
+_GOOD = _PROVIDER_TEMPLATE.format(provider_id="skill_core", bars_transform=_GOOD_BARS)
 
 
-def _seed_st_parquet(directory: Path) -> None:
-    """Write the sample st_status frame beside the provider (legitimate data)."""
+def _seed_provider_parquets(directory: Path) -> None:
+    """Write the six sample dataset frames beside the provider (pure contract)."""
     from quantide.data.datasets.samples import read_sample
 
     directory.mkdir(parents=True, exist_ok=True)
-    read_sample("st_status").write_parquet(directory / "st_status.parquet")
+    for dataset, filename in _PARQUET_FILES.items():
+        frame = read_sample(dataset)  # type: ignore[arg-type]
+        if dataset == "bars:1d" and "sec_type" in frame.columns:
+            frame = frame.filter(pl.col("sec_type") == "stock")
+        columns = list(schema_for(dataset).columns)  # type: ignore[arg-type]
+        frame.select(columns).write_parquet(directory / filename)
 
 
 def _runner(tmp_path: Path) -> Path:
@@ -115,61 +183,77 @@ def test_skill_closed_loop_init_check_fix_register_sync(tmp_path: Path) -> None:
     provider_dir = config_home / "providers"
 
     rc, created = _run(
-        env, "provider", "init", "skill_st", "--dataset", "st_status", "--json"
+        env,
+        "provider",
+        "init",
+        "skill_core",
+        "--dataset",
+        ",".join(_DECLARED_DATASETS),
+        "--market",
+        "SH,SZ",
+        "--json",
     )
     assert rc == 0 and created["ok"] is True
     path = Path(str((created["data"] or {})["path"]))
     assert path.parent.resolve() == provider_dir.resolve()
 
-    _seed_st_parquet(provider_dir)
+    _seed_provider_parquets(provider_dir)
     path.write_text(_BAD_UNITS, encoding="utf-8")
-    rc, bad = _run(env, "provider", "check", "skill_st", "--json")
+    rc, bad = _run(env, "provider", "check", "skill_core", "--json")
     assert rc == 3 and bad["status"] == "FAIL"
-    first = bad["diagnostics"][0]["first_difference"]
-    assert first["field"] == "is_st"
-    assert "当前快照" in (first["hint"] or "")
+    diffs = [
+        diag["first_difference"]
+        for diag in bad["diagnostics"]
+        if diag.get("first_difference") is not None
+    ]
+    assert diffs
+    first = next((item for item in diffs if item.get("field") == "volume"), diffs[0])
+    assert first["field"] == "volume"
+    assert "手" in (first["hint"] or "")
 
     # Register must refuse the failing implementation and write nothing.
-    rc, refused = _run(env, "provider", "register", "skill_st", "--json")
+    rc, refused = _run(env, "provider", "register", "skill_core", "--json")
     assert rc == 3 and refused["data"]["registered"] is False
     assert not (provider_dir / "registry.json").exists()
 
     path.write_text(_GOOD, encoding="utf-8")
-    rc, passed = _run(env, "provider", "check", "skill_st", "--json")
+    rc, passed = _run(env, "provider", "check", "skill_core", "--json")
     assert rc == 0 and passed["status"] == "PASS"
     assert passed["data"]["coverage"]["rows_compared"] > 0
 
-    rc, registered = _run(env, "provider", "register", "skill_st", "--json")
+    rc, registered = _run(env, "provider", "register", "skill_core", "--json")
     assert rc == 0 and registered["data"]["registered"] is True
     registry = json.loads((provider_dir / "registry.json").read_text(encoding="utf-8"))
-    record = registry["providers"]["skill_st"]
+    record = registry["providers"]["skill_core"]
     assert record["status"] == "PASS"
     for key in ("source_hash", "sample_version", "checker_version", "fingerprint"):
         assert record[key]
 
-    for market in ("SH", "SZ"):
-        rc, enabled = _run(
-            env,
-            "provider",
-            "enable",
-            "skill_st",
-            "--dataset",
-            "st_status",
-            "--market",
-            market,
-            "--interval",
-            "-",
-            "--json",
-        )
-        assert rc == 0 and enabled["data"]["key"] == f"st_status|{market}|-"
+    for dataset in _DECLARED_DATASETS:
+        interval = "1d" if dataset == "bars:1d" else "-"
+        for market in ("SH", "SZ"):
+            rc, enabled = _run(
+                env,
+                "provider",
+                "enable",
+                "skill_core",
+                "--dataset",
+                dataset,
+                "--market",
+                market,
+                "--interval",
+                interval,
+                "--json",
+            )
+            assert rc == 0 and enabled["data"]["key"] == f"{dataset}|{market}|{interval}"
 
     rc, synced = _run(
         env,
         "provider",
         "sync",
-        "skill_st",
+        "skill_core",
         "--dataset",
-        "st_status",
+        "bars:1d",
         "--start",
         "2024-01-01",
         "--end",
@@ -183,7 +267,7 @@ def test_skill_closed_loop_init_check_fix_register_sync(tmp_path: Path) -> None:
     path.write_text(_GOOD + "\n# edited after registration\n", encoding="utf-8")
     rc, listed = _run(env, "provider", "list", "--json")
     status = {item["provider_id"]: item["status"] for item in listed["data"]["providers"]}
-    assert status["skill_st"] == "STALE"
+    assert status["skill_core"] == "STALE"
 
 
 def _session_id(location: str) -> str:
@@ -219,21 +303,21 @@ def _save_ai_config(session, base_url: str, api_key: str) -> None:
 
 @pytest.mark.timeout(300)
 def test_web_provider_studio_closed_loop_with_mock_model() -> None:
-    """AC-5217: the provider workbench runs the four tools, never the token."""
-    bad = _BAD_UNITS.replace('provider_id="skill_st"', 'provider_id="ai_st"')
-    good = _GOOD.replace('provider_id="skill_st"', 'provider_id="ai_st"')
+    """AC-5217: the provider workbench runs the five tools, never the token."""
+    bad = _PROVIDER_TEMPLATE.format(provider_id="ai_core", bars_transform=_BAD_BARS)
+    good = _PROVIDER_TEMPLATE.format(provider_id="ai_core", bars_transform=_GOOD_BARS)
     responses = [
-        _assistant(calls=[("write_provider_plugin", {"provider_id": "ai_st", "code": bad})]),
-        _assistant(calls=[("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
-        _assistant(calls=[("write_provider_plugin", {"provider_id": "ai_st", "code": good})]),
-        _assistant(calls=[("run_provider_wind_tunnel", {"provider_id": "ai_st"})]),
-        _assistant(calls=[("register_provider", {"provider_id": "ai_st"})]),
+        _assistant(calls=[("write_provider_plugin", {"provider_id": "ai_core", "code": bad})]),
+        _assistant(calls=[("run_provider_wind_tunnel", {"provider_id": "ai_core"})]),
+        _assistant(calls=[("write_provider_plugin", {"provider_id": "ai_core", "code": good})]),
+        _assistant(calls=[("run_provider_wind_tunnel", {"provider_id": "ai_core"})]),
+        _assistant(calls=[("register_provider", {"provider_id": "ai_core"})]),
         _assistant(content="数据源已注册；等待用户选择立即接入或稍后切换。"),
     ]
     with OpenAIStub(responses) as server, system_settings_e2e_session() as session:
         _save_ai_config(session, server.base_url, server.api_key)
-        # R-03: the "good" provider reads a parquet beside itself, not the API.
-        _seed_st_parquet(session.app_config_dir / "providers")
+        # R-03: the "good" provider reads parquets beside itself, not the API.
+        _seed_provider_parquets(session.app_config_dir / "providers")
         created = session.client.get("/factors/studio/?kind=data_provider")
         assert created.status_code == 200
         session_id = str(
@@ -243,7 +327,7 @@ def test_web_provider_studio_closed_loop_with_mock_model() -> None:
         )
         posted = session.client.post(
             f"/factors/studio/sessions/{session_id}/messages",
-            data={"message": "接入一个只提供 st_status 的数据源"},
+            data={"message": "接入一个覆盖 5 个必需数据集和 st_status 的数据源"},
             follow_redirects=False,
         )
         assert posted.status_code == 303
@@ -260,15 +344,19 @@ def test_web_provider_studio_closed_loop_with_mock_model() -> None:
             "wind_tunnel",
             "register",
         ]
-        failed = next(card for card in cards if card.get("stage") == "wind_tunnel" and card["status"] == "failed")
-        assert (failed.get("first_difference") or {}).get("field") == "is_st"
+        failed = next(
+            card for card in cards if card.get("stage") == "wind_tunnel" and card["status"] == "failed"
+        )
+        assert (failed.get("first_difference") or {}).get("field") == "volume"
         assert any(card.get("stage") == "repair" for card in cards)
-        passed = next(card for card in cards if card.get("stage") == "wind_tunnel" and card["status"] == "passed")
+        passed = next(
+            card for card in cards if card.get("stage") == "wind_tunnel" and card["status"] == "passed"
+        )
         assert passed.get("fingerprint")
         assert next(card for card in cards if card["stage"] == "register")["registered"] is True
         assert not any(card.get("stage") == "sync" for card in cards)
 
-        # The model saw the four provider tools (plus URL reading) and never a token value.
+        # The model saw the five provider tools (including URL reading) and never a token value.
         payloads = [json.dumps(request, ensure_ascii=False) for request in server.state.requests]
         assert all(_PROVIDER_TOKEN not in payload for payload in payloads)
         tool_names = {item["function"]["name"] for item in server.state.requests[0]["tools"]}
@@ -285,20 +373,26 @@ def test_web_provider_studio_closed_loop_with_mock_model() -> None:
 
         panel = session.client.get(f"/factors/studio/sessions/{session_id}/panel")
         assert panel.status_code == 200
-        for text in ("数据风洞体检", "注册数据源", "指纹", "立即接入", "稍后切换", "不能接入"):
+        for text in ("数据风洞体检", "注册数据源", "指纹", "立即接入", "稍后切换"):
             assert text in panel.text
-        assert "缺少必需数据集" in panel.text
+        assert "缺少必需数据集" not in panel.text
 
-        # Enabling is the user's action on the data-source page; once the key is
-        # enabled, the same sync tool writes the sample window.  Driving the tool
-        # directly here keeps the assertion deterministic instead of depending on
-        # a second scripted model round.
+        # Enabling is the user's action on the data-source page; once the keys are
+        # enabled, the same sync tool writes the sample window.
         from quantide.service import ai_provider_tools
         from quantide.service.provider_service import enable
 
-        for market in ("SH", "SZ"):
-            enable("ai_st", dataset="st_status", market=market, interval=None)
-        synced = ai_provider_tools.sync_provider_sample({"provider_id": "ai_st"})
+        for dataset in _DECLARED_DATASETS:
+            interval = "1d" if dataset == "bars:1d" else None
+            for market in ("SH", "SZ"):
+                enable("ai_core", dataset=dataset, market=market, interval=interval)
+        synced = ai_provider_tools.sync_provider_sample(
+            {
+                "provider_id": "ai_core",
+                "start": "2024-01-01",
+                "end": "2024-12-31",
+            }
+        )
         assert synced["ok"] is True, synced.get("diagnostics")
         assert synced["rows_written"] > 0
 
@@ -312,7 +406,7 @@ def _provider_sessions() -> list[dict[str, Any]]:
 @pytest.mark.timeout(300)
 def test_web_strategy_studio_closed_loop_with_mock_model() -> None:
     """AC-5319: the strategy workbench writes, tunnels and backtests, no shell."""
-    from tests.e2e.support.strategy_workbench import good_strategy_source, bad_strategy_source
+    from tests.e2e.support.strategy_workbench import bad_strategy_source, good_strategy_source
 
     bad = bad_strategy_source("ai_breakout")
     good = good_strategy_source("ai_breakout")

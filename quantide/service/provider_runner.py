@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from quantide.data.datasets.provider_env import apply_environment, missing_environment_error
+from quantide.data.datasets.provider_env import missing_environment_error
 from quantide.service.process_runner import (
     CANCELLED,
     FAILED,
@@ -126,8 +126,10 @@ def _resolve_child_provider(provider_id_or_path: str, directory: str | None) -> 
 
 def _apply_child_provider_env(payload: dict[str, Any], provider: Any) -> None:
     """Inject only the credentials the resolved provider declared in its contract."""
-    values = payload.pop("provider_env", None)
-    apply_environment(values, allowed=getattr(provider, "env_requirements", ()) or ())
+    from quantide.data.datasets.provider_env import apply_provider_environment
+
+    del payload
+    apply_provider_environment(provider)
 
 
 def _mount_provider_private_site(provider: str) -> None:
@@ -637,21 +639,14 @@ def _verify_artifacts(plan: list[dict[str, Any]], produced: list[dict[str, Any]]
     return None
 
 
-def _payload(
-    provider: str | None, directory: str | Path | None, *, with_env: bool = True
-) -> dict[str, Any]:
+def _payload(provider: str | None, directory: str | Path | None) -> dict[str, Any]:
     from quantide.config.paths import get_app_config_dir
 
-    payload: dict[str, Any] = {
+    return {
         "provider": provider,
         "directory": None if directory is None else str(Path(directory).expanduser().absolute()),
         "config_home": str(Path(get_app_config_dir()).expanduser().absolute()),
     }
-    if with_env:
-        from quantide.config.settings import provider_environment
-
-        payload["provider_env"] = provider_environment()
-    return payload
 
 
 def _finish(outcome: Any) -> IsolatedOutcome:
@@ -694,7 +689,7 @@ def _run_compare(
     boundary_record: str | None = None,
 ) -> IsolatedOutcome:
     payload = {
-        **_payload(None, None, with_env=False),
+        **_payload(None, None),
         "provider_id": provider_id,
         "metadata": metadata,
         "shards": shards or [],
@@ -861,7 +856,7 @@ def run_provider_discovery(
     return _finish(
         run_isolated(
             _discovery_child,
-            _payload(None, directory, with_env=False),
+            _payload(None, directory),
             timeout=timeout,
             memory_bytes=memory_bytes,
             cancel=cancel,
