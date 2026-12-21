@@ -11,21 +11,27 @@ from __future__ import annotations
 import importlib.util
 import sys
 import traceback
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, cast
 
 from quantide.data.datasets.ports import (
     DatasetCapability,
     ProviderDatasetPorts,
-    ReadFn,
     capability_from_payload,
     capability_payload,
 )
 from quantide.data.datasets.registry import PROVIDER_ID_PATTERN, provider_dir
-from quantide.data.datasets.schema import ALL_DATASETS
+from quantide.data.datasets.schema import (
+    ALL_DATASETS,
+    OPTIONAL_DATASETS,
+    REQUIRED_DATASETS,
+    DatasetProviderInterface,
+    missing_provider_methods,
+)
 
 
 class SkippedProviderReason(StrEnum):
@@ -39,6 +45,7 @@ class SkippedProviderReason(StrEnum):
     SOURCE_CHECKOUT_REJECTED = "SourceCheckoutRejected"
     FILENAME_MISMATCH = "FilenameMismatch"
     DISCOVERY_FAILED = "DiscoveryFailed"
+    INVALID_PROVIDER_INTERFACE = "invalid_provider_interface"
 
 
 @dataclass(frozen=True)
@@ -60,13 +67,18 @@ class LoadedProvider:
     path: Path
     source_hash: str
     capabilities: tuple[DatasetCapability, ...]
-    read: ReadFn
+    provider: DatasetProviderInterface
     env_requirements: tuple[str, ...] = ()
     dependencies: tuple[str, ...] = ()
     allowed_hosts: tuple[str, ...] = ()
+    unavailable_reasons: Mapping[str, str] = field(default_factory=dict)
 
     def ports(self) -> ProviderDatasetPorts:
-        return ProviderDatasetPorts(self.read, self.capabilities)
+        return ProviderDatasetPorts(self.provider, self.capabilities, self.unavailable_reasons)
+
+    def unavailable_reason(self, dataset: str) -> str | None:
+        reason = self.unavailable_reasons.get(dataset)
+        return str(reason) if reason else None
 
 
 @dataclass(frozen=True)
@@ -99,6 +111,7 @@ class ProviderMetadata:
     env_requirements: tuple[str, ...] = ()
     dependencies: tuple[str, ...] = ()
     allowed_hosts: tuple[str, ...] = ()
+    unavailable_reasons: Mapping[str, str] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -111,6 +124,7 @@ class ProviderMetadata:
             "env_requirements": list(self.env_requirements),
             "dependencies": list(self.dependencies),
             "allowed_hosts": list(self.allowed_hosts),
+            "unavailable_reasons": dict(sorted(self.unavailable_reasons.items())),
         }
 
     @classmethod
@@ -188,6 +202,17 @@ def _strings(value: Any) -> tuple[str, ...]:
     return tuple(str(item) for item in value)
 
 
+def _reasons_from_payload(value: Any) -> dict[str, str]:
+    """Rebuild optional unavailable reasons; malformed entries are dropped."""
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(key): str(reason)
+        for key, reason in value.items()
+        if str(key) in OPTIONAL_DATASETS and str(reason).strip()
+    }
+
+
 def _metadata_from_payload(item: dict[str, Any]) -> ProviderMetadata:
     return ProviderMetadata(
         provider_id=str(item.get("provider_id") or ""),
@@ -203,6 +228,7 @@ def _metadata_from_payload(item: dict[str, Any]) -> ProviderMetadata:
         env_requirements=_strings(item.get("env_requirements")),
         dependencies=_strings(item.get("dependencies")),
         allowed_hosts=_strings(item.get("allowed_hosts")),
+        unavailable_reasons=_reasons_from_payload(item.get("unavailable_reasons")),
     )
 
 
@@ -233,6 +259,7 @@ def provider_metadata(provider: LoadedProvider) -> ProviderMetadata:
         env_requirements=provider.env_requirements,
         dependencies=provider.dependencies,
         allowed_hosts=provider.allowed_hosts,
+        unavailable_reasons=dict(provider.unavailable_reasons),
     )
 
 
@@ -307,9 +334,80 @@ def _check_capability(capability: DatasetCapability) -> None:
         )
 
 
+def _validate_interface(declaration: Any) -> DatasetProviderInterface:
+    provider = getattr(declaration, "provider", None)
+    if provider is None:
+        raise ProviderLoadError(
+            SkippedProviderReason.INVALID_PROVIDER_INTERFACE,
+            "ProviderPlugin.provider 必须提供全部 7 个分数据集接口方法",
+        )
+    missing = missing_provider_methods(provider)
+    if missing:
+        raise ProviderLoadError(
+            SkippedProviderReason.INVALID_PROVIDER_INTERFACE,
+            "缺少标准接口方法：" + "、".join(missing),
+        )
+    return cast(DatasetProviderInterface, provider)
+
+
+def _validate_reason_entry(name: str, reason: Any, declared: set[str]) -> str:
+    if name in REQUIRED_DATASETS:
+        raise ProviderLoadError(
+            SkippedProviderReason.INVALID_METADATA,
+            f"必需数据集 {name} 不能列入 unavailable_reasons；当前不允许部分接入",
+        )
+    if name not in OPTIONAL_DATASETS:
+        raise ProviderLoadError(SkippedProviderReason.INVALID_METADATA, f"未知可选数据集 {name!r}")
+    if name in declared:
+        raise ProviderLoadError(
+            SkippedProviderReason.INVALID_METADATA,
+            f"{name} 已声明能力却又列入 unavailable_reasons",
+        )
+    text = str(reason or "").strip()
+    if not text:
+        raise ProviderLoadError(
+            SkippedProviderReason.INVALID_METADATA,
+            f"unavailable_reasons[{name}] 必须填写非空原因",
+        )
+    return text
+
+
+def _validate_unavailable_reasons(
+    declaration: Any, capabilities: tuple[DatasetCapability, ...]
+) -> dict[str, str]:
+    raw = getattr(declaration, "unavailable_reasons", None)
+    raw = {} if raw is None else raw
+    if not isinstance(raw, Mapping):
+        raise ProviderLoadError(
+            SkippedProviderReason.INVALID_METADATA, "unavailable_reasons 必须是映射"
+        )
+    declared: set[str] = {str(capability.dataset) for capability in capabilities}
+    reasons = {
+        str(dataset): _validate_reason_entry(str(dataset), reason, declared)
+        for dataset, reason in raw.items()
+    }
+    missing = [name for name in OPTIONAL_DATASETS if name not in declared and name not in reasons]
+    if missing:
+        raise ProviderLoadError(
+            SkippedProviderReason.INVALID_METADATA,
+            f"可选数据集 {'、'.join(missing)} 必须声明能力，或列入 unavailable_reasons 说明原因",
+        )
+    return reasons
+
+
+def _validate_core_capabilities(capabilities: tuple[DatasetCapability, ...]) -> None:
+    declared = {capability.dataset for capability in capabilities}
+    missing = [name for name in REQUIRED_DATASETS if name not in declared]
+    if missing:
+        raise ProviderLoadError(
+            SkippedProviderReason.INVALID_METADATA,
+            "缺少必需数据集：" + "、".join(missing) + "；当前不允许部分接入",
+        )
+
+
 def _validate_metadata(
     declaration: Any, path: Path
-) -> tuple[str, str, str, Any, Any, Any, Any, Any]:
+) -> tuple[str, str, str, tuple[DatasetCapability, ...], Any, Any, Any, Any, dict[str, str]]:
     if declaration is None:
         raise ProviderLoadError(SkippedProviderReason.MISSING_DECLARATION, "缺少 PROVIDER_PLUGIN")
     provider_id = _provider_id_of(declaration, path)
@@ -318,18 +416,19 @@ def _validate_metadata(
         raise ProviderLoadError(SkippedProviderReason.INVALID_METADATA, "capabilities 不能为空")
     for capability in capabilities:
         _check_capability(capability)
-    read = getattr(declaration, "read", None)
-    if not callable(read):
-        raise ProviderLoadError(SkippedProviderReason.INVALID_METADATA, "read 必须可调用")
+    _validate_core_capabilities(capabilities)
+    reasons = _validate_unavailable_reasons(declaration, capabilities)
+    provider = _validate_interface(declaration)
     return (
         provider_id,
         str(getattr(declaration, "display_name", provider_id) or provider_id),
         str(getattr(declaration, "version", "0.0.0") or "0.0.0"),
         capabilities,
-        read,
+        provider,
         tuple(getattr(declaration, "env_requirements", ()) or ()),
         tuple(getattr(declaration, "dependencies", ()) or ()),
         tuple(getattr(declaration, "allowed_hosts", ()) or ()),
+        reasons,
     )
 
 
@@ -351,10 +450,11 @@ def load_provider(path: Path, source_hash: str) -> LoadedProvider:
             display_name,
             version,
             capabilities,
-            read,
+            provider,
             env_requirements,
             dependencies,
             allowed_hosts,
+            unavailable_reasons,
         ) = _validate_metadata(declaration, path)
     return LoadedProvider(
         provider_id=provider_id,
@@ -363,10 +463,11 @@ def load_provider(path: Path, source_hash: str) -> LoadedProvider:
         path=path,
         source_hash=source_hash,
         capabilities=capabilities,
-        read=read,
+        provider=provider,
         env_requirements=env_requirements,
         dependencies=dependencies,
         allowed_hosts=allowed_hosts,
+        unavailable_reasons=unavailable_reasons,
     )
 
 

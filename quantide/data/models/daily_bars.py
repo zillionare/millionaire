@@ -12,7 +12,7 @@ from quantide.core.enums import FrameType
 from quantide.core.ports import HistoricalDataFetcherPort
 from quantide.core.ports.data_fetcher import ErrorRecord
 from quantide.core.singleton import singleton
-from quantide.data.datasets.schema import schema_for
+from quantide.data.datasets.schema import DAILY_STORAGE_SCHEMA
 from quantide.data.fetchers.registry import get_data_fetcher
 from quantide.data.helper import hfq_adjustment, qfq_adjustment
 from quantide.data.models.calendar import Calendar
@@ -67,8 +67,8 @@ class DailyBars(ParquetStorage):
             error_handler=None,
             partition_levels=("year", "month") if is_dir else None,
             date_as_date=True,
-            scan_schema=dict(schema_for("bars:1d").columns),
-            write_schema=dict(schema_for("bars:1d").columns),
+            scan_schema=dict(DAILY_STORAGE_SCHEMA),
+            write_schema=dict(DAILY_STORAGE_SCHEMA),
         )
         if is_dir:
             self._migrate_legacy_partitions()

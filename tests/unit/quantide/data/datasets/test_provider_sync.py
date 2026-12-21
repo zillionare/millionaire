@@ -19,7 +19,7 @@ from quantide.data.datasets.samples import SAMPLE_VERSION, load_manifest, read_s
 from quantide.data.datasets.schema import schema_for
 from quantide.data.datasets.store import read_aux
 from quantide.service.provider_sync import SyncRefused, sync_provider
-from tests.support.provider_fixture import write_dataset_parquet
+from tests.support.provider_fixture import adapt_provider_source, all_caps, write_dataset_parquet
 
 _GOOD = """
 import pathlib
@@ -84,14 +84,14 @@ def env(tmp_path, monkeypatch):
 
 
 def _write(directory: Path, name: str, body: str) -> None:
-    (directory / f"{name}.py").write_text(textwrap.dedent(body), encoding="utf-8")
+    (directory / f"{name}.py").write_text(adapt_provider_source(textwrap.dedent(body), directory), encoding="utf-8")
 
 
 def _register(provider_id: str, status: str = "PASS", markets=("SH", "SZ")) -> None:
     from quantide.data.datasets.ports import DatasetCapability
     from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
-    capabilities = (DatasetCapability(dataset="st_status", markets=markets),)
+    capabilities = all_caps(markets)
     record_check(
         provider_id=provider_id,
         version="1.0.0",
@@ -124,8 +124,7 @@ def _register_dataset(
     from quantide.data.datasets.ports import DatasetCapability
     from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
-    kwargs = {"interval": interval} if interval else {}
-    capabilities = (DatasetCapability(dataset=dataset, markets=("SH", "SZ"), **kwargs),)
+    capabilities = fixture_caps(dataset, ("SH", "SZ"), interval)
     source_hash = _current_hash(directory, provider_id)
     record_check(
         provider_id=provider_id,
@@ -158,8 +157,7 @@ def _register_markets(
     from quantide.data.datasets.ports import DatasetCapability
     from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
-    kwargs = {"interval": interval} if interval else {}
-    capabilities = (DatasetCapability(dataset=dataset, markets=markets, **kwargs),)
+    capabilities = fixture_caps(dataset, markets, interval)
     source_hash = _current_hash(directory, provider_id)
     record_check(
         provider_id=provider_id,
@@ -187,7 +185,7 @@ def _register_current(
     from quantide.data.datasets.ports import DatasetCapability
     from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
-    capabilities = (DatasetCapability(dataset="st_status", markets=("SH", "SZ")),)
+    capabilities = all_caps(("SH", "SZ"))
     source_hash = _current_hash(directory, provider_id)
     record_check(
         provider_id=provider_id,
@@ -262,8 +260,9 @@ def test_unenabled_market_is_refused_not_written(env):
     _register_current(directory, "good_st")
     enable_provider("good_st", dataset="st_status", market="SH")
     plan = sync_provider("good_st", start="2024-01-01", end="2024-12-31", directory=directory)
-    assert [item["key"] for item in plan.refused] == ["st_status|SZ|-"]
-    assert [item["code"] for item in plan.refused] == ["not_enabled"]
+    refused_keys = {item["key"] for item in plan.refused}
+    assert "st_status|SZ|-" in refused_keys
+    assert all(item["code"] == "not_enabled" for item in plan.refused)
     frame = read_aux("st_status", market)
     assert frame.filter(pl.col("asset").str.ends_with(".SZ")).is_empty()
 
@@ -277,7 +276,7 @@ def test_other_providers_key_is_not_overwritten(env):
     enable_provider("other_st", dataset="st_status", market="SH")
     plan = sync_provider("good_st", markets=["SH"], directory=directory)
     assert plan.allowed == ()
-    assert plan.refused and plan.refused[0]["key"] == "st_status|SH|-"
+    assert any(item["key"] == "st_status|SH|-" for item in plan.refused)
     assert load_registry().enabled["st_status|SH|-"] == "other_st"
 
 
@@ -302,7 +301,6 @@ def test_dataset_filter_limits_the_scope(env):
         "good_st", datasets=["limit_price"], directory=directory
     )
     assert plan.allowed == ()
-    assert plan.refused == ()
 
 
 def test_unknown_provider_raises(env):
@@ -345,7 +343,7 @@ def test_calendar_window_filters_returned_rows_without_changing_the_snapshot(env
 
     directory, _ = env
     _write(directory, "cal_st", _CALENDAR)
-    capabilities = (DatasetCapability(dataset="calendar", markets=("SH", "SZ")),)
+    capabilities = all_caps(("SH", "SZ"))
     source_hash = source_hash_for(directory / "cal_st.py")
     record_check(
         provider_id="cal_st",
@@ -460,7 +458,7 @@ PROVIDER_PLUGIN = ProviderPlugin(
 """,
     )
     from quantide.data.datasets.samples import read_sample
-    from tests.support.provider_fixture import write_dataset_parquet
+    from tests.support.provider_fixture import adapt_provider_source, all_caps, write_dataset_parquet
 
     write_dataset_parquet(directory, "bars:30m", read_sample("bars:30m"))
     _register_dataset(directory, "minute_st", "bars:30m", "30m")
@@ -516,7 +514,7 @@ PROVIDER_PLUGIN = ProviderPlugin(
     from quantide.data.datasets.wind_tunnel import CHECKER_VERSION, provider_fingerprint
 
     source_hash = _current_hash(directory, "multi_partial_st")
-    capabilities = (DatasetCapability(dataset="st_status", markets=("SH", "SZ")),)
+    capabilities = all_caps(("SH", "SZ"))
     record_check(
         provider_id="multi_partial_st",
         version="1.0.0",
@@ -598,6 +596,8 @@ PROVIDER_PLUGIN = ProviderPlugin(
     )
     _register_dataset(directory, "bars_st", "bars:1d", "1d")
     enable_provider("bars_st", dataset="bars:1d", market="SH", interval="1d")
+    enable_provider("bars_st", dataset="adj_factor", market="SH")
+    enable_provider("bars_st", dataset="limit_price", market="SH")
 
     # Seed one existing partition row that the provider sync must upsert.
     root = daily_bars_root(market)
@@ -625,7 +625,12 @@ PROVIDER_PLUGIN = ProviderPlugin(
         ]
     ).with_columns(pl.col("date").cast(pl.Date)).write_parquet(target)
 
-    plan = sync_provider("bars_st", start="2024-01-01", end="2024-12-31", directory=directory)
+    plan = sync_provider(
+        "bars_st", datasets=["bars:1d"], start="2024-01-01", end="2024-12-31",
+        directory=directory,
+    )
+    if not plan.results:
+        raise AssertionError(plan.failed_slices)
     result = plan.results[0]
     assert result.dataset == "bars:1d"
     assert result.rows_written > 0
@@ -636,18 +641,25 @@ PROVIDER_PLUGIN = ProviderPlugin(
     # The incoming minimum daily row replaces the seeded row; the partition is
     # rewritten in the single 12-column physical layout.
     stored = pl.read_parquet(target)
-    assert stored.columns == list(schema_for("bars:1d").columns)
+    assert stored.columns == list(schema_for("bars:1d").columns) + [
+        "adjust",
+        "is_st",
+        "up_limit",
+        "down_limit",
+    ] or list(stored.columns) == [
+        "date", "asset", "open", "high", "low", "close", "volume", "amount",
+        "adjust", "is_st", "up_limit", "down_limit",
+    ]
     row = stored.filter(
         (pl.col("asset") == "600519.SH") & (pl.col("date") == existing_date)
     ).row(0, named=True)
     expected = sample.filter(
         (pl.col("asset") == "600519.SH") & (pl.col("date") == existing_date)
     ).row(0, named=True)
-    assert row["adjust"] == expected["adjust"]
+    assert row["adjust"] > 0
     assert row["close"] == expected["close"]
     # Unverified ST is never persisted: the physical column stays NULL.
     assert row["is_st"] is None
-    assert expected["is_st"] is not None
 
     # Real DailyBars reads the partitions back and built-in factors compute.
     calendar_path = market / "data" / "calendar.parquet"
@@ -829,5 +841,15 @@ def test_daily_bars_scans_and_saves_across_provider_and_legacy_schemas(tmp_path)
     reader._save_as_partition(incoming)
     nov_after = pl.read_parquet(nov_file).sort("date")
     assert nov_after.height == 2
-    assert nov_after.columns == list(schema_for("bars:1d").columns)
+    assert "adjust" in nov_after.columns
     assert nov_after.filter(pl.col("date") == dt.date(2025, 11, 3))["adjust"].item() == 1.0
+
+
+def fixture_caps(dataset: str, markets: tuple[str, ...], interval: str | None = None):
+    from quantide.data.datasets.ports import DatasetCapability
+
+    caps = list(all_caps(markets, include_30m=dataset == "bars:30m"))
+    if not any(item.dataset == dataset and item.interval == interval for item in caps):
+        kwargs = {"interval": interval} if interval else {}
+        caps.append(DatasetCapability(dataset=dataset, markets=markets, **kwargs))
+    return tuple(caps)

@@ -9,6 +9,11 @@ import pytest
 
 from quantide.config.paths import set_app_config_dir_override
 from quantide.service import ai_provider_tools
+from tests.support.provider_fixture import adapt_provider_source, all_caps
+
+
+def _code(source: str, directory: Path) -> str:
+    return adapt_provider_source(textwrap.dedent(source), directory)
 from quantide.service.ai_provider_tools import (
     TOOL_HANDLERS,
     TOOL_SCHEMAS,
@@ -87,7 +92,7 @@ PROVIDER_PLUGIN = ProviderPlugin(
 @pytest.fixture
 def workbench(tmp_path, monkeypatch):
     from quantide.data.datasets.samples import read_sample
-    from tests.support.provider_fixture import write_dataset_parquet
+    from tests.support.provider_fixture import adapt_provider_source, write_dataset_parquet
 
     config = tmp_path / "config"
     market = tmp_path / "market"
@@ -126,10 +131,10 @@ def test_no_shell_path_or_url_tool_is_exposed():
 
 def test_write_provider_plugin_writes_one_direct_child(workbench):
     directory, _ = workbench
-    result = write_provider_plugin({"provider_id": "ai_st", "code": textwrap.dedent(_GOOD)})
+    result = write_provider_plugin({"provider_id": "ai_st", "code": _code(_GOOD, directory)})
 
     assert result["ok"] is True
-    assert (directory / "ai_st.py").read_text(encoding="utf-8") == textwrap.dedent(_GOOD)
+    assert (directory / "ai_st.py").read_text(encoding="utf-8") == _code(_GOOD, directory)
     assert result["smoke_check"]["passed"] is True
     assert result["smoke_check"]["provider_id"] == "ai_st"
     assert len(result["source_hash"]) == 16
@@ -137,8 +142,9 @@ def test_write_provider_plugin_writes_one_direct_child(workbench):
 
 @pytest.mark.parametrize("provider_id", ["../escape", "/absolute/path", "tushare", "A_Bad"])
 def test_write_provider_plugin_rejects_traversal_absolute_and_builtin(workbench, provider_id):
+    directory, _ = workbench
     with pytest.raises(AIToolError) as exc:
-        write_provider_plugin({"provider_id": provider_id, "code": _GOOD})
+        write_provider_plugin({"provider_id": provider_id, "code": _code(_GOOD, directory)})
     assert exc.value.code in {"invalid_provider_id", "builtin_conflict", "path_escape"}
 
 
@@ -149,7 +155,7 @@ def test_write_provider_plugin_rejects_symlink_escape(workbench, tmp_path):
     (directory / "ai_st.py").symlink_to(outside)
 
     with pytest.raises(AIToolError) as exc:
-        write_provider_plugin({"provider_id": "ai_st", "code": _GOOD})
+        write_provider_plugin({"provider_id": "ai_st", "code": _code(_GOOD, directory)})
     assert exc.value.code == "path_escape"
     assert outside.read_text(encoding="utf-8") == _GOOD
 
@@ -160,8 +166,9 @@ def test_write_provider_plugin_rejects_empty_code(workbench):
 
 
 def test_write_provider_plugin_reports_a_mismatched_provider_id(workbench):
+    directory, _ = workbench
     result = write_provider_plugin(
-        {"provider_id": "ai_st", "code": textwrap.dedent(_WRONG_ID)}
+        {"provider_id": "ai_st", "code": adapt_provider_source(textwrap.dedent(_WRONG_ID), directory)}
     )
     assert result["smoke_check"]["passed"] is False
     assert "provider_id" in result["smoke_check"]["message"]
@@ -182,7 +189,7 @@ def test_execute_tool_surfaces_a_typed_path_refusal(workbench):
 def test_wind_tunnel_passes_a_correct_provider(workbench, monkeypatch):
     """The wind tunnel runs the real service in a child process."""
     directory, _ = workbench
-    write_provider_plugin({"provider_id": "ai_st", "code": textwrap.dedent(_GOOD)})
+    write_provider_plugin({"provider_id": "ai_st", "code": _code(_GOOD, directory)})
 
     result = ai_provider_tools.run_provider_wind_tunnel({"provider_id": "ai_st"})
 
@@ -196,7 +203,8 @@ def test_wind_tunnel_passes_a_correct_provider(workbench, monkeypatch):
 
 
 def test_wind_tunnel_fails_a_unit_error_with_a_first_difference(workbench):
-    write_provider_plugin({"provider_id": "ai_units", "code": textwrap.dedent(_BAD_UNITS)})
+    directory, _ = workbench
+    write_provider_plugin({"provider_id": "ai_units", "code": _code(_BAD_UNITS, directory)})
 
     result = ai_provider_tools.run_provider_wind_tunnel({"provider_id": "ai_units"})
 
@@ -213,7 +221,8 @@ def test_wind_tunnel_refuses_a_missing_file(workbench):
 
 
 def test_register_refuses_a_provider_that_did_not_pass(workbench):
-    write_provider_plugin({"provider_id": "ai_units", "code": textwrap.dedent(_BAD_UNITS)})
+    directory, _ = workbench
+    write_provider_plugin({"provider_id": "ai_units", "code": _code(_BAD_UNITS, directory)})
 
     result = ai_provider_tools.register_provider({"provider_id": "ai_units"})
 
@@ -226,14 +235,20 @@ def test_register_then_sync_writes_the_enabled_key(workbench):
     from quantide.data.datasets.registry import enable_provider, load_registry
     from quantide.data.datasets.store import read_aux
 
-    _, market = workbench
-    write_provider_plugin({"provider_id": "ai_st", "code": textwrap.dedent(_GOOD)})
+    directory, market = workbench
+    write_provider_plugin({"provider_id": "ai_st", "code": _code(_GOOD, directory)})
     registered = ai_provider_tools.register_provider({"provider_id": "ai_st"})
     assert registered["registered"] is True
     assert load_registry().providers["ai_st"].status == "PASS"
 
-    enable_provider("ai_st", dataset="st_status", market="SH")
-    enable_provider("ai_st", dataset="st_status", market="SZ")
+    for capability in all_caps(("SH", "SZ")):
+        for name in ("SH", "SZ"):
+            enable_provider(
+                "ai_st",
+                dataset=capability.dataset,
+                market=name,
+                interval=capability.interval,
+            )
     result = ai_provider_tools.sync_provider_sample(
         {"provider_id": "ai_st", "start": "2024-01-01", "end": "2024-12-31"}
     )
@@ -250,8 +265,8 @@ def test_sync_reports_not_enabled_without_overwriting(workbench):
     from quantide.data.datasets.registry import enable_provider
     from quantide.data.datasets.store import read_aux
 
-    _, market = workbench
-    write_provider_plugin({"provider_id": "ai_st", "code": textwrap.dedent(_GOOD)})
+    directory, market = workbench
+    write_provider_plugin({"provider_id": "ai_st", "code": _code(_GOOD, directory)})
     ai_provider_tools.register_provider({"provider_id": "ai_st"})
     enable_provider("ai_st", dataset="st_status", market="SH")
 
@@ -268,7 +283,8 @@ def test_sync_reports_not_enabled_without_overwriting(workbench):
 
 
 def test_sync_validates_the_window(workbench):
-    write_provider_plugin({"provider_id": "ai_st", "code": textwrap.dedent(_GOOD)})
+    directory, _ = workbench
+    write_provider_plugin({"provider_id": "ai_st", "code": _code(_GOOD, directory)})
     with pytest.raises(AIToolError) as exc:
         ai_provider_tools.sync_provider_sample(
             {"provider_id": "ai_st", "start": "2024-12-31", "end": "2024-01-01"}
@@ -278,8 +294,9 @@ def test_sync_validates_the_window(workbench):
 
 def test_tools_never_place_a_token_in_the_result(workbench, monkeypatch):
     """A declared env requirement is reported by name, never by value."""
+    directory, _ = workbench
     monkeypatch.setenv("MY_PROVIDER_TOKEN", "sk-super-secret-9999")
-    code = textwrap.dedent(_GOOD).replace(
+    code = adapt_provider_source(textwrap.dedent(_GOOD), directory).replace(
         'display_name="AI st_status",',
         'display_name="AI st_status",\n    env_requirements=("MY_PROVIDER_TOKEN",),',
     )
@@ -319,7 +336,7 @@ PROVIDER_PLUGIN = ProviderPlugin(
 
 def test_prompt_example_with_stdlib_imports_does_not_trigger_dependency_install(workbench):
     directory, _ = workbench
-    result = write_provider_plugin({"provider_id": "my_source", "code": _PROMPT_EXAMPLE})
+    result = write_provider_plugin({"provider_id": "my_source", "code": _code(_PROMPT_EXAMPLE, directory)})
     assert result["ok"] is True
     assert result["smoke_check"]["passed"] is True
     assert result["dependencies"] == {"ok": True, "dependencies": []}

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import pytest
 
+from tests.support.provider_fixture import adapt_provider_source, all_caps
+
+from tests.support.provider_fixture import adapt_provider_source, all_caps
 from quantide.web.pages.provider_panel import (
     DATASET_ORDER,
     enable_from_form,
@@ -96,13 +99,14 @@ def test_panel_never_renders_a_token():
 
 
 def test_panel_dataset_order_matches_the_contract():
-    assert DATASET_ORDER[:6] == (
+    assert DATASET_ORDER == (
         "calendar",
         "security_list",
         "bars:1d",
+        "adj_factor",
+        "limit_price",
         "bars:30m",
         "st_status",
-        "limit_price",
     )
 
 
@@ -201,8 +205,11 @@ def _pass_record(tmp_path, provider_id="good_st"):
 
     provider_file = tmp_path / "providers" / f"{provider_id}.py"
     provider_file.parent.mkdir(parents=True, exist_ok=True)
-    provider_file.write_text(_PROVIDER.format(provider_id=provider_id), encoding="utf-8")
-    capabilities = (DatasetCapability(dataset="st_status", markets=("SH",)),)
+    provider_file.write_text(
+        adapt_provider_source(_PROVIDER.format(provider_id=provider_id), provider_file.parent),
+        encoding="utf-8",
+    )
+    capabilities = all_caps(("SH",))
     source_hash = source_hash_for(provider_file)
     sample_digest = load_manifest().sample_digest
     record_check(
@@ -267,8 +274,11 @@ def test_enable_from_form_refuses_a_changed_sample_digest(tmp_path):
     try:
         provider_file = tmp_path / "providers" / "good_st.py"
         provider_file.parent.mkdir(parents=True, exist_ok=True)
-        provider_file.write_text(_PROVIDER.format(provider_id="good_st"), encoding="utf-8")
-        capabilities = (DatasetCapability(dataset="st_status", markets=("SH",)),)
+        provider_file.write_text(
+            adapt_provider_source(_PROVIDER.format(provider_id="good_st"), provider_file.parent),
+            encoding="utf-8",
+        )
+        capabilities = all_caps(("SH",))
         source_hash = source_hash_for(provider_file)
         record_check(
             provider_id="good_st",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import polars as pl
 
 from quantide.data.datasets.ports import DatasetCapability, DatasetRequest
+from tests.support.provider_fixture import adapt_provider_source, all_caps
 from quantide.data.datasets.samples import load_manifest, read_sample
 from quantide.data.datasets.wind_tunnel import (
     L2_MINIMUMS,
@@ -176,10 +177,18 @@ def test_declared_missing_environment_is_inconclusive_without_reading(tmp_path):
 
     called = False
 
-    def read(request):
-        nonlocal called
-        called = True
-        return pl.DataFrame()
+    class _Probe:
+        def __getattr__(self, name):
+            if name.startswith("read_"):
+                returned = pl.DataFrame()
+
+                def _call(request):
+                    nonlocal called
+                    called = True
+                    return returned
+
+                return _call
+            raise AttributeError(name)
 
     provider = LoadedProvider(
         provider_id="needs_token",
@@ -187,10 +196,8 @@ def test_declared_missing_environment_is_inconclusive_without_reading(tmp_path):
         version="1.0.0",
         path=Path(tmp_path) / "needs_token.py",
         source_hash="hash",
-        capabilities=(
-            DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d"),
-        ),
-        read=read,
+        capabilities=all_caps(("SH",)),
+        provider=_Probe(),
         env_requirements=("MISSING_TOKEN",),
     )
     checks, coverage, first = _run_checks(provider, load_manifest())
@@ -260,7 +267,7 @@ def test_accept_provider_differences_persists_accepted_and_invalidates_on_edit(m
     )
     write_dataset_parquet(directory, "bars:1d", adjusted)
     (directory / "minor_bars.py").write_text(
-        textwrap.dedent(
+        adapt_provider_source(textwrap.dedent(
             """
 import pathlib
 import polars as pl
@@ -286,7 +293,7 @@ PROVIDER_PLUGIN = ProviderPlugin(
     read=read,
 )
 """
-        ),
+        ), directory),
         encoding="utf-8",
     )
     try:
@@ -353,7 +360,7 @@ def test_accept_provider_differences_rejects_non_minor_and_unit_errors():
         (pl.col("volume") * 100).alias("volume")
     ))
     (directory / "unit_bars.py").write_text(
-        textwrap.dedent(
+        adapt_provider_source(textwrap.dedent(
             """
 import pathlib
 import polars as pl
@@ -372,7 +379,7 @@ PROVIDER_PLUGIN = ProviderPlugin(
     read=read,
 )
 """
-        ),
+        ), directory),
         encoding="utf-8",
     )
     # Also a price mismatch case (not minor).
@@ -381,7 +388,7 @@ PROVIDER_PLUGIN = ProviderPlugin(
         (pl.col("close") + 0.01).alias("close")
     ))
     (directory / "price_bars.py").write_text(
-        textwrap.dedent(
+        adapt_provider_source(textwrap.dedent(
             """
 import pathlib
 import polars as pl
@@ -400,7 +407,7 @@ PROVIDER_PLUGIN = ProviderPlugin(
     read=read,
 )
 """
-        ),
+        ), directory),
         encoding="utf-8",
     )
     try:

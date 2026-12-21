@@ -12,9 +12,12 @@ market-code mapping used by the data wind tunnel.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import polars as pl
+
+if TYPE_CHECKING:
+    from quantide.data.datasets.ports import DatasetRequest
 
 DatasetId = Literal[
     "calendar",
@@ -27,15 +30,23 @@ DatasetId = Literal[
     "security_history",
 ]
 
-CORE_DATASETS: tuple[DatasetId, ...] = ("calendar", "security_list", "bars:1d")
-OPTIONAL_DATASETS: tuple[DatasetId, ...] = (
-    "bars:30m",
-    "st_status",
-    "limit_price",
+#: The five mandatory admission datasets: a provider that cannot deliver every
+#: one of them is refused outright (no partial onboarding in this release).
+REQUIRED_DATASETS: tuple[DatasetId, ...] = (
+    "calendar",
+    "security_list",
+    "bars:1d",
     "adj_factor",
-    "security_history",
+    "limit_price",
 )
-ALL_DATASETS: tuple[DatasetId, ...] = CORE_DATASETS + OPTIONAL_DATASETS
+CORE_DATASETS: tuple[DatasetId, ...] = REQUIRED_DATASETS
+#: Optional admission datasets: their interface methods are still mandatory,
+#: but a source that does not provide them may return a typed empty frame and
+#: declare the reason in ``ProviderPlugin.unavailable_reasons``.
+OPTIONAL_DATASETS: tuple[DatasetId, ...] = ("bars:30m", "st_status")
+#: ``security_history`` keeps its schema for existing built-in checks but is not
+#: one of the seven admission interfaces and never blocks onboarding.
+ALL_DATASETS: tuple[DatasetId, ...] = (*REQUIRED_DATASETS, *OPTIONAL_DATASETS, "security_history")
 
 STATUS_OK = "ok"
 STATUS_SUSPENDED = "suspended"
@@ -133,23 +144,34 @@ _OHLCV = {
     "amount": pl.Float64,
 }
 
+#: Pure unadjusted daily bars: OHLCVA only.  Adjustment factors, limit prices
+#: and ST status are independent datasets; the storage layer joins them into
+#: the fixed 12-column wide table at write time.
 BARS_1D_SCHEMA = _schema(
     "bars:1d",
     {
         "date": pl.Date,
         "asset": pl.Utf8,
         **_OHLCV,
-        "adjust": pl.Float64,
-        "is_st": pl.Boolean,
-        "up_limit": pl.Float64,
-        "down_limit": pl.Float64,
     },
     ("date", "asset"),
-    # ST data may be unavailable from a provider; the physical column is still
-    # part of the 12-column table (missing values stay NULL) but an incoming
-    # frame may omit it.  The connection gate warns instead of rejecting.
-    optional_columns=("is_st",),
 )
+
+#: Physical fixed column set of every ``data/bars/daily`` partition (12 columns).
+DAILY_STORAGE_SCHEMA: dict[str, pl.DataType | type[pl.DataType]] = {
+    "date": pl.Date,
+    "asset": pl.Utf8,
+    "open": pl.Float64,
+    "high": pl.Float64,
+    "low": pl.Float64,
+    "close": pl.Float64,
+    "volume": pl.Float64,
+    "amount": pl.Float64,
+    "adjust": pl.Float64,
+    "is_st": pl.Boolean,
+    "up_limit": pl.Float64,
+    "down_limit": pl.Float64,
+}
 
 BARS_30M_SCHEMA = _schema(
     "bars:30m",
@@ -157,10 +179,8 @@ BARS_30M_SCHEMA = _schema(
         "date": MINUTE_TIME_DTYPE,
         "asset": pl.Utf8,
         **_OHLCV,
-        "amount": pl.Float64,
     },
     ("date", "asset"),
-    optional_columns=("amount",),
 )
 
 ST_STATUS_SCHEMA = _schema(
@@ -227,6 +247,82 @@ SECURITY_HISTORY_SCHEMA = _schema(
     ("asset", "valid_from"),
     optional_columns=("valid_to", "name", "ann_date", "change_reason", "successor"),
 )
+
+#: Dataset id -> the one independent method a provider must expose for it.
+DATASET_METHODS: dict[DatasetId, str] = {
+    "calendar": "read_calendar",
+    "security_list": "read_security_list",
+    "bars:1d": "read_bars_1d",
+    "adj_factor": "read_adj_factor",
+    "limit_price": "read_limit_price",
+    "bars:30m": "read_bars_30m",
+    "st_status": "read_st_status",
+}
+
+
+class CalendarProviderPort(Protocol):
+    """Independent calendar dataset method."""
+
+    def read_calendar(self, request: DatasetRequest) -> pl.DataFrame: ...
+
+
+class SecurityListProviderPort(Protocol):
+    """Independent security master dataset method."""
+
+    def read_security_list(self, request: DatasetRequest) -> pl.DataFrame: ...
+
+
+class Bars1DProviderPort(Protocol):
+    """Independent pure-OHLCVA daily bars method."""
+
+    def read_bars_1d(self, request: DatasetRequest) -> pl.DataFrame: ...
+
+
+class AdjustFactorProviderPort(Protocol):
+    """Independent cumulative multiplicative adjustment factor method."""
+
+    def read_adj_factor(self, request: DatasetRequest) -> pl.DataFrame: ...
+
+
+class LimitPriceProviderPort(Protocol):
+    """Independent authoritative limit price method."""
+
+    def read_limit_price(self, request: DatasetRequest) -> pl.DataFrame: ...
+
+
+class Bars30MProviderPort(Protocol):
+    """Independent 30-minute pure-OHLCVA bars method."""
+
+    def read_bars_30m(self, request: DatasetRequest) -> pl.DataFrame: ...
+
+
+class StStatusProviderPort(Protocol):
+    """Independent PIT historical ST status method."""
+
+    def read_st_status(self, request: DatasetRequest) -> pl.DataFrame: ...
+
+
+class DatasetProviderInterface(
+    CalendarProviderPort,
+    SecurityListProviderPort,
+    Bars1DProviderPort,
+    AdjustFactorProviderPort,
+    LimitPriceProviderPort,
+    Bars30MProviderPort,
+    StStatusProviderPort,
+    Protocol,
+):
+    """The seven independent dataset methods every provider implements."""
+
+
+def missing_provider_methods(provider: object) -> tuple[str, ...]:
+    """Return the DATASET_METHODS names not exposed as callables on ``provider``."""
+    return tuple(
+        method
+        for method in DATASET_METHODS.values()
+        if not callable(getattr(provider, method, None))
+    )
+
 
 SCHEMAS: dict[DatasetId, DatasetSchema] = {
     schema.dataset: schema

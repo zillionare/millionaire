@@ -1,23 +1,25 @@
-"""Per-dataset provider ports and the adapter from a single plugin entry point.
+"""Per-dataset provider ports for the seven-method dataset contract.
 
-Providers export one ``read`` function.  The framework adapts it into one small
-port per dataset so consumers can depend on exactly one dataset, and so an
-undeclared (dataset, market, interval) request is rejected before any provider
-code runs.
+Providers implement seven independent dataset methods.  The framework routes
+each request to its own method so consumers depend on exactly one dataset, and
+an undeclared (dataset, market, interval) request is rejected before any
+provider code runs.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, cast
 
 import polars as pl
 
 from quantide.data.datasets.errors import NotSupportedError
 from quantide.data.datasets.schema import (
     ALL_DATASETS,
+    DATASET_METHODS,
     DatasetId,
+    DatasetProviderInterface,
     empty_frame,
     market_for_asset,
     normalize_market,
@@ -112,56 +114,50 @@ def capability_from_payload(entry: Any) -> DatasetCapability | None:
     )
 
 
-class ReadFn(Protocol):
-    """The single entry point every provider plugin implements."""
-
-    def __call__(self, request: DatasetRequest) -> pl.DataFrame: ...
-
-
 @dataclass(frozen=True)
 class ProviderPlugin:
     """The declaration a provider file exports as ``PROVIDER_PLUGIN``.
 
-    One ``read`` function serves every declared dataset; the framework adapts it
-    into per-dataset ports and rejects undeclared requests before it runs.
+    ``provider`` implements all seven dataset methods (an instance or module
+    object).  Optional datasets that the source does not provide are declared
+    in ``unavailable_reasons`` with a non-empty reason.
     """
 
     provider_id: str
     capabilities: tuple[DatasetCapability, ...]
-    read: ReadFn
+    provider: DatasetProviderInterface
     display_name: str = ""
     version: str = "0.0.0"
     env_requirements: tuple[str, ...] = ()
     dependencies: tuple[str, ...] = ()
     allowed_hosts: tuple[str, ...] = ()
+    unavailable_reasons: Mapping[str, str] = field(default_factory=dict)
 
 
-class CalendarProviderPort(Protocol):
-    def read_calendar(self, request: DatasetRequest) -> pl.DataFrame: ...
-
-
-class SecurityListProviderPort(Protocol):
-    def read_security_list(self, request: DatasetRequest) -> pl.DataFrame: ...
-
-
-class BarsProviderPort(Protocol):
-    def read_bars(self, request: DatasetRequest) -> pl.DataFrame: ...
-
-
-class StStatusProviderPort(Protocol):
-    def read_st_status(self, request: DatasetRequest) -> pl.DataFrame: ...
-
-
-class LimitPriceProviderPort(Protocol):
-    def read_limit_price(self, request: DatasetRequest) -> pl.DataFrame: ...
-
-
-class AdjustFactorProviderPort(Protocol):
-    def read_adjust_factor(self, request: DatasetRequest) -> pl.DataFrame: ...
-
-
-class SecurityHistoryProviderPort(Protocol):
-    def read_security_history(self, request: DatasetRequest) -> pl.DataFrame: ...
+def effective_capabilities(
+    capabilities: Iterable[DatasetCapability],
+    unavailable_reasons: Mapping[str, str] | None = None,
+) -> tuple[DatasetCapability, ...]:
+    """Include declared unavailable optional datasets as wind-tunnel slices."""
+    items = list(capabilities)
+    reasons = dict(unavailable_reasons or {})
+    declared = {item.dataset for item in items}
+    if not items or not reasons:
+        return tuple(items)
+    markets = tuple(dict.fromkeys(market for item in items for market in item.markets))
+    bars = next((item for item in items if item.dataset == "bars:1d"), None)
+    extra = [
+        DatasetCapability(
+            dataset=cast(DatasetId, dataset),
+            markets=markets,
+            interval="30m" if dataset == "bars:30m" else None,
+            start=bars.start if bars else None,
+            end=bars.end if bars else None,
+        )
+        for dataset in ("bars:30m", "st_status")
+        if dataset in reasons and dataset not in declared
+    ]
+    return tuple([*items, *extra])
 
 
 def _assets_market_compatible(assets: Iterable[str], markets: frozenset[str]) -> bool:
@@ -178,14 +174,20 @@ def _assets_market_compatible(assets: Iterable[str], markets: frozenset[str]) ->
 
 
 class ProviderDatasetPorts:
-    """Adapt one ``read`` function into per-dataset views with declaration checks."""
+    """Route requests to the seven independent dataset methods."""
 
-    def __init__(self, read: ReadFn, capabilities: Iterable[DatasetCapability]) -> None:
-        self._read = read
+    def __init__(
+        self,
+        provider: DatasetProviderInterface,
+        capabilities: Iterable[DatasetCapability],
+        unavailable_reasons: Mapping[str, str] | None = None,
+    ) -> None:
+        self._provider = provider
         self._capabilities: dict[tuple[DatasetId, str | None], DatasetCapability] = {
             (capability.dataset, _interval_key(capability)): capability
             for capability in capabilities
         }
+        self._unavailable: dict[str, str] = dict(unavailable_reasons or {})
 
     @property
     def capabilities(self) -> tuple[DatasetCapability, ...]:
@@ -205,25 +207,54 @@ class ProviderDatasetPorts:
             )
         return capability
 
-    def read(self, request: DatasetRequest) -> pl.DataFrame:
-        """Validate the declaration then delegate to the plugin."""
+    def _validate_declaration(
+        self, request: DatasetRequest, *, servicing_unavailable: bool
+    ) -> None:
+        if servicing_unavailable:
+            return
         key = (request.dataset, _interval_key_for(request.dataset, request.interval))
-        if key not in self._capabilities:
-            raise NotSupportedError(f"provider does not declare dataset {request.dataset}")
+        capability = self._capabilities[key]
         markets = frozenset(normalize_market(market) for market in request.markets)
-        if markets:
-            for market in markets:
-                if not self._capabilities[key].covers(market):
-                    raise NotSupportedError(
-                        f"provider does not declare market {market} for {request.dataset}"
-                    )
-        declared_markets = self._capabilities[key].normalized_markets()
-        if not _assets_market_compatible(request.assets, declared_markets):
+        for market in markets:
+            if not capability.covers(market):
+                raise NotSupportedError(
+                    f"provider does not declare market {market} for {request.dataset}"
+                )
+        if not _assets_market_compatible(request.assets, capability.normalized_markets()):
             raise NotSupportedError("requested assets fall outside the declared markets")
-        frame = self._read(request)
-        if frame is None:
+
+    def _check_unavailable(self, dataset: DatasetId, result: pl.DataFrame) -> pl.DataFrame:
+        from quantide.data.datasets.validation import validate_frame
+
+        violations = validate_frame(dataset, result)
+        if violations:
+            first = violations[0]
+            raise NotSupportedError(
+                f"{dataset} 已声明不可用但返回的表不符合标准空表：{first.field} {first.message}"
+            )
+        if not result.is_empty():
+            raise NotSupportedError(f"{dataset} 已声明不可用却返回 {result.height} 行数据")
+        return empty_frame(dataset)
+
+    def read(self, request: DatasetRequest) -> pl.DataFrame:
+        """Validate the declaration then call the dataset's own method."""
+        key = (request.dataset, _interval_key_for(request.dataset, request.interval))
+        servicing_unavailable = (
+            key not in self._capabilities and str(request.dataset) in self._unavailable
+        )
+        if key not in self._capabilities and not servicing_unavailable:
+            raise NotSupportedError(f"provider does not declare dataset {request.dataset}")
+        self._validate_declaration(request, servicing_unavailable=servicing_unavailable)
+        method_name = DATASET_METHODS.get(request.dataset)
+        method = getattr(self._provider, method_name, None) if method_name else None
+        if not callable(method):
+            raise NotSupportedError(f"provider does not implement {method_name or request.dataset}")
+        result: pl.DataFrame | None = method(request)
+        if result is None:
             return empty_frame(request.dataset)
-        return frame
+        if request.dataset in self._unavailable:
+            return self._check_unavailable(request.dataset, result)
+        return result
 
     # Per-dataset views -------------------------------------------------
     def read_calendar(self, request: DatasetRequest) -> pl.DataFrame:
@@ -232,22 +263,20 @@ class ProviderDatasetPorts:
     def read_security_list(self, request: DatasetRequest) -> pl.DataFrame:
         return self._read_as("security_list", request)
 
-    def read_bars(self, request: DatasetRequest) -> pl.DataFrame:
-        if request.dataset not in {"bars:1d", "bars:30m"}:
-            raise NotSupportedError(f"read_bars cannot serve {request.dataset}")
-        return self.read(request)
+    def read_bars_1d(self, request: DatasetRequest) -> pl.DataFrame:
+        return self._read_as("bars:1d", request)
 
-    def read_st_status(self, request: DatasetRequest) -> pl.DataFrame:
-        return self._read_as("st_status", request)
+    def read_adj_factor(self, request: DatasetRequest) -> pl.DataFrame:
+        return self._read_as("adj_factor", request)
 
     def read_limit_price(self, request: DatasetRequest) -> pl.DataFrame:
         return self._read_as("limit_price", request)
 
-    def read_adjust_factor(self, request: DatasetRequest) -> pl.DataFrame:
-        return self._read_as("adj_factor", request)
+    def read_bars_30m(self, request: DatasetRequest) -> pl.DataFrame:
+        return self._read_as("bars:30m", request)
 
-    def read_security_history(self, request: DatasetRequest) -> pl.DataFrame:
-        return self._read_as("security_history", request)
+    def read_st_status(self, request: DatasetRequest) -> pl.DataFrame:
+        return self._read_as("st_status", request)
 
     def _read_as(self, dataset: DatasetId, request: DatasetRequest) -> pl.DataFrame:
         if request.dataset != dataset:

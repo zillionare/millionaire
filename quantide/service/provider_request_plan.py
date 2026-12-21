@@ -54,6 +54,20 @@ def _canonical_request(spec: RequestSpec) -> dict[str, Any]:
     }
 
 
+def shard_request(spec: RequestSpec) -> Any:
+    """Build the DatasetRequest for one parent-planned request spec."""
+    from quantide.data.datasets.ports import DatasetRequest
+
+    return DatasetRequest(
+        dataset=spec["dataset"],
+        markets=(spec["market"],) if spec.get("market") else (),
+        assets=tuple(spec.get("assets") or ()),
+        start=spec.get("start"),
+        end=spec.get("end"),
+        interval=spec.get("interval"),
+    )
+
+
 def request_digest(spec: RequestSpec) -> str:
     """Stable digest over the full request identity (window and assets included)."""
     canonical = json.dumps(

@@ -14,7 +14,7 @@ from typing import Any, cast
 from quantide.data.datasets.errors import ErrorCode, ProviderError, classify
 from quantide.data.datasets.registry import PROVIDER_ID_PATTERN, provider_dir
 from quantide.data.datasets.samples import SampleSetError, install_samples
-from quantide.data.datasets.schema import ALL_DATASETS, DatasetId
+from quantide.data.datasets.schema import ALL_DATASETS, REQUIRED_DATASETS, DatasetId
 from quantide.service.cli_exit import EXIT_CONTRACT, EXIT_FAIL, EXIT_INSUFFICIENT
 from quantide.service.provider_service import (
     CheckOutcome,
@@ -29,9 +29,10 @@ from quantide.service.research_cli import envelope
 #: free; discovery reads the same attribute names from a dataclass or dict.
 _TEMPLATE = '''"""Millionaire dataset provider: {provider_id}.
 
-Declare what you provide in DatasetCapability and implement ``read``. Return a
-frame matching the canonical schema; use NULL for unknown values. Never write
-0/1.0/False to mean "unknown".
+Implement all seven independent dataset methods on one provider object.  One
+dataset id maps to one method; optional datasets may return a typed empty frame
+and declare the reason in ``unavailable_reasons`` only when the source truly
+does not provide them.
 """
 
 from __future__ import annotations
@@ -46,11 +47,29 @@ from quantide.data.datasets.ports import (
 from quantide.data.datasets.schema import empty_frame
 
 
-def read(request: DatasetRequest) -> pl.DataFrame:
-    """Return canonical rows for one dataset request."""
-    frame = empty_frame(request.dataset)
-    # TODO: map your source into the canonical columns for request.dataset.
-    return frame
+class SourceProvider:
+    """Seven dataset methods; fill each body with your source mapping."""
+
+    def read_calendar(self, request: DatasetRequest) -> pl.DataFrame:
+        return empty_frame("calendar")
+
+    def read_security_list(self, request: DatasetRequest) -> pl.DataFrame:
+        return empty_frame("security_list")
+
+    def read_bars_1d(self, request: DatasetRequest) -> pl.DataFrame:
+        return empty_frame("bars:1d")
+
+    def read_adj_factor(self, request: DatasetRequest) -> pl.DataFrame:
+        return empty_frame("adj_factor")
+
+    def read_limit_price(self, request: DatasetRequest) -> pl.DataFrame:
+        return empty_frame("limit_price")
+
+    def read_bars_30m(self, request: DatasetRequest) -> pl.DataFrame:
+        return empty_frame("bars:30m")
+
+    def read_st_status(self, request: DatasetRequest) -> pl.DataFrame:
+        return empty_frame("st_status")
 
 
 PROVIDER_PLUGIN = ProviderPlugin(
@@ -60,7 +79,11 @@ PROVIDER_PLUGIN = ProviderPlugin(
     capabilities=(
 {capabilities}
     ),
-    read=read,
+    provider=SourceProvider(),
+    unavailable_reasons={{
+        "bars:30m": "placeholder: source does not provide 30m bars",
+        "st_status": "placeholder: source has no PIT ST status",
+    }},
 )
 '''
 
@@ -92,6 +115,31 @@ def _datasets(values: list[str]) -> list[DatasetId]:
     return cast(list[DatasetId], list(dict.fromkeys(chosen)))
 
 
+def _optional_reason_lines(body: str, datasets: list[DatasetId]) -> str:
+    declared = set(datasets)
+    reasons: list[tuple[str, str]] = []
+    if "bars:30m" not in declared:
+        reasons.append(("bars:30m", "source does not provide 30m bars"))
+    if "st_status" not in declared:
+        reasons.append(("st_status", "source has no PIT ST status"))
+    if not reasons:
+        return body.replace(
+            "    unavailable_reasons={\n"
+            '        "bars:30m": "placeholder: source does not provide 30m bars",\n'
+            '        "st_status": "placeholder: source has no PIT ST status",\n'
+            "    },\n",
+            "",
+        )
+    lines = "".join(f'        "{name}": "{reason}",\n' for name, reason in reasons)
+    return body.replace(
+        "    unavailable_reasons={\n"
+        '        "bars:30m": "placeholder: source does not provide 30m bars",\n'
+        '        "st_status": "placeholder: source has no PIT ST status",\n'
+        "    },\n",
+        f"    unavailable_reasons={{\n{lines}    }},\n",
+    )
+
+
 def init_provider(args: Namespace) -> tuple[dict[str, Any], int]:
     """Write a provider template into the provider directory."""
     provider_id = str(args.provider_id)
@@ -100,6 +148,9 @@ def init_provider(args: Namespace) -> tuple[dict[str, Any], int]:
     datasets = _datasets(list(args.dataset or []))
     if not datasets:
         raise ValueError("至少指定一个 --dataset")
+    # The scaffold always covers the five required datasets; chosen optional
+    # datasets are added on top, matching the admission contract.
+    datasets = list(dict.fromkeys([*REQUIRED_DATASETS, *datasets]))
     markets = [item.strip().upper() for item in str(args.market).split(",") if item.strip()]
     directory = provider_dir(args.dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -110,6 +161,7 @@ def init_provider(args: Namespace) -> tuple[dict[str, Any], int]:
         provider_id=provider_id,
         capabilities=_capability_lines(list(datasets), markets),
     )
+    body = _optional_reason_lines(body, datasets)
     target.write_text(textwrap.dedent(body), encoding="utf-8")
     payload = envelope(
         "provider.init",

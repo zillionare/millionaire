@@ -61,7 +61,6 @@ DEFAULT_TIMEOUT_SECONDS = 60.0
 SMALL_INPUT_TIMEOUT_SECONDS = 5.0
 DISCOVERY_TIMEOUT_SECONDS = 30.0
 SYNC_TIMEOUT_SECONDS = 150.0
-PREVIEW_TIMEOUT_SECONDS = 150.0
 DEFAULT_MEMORY_BYTES = 512 * 1024 * 1024
 #: The comparison child only reads local samples and the produced frames.
 COMPARISON_TIMEOUT_SECONDS = 60.0
@@ -141,19 +140,12 @@ def _mount_provider_private_site(provider: str) -> None:
 
 def _write_one_shard(provider: Any, spec: RequestSpec, target: Path) -> dict[str, Any]:
     """Read one parent-planned request and write its bounded parquet to ``target``."""
-    from quantide.data.datasets.ports import DatasetRequest
     from quantide.data.datasets.schema import empty_frame
+    from quantide.service.provider_request_plan import shard_request
 
-    request = DatasetRequest(
-        dataset=spec["dataset"],
-        markets=(spec["market"],) if spec.get("market") else (),
-        assets=tuple(spec.get("assets") or ()),
-        start=spec.get("start"),
-        end=spec.get("end"),
-        interval=spec.get("interval"),
-    )
+    request = shard_request(spec)
     try:
-        frame = provider.read(request)
+        frame = provider.ports().read(request)
     except Exception as exc:  # provider crash becomes classified data
         return {
             "status": "error",
@@ -186,6 +178,9 @@ def _produce_inside(payload: dict[str, Any]) -> dict[str, Any]:
             "message": f"找不到 Provider：{payload['provider']}",
         }
     meta = provider_metadata(provider).as_dict()
+    from quantide.data.datasets.ports import effective_capabilities
+
+    effective = effective_capabilities(provider.capabilities, provider.unavailable_reasons)
     blocked = missing_environment_error(provider, meta)
     if blocked is not None:
         return blocked
@@ -206,7 +201,7 @@ def _produce_inside(payload: dict[str, Any]) -> dict[str, Any]:
     # read is authorised, so the provider never chooses a read location.
     out_dir = Path(payload["out_dir"])
     written: list[dict[str, Any]] = []
-    for spec in _requests_from_scope(provider.capabilities, payload.get("scope")):
+    for spec in _requests_from_scope(effective, payload.get("scope")):
         target = out_dir / portable_filename(spec)
         result = _write_one_shard(provider, spec, target)
         if result["status"] != "ok":
@@ -305,28 +300,22 @@ def _evaluate_one_shard(
     provider_id: str,
     manifest: Any,
     sample_frames: dict[DatasetId, pl.DataFrame],
+    unavailable_reasons: dict[str, str] | None = None,
 ) -> tuple[list[Any], Any, Any]:
     """Evaluate L1/L2/L3 for one shard; return its checks, coverage and first diff."""
-    from quantide.data.datasets.ports import DatasetCapability, DatasetRequest
+    from quantide.data.datasets.ports import DatasetCapability
     from quantide.data.datasets.wind_tunnel import evaluate_provider
+    from quantide.service.provider_request_plan import shard_request
 
-    spec = shard["request"]
-    markets = (spec["market"],) if spec.get("market") else ()
+    request = shard_request(shard["request"])
     capability = DatasetCapability(
-        dataset=spec["dataset"],
-        markets=markets,
-        interval=spec.get("interval"),
-        start=spec.get("start"),
-        end=spec.get("end"),
+        dataset=request.dataset,
+        markets=request.markets,
+        interval=request.interval,
+        start=request.start,
+        end=request.end,
     )
-    request = DatasetRequest(
-        dataset=spec["dataset"],
-        markets=markets,
-        assets=tuple(spec.get("assets") or ()),
-        start=spec.get("start"),
-        end=spec.get("end"),
-        interval=spec.get("interval"),
-    )
+    reasons = unavailable_reasons or {}
     checks, coverage, difference = evaluate_provider(
         provider_id=provider_id,
         capability=capability,
@@ -334,6 +323,7 @@ def _evaluate_one_shard(
         read=lambda _req, _f=frame: _f,
         samples=manifest,
         sample_frames=sample_frames,
+        unavailable_reason=reasons.get(request.dataset),
     )
     return list(checks), coverage, difference
 
@@ -355,6 +345,7 @@ def _evaluate_shards(
     provider_id: str,
     manifest: Any,
     sample_frames: dict[DatasetId, pl.DataFrame],
+    unavailable_reasons: dict[str, str] | None = None,
 ) -> _Comparison:
     """Run L1/L2/L3 per shard; return the accumulated checks/coverage/first diff."""
     acc = _Comparison(
@@ -371,7 +362,7 @@ def _evaluate_shards(
         if dataset in acc.captured and not frame.is_empty():
             acc.captured[dataset].append(frame)
         cap_checks, coverage, difference = _evaluate_one_shard(
-            shard, frame, provider_id, manifest, sample_frames
+            shard, frame, provider_id, manifest, sample_frames, unavailable_reasons
         )
         acc.checks.extend(cap_checks)
         acc.coverages.append(coverage)
@@ -435,6 +426,12 @@ def _compare_child(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _unavailable_reasons(payload: dict[str, Any]) -> dict[str, str]:
+    metadata = payload.get("metadata")
+    raw = metadata.get("unavailable_reasons") if isinstance(metadata, dict) else None
+    return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+
+
 def _compare_inside(
     payload: dict[str, Any],
     provider_id: str,
@@ -455,7 +452,14 @@ def _compare_inside(
     loaded, problem = _load_shards(payload["shards"])
     if problem is not None:
         return problem
-    acc = _evaluate_shards(payload["shards"], loaded, provider_id, manifest, sample_frames)
+    acc = _evaluate_shards(
+        payload["shards"],
+        loaded,
+        provider_id,
+        manifest,
+        sample_frames,
+        _unavailable_reasons(payload),
+    )
     _append_minute_check(acc.checks, acc.declared, acc.captured)
 
     from quantide.service.provider_service import _merge_coverage
@@ -563,11 +567,16 @@ def _plan_requests(
     assets are part of the identity, so two legal declarations over different
     windows (or sample asset sets) get two keys.
     """
+    from quantide.data.datasets.ports import effective_capabilities
+
     capabilities = [
         capability
         for entry in metadata.get("capabilities") or []
         if (capability := _capability_from(entry)) is not None
     ]
+    raw_reasons = metadata.get("unavailable_reasons")
+    reasons = raw_reasons if isinstance(raw_reasons, dict) else {}
+    capabilities = list(effective_capabilities(capabilities, reasons))
     plan: list[dict[str, Any]] = []
     for spec in _requests_from_scope(capabilities, scope_payload):
         plan.append(
@@ -856,28 +865,6 @@ def run_provider_discovery(
     )
 
 
-def run_provider_preview(
-    provider: str,
-    *,
-    directory: str | Path | None,
-    data_home: str | Path | None,
-    timeout: float = PREVIEW_TIMEOUT_SECONDS,
-    memory_bytes: int | None = DEFAULT_MEMORY_BYTES,
-    cancel: Any = None,
-) -> IsolatedOutcome:
-    """Read one bounded provider preview plus local overlap evidence in a child."""
-    from quantide.service.provider_preview import run_provider_preview as _preview
-
-    return _preview(
-        provider,
-        directory=directory,
-        data_home=data_home,
-        timeout=timeout,
-        memory_bytes=memory_bytes,
-        cancel=cancel,
-    )
-
-
 def run_provider_sync(
     provider: str,
     *,
@@ -993,7 +980,6 @@ __all__ = [
     "request_key",
     "run_provider_check",
     "run_provider_discovery",
-    "run_provider_preview",
     "run_provider_sync",
     "scrub_environment",
 ]

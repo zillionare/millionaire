@@ -19,7 +19,7 @@ from quantide.data.datasets import discovery
 from quantide.data.datasets.samples import read_sample
 from quantide.data.datasets.store import read_aux
 from quantide.service import ai_provider_tools, provider_runner
-from tests.support.provider_fixture import write_dataset_parquet
+from tests.support.provider_fixture import adapt_provider_source, write_dataset_parquet
 
 _PRIVATE_DEP = "provider_priv_pkg_rc03b"
 _NEEDS_DEP = textwrap.dedent(
@@ -98,7 +98,10 @@ def directory(config):
 
 
 def _write(path: Path, provider_id: str) -> Path:
-    path.write_text(_NEEDS_DEP.format(provider_id=provider_id), encoding="utf-8")
+    path.write_text(
+        adapt_provider_source(_NEEDS_DEP.format(provider_id=provider_id), path.parent),
+        encoding="utf-8",
+    )
     return path
 
 
@@ -176,7 +179,7 @@ def test_run_provider_check_runs_provider_with_private_dependency(config, direct
 
 def test_ai_provider_tools_load_provider_with_private_dependency(config, directory):
     _seed_site(config, "priv_dep_one")
-    code = _NEEDS_DEP.format(provider_id="priv_dep_one")
+    code = adapt_provider_source(_NEEDS_DEP.format(provider_id="priv_dep_one"), config / "providers")
 
     written = ai_provider_tools.write_provider_plugin(
         {"provider_id": "priv_dep_one", "code": code}
@@ -192,7 +195,7 @@ def test_sibling_provider_cannot_import_another_providers_private_dependency(con
     _seed_site(config, "priv_dep_one")
     _write(directory / "priv_dep_one.py", "priv_dep_one")
     sibling = directory / "priv_dep_two.py"
-    sibling.write_text(_LEAK_PROVIDER, encoding="utf-8")
+    sibling.write_text(adapt_provider_source(_LEAK_PROVIDER, directory), encoding="utf-8")
 
     found = discovery.discover_providers(directory)
     assert [item.provider_id for item in found.providers] == ["priv_dep_one"]

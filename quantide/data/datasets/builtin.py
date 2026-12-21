@@ -259,82 +259,83 @@ def map_baostock_minute(frame: pl.DataFrame, *, asset: str, interval: str = "30m
     )
 
 
-def _tushare_daily_with_extras(request: DatasetRequest) -> pl.DataFrame:
-    """Attach adjust/limit/ST to daily bars for explicit sample assets."""
-    from quantide.data.datasets.builtin_fetch import (
-        fetch_tushare_adjust,
-        fetch_tushare_bars,
-        fetch_tushare_limit,
-        fetch_tushare_st,
-    )
+class TushareProvider:
+    """Built-in Tushare adapter exposing the seven dataset methods."""
 
-    daily = map_tushare_daily(fetch_tushare_bars(request))
-    if not request.assets:
-        return daily
-    # The minimum daily contract carries adjust/is_st/limits on the bar.
-    # Fetch the auxiliary endpoints for the requested assets and attach
-    # them; a missing vendor value stays NULL.
-    extras = daily.drop(["adjust", "is_st", "up_limit", "down_limit"])
-    adjust = map_tushare_adjust(fetch_tushare_adjust(request))
-    limits = map_tushare_limit(fetch_tushare_limit(request))
-    status = map_tushare_st(fetch_tushare_st(request))
-    return (
-        extras.join(adjust.select(["date", "asset", "adjust"]), on=["date", "asset"], how="left")
-        .join(
-            limits.select(["date", "asset", "up_limit", "down_limit"]),
-            on=["date", "asset"],
-            how="left",
-        )
-        .join(
-            status.select(["date", "asset", "is_st"]).unique(["date", "asset"]),
-            on=["date", "asset"],
-            how="left",
-        )
-        .with_columns(pl.col("is_st").fill_null(False).cast(pl.Boolean))
-        .select(list(empty_frame("bars:1d").columns))
-        .sort(["date", "asset"])
-    )
+    def read_calendar(self, request: DatasetRequest) -> pl.DataFrame:
+        from quantide.data.datasets.builtin_fetch import fetch_tushare_calendar
 
+        return map_tushare_calendar(fetch_tushare_calendar(request))
 
-def tushare_read(request: DatasetRequest) -> pl.DataFrame:
-    """Fetch one Tushare dataset and map it; raises classified errors."""
-    if request.dataset == "bars:1d":
-        return _tushare_daily_with_extras(request)
+    def read_security_list(self, request: DatasetRequest) -> pl.DataFrame:
+        from quantide.data.datasets.builtin_fetch import fetch_tushare_security_list
 
-    from quantide.data.datasets.builtin_fetch import (
-        fetch_tushare_adjust,
-        fetch_tushare_calendar,
-        fetch_tushare_limit,
-        fetch_tushare_security_list,
-        fetch_tushare_st,
-    )
+        return map_tushare_security_list(fetch_tushare_security_list(request))
 
-    mappers = {
-        "calendar": (fetch_tushare_calendar, map_tushare_calendar),
-        "security_list": (fetch_tushare_security_list, map_tushare_security_list),
-        "st_status": (fetch_tushare_st, map_tushare_st),
-        "limit_price": (fetch_tushare_limit, map_tushare_limit),
-        "adj_factor": (fetch_tushare_adjust, map_tushare_adjust),
-    }
-    entry = mappers.get(request.dataset)
-    if entry is None:
-        from quantide.data.datasets.errors import NotSupportedError
+    def read_bars_1d(self, request: DatasetRequest) -> pl.DataFrame:
+        from quantide.data.datasets.builtin_fetch import fetch_tushare_bars
 
-        raise NotSupportedError(f"tushare provider does not serve {request.dataset}")
-    fetch, mapper = entry
-    return mapper(fetch(request))
+        return map_tushare_daily(fetch_tushare_bars(request))
+
+    def read_adj_factor(self, request: DatasetRequest) -> pl.DataFrame:
+        from quantide.data.datasets.builtin_fetch import fetch_tushare_adjust
+
+        return map_tushare_adjust(fetch_tushare_adjust(request))
+
+    def read_limit_price(self, request: DatasetRequest) -> pl.DataFrame:
+        from quantide.data.datasets.builtin_fetch import fetch_tushare_limit
+
+        return map_tushare_limit(fetch_tushare_limit(request))
+
+    def read_bars_30m(self, request: DatasetRequest) -> pl.DataFrame:
+        del request
+        return empty_frame("bars:30m")
+
+    def read_st_status(self, request: DatasetRequest) -> pl.DataFrame:
+        from quantide.data.datasets.builtin_fetch import fetch_tushare_st
+
+        return map_tushare_st(fetch_tushare_st(request))
 
 
-def baostock_read(request: DatasetRequest) -> pl.DataFrame:
-    """Fetch one BaoStock dataset and map it."""
-    from quantide.data.datasets.builtin_fetch import fetch_baostock_minute
+class BaoStockProvider:
+    """Built-in BaoStock adapter exposing the seven dataset methods."""
 
-    if request.dataset != "bars:30m":
-        from quantide.data.datasets.errors import NotSupportedError
+    def _not_provided(self, dataset: DatasetId) -> pl.DataFrame:
+        return empty_frame(dataset)
 
-        raise NotSupportedError(f"baostock provider does not serve {request.dataset}")
-    frames = [
-        map_baostock_minute(fetch_baostock_minute(request, asset=asset), asset=asset)
-        for asset in request.assets
-    ]
-    return pl.concat(frames, how="diagonal_relaxed") if frames else empty_frame("bars:30m")
+    def read_calendar(self, request: DatasetRequest) -> pl.DataFrame:
+        del request
+        return self._not_provided("calendar")
+
+    def read_security_list(self, request: DatasetRequest) -> pl.DataFrame:
+        del request
+        return self._not_provided("security_list")
+
+    def read_bars_1d(self, request: DatasetRequest) -> pl.DataFrame:
+        del request
+        return self._not_provided("bars:1d")
+
+    def read_adj_factor(self, request: DatasetRequest) -> pl.DataFrame:
+        del request
+        return self._not_provided("adj_factor")
+
+    def read_limit_price(self, request: DatasetRequest) -> pl.DataFrame:
+        del request
+        return self._not_provided("limit_price")
+
+    def read_bars_30m(self, request: DatasetRequest) -> pl.DataFrame:
+        from quantide.data.datasets.builtin_fetch import fetch_baostock_minute
+
+        frames = [
+            map_baostock_minute(fetch_baostock_minute(request, asset=asset), asset=asset)
+            for asset in request.assets
+        ]
+        return pl.concat(frames, how="diagonal_relaxed") if frames else empty_frame("bars:30m")
+
+    def read_st_status(self, request: DatasetRequest) -> pl.DataFrame:
+        del request
+        return self._not_provided("st_status")
+
+
+TUSHARE_PROVIDER = TushareProvider()
+BAOSTOCK_PROVIDER = BaoStockProvider()

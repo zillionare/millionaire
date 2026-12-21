@@ -1,40 +1,52 @@
-"""Overlap-based multiplicative rebasing of historical ``adjust`` factors.
+"""Last-overlap-point rebasing of historical daily ``adjust`` factors.
 
 When a new provider takes over ``bars:1d``, old rows already stored under the
 previous provider's factor basis must be converted before the new provider is
-enabled, otherwise a strategy reading across the splice point sees a factor
-jump.  The conversion only rewrites ``adjust``; every other field stays as the
-stored value.
+enabled.  The conversion is a single-point splice rather than a full-window
+re-fetch:
 
-For each asset with a non-null local factor:
+* assets delisted on or before the local latest trading day never produce new
+  data, so they are skipped (recorded as ``skipped_delisted_assets``);
+* every in-market asset contributes its last date ``t_a`` carrying a non-null
+  local ``adjust``;
+* requests are grouped by ``t_a`` and only ``read_adj_factor`` is called for
+  that single day;
+* ``k_a = f_new(t_a) / f_old(t_a)`` multiplies every old row of that asset.
 
-``r(t) = f_new(t) / f_old(t)`` over dates present on both sides, the per-asset
-multiplier is ``k_a = median(r(t))``, and the plan is accepted only when
-``max |r(t) / k_a - 1| <= tolerance``.  Old rows then become ``f_old(t) * k_a``.
-The new provider must publish a daily cumulative multiplicative factor; a
-single-event factor series must be accumulated before it can be used here.
+Whole-sample multiplicative continuity is already guaranteed by the wind
+tunnel's 13-stock L2 check, so no all-market residual gate runs here.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import math
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import polars as pl
 
-#: Maximum allowed relative residual after dividing the overlap ratio by the
-#: per-asset median multiplier.
+#: Retained tolerance constant for compatibility with the wind-tunnel check.
 REBASE_TOLERANCE = 1e-4
 
 
 class FactorSwitchError(ValueError):
-    """The overlap evidence cannot support a lossless factor rebase."""
+    """The evidence cannot support a lossless factor rebase."""
+
+
+@dataclass(frozen=True)
+class RebasePoint:
+    """One in-market asset's last local adjust date and old factor value."""
+
+    asset: str
+    date: str
+    old_factor: float
 
 
 @dataclass(frozen=True)
 class AssetRebase:
-    """One asset's overlap evidence and multiplicative conversion."""
+    """One asset's splice evidence and multiplicative conversion."""
 
     asset: str
     overlap_days: int
@@ -60,13 +72,14 @@ class AssetRebase:
 
 @dataclass(frozen=True)
 class FactorRebasePlan:
-    """Per-asset conversion plan plus the overlap window it was built on."""
+    """Per-asset conversion plan plus skipped delisted asset count."""
 
     assets: tuple[AssetRebase, ...]
     tolerance: float
     overlap_start: str | None = None
     overlap_end: str | None = None
     missing_overlap_assets: tuple[str, ...] = ()
+    skipped_delisted_assets: int = 0
 
     @property
     def ok(self) -> bool:
@@ -83,18 +96,19 @@ class FactorRebasePlan:
             "overlap_start": self.overlap_start,
             "overlap_end": self.overlap_end,
             "missing_overlap_assets": list(self.missing_overlap_assets),
+            "skipped_delisted_assets": self.skipped_delisted_assets,
             "assets": [item.as_dict() for item in self.assets],
             "rewritten_rows": sum(item.rewritten_rows for item in self.assets),
         }
 
 
 def _factor_frame(frame: pl.DataFrame | None) -> pl.DataFrame:
+    schema = {"date": pl.Date, "asset": pl.Utf8, "adjust": pl.Float64}
     if frame is None or frame.is_empty() or "adjust" not in frame.columns:
-        return pl.DataFrame(schema={"date": pl.Date, "asset": pl.Utf8, "adjust": pl.Float64})
-    available = [name for name in ("date", "asset", "adjust") if name in frame.columns]
-    if not {"date", "asset"} <= set(available):
-        return pl.DataFrame(schema={"date": pl.Date, "asset": pl.Utf8, "adjust": pl.Float64})
-    frame = frame.select(available).with_columns(
+        return pl.DataFrame(schema=schema)
+    if not {"date", "asset"} <= set(frame.columns):
+        return pl.DataFrame(schema=schema)
+    frame = frame.select(["date", "asset", "adjust"]).with_columns(
         pl.col("date").cast(pl.Date),
         pl.col("asset").cast(pl.Utf8),
         pl.col("adjust").cast(pl.Float64),
@@ -102,114 +116,176 @@ def _factor_frame(frame: pl.DataFrame | None) -> pl.DataFrame:
     return frame.drop_nulls(["date", "asset"])
 
 
-def _overlap_dates(frame: pl.DataFrame) -> tuple[str | None, str | None]:
-    dates = frame["date"].drop_nulls()
-    if dates.is_empty():
-        return None, None
-    values = sorted(dates.unique().to_list())
-    first, last = values[0], values[-1]
-    return (
-        first.isoformat() if isinstance(first, dt.date) else str(first)[:10],
-        last.isoformat() if isinstance(last, dt.date) else str(last)[:10],
-    )
+def _iso(value: Any) -> str:
+    if isinstance(value, dt.datetime):
+        return value.date().isoformat()
+    if isinstance(value, dt.date):
+        return value.isoformat()
+    return str(value)[:10]
 
 
-def _new_factor_map(new: pl.DataFrame) -> dict[str, pl.DataFrame]:
-    if new.is_empty():
-        return {}
+def _old_adjusted_assets(old: pl.DataFrame) -> list[str]:
+    adjusted = old.filter(pl.col("adjust").is_not_null())
+    return sorted({str(asset) for asset in adjusted["asset"].unique().to_list()})
+
+
+def _row_is_delisted(row: Mapping[str, Any], latest: dt.date | None) -> bool:
+    status = str(row.get("list_status") or "").strip().upper()
+    if status == "D":
+        return True
+    if latest is None:
+        return False
+    raw_date = row.get("delist_date")
+    if raw_date is None:
+        return False
+    value = raw_date.date() if isinstance(raw_date, dt.datetime) else raw_date
+    return isinstance(value, dt.date) and value <= latest
+
+
+def delisted_assets_from_security_list(
+    security_list: pl.DataFrame | None, latest: dt.date | None
+) -> set[str]:
+    """Return assets already delisted on/before the local latest trading day."""
+    if security_list is None or security_list.is_empty() or "asset" not in security_list.columns:
+        return set()
     return {
-        str(asset): new.filter(pl.col("asset") == asset).drop_nulls("adjust")
-        for asset in new["asset"].unique().to_list()
+        str(row.get("asset") or "").strip()
+        for row in security_list.iter_rows(named=True)
+        if str(row.get("asset") or "").strip() and _row_is_delisted(row, latest)
     }
 
 
-def _asset_rebase(
-    asset: str,
-    old_rows: pl.DataFrame,
-    candidate: pl.DataFrame | None,
-    tolerance: float,
-) -> AssetRebase | None:
-    if (old_rows["adjust"] <= 0).any():
-        raise FactorSwitchError(f"{asset} 的本地复权因子存在非正值，无法换算")
-    if candidate is None or candidate.is_empty():
-        return None
-    if (candidate["adjust"] <= 0).any():
-        raise FactorSwitchError(f"{asset} 的新 Provider 复权因子存在非正值，无法换算")
-    joined = old_rows.select(["date", "adjust"]).join(
-        candidate.select(["date", "adjust"]).rename({"adjust": "_new"}),
-        on="date",
-        how="inner",
-    )
-    if joined.is_empty():
-        return None
-    ratios = (joined["_new"].cast(pl.Float64) / joined["adjust"].cast(pl.Float64)).sort()
-    median = float(cast(float, ratios.median()))
-    residuals = (ratios / median - 1.0).abs()
-    max_residual = float(cast(float, residuals.max()))
-    if max_residual > tolerance:
-        raise FactorSwitchError(
-            f"{asset} 的新旧复权因子比例不是常数：重叠 {joined.height} 天，"
-            f"乘性常数 {median:.8g}，最大残差 {max_residual:.3e} 超过容差 {tolerance:.1e}；"
-            "新 Provider 的 adjust 必须是按日累计的乘性因子（单次事件因子需先累计）"
+def _last_points(old: pl.DataFrame) -> list[RebasePoint]:
+    adjusted = old.filter(pl.col("adjust").is_not_null())
+    if (adjusted["adjust"] <= 0).any() or not bool(
+        adjusted.select(pl.col("adjust").is_finite().all()).item()
+    ):
+        raise FactorSwitchError("本地复权因子存在非正或非有限值，无法换算")
+    points: list[RebasePoint] = []
+    for asset in _old_adjusted_assets(old):
+        rows = adjusted.filter(pl.col("asset") == asset).sort("date")
+        last = rows.row(rows.height - 1, named=True)
+        points.append(
+            RebasePoint(asset=asset, date=_iso(last["date"]), old_factor=float(last["adjust"]))
         )
-    first, last = _overlap_dates(joined)
-    return AssetRebase(
-        asset=asset,
-        overlap_days=joined.height,
-        multiplier=median,
-        max_residual=max_residual,
-        rewritten_rows=old_rows.height,
-        first_overlap=first,
-        last_overlap=last,
-        continuity_ok=True,
+    return points
+
+
+def select_rebase_points(
+    old_daily: pl.DataFrame | None,
+    *,
+    delisted_assets: Iterable[str] = (),
+) -> tuple[tuple[RebasePoint, ...], int]:
+    """Select each in-market asset's last non-null ``adjust`` day and value."""
+    old = _factor_frame(old_daily)
+    if old.is_empty():
+        return (), 0
+    delisted = {str(asset) for asset in delisted_assets}
+    all_points = _last_points(old)
+    kept = tuple(point for point in all_points if point.asset not in delisted)
+    return kept, len(all_points) - len(kept)
+
+
+def factor_request_groups(
+    old_daily: pl.DataFrame | None,
+    *,
+    delisted_assets: Iterable[str] = (),
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Group in-market assets by their last overlap day ``t_a`` for requests."""
+    points, _ = select_rebase_points(old_daily, delisted_assets=delisted_assets)
+    grouped: dict[str, list[str]] = {}
+    for point in points:
+        grouped.setdefault(point.date, []).append(point.asset)
+    return tuple((day, tuple(sorted(assets))) for day, assets in sorted(grouped.items()))
+
+
+def _mapping_factor(new_factors: Mapping[str, float], asset: str, day: str) -> float | None:
+    del day
+    value = new_factors.get(asset)
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise FactorSwitchError(f"{asset} 的新 Provider 复权因子不是数值")
+    return float(value)
+
+
+def _frame_factor(new_factors: pl.DataFrame, asset: str, day: str) -> float | None:
+    if new_factors.is_empty() or not {"date", "asset", "adjust"} <= set(new_factors.columns):
+        return None
+    rows = new_factors.filter(
+        (pl.col("asset").cast(pl.Utf8) == asset)
+        & (pl.col("date").cast(pl.Date) == dt.date.fromisoformat(day))
     )
+    if rows.is_empty():
+        return None
+    value = rows["adjust"][rows.height - 1]
+    if value is None:
+        raise FactorSwitchError(f"{asset} {day} 的新 Provider 复权因子为空")
+    return float(value)
+
+
+def _new_factor_at(
+    new_factors: pl.DataFrame | Mapping[str, float] | None,
+    asset: str,
+    day: str,
+) -> float | None:
+    if new_factors is None:
+        return None
+    number = (
+        _mapping_factor(new_factors, asset, day)
+        if isinstance(new_factors, Mapping)
+        else _frame_factor(new_factors, asset, day)
+    )
+    if number is None:
+        return None
+    if not math.isfinite(number) or number <= 0:
+        raise FactorSwitchError(f"{asset} 的新 Provider 复权因子必须为有限正数")
+    return number
 
 
 def build_factor_plan(
     old_daily: pl.DataFrame | None,
-    new_daily: pl.DataFrame | None,
+    new_factors: pl.DataFrame | Mapping[str, float] | None,
     *,
+    delisted_assets: Iterable[str] = (),
     tolerance: float = REBASE_TOLERANCE,
 ) -> FactorRebasePlan:
-    """Compute the per-asset multiplier and check overlap residuals.
-
-    ``old_daily`` is the stored table; ``new_daily`` is the provider's preview
-    frame from the overlap window only (it must not be written anywhere).
-    """
+    """Build the single-day splice plan from local history and new factors."""
     if tolerance <= 0:
         raise ValueError("tolerance must be positive")
+    points, skipped = select_rebase_points(old_daily, delisted_assets=delisted_assets)
     old = _factor_frame(old_daily)
-    new = _factor_frame(new_daily)
-    overlap_start, overlap_end = _overlap_dates(old)
-    if old.is_empty() or old["adjust"].drop_nulls().is_empty():
-        return FactorRebasePlan(
-            assets=(),
-            tolerance=tolerance,
-            overlap_start=overlap_start,
-            overlap_end=overlap_end,
-        )
-    new_by_asset = _new_factor_map(new)
     assets: list[AssetRebase] = []
     missing: list[str] = []
-    all_old_assets = sorted(
-        str(asset)
-        for asset in old.filter(pl.col("adjust").is_not_null())["asset"].unique().to_list()
-    )
-    for asset in all_old_assets:
-        old_rows = old.filter((pl.col("asset") == asset) & pl.col("adjust").is_not_null())
-        if old_rows.is_empty():
+    for point in points:
+        new_value = _new_factor_at(new_factors, point.asset, point.date)
+        if new_value is None:
+            missing.append(point.asset)
             continue
-        rebase = _asset_rebase(asset, old_rows, new_by_asset.get(asset), tolerance)
-        if rebase is None:
-            missing.append(asset)
-        else:
-            assets.append(rebase)
+        multiplier = new_value / point.old_factor
+        rewritten = old.filter(
+            (pl.col("asset") == point.asset) & pl.col("adjust").is_not_null()
+        ).height
+        assets.append(
+            AssetRebase(
+                asset=point.asset,
+                overlap_days=1,
+                multiplier=multiplier,
+                max_residual=0.0,
+                rewritten_rows=rewritten,
+                first_overlap=point.date,
+                last_overlap=point.date,
+                continuity_ok=True,
+            )
+        )
+    dates = sorted(point.date for point in points)
     return FactorRebasePlan(
         assets=tuple(assets),
         tolerance=tolerance,
-        overlap_start=overlap_start,
-        overlap_end=overlap_end,
+        overlap_start=dates[0] if dates else None,
+        overlap_end=dates[-1] if dates else None,
         missing_overlap_assets=tuple(missing),
+        skipped_delisted_assets=skipped,
     )
 
 

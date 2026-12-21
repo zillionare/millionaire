@@ -270,7 +270,7 @@ def test_builtin_tushare_bars_passes_the_full_wind_tunnel(markets, monkeypatch):
         request=DatasetRequest(
             dataset="bars:1d", markets=markets, assets=assets, interval="1d"
         ),
-        read=builtin.tushare_read,
+        read=builtin.TUSHARE_PROVIDER.read_bars_1d,
         samples=load_manifest(),
         sample_frames={"bars:1d": sample},
     )

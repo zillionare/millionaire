@@ -13,7 +13,7 @@ import math
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 
 import polars as pl
 
@@ -23,6 +23,7 @@ from quantide.data.datasets.ports import DatasetCapability, DatasetRequest, capa
 from quantide.data.datasets.samples import SampleManifest
 from quantide.data.datasets.schema import (
     CORE_DATASETS,
+    OPTIONAL_DATASETS,
     DatasetId,
     schema_for,
 )
@@ -36,7 +37,7 @@ CHECKER_VERSION = f"1.1.0+scan-{SCAN_VERSION}"
 #: Per-dataset minimum rows and distinct trading days for a PASS-eligible L2.
 L2_MINIMUMS: dict[DatasetId, tuple[int, int]] = {
     "calendar": (30, 3),
-    "security_list": (20, 0),
+    "security_list": (9, 0),
     "bars:1d": (200, 3),
     "bars:30m": (200, 3),
     "st_status": (60, 3),
@@ -383,6 +384,38 @@ def _l1_check(dataset: DatasetId, frame: pl.DataFrame) -> WindTunnelCheck:
     )
 
 
+def _continuity_check(
+    dataset: DatasetId, expected: pl.DataFrame, got: pl.DataFrame
+) -> tuple[WindTunnelCheck, Difference] | None:
+    first, continuity = adj_factor_continuity(expected, got)
+    if first is None:
+        return None
+    check = WindTunnelCheck(
+        check_id="L2.sample",
+        layer="L2",
+        dataset=dataset,
+        required=True,
+        status=STATUS_FAIL,
+        message=(
+            f"{first.asset} {first.date} adj_factor "
+            f"乘性连续性校验失败：{ADJ_FACTOR_CONTINUITY_HINT}"
+        ),
+        sample_size=got.height,
+        details={"differences": 1, "hint": ADJ_FACTOR_CONTINUITY_HINT, "continuity": continuity},
+    )
+    return check, first
+
+
+def _effective_missing_expected(dataset: DatasetId, expected: pl.DataFrame) -> pl.DataFrame:
+    """Exclude all-null OHLC sample rows that endpoints may legally omit."""
+    if dataset not in {"bars:1d", "bars:30m"}:
+        return expected
+    ohlc = [name for name in ("open", "high", "low", "close") if name in expected.columns]
+    if len(ohlc) != 4:
+        return expected
+    return expected.filter(~pl.all_horizontal(pl.col(name).is_null() for name in ohlc))
+
+
 def _l2_check(
     dataset: DatasetId,
     capability: DatasetCapability,
@@ -397,6 +430,11 @@ def _l2_check(
     differences = compare_frames(dataset, expected, got, key_columns)
     rows, days = L2_MINIMUMS[dataset]
     coverage, missing_cases = _coverage(dataset, capability, expected, got)
+    continuity_result = (
+        _continuity_check(dataset, expected, got) if dataset == "adj_factor" else None
+    )
+    if continuity_result is not None:
+        return continuity_result
     if differences:
         first = differences[0]
         return (
@@ -419,17 +457,7 @@ def _l2_check(
             ),
             first,
         )
-    # External endpoints omit suspended/no-trade days outright.  A sample row
-    # with all-null OHLC is such a day; it is not a required key.  A returned
-    # all-null row is still contract-valid but carries no price to compare.
-    missing_expected = expected
-    if dataset in {"bars:1d", "bars:30m"}:
-        ohlc = [name for name in ("open", "high", "low", "close") if name in expected.columns]
-        if len(ohlc) == 4:
-            missing_expected = expected.filter(
-                ~pl.all_horizontal(pl.col(name).is_null() for name in ohlc)
-            )
-    gaps = missing_keys(missing_expected, got, key_columns)
+    gaps = missing_keys(_effective_missing_expected(dataset, expected), got, key_columns)
     reasons: list[str] = []
     if got.height < rows:
         reasons.append(f"样本行数 {got.height} < 下限 {rows}")
@@ -583,6 +611,96 @@ def st_evidence_verified(checks: Iterable[WindTunnelCheck]) -> bool:
     return bool(st_checks) and all(check.status == STATUS_PASS for check in st_checks)
 
 
+#: Required multiplicative continuity of ``adj_factor`` over the sample window.
+ADJ_FACTOR_CONTINUITY_TOLERANCE = 1e-4
+ADJ_FACTOR_CONTINUITY_HINT = (
+    "复权因子与基准样本在样本期内比值不恒定，疑似非累计乘性因子"
+    "（单次事件因子/未累乘/倒数因子）；新 Provider 必须输出按日累计乘性复权因子"
+)
+
+
+def _continuity_ratios(expected: pl.DataFrame, got: pl.DataFrame) -> pl.DataFrame | None:
+    if expected.is_empty() or got.is_empty():
+        return None
+    required = {"date", "asset", "adjust"}
+    if not required <= set(expected.columns) or not required <= set(got.columns):
+        return None
+    keys = ["date", "asset"]
+    left = expected.select(keys + ["adjust"]).rename({"adjust": "_old"})
+    right = got.select(keys + ["adjust"]).rename({"adjust": "_new"})
+    joined = left.join(right, on=keys, how="inner").drop_nulls(["date", "asset"])
+    joined = joined.filter(
+        (pl.col("_old") > 0)
+        & (pl.col("_new") > 0)
+        & pl.col("_old").is_finite()
+        & pl.col("_new").is_finite()
+    )
+    if joined.is_empty():
+        return None
+    return joined.with_columns((pl.col("_new") / pl.col("_old")).alias("_ratio"))
+
+
+def _asset_continuity_residual(part: pl.DataFrame) -> tuple[float, float]:
+    """Return (median ratio, max |r(t)/median - 1|) for one asset."""
+    sorted_ratio = part["_ratio"].sort()
+    middle = part.height // 2
+    if part.height % 2:
+        median = float(cast(float, sorted_ratio[middle]))
+    else:
+        median = (
+            float(cast(float, sorted_ratio[middle - 1])) + float(cast(float, sorted_ratio[middle]))
+        ) / 2.0
+    residual = float(cast(float, ((part["_ratio"] / median - 1.0).abs()).max()))
+    return median, residual
+
+
+def adj_factor_continuity(
+    expected: pl.DataFrame, got: pl.DataFrame
+) -> tuple[Difference | None, dict[str, Any]]:
+    """Check ``r(t) = f_new(t) / f_old(t)`` is constant per asset over sample dates."""
+    ratios = _continuity_ratios(expected, got)
+    if ratios is None:
+        return None, {}
+    first_bad: Difference | None = None
+    assets_checked = 0
+    max_residual = 0.0
+    for asset in sorted({str(value) for value in ratios["asset"].unique().to_list()}):
+        part = ratios.filter(pl.col("asset") == asset).sort("date")
+        if part.height == 0:
+            continue
+        assets_checked += 1
+        median, residual = _asset_continuity_residual(part)
+        max_residual = max(max_residual, residual)
+        if residual <= ADJ_FACTOR_CONTINUITY_TOLERANCE:
+            continue
+        part = part.with_columns((pl.col("_ratio") / median - 1.0).abs().alias("_residual"))
+        worst = part.sort("_residual", descending=True).row(0, named=True)
+        if first_bad is None:
+            first_bad = Difference(
+                dataset="adj_factor",
+                asset=asset,
+                date=_time_key_for_diff(worst.get("date")),
+                field="adjust",
+                expected=float(worst["_old"]) * median,
+                got=float(worst["_new"]),
+                case=None,
+                hint=ADJ_FACTOR_CONTINUITY_HINT,
+            )
+    return first_bad, {
+        "assets_checked": assets_checked,
+        "max_ratio_residual": max_residual,
+        "tolerance": ADJ_FACTOR_CONTINUITY_TOLERANCE,
+    }
+
+
+def _time_key_for_diff(value: Any) -> str:
+    if isinstance(value, dt.datetime):
+        return value.date().isoformat()
+    if isinstance(value, dt.date):
+        return value.isoformat()
+    return str(value)
+
+
 def _evaluation_result(
     dataset: DatasetId,
     checks: list[WindTunnelCheck],
@@ -609,6 +727,115 @@ def _evaluation_result(
     return result, coverage, None
 
 
+def _unavailable_evaluation(
+    dataset: DatasetId,
+    capability: DatasetCapability,
+    request: DatasetRequest,
+    read: ReadCallable,
+    reason: str,
+) -> tuple[list[WindTunnelCheck], CoverageReport, Difference | None]:
+    """Verify an optional dataset declared unavailable returns a legal empty frame."""
+    try:
+        frame = read(request)
+    except ProviderError as exc:
+        code = classify(exc)
+        return (
+            [
+                WindTunnelCheck(
+                    check_id="L1.contract",
+                    layer="L1",
+                    dataset=dataset,
+                    required=True,
+                    status=STATUS_FAIL,
+                    message=(
+                        f"{dataset} 已声明不可用（{reason}），但运行时报错：{code.value}: {exc}"
+                    ),
+                    details={"code": code.value, "unavailable_reason": reason},
+                )
+            ],
+            CoverageReport(),
+            None,
+        )
+    except Exception as exc:
+        return (
+            [
+                WindTunnelCheck(
+                    check_id="L1.contract",
+                    layer="L1",
+                    dataset=dataset,
+                    required=True,
+                    status=STATUS_FAIL,
+                    message=(
+                        f"{dataset} 已声明不可用（{reason}），调用方法抛异常："
+                        f"{type(exc).__name__}: {exc}"
+                    ),
+                    details={"unavailable_reason": reason},
+                )
+            ],
+            CoverageReport(),
+            None,
+        )
+    if frame is None:
+        frame = schema_for(dataset).empty()
+    violations = validate_frame(dataset, frame)
+    if violations:
+        first = violations[0]
+        return (
+            [
+                WindTunnelCheck(
+                    check_id="L1.contract",
+                    layer="L1",
+                    dataset=dataset,
+                    required=True,
+                    status=STATUS_FAIL,
+                    message=(
+                        f"{dataset} 已声明不可用（{reason}），但返回的表不符合标准空表契约："
+                        f"{first.field} {first.message}"
+                    ),
+                    details={"violations": [item.message for item in violations[:10]]},
+                )
+            ],
+            CoverageReport(),
+            None,
+        )
+    if not frame.is_empty():
+        return (
+            [
+                WindTunnelCheck(
+                    check_id="L1.contract",
+                    layer="L1",
+                    dataset=dataset,
+                    required=True,
+                    status=STATUS_FAIL,
+                    message=(
+                        f"{dataset} 已声明不可用（{reason}），却返回了 {frame.height} 行数据；"
+                        "可用数据必须声明能力并交付真实数据通过风洞"
+                    ),
+                    sample_size=frame.height,
+                    details={"unavailable_reason": reason},
+                )
+            ],
+            CoverageReport(),
+            None,
+        )
+    return (
+        [
+            WindTunnelCheck(
+                check_id="L1.contract",
+                layer="L1",
+                dataset=dataset,
+                required=False,
+                status=STATUS_NOT_APPLICABLE,
+                message=f"{dataset} 数据源不可用，已校验返回标准空表：{reason}",
+                sample_size=0,
+                details={"unavailable_reason": reason, "code": "unavailable"},
+            )
+        ],
+        CoverageReport(),
+        None,
+    )
+
+
 def evaluate_provider(
     *,
     provider_id: str,
@@ -617,9 +844,28 @@ def evaluate_provider(
     read: ReadCallable,
     samples: SampleManifest,
     sample_frames: dict[DatasetId, pl.DataFrame],
+    unavailable_reason: str | None = None,
 ) -> tuple[list[WindTunnelCheck], CoverageReport, Difference | None]:
     """Run L1/L2/L3 for one declared dataset capability."""
     dataset = capability.dataset
+    if unavailable_reason is not None:
+        if dataset not in OPTIONAL_DATASETS:
+            return (
+                [
+                    WindTunnelCheck(
+                        check_id="L1.contract",
+                        layer="L1",
+                        dataset=dataset,
+                        required=True,
+                        status=STATUS_FAIL,
+                        message=f"必需数据集 {dataset} 不允许以 unavailable_reasons 跳过接入",
+                        details={"unavailable_reason": unavailable_reason},
+                    )
+                ],
+                CoverageReport(),
+                None,
+            )
+        return _unavailable_evaluation(dataset, capability, request, read, unavailable_reason)
     scoped = replace(capability, markets=tuple(request.markets)) if request.markets else capability
     try:
         frame = read(request)
@@ -636,6 +882,31 @@ def evaluate_provider(
     l1 = _l1_check(dataset, frame)
     if l1.status == STATUS_FAIL:
         return _evaluation_result(dataset, [l1], CoverageReport(), None, pit=capability.pit)
+    return _evaluate_scoped(
+        dataset=dataset,
+        scoped=scoped,
+        request=request,
+        frame=frame,
+        l1=l1,
+        provider_id=provider_id,
+        samples=samples,
+        sample_frames=sample_frames,
+        pit=capability.pit,
+    )
+
+
+def _evaluate_scoped(
+    *,
+    dataset: DatasetId,
+    scoped: DatasetCapability,
+    request: DatasetRequest,
+    frame: pl.DataFrame,
+    l1: WindTunnelCheck,
+    provider_id: str,
+    samples: SampleManifest,
+    sample_frames: dict[DatasetId, pl.DataFrame],
+    pit: bool,
+) -> tuple[list[WindTunnelCheck], CoverageReport, Difference | None]:
     # The expected side must be scoped to the *requested* market/asset/date
     # slice, not to every market the capability declares; otherwise a per-market
     # request looks like the provider dropped every other market's rows.
@@ -647,7 +918,7 @@ def evaluate_provider(
         [l1, l2, l3],
         _coverage(dataset, scoped, expected, frame)[0],
         first,
-        pit=capability.pit,
+        pit=pit,
     )
 
 

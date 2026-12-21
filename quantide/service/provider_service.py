@@ -178,10 +178,7 @@ def _run_checks(
         return _missing_environment_checks(provider, missing), CoverageReport(), None
     ports = provider.ports()
     frames = _sample_frames()
-    checks: list[WindTunnelCheck] = []
-    coverages: list[CoverageReport] = []
     captured: dict[str, list[Any]] = {"bars:1d": [], "bars:30m": []}
-    first = None
 
     def _recording_read(request: DatasetRequest) -> Any:
         frame = ports.read(request)
@@ -189,36 +186,48 @@ def _run_checks(
             captured[request.dataset].append(frame)
         return frame
 
-    for capability in provider.capabilities:
-        for request in _requests_for(capability, frames):
-            cap_checks, coverage, difference = evaluate_provider(
-                provider_id=provider.provider_id,
-                capability=capability,
-                request=request,
-                read=_recording_read,
-                samples=manifest,
-                sample_frames=frames,
-            )
-            checks.extend(cap_checks)
-            coverages.append(coverage)
-            if difference is not None and first is None:
-                first = difference
-    if not any(capability.dataset == "st_status" for capability in provider.capabilities):
-        checks.append(
-            WindTunnelCheck(
-                check_id="ST.optional",
-                layer="L2",
-                dataset="st_status",
-                required=False,
-                status=Status.WARN,
-                message=(
-                    "未声明独立 st_status（PIT 历史 ST）：不会存储 ST；"
-                    "is_st=NULL 按非 ST 处理，回测可能包含 ST 个股。"
-                ),
-            )
+    from quantide.data.datasets.ports import effective_capabilities
+
+    results = [
+        evaluate_provider(
+            provider_id=provider.provider_id,
+            capability=capability,
+            request=request,
+            read=_recording_read,
+            samples=manifest,
+            sample_frames=frames,
+            unavailable_reason=provider.unavailable_reason(capability.dataset),
         )
+        for capability in effective_capabilities(
+            provider.capabilities, provider.unavailable_reasons
+        )
+        for request in _requests_for(capability, frames)
+    ]
+    checks = [check for item in results for check in item[0]]
+    coverages = [item[1] for item in results]
+    first = next((item[2] for item in results if item[2] is not None), None)
+    _append_st_warning(checks, provider)
     _append_minute_daily_check(checks, provider, captured)
     return checks, _merge_coverage(coverages), first
+
+
+def _append_st_warning(checks: list[WindTunnelCheck], provider: LoadedProvider) -> None:
+    st_declared = any(capability.dataset == "st_status" for capability in provider.capabilities)
+    if st_declared and provider.unavailable_reason("st_status") is None:
+        return
+    checks.append(
+        WindTunnelCheck(
+            check_id="ST.optional",
+            layer="L2",
+            dataset="st_status",
+            required=False,
+            status=Status.WARN,
+            message=(
+                "未声明独立 st_status（PIT 历史 ST）：不会存储 ST；"
+                "is_st=NULL 按非 ST 处理，回测可能包含 ST 个股。"
+            ),
+        )
+    )
 
 
 def _run_id(provider_id: str, fingerprint: str, now: dt.datetime) -> str:

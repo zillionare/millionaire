@@ -31,7 +31,7 @@ import pytest
 from quantide.config.paths import set_app_config_dir_override
 from quantide.data.datasets.samples import read_sample
 from quantide.service import provider_runner, provider_service
-from tests.support.provider_fixture import write_dataset_parquet
+from tests.support.provider_fixture import adapt_provider_source, write_dataset_parquet
 
 # A provider that returns the same st_status rows for every market; the tunnel
 # must still keep SH and SZ in separate shards instead of overwriting one.
@@ -175,7 +175,7 @@ def provider_dir(tmp_path: Path):
 
 def _write(directory: Path, name: str, body: str) -> Path:
     path = directory / f"{name}.py"
-    path.write_text(textwrap.dedent(body), encoding="utf-8")
+    path.write_text(adapt_provider_source(textwrap.dedent(body), directory), encoding="utf-8")
     return path
 
 
@@ -231,7 +231,13 @@ def test_two_windows_produce_two_distinct_shards(provider_dir):
     assert out.ok, out.error
     plan = provider_runner._plan_requests(out.value["metadata"], Path("/tmp/x"))
     keys = [item["key"] for item in plan]
-    assert len(keys) == 2 and len(set(keys)) == 2
+    assert len(keys) == len(set(keys))
+    assert len(keys) >= 2
+    two_window_keys = [
+        item for item in plan if (item.get("request") or {}).get("dataset") == "bars:1d"
+        and (item.get("request") or {}).get("start") in {"2024-01-02", "2024-02-01"}
+    ]
+    assert len(two_window_keys) == 2
 
 
 def test_missing_window_is_a_stable_non_pass(provider_dir):

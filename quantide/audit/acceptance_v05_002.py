@@ -97,7 +97,7 @@ _V05_002_EVIDENCE: dict[str, tuple[str, ...]] = {
         "test_price_rounding_is_fail_with_hint",
         "test_volume_in_shares_is_fail",
         "test_missing_limit_filled_with_zero_is_fail_on_l1",
-        "test_backfilling_history_with_the_current_st_snapshot_is_fail",
+        "test_backfilling_history_with_the_current_st_snapshot_is_advisory_warning",
     ),
     "AC-5212": _nodes(f"{_D}/test_compare.py", "test_adjust_is_compared_by_sign_only"),
     "AC-5213": _nodes(

@@ -13,7 +13,7 @@ import pytest
 from quantide.config.paths import set_app_config_dir_override
 from quantide.data.datasets.samples import read_sample
 from quantide.data.datasets.wind_tunnel import Status
-from tests.support.provider_fixture import write_dataset_parquet
+from tests.support.provider_fixture import adapt_provider_source, write_dataset_parquet
 
 _CONSISTENCY_HINT = "影响 30m 标签（AC-5305/5307）"
 
@@ -161,7 +161,10 @@ def _setup_second_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> t
     )
     write_dataset_parquet(directory, "bars:1d", daily_all)
     write_dataset_parquet(directory, "bars:30m", minute_all)
-    (directory / "dual_bars.py").write_text(_dual_provider_source("dual_bars"), encoding="utf-8")
+    (directory / "dual_bars.py").write_text(
+        adapt_provider_source(_dual_provider_source("dual_bars"), directory),
+        encoding="utf-8",
+    )
     return directory, previous
 
 
@@ -280,7 +283,10 @@ def test_wind_tunnel_runs_l3_minute_daily_consistency_as_non_blocking_warn(
         monkeypatch.setenv("QUANTIDE_DATA_HOME", str(tmp_path / "market"))
         write_dataset_parquet(directory, "bars:1d", read_sample("bars:1d"))
         write_dataset_parquet(directory, "bars:30m", read_sample("bars:30m"))
-        (directory / "dual_bars.py").write_text(_dual_provider_source("dual_bars"), encoding="utf-8")
+        (directory / "dual_bars.py").write_text(
+            adapt_provider_source(_dual_provider_source("dual_bars"), directory),
+            encoding="utf-8",
+        )
 
         outcome = check_provider("dual_bars", directory=directory)
     finally:

@@ -2,6 +2,15 @@
 
 Runs in a child process so user/AI provider code is never imported by the web
 or sync parent.  Only plain JSON findings cross the process boundary.
+
+Coverage pre-check and factor pre-check are decoupled:
+
+* coverage reads a bounded sample for all five required datasets and for
+  optional datasets that are available, and only checks declarations/reasons
+  for optional datasets declared unavailable (never the local full asset list);
+* the factor pre-check only calls ``read_adj_factor`` for each in-market
+  asset's last local adjust day, never ``read_bars_1d``/``read_limit_price``/
+  ``read_st_status`` or the whole historical window.
 """
 
 from __future__ import annotations
@@ -28,19 +37,16 @@ PREVIEW_TIMEOUT_SECONDS = 150.0
 
 @dataclass
 class _PreviewState:
-    """Accumulate bounded preview frames while a capability list is read."""
+    """Accumulate bounded coverage preview frames while capabilities are read."""
 
-    old_daily: Any
     ports: Any
     frames: dict[str, list[Any]] = field(default_factory=dict)
     errors: dict[str, str] = field(default_factory=dict)
-    factor_frames: list[Any] = field(default_factory=list)
-    overlap_window: tuple[str, str] | None = None
+    requests: list[dict[str, Any]] = field(default_factory=list)
 
     def collect(self, dataset: str, capability: Any) -> None:
-        request, window = _preview_request(dataset, capability, self.old_daily)
-        if dataset == "bars:1d" and window is not None:
-            self.overlap_window = window
+        request = _coverage_request(dataset, capability)
+        self.requests.append(_request_summary(request, capability))
         try:
             frame = self.ports.read(request)
         except Exception as exc:  # provider read failure becomes a finding
@@ -50,11 +56,7 @@ class _PreviewState:
             return
         markets = tuple(sorted(capability.normalized_markets()))
         frame = _filter_preview_markets(frame, dataset, markets)
-        if frame.is_empty():
-            return
         self.frames.setdefault(dataset, []).append(frame)
-        if dataset == "bars:1d" and window is not None:
-            self.factor_frames.append(frame)
 
     def combined(self) -> dict[str, Any]:
         import polars as pl
@@ -68,6 +70,16 @@ class _PreviewState:
         return combined
 
 
+@dataclass
+class _FactorState:
+    """Collect single-day ``read_adj_factor`` responses for market in-session assets."""
+
+    ports: Any
+    frames: list[Any] = field(default_factory=list)
+    errors: list[dict[str, Any]] = field(default_factory=list)
+    requests: list[dict[str, Any]] = field(default_factory=list)
+
+
 def run_provider_preview(
     provider: str,
     *,
@@ -77,7 +89,7 @@ def run_provider_preview(
     memory_bytes: int | None = DEFAULT_MEMORY_BYTES,
     cancel: Any = None,
 ) -> IsolatedOutcome:
-    """Read one bounded provider preview plus local overlap evidence in a child.
+    """Read one bounded provider preview plus local factor evidence in a child.
 
     The child imports the provider and reads the preview frames; the parent
     only receives plain JSON coverage/factor findings and never imports user
@@ -158,7 +170,15 @@ def _filter_preview_markets(frame: Any, dataset: str, markets: tuple[str, ...]) 
     from quantide.data.datasets.schema import exchange_for_market
 
     wanted = set(markets)
-    if dataset in {"bars:1d", "bars:30m", "security_list"} and "asset" in frame.columns:
+    asset_datasets = {
+        "bars:1d",
+        "bars:30m",
+        "security_list",
+        "adj_factor",
+        "limit_price",
+        "st_status",
+    }
+    if dataset in asset_datasets and "asset" in frame.columns:
         suffix = frame["asset"].cast(pl.Utf8).str.to_uppercase().str.split(".").list.last()
         return frame.filter(suffix.is_in(sorted(wanted)))
     if dataset == "calendar" and "exchange" in frame.columns:
@@ -182,7 +202,7 @@ def _parse_day(value: Any) -> dt.date | None:
     return dt.date.fromisoformat(value) if value else None
 
 
-def _local_date_bounds(old_daily: Any) -> tuple[dt.date, dt.date] | None:
+def _local_bounds(old_daily: Any) -> tuple[dt.date, dt.date] | None:
     if old_daily is None or old_daily.is_empty():
         return None
     dates = old_daily["date"].drop_nulls()
@@ -192,81 +212,67 @@ def _local_date_bounds(old_daily: Any) -> tuple[dt.date, dt.date] | None:
     return min(values), max(values)
 
 
-def _has_adjust(old_daily: Any) -> bool:
-    return (
-        old_daily is not None
-        and "adjust" in old_daily.columns
-        and old_daily["adjust"].drop_nulls().len() > 0
-    )
+def _coverage_window(capability: Any, dataset: str) -> tuple[str | None, str | None]:
+    """Return the intersection of the sample and capability windows.
 
-
-def _overlap_assets(old_daily: Any, start: dt.date, end: dt.date) -> tuple[str, ...]:
-    import polars as pl
-
-    in_window = old_daily.filter((pl.col("date") >= start) & (pl.col("date") <= end))
-    return tuple(sorted({str(asset) for asset in in_window["asset"].unique().to_list()}))
-
-
-def _overlap_preview_plan(
-    capability: Any,
-    old_daily: Any | None,
-    dataset: str,
-    start: dt.date | None,
-    end: dt.date | None,
-    local_bounds: tuple[dt.date, dt.date],
-) -> tuple[str | None, str | None, tuple[str, ...], tuple[str, str] | None] | None:
-    if not _has_adjust(old_daily):
-        return None
-    local_min, local_max = local_bounds
-    cap_start = _parse_day(capability.start)
-    cap_end = _parse_day(capability.end)
-    overlap_start = max(local_min, cap_start) if cap_start else local_min
-    overlap_end = min(local_max, cap_end) if cap_end else local_max
-    if overlap_start <= overlap_end:
-        assets = _overlap_assets(old_daily, overlap_start, overlap_end)
-        window = (overlap_start.isoformat(), overlap_end.isoformat())
-        return window[0], window[1], assets, window
-    # No overlap with local history: still read a bounded sample for the
-    # coverage check, but the factor gate will refuse.
-    markets = tuple(sorted(capability.normalized_markets()))
-    assets = _sample_assets(dataset, markets)
-    return (
-        start.isoformat() if start else capability.start,
-        end.isoformat() if end else capability.end,
-        assets,
-        None,
-    )
-
-
-def _bars_preview_plan(
-    capability: Any,
-    old_daily: Any | None,
-    *,
-    dataset: str,
-) -> tuple[str | None, str | None, tuple[str, ...], tuple[str, str] | None]:
-    """Choose the preview window/assets for one bars capability.
-
-    Returns ``(start, end, assets, factor_window)``.  ``factor_window`` is set
-    only when a valid local-overlap window exists for factor rebasing.
+    The sample manifest bounds every preview read so a provider declaring a
+    multi-decade range can never turn the bounded pre-check into a full history
+    fetch.  A disjoint synthetic window falls back to the declared bounds.
     """
-    markets = tuple(sorted(capability.normalized_markets()))
     sample_start, sample_end = _manifest_window(dataset)
-    start = _parse_day(capability.start) or _parse_day(sample_start)
-    end = _parse_day(capability.end) or _parse_day(sample_end)
-    local_bounds = _local_date_bounds(old_daily)
-    if local_bounds is not None:
-        overlap = _overlap_preview_plan(capability, old_daily, dataset, start, end, local_bounds)
-        if overlap is not None:
-            return overlap
-        start = start or local_bounds[0]
-        end = end or local_bounds[1]
-    assets = _sample_assets(dataset, markets)
-    return (
-        start.isoformat() if start else capability.start,
-        end.isoformat() if end else capability.end,
-        assets,
-        None,
+    cap_start = getattr(capability, "start", None)
+    cap_end = getattr(capability, "end", None)
+    if sample_start and cap_start:
+        start = max(sample_start, cap_start)
+    else:
+        start = sample_start or cap_start
+    if sample_end and cap_end:
+        end = min(sample_end, cap_end)
+    else:
+        end = sample_end or cap_end
+    if start and end and start > end:
+        return cap_start, cap_end
+    return start, end
+
+
+def _coverage_assets(capability: Any, dataset: str) -> tuple[str, ...]:
+    """Only the bounded sample assets are ever sent to a preview read."""
+    if dataset in {"calendar"}:
+        return ()
+    if dataset == "security_list":
+        return ()
+    markets = tuple(sorted(capability.normalized_markets()))
+    return _sample_assets(dataset, markets)
+
+
+def _coverage_request(dataset: str, capability: Any) -> Any:
+    from quantide.data.datasets.ports import DatasetRequest
+    from quantide.data.datasets.schema import DatasetId
+
+    markets = tuple(sorted(capability.normalized_markets()))
+    start, end = _coverage_window(capability, dataset)
+    assets = _coverage_assets(capability, dataset)
+    return DatasetRequest(
+        dataset=cast(DatasetId, dataset),
+        markets=markets,
+        assets=assets,
+        start=start,
+        end=end,
+        interval=capability.interval,
     )
+
+
+def _request_summary(request: Any, capability: Any) -> dict[str, Any]:
+    return {
+        "dataset": request.dataset,
+        "markets": list(request.markets),
+        "assets": list(request.assets),
+        "start": request.start,
+        "end": request.end,
+        "interval": request.interval,
+        "capability_start": getattr(capability, "start", None),
+        "capability_end": getattr(capability, "end", None),
+    }
 
 
 def _capabilities_for(provider: Any, dataset: str) -> list[Any]:
@@ -278,84 +284,137 @@ def _capabilities_for(provider: Any, dataset: str) -> list[Any]:
     ]
 
 
-def _preview_request(
-    dataset: str, capability: Any, old_daily: Any | None
-) -> tuple[Any, tuple[str, str] | None]:
-    from quantide.data.datasets.ports import DatasetRequest
-    from quantide.data.datasets.schema import DatasetId
+def _collect_previews(provider: Any) -> _PreviewState:
+    from quantide.data.datasets.schema import OPTIONAL_DATASETS, REQUIRED_DATASETS
 
-    markets = tuple(sorted(capability.normalized_markets()))
-    if dataset.startswith("bars:"):
-        start, end, assets, factor_window = _bars_preview_plan(
-            capability, old_daily, dataset=dataset
-        )
-    else:
-        sample_start, sample_end = _manifest_window(dataset)
-        start = capability.start or sample_start
-        end = capability.end or sample_end
-        assets = ()
-        factor_window = None
-    request = DatasetRequest(
-        dataset=cast(DatasetId, dataset),
-        markets=markets,
-        assets=assets,
-        start=start,
-        end=end,
-        interval=capability.interval,
-    )
-    return request, factor_window
-
-
-def _collect_previews(provider: Any, old_daily: Any | None) -> _PreviewState:
-    from quantide.data.datasets.schema import CORE_DATASETS
-
-    state = _PreviewState(old_daily=old_daily, ports=provider.ports())
-    for dataset in CORE_DATASETS:
-        for capability in _capabilities_for(provider, dataset):
-            state.collect(dataset, capability)
+    state = _PreviewState(ports=provider.ports())
+    for dataset in (*REQUIRED_DATASETS, *OPTIONAL_DATASETS):
+        capability = next(iter(_capabilities_for(provider, dataset)), None)
+        if capability is None:
+            continue
+        state.collect(dataset, capability)
     return state
 
 
-def _factor_preview_frame(factor_frames: list[Any], overlap_window: tuple[str, str] | None) -> Any:
+def _factor_request(day: str, assets: tuple[str, ...], markets: tuple[str, ...]) -> Any:
+    from quantide.data.datasets.ports import DatasetRequest
+
+    return DatasetRequest(
+        dataset="adj_factor",
+        markets=markets,
+        assets=assets,
+        start=day,
+        end=day,
+    )
+
+
+def _scope_daily_to_markets(old_daily: Any | None, markets: frozenset[str]) -> Any | None:
+    """Keep local daily rows whose asset belongs to ``markets``.
+
+    Uses the same suffix rule as ``ports._assets_market_compatible`` so the
+    factor preview never requests assets outside the adj_factor declaration.
+    """
+    if old_daily is None or old_daily.is_empty() or not markets:
+        return old_daily
+    if "asset" not in old_daily.columns:
+        return old_daily
     import polars as pl
 
-    if not factor_frames or overlap_window is None:
-        return None
-    start, end = overlap_window
-    frame = pl.concat(factor_frames, how="diagonal_relaxed")
-    return frame.filter(
-        pl.col("date")
-        .cast(pl.Date)
-        .is_between(dt.date.fromisoformat(start), dt.date.fromisoformat(end))
+    suffix = (
+        old_daily["asset"]
+        .cast(pl.Utf8)
+        .str.strip_chars()
+        .str.to_uppercase()
+        .str.split(".")
+        .list.last()
     )
+    return old_daily.filter(suffix.is_in(sorted(markets)))
+
+
+def _collect_factor_frames(
+    provider: Any,
+    old_daily: Any | None,
+    *,
+    delisted_assets: set[str],
+) -> _FactorState:
+    from quantide.data.datasets.factor_switch import factor_request_groups
+    from quantide.data.datasets.ports import _assets_market_compatible
+
+    state = _FactorState(ports=provider.ports())
+    capability = next(iter(_capabilities_for(provider, "adj_factor")), None)
+    if capability is None or old_daily is None:
+        return state
+    markets = capability.normalized_markets()
+    old_daily = _scope_daily_to_markets(old_daily, markets)
+    if old_daily is None or old_daily.is_empty():
+        return state
+    for day, assets in factor_request_groups(old_daily, delisted_assets=delisted_assets):
+        if not _assets_market_compatible(assets, markets):
+            assets = tuple(
+                asset for asset in assets if _assets_market_compatible((asset,), markets)
+            )
+            if not assets:
+                continue
+        request = _factor_request(day, assets, tuple(sorted(markets)))
+        state.requests.append(
+            {
+                "dataset": request.dataset,
+                "markets": list(request.markets),
+                "assets": list(request.assets),
+                "start": request.start,
+                "end": request.end,
+            }
+        )
+        try:
+            frame = state.ports.read(request)
+        except Exception as exc:
+            state.errors.append(
+                {
+                    "dataset": "adj_factor",
+                    "day": day,
+                    "code": type(exc).__name__,
+                    "message": str(exc)[:200],
+                }
+            )
+            continue
+        if frame is None or frame.is_empty():
+            continue
+        state.frames.append(_filter_preview_markets(frame, "adj_factor", markets))
+    return state
 
 
 def _factor_error(plan: Any) -> str:
     if plan.ok:
         return ""
     return (
-        "缺少与本地历史日线重叠的复权因子："
+        "缺少最后重叠日的复权因子："
         + "、".join(plan.missing_overlap_assets)
-        + "；没有重叠窗口时无法完成因子换算，拒绝切换"
+        + "；无法完成因子换算，拒绝切换"
     )
 
 
 def _factor_summary(
     old_daily: Any | None,
     local_error: str | None,
-    factor_frames: list[Any],
-    overlap_window: tuple[str, str] | None,
+    state: _FactorState,
+    *,
+    delisted_assets: set[str],
 ) -> dict[str, Any]:
     if local_error:
         return {"ok": False, "error": local_error, "assets": [], "rewritten_rows": 0}
+    import polars as pl
+
     from quantide.data.datasets.factor_switch import FactorSwitchError, build_factor_plan
 
-    new_frame = _factor_preview_frame(factor_frames, overlap_window)
+    new_frame = pl.concat(state.frames, how="diagonal_relaxed") if state.frames else pl.DataFrame()
     try:
-        plan = build_factor_plan(old_daily, new_frame)
-        return {"ok": plan.ok, "error": _factor_error(plan), **plan.as_dict()}
+        plan = build_factor_plan(old_daily, new_frame, delisted_assets=delisted_assets)
+        result = {"ok": plan.ok, "error": _factor_error(plan), **plan.as_dict()}
     except FactorSwitchError as exc:
-        return {"ok": False, "error": str(exc), "assets": [], "rewritten_rows": 0}
+        result = {"ok": False, "error": str(exc), "assets": [], "rewritten_rows": 0}
+    result["requests"] = list(state.requests)
+    result["errors"] = list(state.errors)
+    return result
 
 
 def _local_summary(old_daily: Any | None) -> dict[str, Any]:
@@ -368,9 +427,56 @@ def _local_summary(old_daily: Any | None) -> dict[str, Any]:
     }
 
 
+def _local_security_list(data_home: str) -> Any | None:
+    try:
+        from quantide.data.datasets.store import read_security_list
+
+        return read_security_list(data_home or None)
+    except Exception:
+        return None
+
+
+def _assess_coverage(
+    provider: Any,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    from quantide.data.datasets.provider_coverage import assess_provider_coverage
+
+    try:
+        state = _collect_previews(provider)
+        preview_frames = state.combined()
+    except Exception as exc:
+        raise _PreviewError(f"{type(exc).__name__}: {exc}") from exc
+    coverage = assess_provider_coverage(
+        provider.provider_id,
+        provider.capabilities,
+        preview_frames,
+        preview_errors=state.errors,
+        unavailable_reasons=dict(provider.unavailable_reasons),
+    )
+    return coverage, list(state.requests)
+
+
+class _PreviewError(RuntimeError):
+    """A coverage collection failure returned as a structured preview result."""
+
+
+def _assess_factor(
+    provider: Any, data_home: str, old_daily: Any | None, local_error: str | None
+) -> dict[str, Any]:
+    from quantide.data.datasets.factor_switch import delisted_assets_from_security_list
+
+    capability = next(iter(_capabilities_for(provider, "adj_factor")), None)
+    markets = capability.normalized_markets() if capability is not None else frozenset()
+    scoped_daily = _scope_daily_to_markets(old_daily, markets)
+    bounds = _local_bounds(old_daily)
+    latest = bounds[1] if bounds else None
+    delisted = delisted_assets_from_security_list(_local_security_list(data_home), latest)
+    state = _collect_factor_frames(provider, scoped_daily, delisted_assets=delisted)
+    return _factor_summary(scoped_daily, local_error, state, delisted_assets=delisted)
+
+
 def _preview_inside(payload: Mapping[str, Any], data_home: str) -> dict[str, Any]:
     from quantide.data.datasets.discovery import provider_metadata
-    from quantide.data.datasets.provider_coverage import assess_provider_coverage
     from quantide.service.provider_runner import _resolve_child_provider
 
     provider = _resolve_child_provider(payload["provider"], payload.get("directory"))
@@ -380,31 +486,68 @@ def _preview_inside(payload: Mapping[str, Any], data_home: str) -> dict[str, Any
     metadata = provider_metadata(provider).as_dict()
     old_daily, local_error = _local_daily(data_home)
     try:
-        state = _collect_previews(provider, old_daily)
-        preview_frames = state.combined()
-    except Exception as exc:
+        coverage, coverage_requests = _assess_coverage(provider)
+    except _PreviewError as exc:
         return {
             "status": "error",
             "code": "preview_failed",
-            "message": f"{type(exc).__name__}: {exc}",
+            "message": str(exc),
             "metadata": metadata,
         }
-    coverage = assess_provider_coverage(
-        provider.provider_id,
-        provider.capabilities,
-        preview_frames,
-        preview_errors=state.errors,
-    )
-    factor_summary = _factor_summary(
-        old_daily, local_error, state.factor_frames, state.overlap_window
-    )
-    return {
+    factor_summary = _assess_factor(provider, data_home, old_daily, local_error)
+    summary = {
         "status": "ok",
         "metadata": metadata,
         "coverage": coverage,
         "factor": factor_summary,
         "local": _local_summary(old_daily),
+        "coverage_requests": coverage_requests,
+        "error_summary": _error_summary(
+            provider.provider_id,
+            coverage.get("markets") or [],
+            old_daily,
+            factor_summary.get("errors") or [],
+        ),
     }
+    _log_preview_errors(summary)
+    return summary
+
+
+def _error_summary(
+    provider_id: str,
+    markets: Any,
+    old_daily: Any | None,
+    factor_errors: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return redacted structured preview diagnostics (dataset/day + error only)."""
+    bounds = _local_bounds(old_daily)
+    window = {"start": bounds[0].isoformat(), "end": bounds[1].isoformat()} if bounds else {}
+    return [
+        {
+            "phase": "factor",
+            "provider_id": provider_id,
+            "dataset": str(item.get("dataset") or "adj_factor"),
+            "markets": list(markets),
+            "day": item.get("day"),
+            "window": window,
+            "error_type": str(item.get("code") or ""),
+            "message": str(item.get("message") or "")[:200],
+        }
+        for item in factor_errors
+    ]
+
+
+def _log_preview_errors(summary: Mapping[str, Any]) -> None:
+    """Log structured preview failures without secrets or URL query strings."""
+    errors = summary.get("error_summary") or []
+    if not errors:
+        return
+    try:
+        from loguru import logger
+
+        logger.warning("provider preview error summary: {}", errors)
+    except Exception:
+        return
 
 
 __all__ = ["PREVIEW_TIMEOUT_SECONDS", "run_provider_preview"]

@@ -14,7 +14,7 @@ import quantide.cli as cli
 from quantide.config.paths import set_app_config_dir_override
 from quantide.data.datasets.registry import load_registry
 from quantide.data.datasets.samples import SAMPLE_VERSION, read_sample
-from tests.support.provider_fixture import write_dataset_parquet
+from tests.support.provider_fixture import adapt_provider_source, write_dataset_parquet
 
 _GOOD = """
 import pathlib
@@ -103,7 +103,7 @@ def provider_dir(tmp_path, monkeypatch):
 
 def _write(directory: Path, name: str, body: str) -> Path:
     path = directory / f"{name}.py"
-    path.write_text(textwrap.dedent(body), encoding="utf-8")
+    path.write_text(adapt_provider_source(textwrap.dedent(body), directory), encoding="utf-8")
     return path
 
 
@@ -527,7 +527,9 @@ def _write_pid_provider(directory: Path) -> Path:
     marker = directory / "pid_st.pid"
     path = directory / "pid_st.py"
     path.write_text(
-        textwrap.dedent(_PID_PROVIDER.format(marker=str(marker))), encoding="utf-8"
+        adapt_provider_source(
+            textwrap.dedent(_PID_PROVIDER.format(marker=str(marker))), directory
+        ), encoding="utf-8"
     )
     return marker
 
@@ -873,10 +875,10 @@ def test_cli_sync_market_filter_limits_the_child_scope(sync_env, capsys):
         )
     payload, code = _run(
         capsys,
-        ["provider", "sync", "good_st", "--market", "SH", "--json"],
+        ["provider", "sync", "good_st", "--dataset", "st_status", "--market", "SH", "--json"],
     )
     assert code == 0, payload
-    assert payload["data"]["allowed"] == ["st_status|SH"]
+    assert "st_status|SH" in payload["data"]["allowed"]
     frame = read_aux("st_status", market)
     assert set(frame["asset"].str.split(".").list.last().unique()) == {"SH"}
 
@@ -1124,7 +1126,7 @@ def test_cli_entry_points_handle_structurally_corrupt_registry_without_traceback
 def test_cli_sync_calendar_is_reported_as_written(sync_env, capsys):
     """Calendar is a required core dataset and now has a writable sync path."""
     from quantide.data.datasets.samples import read_sample
-    from tests.support.provider_fixture import write_dataset_parquet
+    from tests.support.provider_fixture import adapt_provider_source, write_dataset_parquet
 
     directory, _ = sync_env
     write_dataset_parquet(directory, "calendar", read_sample("calendar"))
@@ -1171,8 +1173,10 @@ PROVIDER_PLUGIN = ProviderPlugin(
         )[1]
         == 0
     )
-    payload, code = _run(capsys, ["provider", "sync", "cal_cli_st", "--json"])
-    assert code == 0
+    payload, code = _run(
+        capsys, ["provider", "sync", "cal_cli_st", "--dataset", "calendar", "--json"]
+    )
+    assert code == 0, payload
     assert payload["ok"] is True
     assert payload["status"] == "OK"
     assert payload["data"]["rows_written"] > 0

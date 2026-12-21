@@ -104,14 +104,14 @@ PROVIDER_PROMPT = """你是 Millionaire 的 A 股数据源接入助手。你必�
    稍后可在「系统维护 → 数据源 → 自定义数据源」中继续接入。
    若风洞仅存在极轻微的跨源取整差异（minor_only 为真，非单位或公式错误），不要强行凑数破坏正确换算，
    应如实向用户列出差异行数、占比、最大误差和代表样例，并建议用户在页面确认接受轻微差异完成注册。
-5. 一个可接入的自定义数据源必须同时覆盖 calendar、security_list、bars:1d 三个核心
-   数据集，bars:30m 可选；只声明真正交付的 (dataset, market, interval)，三者市场范围
-   应一致。源不覆盖某个核心数据集时无法单独接入，不能虚报能力或用当前上市名称凑样本。
-   最小日线必需字段为 date、asset、open、high、low、close、volume、amount、
-   adjust、up_limit、down_limit；取不到权威涨跌停时应停止并说明，不能接入，
-   也不能用前收盘价/OHLC/板块百分比推算或伪造哨兵值。
-   ST 是独立可选数据集 st_status：有 PIT 历史 ST 才声明，并需与 664 行样本一致；
-   没有 PIT ST 就不要声明，bars:1d.is_st 会被忽略并写 NULL，页面只给警告，不拒绝接入。
+5. Provider 必须实现全部 7 个分数据集接口方法（read_calendar、read_security_list、
+   read_bars_1d、read_adj_factor、read_limit_price、read_bars_30m、read_st_status）。
+   5 个必需数据集 calendar、security_list、bars:1d、adj_factor、limit_price 缺一拒接；
+   bars:30m 与 st_status 可选：能提供就声明并交付真实数据过风洞，确认不提供/无权限时
+   方法返回标准空表并在 unavailable_reasons 写明原因。
+   bars:1d 只返回纯 OHLCVA（date、asset、open、high、low、close、volume、amount），
+   不含 adjust/up_limit/down_limit/is_st；取不到权威涨跌停或复权因子时拒绝接入，
+   绝不用 1.0 替代缺失复权因子或用前收盘价/板块百分比推算涨跌停。
    security_list 默认只列股票（sec_type=stock），不要把指数塞进证券列表；
    除非明确声明 sec_types=("stock","index")，指数日线也只在 bars:1d 声明 index 时提供。
    缺失值必须写 NULL；禁止用 0 / 1.0 / False 表示“未知”。
@@ -136,10 +136,13 @@ PROVIDER_PROMPT = """你是 Millionaire 的 A 股数据源接入助手。你必�
 12. 只有用户明确提供本地 CSV 文件名和表头时，才使用下列 CSV 规则；
     默认 URL 集成不能要求用户提供 CSV。
 
-以下仅为通过环境变量指定 CSV 的示例，换来源时必须替换 read、环境变量声明与能力：
+以下仅为通过环境变量指定 CSV 时 st_status 的示例，换来源时必须按 7 个分数据集接口实现：
 
 ```python
 from __future__ import annotations
+
+import datetime
+import os
 
 import polars as pl
 
@@ -151,26 +154,43 @@ from quantide.data.datasets.ports import (
 from quantide.data.datasets.schema import empty_frame
 
 
-def read(request: DatasetRequest) -> pl.DataFrame:
-    # 示例仅面向用户授权的 CSV，列为 date、asset、is_st，状态未知时拒绝猜测。
-    import datetime
-    import os
-    frame = pl.read_csv(os.environ["ST_CSV"], try_parse_dates=True)
-    if request.markets:
-        frame = frame.filter(pl.col("asset").str.split(".").list.last().is_in(request.markets))
-    if request.assets:
-        frame = frame.filter(pl.col("asset").is_in(request.assets))
-    if request.start:
-        frame = frame.filter(pl.col("date") >= datetime.date.fromisoformat(request.start))
-    if request.end:
-        frame = frame.filter(pl.col("date") <= datetime.date.fromisoformat(request.end))
-    if frame.is_empty():
-        return empty_frame(request.dataset)
-    if frame["is_st"].null_count():
-        raise ValueError("请根据上游说明标注缺失状态")
-    return frame.select(
-        "date", "asset", pl.col("is_st").cast(pl.Boolean), pl.lit("ok").alias("status")
-    )
+class CsvSource:
+    def read_calendar(self, request: DatasetRequest) -> pl.DataFrame:
+        return empty_frame("calendar")
+
+    def read_security_list(self, request: DatasetRequest) -> pl.DataFrame:
+        return empty_frame("security_list")
+
+    def read_bars_1d(self, request: DatasetRequest) -> pl.DataFrame:
+        return empty_frame("bars:1d")
+
+    def read_adj_factor(self, request: DatasetRequest) -> pl.DataFrame:
+        return empty_frame("adj_factor")
+
+    def read_limit_price(self, request: DatasetRequest) -> pl.DataFrame:
+        return empty_frame("limit_price")
+
+    def read_bars_30m(self, request: DatasetRequest) -> pl.DataFrame:
+        return empty_frame("bars:30m")
+
+    def read_st_status(self, request: DatasetRequest) -> pl.DataFrame:
+        # 示例仅面向用户授权的 CSV，列为 date、asset、is_st。
+        frame = pl.read_csv(os.environ["ST_CSV"], try_parse_dates=True)
+        if request.markets:
+            frame = frame.filter(
+                pl.col("asset").str.split(".").list.last().is_in(request.markets)
+            )
+        if request.assets:
+            frame = frame.filter(pl.col("asset").is_in(request.assets))
+        if request.start:
+            frame = frame.filter(pl.col("date") >= datetime.date.fromisoformat(request.start))
+        if request.end:
+            frame = frame.filter(pl.col("date") <= datetime.date.fromisoformat(request.end))
+        if frame.is_empty():
+            return empty_frame("st_status")
+        return frame.select(
+            "date", "asset", pl.col("is_st").cast(pl.Boolean), pl.lit("ok").alias("status")
+        )
 
 
 PROVIDER_PLUGIN = ProviderPlugin(
@@ -178,16 +198,15 @@ PROVIDER_PLUGIN = ProviderPlugin(
     env_requirements=("ST_CSV",),
     display_name="我的数据源",
     version="0.1.0",
-    capabilities=(
-        DatasetCapability(dataset="st_status", markets=("SH", "SZ")),
-    ),
-    read=read,
+    capabilities=(DatasetCapability(dataset="st_status", markets=("SH", "SZ")),),
+    provider=CsvSource(),
 )
 ```
 
 硬性防错准则：
 - provider_id 必须匹配 ^[a-z][a-z0-9_]{2,63}$，且与文件名一致。
-- 只声明真正交付的数据集；不声明 BaoStock 不提供的 limit_price。
+- 必须实现全部 7 个标准数据集方法；5 个必需数据集全部交付；
+  2 个可选数据集确认不提供时返回标准空表并写入 unavailable_reasons。
 - 空结果返回带标准列的空表，不返回 None，不抛未分类异常。
 - write_provider_plugin 若返回 smoke_check.passed == False，先按 message 修正，
   不要直接调用风洞浪费修复轮次。

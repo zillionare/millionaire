@@ -1,10 +1,11 @@
 """Write canonical provider data into the local standard storage.
 
-The daily bar table (``data/bars/daily``) has exactly the 12-column minimum
-daily schema declared by ``schema_for("bars:1d")``; every partition shares that
-one physical layout.  Optional legacy auxiliary datasets still live under
-``data/aux/<dataset>`` for providers that publish them separately, but the daily
-table no longer depends on them.
+The daily bar table (``data/bars/daily``) keeps one fixed 12-column physical
+layout declared by ``DAILY_STORAGE_SCHEMA`` (OHLCVA + adjust + is_st +
+up_limit/down_limit); every partition shares that layout.  Provider daily
+sync joins ``bars:1d`` + ``adj_factor`` + ``limit_price`` (+ ``st_status`` when
+available) in memory before one atomic partition write, so no half-written row
+or invented factor ever lands on disk.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import polars as pl
 from quantide.config.paths import normalize_data_home
 from quantide.core.atomic_files import write_parquet
 from quantide.data.datasets.schema import (
+    DAILY_STORAGE_SCHEMA,
     STATUS_NOT_APPLICABLE,
     STATUS_OK,
     STATUS_UNPUBLISHED,
@@ -80,7 +82,7 @@ def aux_root(dataset: DatasetId, home: str | Path | None = None) -> Path:
 #: contract has no auxiliary columns, so this is intentionally empty; optional
 #: legacy datasets are stored separately.
 DAILY_PRESERVED_AUX_COLUMNS: tuple[str, ...] = ()
-_DAILY_CASTS: dict[str, Any] = dict(schema_for("bars:1d").columns)
+_DAILY_CASTS: dict[str, Any] = dict(DAILY_STORAGE_SCHEMA)
 _DAILY_ORDER: tuple[str, ...] = tuple(_DAILY_CASTS)
 
 
@@ -96,7 +98,7 @@ def _canonical_daily(frame: pl.DataFrame) -> pl.DataFrame:
     one width and one field set.  Extra metadata columns are dropped.
     """
     if frame.is_empty() and not frame.columns:
-        return schema_for("bars:1d").empty()
+        return pl.DataFrame(schema=_DAILY_CASTS)
     present = [name for name in _DAILY_ORDER if name in frame.columns]
     projection = frame.select(present) if present else frame.clear()
     expressions = [
@@ -119,7 +121,7 @@ def read_daily_bars(home: str | Path | None = None) -> pl.DataFrame:
     root = daily_bars_root(home)
     files = sorted(root.rglob("*.parquet")) if root.exists() else []
     if not files:
-        return schema_for("bars:1d").empty()
+        return pl.DataFrame(schema=_DAILY_CASTS)
     frames = [_canonical_daily(pl.read_parquet(path)) for path in files]
     combined = pl.concat(frames, how="vertical")
     return (
@@ -217,14 +219,41 @@ def _upsert_daily(existing: pl.DataFrame, incoming: pl.DataFrame) -> pl.DataFram
     return combined.unique(subset=keys, keep="last", maintain_order=True)
 
 
+class DailyWriteRefused(ValueError):
+    """A daily row is incomplete and must not be written half-filled."""
+
+
+_DAILY_REQUIRED_COLUMNS: tuple[str, ...] = tuple(
+    name for name in DAILY_STORAGE_SCHEMA if name != "is_st"
+)
+
+
+def require_complete_daily(frame: pl.DataFrame) -> None:
+    """Refuse writing any row missing OHLCVA, a positive adjust or both limits."""
+    if frame.is_empty():
+        return
+    missing = [
+        name
+        for name in _DAILY_REQUIRED_COLUMNS
+        if name not in frame.columns or frame[name].null_count() > 0
+    ]
+    if missing:
+        raise DailyWriteRefused("日线合表缺少必需字段（拒绝写入半截行）：" + "、".join(missing))
+    for name in ("adjust", "up_limit", "down_limit"):
+        values = frame[name]
+        if not bool(values.is_finite().all()) or bool((values <= 0).any()):
+            raise DailyWriteRefused(f"日线合表的 {name} 必须为有限正数，绝不用 1.0 替代缺失")
+
+
 def write_daily_bars(frame: pl.DataFrame, home: str | Path | None = None) -> int:
-    """Upsert daily bars into year/month partitions using the 12-column schema.
+    """Upsert daily bars into year/month partitions using the fixed 12-column schema.
 
     Returns the number of incoming rows written (including updates of existing
     keys).  Every partition is rewritten in the same canonical layout.
     """
     root = daily_bars_root(home)
     canonical = _canonical_daily(frame)
+    require_complete_daily(canonical)
     written = 0
     for (year, month), chunk in _partition_dirs(canonical, "date").items():
         target = _partition_file(root, year, month)
@@ -256,6 +285,51 @@ def _partition_dirs(frame: pl.DataFrame, date_column: str) -> dict[tuple[int, in
 def _partition_file(root: Path, year: int, month: int) -> Path:
     year_dir = root / f"partition_key_year={year}"
     return year_dir / f"partition_key_month={month:02d}" / "part-0.parquet"
+
+
+def merge_daily_parts(
+    bars: pl.DataFrame,
+    adjust: pl.DataFrame,
+    limit: pl.DataFrame,
+    st: pl.DataFrame | None = None,
+) -> pl.DataFrame:
+    """Join pure OHLCVA bars with adjust/limit(/ST) into the fixed 12-column row."""
+    base = bars.select(["date", "asset", "open", "high", "low", "close", "volume", "amount"])
+    if base.is_empty():
+        return pl.DataFrame(schema=_DAILY_CASTS)
+    factors = _canonical_aux_values(adjust, "adjust")
+    limits = _canonical_aux_values(limit, "up_limit", "down_limit")
+    joined = base.join(factors, on=["date", "asset"], how="left").join(
+        limits, on=["date", "asset"], how="left"
+    )
+    if st is not None and not st.is_empty() and {"date", "asset", "is_st"} <= set(st.columns):
+        flags = st.select(
+            pl.col("date").cast(pl.Date).alias("date"),
+            pl.col("asset").cast(pl.Utf8).alias("asset"),
+            pl.col("is_st").cast(pl.Boolean).alias("is_st"),
+        ).unique(["date", "asset"], keep="last")
+        joined = joined.join(flags, on=["date", "asset"], how="left")
+    else:
+        joined = joined.with_columns(pl.lit(None, dtype=pl.Boolean).alias("is_st"))
+    require_complete_daily(joined)
+    return _canonical_daily(joined).sort(["date", "asset"])
+
+
+def _canonical_aux_values(frame: pl.DataFrame, *columns: str) -> pl.DataFrame:
+    if frame is None or frame.is_empty() or not {"date", "asset"} <= set(frame.columns):
+        schema: dict[str, Any] = {"date": pl.Date, "asset": pl.Utf8}
+        schema.update({name: pl.Float64 for name in columns})
+        return pl.DataFrame(schema=schema)
+    present = ["date", "asset"] + [name for name in columns if name in frame.columns]
+    projection = frame.select(present).with_columns(
+        pl.col("date").cast(pl.Date), pl.col("asset").cast(pl.Utf8)
+    )
+    for name in columns:
+        if name not in projection.columns:
+            projection = projection.with_columns(pl.lit(None, dtype=pl.Float64).alias(name))
+        else:
+            projection = projection.with_columns(pl.col(name).cast(pl.Float64).alias(name))
+    return projection.unique(["date", "asset"], keep="last")
 
 
 def write_minute_bars(frame: pl.DataFrame, home: str | Path | None = None) -> int:
@@ -311,6 +385,15 @@ def write_calendar(frame: pl.DataFrame, home: str | Path | None = None) -> int:
         merged = merged.unique("date", keep="first")
     write_parquet(merged, target)
     return incoming.height
+
+
+def read_security_list(home: str | Path | None = None) -> pl.DataFrame:
+    """Read the merged local security master with the canonical projection."""
+    schema = dict(schema_for("security_list").columns)
+    target = data_home_path(home) / "data" / "stock_list.parquet"
+    if not target.exists():
+        return schema_for("security_list").empty()
+    return _canonical_columns(pl.read_parquet(target), schema)
 
 
 def write_security_list(frame: pl.DataFrame, home: str | Path | None = None) -> int:

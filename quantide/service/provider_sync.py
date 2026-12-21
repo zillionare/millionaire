@@ -26,8 +26,8 @@ from quantide.data.datasets.registry import (
 )
 from quantide.data.datasets.schema import DatasetId, normalize_market, schema_for
 from quantide.data.datasets.store import (
-    AUX_DATASETS,
     SyncResult,
+    merge_daily_parts,
     write_aux,
     write_calendar,
     write_daily_bars,
@@ -187,6 +187,120 @@ def _without_st(frame: pl.DataFrame) -> pl.DataFrame:
     return frame.with_columns(pl.lit(None, dtype=pl.Boolean).alias("is_st"))
 
 
+def _read_for(
+    provider: LoadedProvider,
+    dataset: DatasetId,
+    capability: DatasetCapability,
+    market: str,
+    start: dt.date | None,
+    end: dt.date | None,
+    assets: tuple[str, ...] = (),
+) -> pl.DataFrame:
+    request = DatasetRequest(
+        dataset=dataset,
+        markets=(market,),
+        assets=assets,
+        start=start.isoformat() if start else None,
+        end=end.isoformat() if end else None,
+        interval=capability.interval,
+    )
+    frame = provider.ports().read(request)
+    return frame if frame is not None else schema_for(dataset).empty()
+
+
+def _scoped_frame(
+    frame: pl.DataFrame,
+    dataset: DatasetId,
+    market: str,
+    assets: tuple[str, ...],
+    start: dt.date | None,
+    end: dt.date | None,
+) -> tuple[pl.DataFrame, tuple[str, ...]]:
+    frame, refused_market = _restrict_market(frame, market)
+    frame, refused_assets = _restrict_assets(frame, assets)
+    frame = _restrict(frame, dataset, start, end)
+    return frame, (*refused_market, *refused_assets)
+
+
+def _require_contract(dataset: DatasetId, frame: pl.DataFrame) -> None:
+    violations = validate_frame(dataset, frame)
+    if violations:
+        first = violations[0]
+        raise SyncRefused(f"{dataset} 不符合标准契约：{first.field} {first.message}")
+
+
+def _read_scoped(
+    provider: LoadedProvider,
+    dataset: DatasetId,
+    market: str,
+    start: dt.date | None,
+    end: dt.date | None,
+    assets: tuple[str, ...],
+) -> pl.DataFrame:
+    """Read one dataset slice with the dataset's own capability, then scope it."""
+    capability = _capability_for(provider, dataset)
+    if capability is None:
+        return schema_for(dataset).empty()
+    frame = _read_for(provider, dataset, capability, market, start, end, assets)
+    if frame.is_empty():
+        return frame
+    scoped, _ = _scoped_frame(frame, dataset, market, assets, start, end)
+    return scoped
+
+
+def _compose_daily(
+    provider: LoadedProvider,
+    capability: DatasetCapability,
+    market: str,
+    start: dt.date | None,
+    end: dt.date | None,
+    home: str | Path | None,
+    assets: tuple[str, ...],
+) -> SyncResult:
+    """Join pure bars:1d with adjust/limit(/ST) in memory before one write."""
+    bars = _read_for(provider, "bars:1d", capability, market, start, end, assets)
+    if bars.is_empty():
+        return SyncResult("bars:1d", 0, 0, 0, ("empty_response",))
+    bars, refused = _scoped_frame(bars, "bars:1d", market, assets, start, end)
+    if bars.is_empty():
+        return SyncResult("bars:1d", 0, 0, 0, (*refused, "empty_after_scope"))
+    _require_contract("bars:1d", bars)
+    scope_assets = tuple(sorted({str(item) for item in bars["asset"].unique().to_list()}))
+    adjust = _read_scoped(provider, "adj_factor", market, start, end, scope_assets)
+    limits = _read_scoped(provider, "limit_price", market, start, end, scope_assets)
+    _require_contract("adj_factor", adjust)
+    _require_contract("limit_price", limits)
+    st = _optional_st(provider, market, start, end, scope_assets)
+    merged = merge_daily_parts(bars, adjust, limits, st)
+    written = write_daily_bars(merged, home)
+    return SyncResult("bars:1d", written, written, 0, refused, rows_received=merged.height)
+
+
+def _capability_for(provider: LoadedProvider, dataset: DatasetId) -> DatasetCapability | None:
+    return next((item for item in provider.capabilities if item.dataset == dataset), None)
+
+
+def _optional_st(
+    provider: LoadedProvider,
+    market: str,
+    start: dt.date | None,
+    end: dt.date | None,
+    assets: tuple[str, ...],
+) -> pl.DataFrame | None:
+    """Return independent st_status rows only when available and ST-verified."""
+    capability = _capability_for(provider, "st_status")
+    if capability is None or provider.unavailable_reason("st_status") is not None:
+        return None
+    if not _st_verified(provider.provider_id):
+        return None
+    frame = _read_for(provider, "st_status", capability, market, start, end, assets)
+    if frame.is_empty():
+        return None
+    scoped, _ = _scoped_frame(frame, "st_status", market, assets, start, end)
+    _require_contract("st_status", scoped)
+    return scoped
+
+
 def _write_dataset(
     provider: LoadedProvider,
     capability: DatasetCapability,
@@ -196,41 +310,26 @@ def _write_dataset(
     home: str | Path | None,
     assets: tuple[str, ...] = (),
 ) -> SyncResult:
-    request = DatasetRequest(
-        dataset=capability.dataset,
-        markets=(market,),
-        assets=assets,
-        start=start.isoformat() if start else None,
-        end=end.isoformat() if end else None,
-        interval=capability.interval,
-    )
-    frame = provider.ports().read(request)
-    if frame is None or frame.is_empty():
+    if capability.dataset == "bars:1d":
+        return _compose_daily(provider, capability, market, start, end, home, assets)
+    if capability.dataset == "bars:30m" and provider.unavailable_reason("bars:30m") is not None:
+        return SyncResult("bars:30m", 0, 0, 0, ("unavailable_skipped",))
+    frame = _read_for(provider, capability.dataset, capability, market, start, end, assets)
+    if frame.is_empty():
         return SyncResult(capability.dataset, 0, 0, 0, ("empty_response",))
-    frame, refused_market = _restrict_market(frame, market)
-    frame, refused_assets = _restrict_assets(frame, assets)
-    frame = _restrict(frame, capability.dataset, start, end)
-    refused = (*refused_market, *refused_assets)
+    frame, refused = _scoped_frame(frame, capability.dataset, market, assets, start, end)
     if frame.is_empty():
         return SyncResult(capability.dataset, 0, 0, 0, (*refused, "empty_after_scope"))
-    violations = validate_frame(capability.dataset, frame)
-    if violations:
-        first = violations[0]
-        raise SyncRefused(f"{capability.dataset} 不符合标准契约：{first.field} {first.message}")
+    _require_contract(capability.dataset, frame)
     if capability.dataset == "st_status" and not _st_verified(provider.provider_id):
         return SyncResult(
             "st_status", 0, 0, 0, (*refused, "st_unverified"), rows_received=frame.height
         )
-    if capability.dataset == "bars:1d" and not _st_verified(provider.provider_id):
-        frame = _without_st(frame)
-    if capability.dataset in AUX_DATASETS:
+    if capability.dataset in {"st_status", "limit_price", "adj_factor", "security_history"}:
         written = write_aux(capability.dataset, frame, home)
         return SyncResult(
             capability.dataset, written, 0, written, refused, rows_received=frame.height
         )
-    if capability.dataset == "bars:1d":
-        written = write_daily_bars(frame, home)
-        return SyncResult("bars:1d", written, written, 0, refused, rows_received=frame.height)
     if capability.dataset == "bars:30m":
         written = write_minute_bars(frame, home)
         return SyncResult("bars:30m", written, 0, 0, refused, rows_received=frame.height)
