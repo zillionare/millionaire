@@ -19,6 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import pandas as pd
 from loguru import logger
 
 from quantide.core.message import msg_hub
@@ -384,7 +385,12 @@ class DataSyncService:
                 except Exception as exc:
                     # Log only the classification, never the provider text or the
                     # chained exception: vendor messages can embed a raw token.
-                    logger.error("同步阶段失败: {}（{}）", stage, source_error_kind(exc).value)
+                    logger.error(
+                        "同步阶段失败: task_id={} stage={} kind={}",
+                        task_id,
+                        stage,
+                        source_error_kind(exc).value,
+                    )
                     self._update_task(
                         task_id,
                         status=STATUS_FAILED,
@@ -563,18 +569,56 @@ class DataSyncService:
         completes so the verification (not a raised exception) decides what is
         resolved versus a visible gap.
         """
+        from quantide.config.settings import get_data_source
         from quantide.data.coverage import require_date_coverage
         from quantide.data.fetchers.registry import get_data_fetcher
+        from quantide.data.models.daily_bars import _invalid_adjustment_rows
+        from quantide.service.data_gaps import DataGapStore, record_data_gap
 
         if not refetch:
             return
+        active_gaps = {
+            (record.start, record.asset)
+            for record in DataGapStore().active()
+            if record.dataset == "daily_bars" and record.asset
+        }
         frame, errors = get_data_fetcher().fetch_bars_ext(refetch)
-        if errors:
-            raise RuntimeError(f"日线字段补齐失败: {errors}")
-        require_date_coverage(frame, refetch, "daily_bars")
-        repaired = _sanitize_refetch_frame(daily_bars, frame, set(refetch))
+        other_errors = [error for error in errors if str(error[0]) != "adj_factor"]
+        invalid = _invalid_adjustment_rows(frame)
+        if other_errors:
+            raise RuntimeError(f"日线字段补齐失败: {other_errors}")
+        for row in invalid.itertuples(index=False):
+            day = pd.Timestamp(row.date).date()
+            record_data_gap(
+                dataset="daily_bars",
+                start=day,
+                end=day,
+                asset=str(row.asset),
+                reason_code="missing_adj_factor",
+                source=get_data_source(),
+                retryable=True,
+            )
+        if not invalid.empty:
+            frame = frame.loc[~frame.index.isin(invalid.index)].copy()
+        if frame.empty:
+            return
+        covered = {pd.Timestamp(value).date() for value in frame["date"].tolist()}
+        require_date_coverage(frame, covered, "daily_bars")
+        repaired = _sanitize_refetch_frame(daily_bars, frame, covered)
         if repaired is not None and len(repaired):
             daily_bars.append_data(repaired)
+            from quantide.service.data_gaps import resolve_data_gap
+
+            for row in repaired[["date", "asset"]].drop_duplicates().itertuples(index=False):
+                day = pd.Timestamp(row.date).date()
+                if (day, str(row.asset)) not in active_gaps:
+                    continue
+                resolve_data_gap(
+                    dataset="daily_bars",
+                    start=day,
+                    end=day,
+                    asset=str(row.asset),
+                )
 
     @staticmethod
     def _dataset_available(dataset: str) -> bool:

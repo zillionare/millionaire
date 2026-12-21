@@ -155,3 +155,22 @@ def test_run_job_now_error_path_records_error_and_reraises(db):
     assert saved.args[2] == "error"
     assert "boom" in saved.args[3]
     assert isinstance(saved.args[4], int)
+
+
+def test_run_job_now_records_blocked_maintenance_result(db):
+    """A paused maintenance pass must not be persisted as a success."""
+    from quantide.service.maintenance import MaintenanceResult
+
+    result = MaintenanceResult(
+        "数据维护完成 0 个窗口，剩余 2 个窗口，已暂停：missing_adj_factor",
+        status="blocked",
+        remaining_windows=2,
+        reason_code="missing_adj_factor",
+    )
+    with (
+        patch.dict(jobs_mod.JOB_FUNCTIONS, {"daily_bars_sync": lambda: result}, clear=False),
+        patch.object(jobs_mod, "_save_job_history") as mock_save,
+    ):
+        jobs_mod._run_job_now("daily_bars_sync")
+    assert mock_save.call_args.args[2] == "blocked"
+    assert "剩余 2 个窗口" in mock_save.call_args.args[3]

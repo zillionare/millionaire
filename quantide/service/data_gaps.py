@@ -21,6 +21,7 @@ class DataGapRecord:
     start: datetime.date
     end: datetime.date
     reason_code: str
+    asset: str = ""
     source: str = ""
     retryable: bool = False
     attempts: int = 1
@@ -50,6 +51,7 @@ class DataGapRecord:
             "start": self.start.isoformat(),
             "end": self.end.isoformat(),
             "reason_code": self.reason_code,
+            "asset": self.asset,
             "source": self.source,
             "retryable": self.retryable,
             "attempts": self.attempts,
@@ -72,6 +74,7 @@ class DataGapRecord:
             start=_date(payload["start"]),
             end=_date(payload["end"]),
             reason_code=str(payload.get("reason_code") or "unknown"),
+            asset=str(payload.get("asset") or ""),
             source=str(payload.get("source") or ""),
             retryable=bool(payload.get("retryable")),
             attempts=max(1, int(payload.get("attempts") or 1)),
@@ -157,6 +160,7 @@ class DataGapStore:
                     existing.dataset == record.dataset
                     and existing.start == record.start
                     and existing.end == record.end
+                    and existing.asset == record.asset
                 ):
                     updated = replace(
                         existing,
@@ -182,13 +186,19 @@ class DataGapStore:
             self._save(records)
             return stored
 
-    def resolve(self, dataset: str, start: datetime.date, end: datetime.date) -> None:
+    def resolve(
+        self, dataset: str, start: datetime.date, end: datetime.date, asset: str = ""
+    ) -> None:
         with self._lock:
             records = self._load()
             resolved_at = datetime.datetime.now()
             changed = False
             for index, existing in enumerate(records):
-                if existing.dataset != dataset or not existing.overlaps(start, end):
+                if (
+                    existing.dataset != dataset
+                    or existing.asset != asset
+                    or not existing.overlaps(start, end)
+                ):
                     continue
                 if existing.start < start or existing.end > end:
                     continue
@@ -197,9 +207,22 @@ class DataGapStore:
             if changed:
                 self._save(records)
 
+    def release_cooldown(self) -> None:
+        """Make active retryable gaps eligible for an explicit manual retry."""
+        with self._lock:
+            records = self._load()
+            changed = False
+            for index, existing in enumerate(records):
+                if existing.resolved_at is None and existing.retryable and existing.retry_after:
+                    records[index] = replace(existing, retry_after=None)
+                    changed = True
+            if changed:
+                self._save(records)
+
 
 def _event_target(record: DataGapRecord) -> str:
-    return f"data:gap:{record.dataset}:{record.start.isoformat()}:{record.end.isoformat()}"
+    suffix = f":{record.asset}" if record.asset else ""
+    return f"data:gap:{record.dataset}:{record.start.isoformat()}:{record.end.isoformat()}{suffix}"
 
 
 def record_data_gap(
@@ -208,6 +231,7 @@ def record_data_gap(
     start: datetime.date,
     end: datetime.date,
     reason_code: str,
+    asset: str = "",
     source: str = "",
     retryable: bool = False,
     retry_after: datetime.datetime | None = None,
@@ -220,22 +244,27 @@ def record_data_gap(
             start=start,
             end=end,
             reason_code=reason_code,
+            asset=asset,
             source=source,
             retryable=retryable,
             retry_after=retry_after,
         )
     )
-    if record.retryable:
+    if record.attempts > 1:
         return record
     try:
         from quantide.service.strategy_runtime import strategy_runtime_manager
 
         strategy_runtime_manager.record_system_event(
-            title="历史数据缺口无法补全",
-            message=(f"{dataset} {start}~{end} 无法从 {source or '数据源'} 补齐：{reason_code}"),
+            title="历史数据缺口待处理",
+            message=(
+                f"{dataset}{f'[{asset}]' if asset else ''} {start}~{end} "
+                f"无法从 {source or '数据源'} 补齐：{reason_code}"
+            ),
             severity="warning",
-            blocked=False,
+            blocked=True,
             target_id=_event_target(record),
+            action_href="/system/jobs/retry-data-gap",
         )
     except Exception:
         pass
@@ -247,11 +276,12 @@ def resolve_data_gap(
     dataset: str,
     start: datetime.date,
     end: datetime.date,
+    asset: str = "",
     store: DataGapStore | None = None,
 ) -> None:
     """Mark a repaired range resolved and close its mirrored alert."""
     target_store = store or DataGapStore()
-    target_store.resolve(dataset, start, end)
+    target_store.resolve(dataset, start, end, asset)
     try:
         from quantide.service.strategy_runtime import strategy_runtime_manager
 
@@ -260,7 +290,9 @@ def resolve_data_gap(
             message=f"{dataset} {start}~{end} 已补齐。",
             severity="info",
             blocked=False,
-            target_id=f"data:gap:{dataset}:{start.isoformat()}:{end.isoformat()}",
+            target_id=_event_target(
+                DataGapRecord(dataset=dataset, start=start, end=end, reason_code="", asset=asset)
+            ),
         )
     except Exception:
         pass

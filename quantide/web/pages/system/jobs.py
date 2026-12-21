@@ -139,7 +139,7 @@ class JobHistoryRecord:
     job_id: str = ""
     job_name: str = ""
     executed_at: datetime.datetime = field(default_factory=datetime.datetime.now)
-    status: str = "success"  # success, error
+    status: str = "success"  # success, partial, blocked, skipped, error
     message: str = ""
     duration_ms: int = 0
 
@@ -475,7 +475,16 @@ def _run_job_now(job_id: str) -> str:
     try:
         result = JOB_FUNCTIONS[job_id]()
         if isinstance(result, maintenance.SkippedJob):
-            skipped, message = True, result.message
+            skipped, status, message = True, "skipped", result.message
+        elif isinstance(result, maintenance.MaintenanceResult):
+            message = str(result)
+            status = {
+                "completed": "success",
+                "partial": "partial",
+                "blocked": "blocked",
+                "failed": "error",
+                "skipped": "skipped",
+            }.get(result.status, "error")
         elif isinstance(result, str) and result:
             message = result
     except Exception as exc:
@@ -552,16 +561,24 @@ def _build_status_dot(enabled: bool) -> str:
 
 def _build_history_table(history: list[JobHistoryRecord]) -> Table:
     """构建历史记录表格"""
+    status_labels = {
+        "success": ("✅", "成功", "text-green-600"),
+        "partial": ("⚠️", "部分完成", "text-amber-600"),
+        "blocked": ("⛔", "已阻断", "text-amber-700"),
+        "skipped": ("⏭️", "跳过", "text-gray-600"),
+        "error": ("❌", "失败", "text-red-600"),
+    }
     rows = []
     for record in history:
-        status_icon = "✅" if record.status == "success" else "❌"
-        status_cls = "text-green-600" if record.status == "success" else "text-red-600"
+        status_icon, status_label, status_cls = status_labels.get(
+            record.status, ("❌", "失败", "text-red-600")
+        )
         rows.append(
             Tr(
                 Td(record.executed_at.strftime("%Y-%m-%d %H:%M:%S"), cls="px-4 py-2 text-sm"),
                 Td(
                     Span(
-                        f"{status_icon} {'成功' if record.status == 'success' else '失败'}",
+                        f"{status_icon} {status_label}",
                         cls=status_cls,
                     ),
                     cls="px-4 py-2 text-sm",
@@ -854,6 +871,28 @@ async def index(req: Request) -> Any:
 async def sync_all(req: Request) -> Any:
     """Run the full data maintenance job and report its result on the job page."""
     return await run_job(req, "daily_bars_sync")
+
+
+@rt("/retry-data-gap", methods=["POST"])
+async def retry_data_gap(req: Request) -> Any:
+    """Retry unresolved daily data gaps from the risk event center."""
+    denied = require_admin(req)
+    if denied is not None:
+        return denied
+    try:
+        from quantide.service.data_gaps import DataGapStore
+
+        DataGapStore().release_cooldown()
+        message = await asyncio.to_thread(_run_job_now, "daily_bars_sync")
+        return RedirectResponse(
+            f"/system/risk-events/?message={quote(str(message))}", status_code=303
+        )
+    except Exception as exc:
+        logger.error("Data gap retry failed: {}", exc)
+        return RedirectResponse(
+            f"/system/risk-events/?message={quote(f'同步失败：{exc}')}&tone=error",
+            status_code=303,
+        )
 
 
 @rt("/toggle/{job_id}")

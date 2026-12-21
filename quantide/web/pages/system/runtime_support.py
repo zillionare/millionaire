@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fasthtml.common import FT, Div, Span, Table, Tbody, Td, Th, Thead, Tr
+from fasthtml.common import FT, Div, Form, Span, Table, Tbody, Td, Th, Thead, Tr
 from monsterui.all import H2, Button
 
 from quantide.service.strategy_runtime import strategy_runtime_manager
@@ -110,6 +110,18 @@ def _build_risk_event_rows(events: list[dict[str, Any]]) -> list[Any]:
                             cls="text-sm font-medium text-gray-900",
                         ),
                         Div(str(event.get("message") or ""), cls="text-sm text-gray-600 mt-1"),
+                        Form(
+                            Button(
+                                "重试同步",
+                                type="submit",
+                                cls="q-btn q-btn--sm q-btn--ghost mt-2",
+                            ),
+                            method="post",
+                            action=str(event["action_href"]),
+                            cls="m-0",
+                        )
+                        if event.get("action_href")
+                        else None,
                     ),
                     cls="px-4 py-3",
                 ),

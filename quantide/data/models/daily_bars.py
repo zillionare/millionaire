@@ -19,6 +19,15 @@ from quantide.data.models.calendar import Calendar
 from quantide.data.stores.base import ParquetStorage
 
 
+def _invalid_adjustment_rows(frame: pd.DataFrame) -> pd.DataFrame:
+    """Return rows whose required cumulative adjustment factor is unusable."""
+    if "adjust" not in frame.columns or "asset" not in frame.columns or "date" not in frame.columns:
+        return frame.iloc[0:0]
+    values = pd.to_numeric(frame["adjust"], errors="coerce")
+    valid = values.notna() & values.gt(0)
+    return frame.loc[~valid, ["date", "asset"]].copy()
+
+
 @singleton
 class DailyBars(ParquetStorage):
     """日线行情数据存储与查询。
@@ -111,15 +120,44 @@ class DailyBars(ParquetStorage):
         dates: list[datetime.date] | datetime.date,
         phase_callback: Callable[[str], None] | None = None,
     ) -> tuple[pd.DataFrame, ErrorRecord]:
+        from quantide.config.settings import get_data_source
         from quantide.data.coverage import require_date_coverage
+        from quantide.service.data_gaps import record_data_gap
 
         assert self._data_fetcher is not None
         frame, errors = self._data_fetcher.fetch_bars_ext(dates, phase_callback=phase_callback)
-        if errors:
-            raise RuntimeError(f"日线源同步失败: {errors}")
         requested = [dates] if isinstance(dates, datetime.date) else dates
-        require_date_coverage(frame, requested, "daily_bars")
-        return frame, errors
+        adjustment_rows = _invalid_adjustment_rows(frame)
+        requested_dates = {pd.Timestamp(value).date() for value in requested}
+        source_dates = (
+            {pd.Timestamp(value).date() for value in frame["date"].tolist()}
+            if not frame.empty and "date" in frame.columns
+            else set()
+        )
+        invalid_dates = {pd.Timestamp(value).date() for value in adjustment_rows["date"].tolist()}
+        adjustment_errors = [error for error in errors if str(error[0]) == "adj_factor"]
+        other_errors = [error for error in errors if str(error[0]) != "adj_factor"]
+        if other_errors:
+            raise RuntimeError(f"日线源同步失败: {other_errors}")
+        if adjustment_errors and adjustment_rows.empty:
+            raise RuntimeError(f"日线源同步失败: {adjustment_errors}")
+        if not adjustment_rows.empty:
+            for row in adjustment_rows.itertuples(index=False):
+                day = pd.Timestamp(row.date).date()
+                record_data_gap(
+                    dataset="daily_bars",
+                    start=day,
+                    end=day,
+                    asset=str(row.asset),
+                    reason_code="missing_adj_factor",
+                    source=get_data_source(),
+                    retryable=True,
+                )
+            frame = frame.loc[~frame.index.isin(adjustment_rows.index)].copy()
+        missing_without_adjustment_rows = requested_dates - source_dates - invalid_dates
+        if missing_without_adjustment_rows:
+            require_date_coverage(frame, missing_without_adjustment_rows, "daily_bars")
+        return frame, []
 
     def rec_counts_per_date(
         self, start: datetime.date | None = None, end: datetime.date | None = None

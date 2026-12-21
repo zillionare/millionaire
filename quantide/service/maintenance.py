@@ -90,7 +90,32 @@ def published_history_end(
         return candidate
 
 
-def maintain_data() -> str:
+class MaintenanceResult(str):
+    """String-compatible maintenance outcome with an explicit scheduler state."""
+
+    status: str
+    completed_windows: int
+    remaining_windows: int
+    reason_code: str
+
+    def __new__(
+        cls,
+        message: str,
+        *,
+        status: str,
+        completed_windows: int = 0,
+        remaining_windows: int = 0,
+        reason_code: str = "",
+    ) -> "MaintenanceResult":
+        result = str.__new__(cls, message)
+        result.status = status
+        result.completed_windows = completed_windows
+        result.remaining_windows = remaining_windows
+        result.reason_code = reason_code
+        return result
+
+
+def maintain_data() -> MaintenanceResult:
     """Fill the tail first, then walk historical gaps backward from ``epoch``."""
     from quantide.service.minute_backfill import _minute_history_end
 
@@ -102,7 +127,10 @@ def maintain_data() -> str:
     if not windows:
         _trigger_factor_refresh()
         deferred = _deferred_gap_summary()
-        return f"数据已完整，无需补全{deferred}"
+        return MaintenanceResult(
+            f"数据已完整，无需补全{deferred}",
+            status="completed",
+        )
 
     completed = 0
     skipped = 0
@@ -123,7 +151,22 @@ def maintain_data() -> str:
     remaining = max(0, len(windows) - processed)
     suffix = f"，剩余 {remaining} 个窗口" if remaining else ""
     pause_text = f"，已暂停：{paused}" if paused else ""
-    return f"数据维护完成 {completed} 个窗口{suffix}{pause_text}"
+    if paused:
+        status = "blocked" if completed == 0 else "partial"
+        reason_code = paused.split(":", 1)[0]
+    elif remaining:
+        status = "partial"
+        reason_code = "window_limit"
+    else:
+        status = "completed"
+        reason_code = ""
+    return MaintenanceResult(
+        f"数据维护完成 {completed} 个窗口{suffix}{pause_text}",
+        status=status,
+        completed_windows=completed,
+        remaining_windows=remaining,
+        reason_code=reason_code,
+    )
 
 
 def _deferred_gap_summary() -> str:
@@ -227,6 +270,7 @@ def _backfill_windows(
     sessions = set(trading_sessions(calendar, epoch, end))
     candidates = _current_dataset_dates()
     gap_store = DataGapStore()
+    gap_retry = _asset_gap_windows(gap_store, epoch, end)
     datasets = _missing_by_dataset(epoch, end, sessions, candidates, gap_store)
     upgrade = _field_upgrade_windows(
         epoch, end, sessions, candidates.get("daily_bars", set()), gap_store
@@ -242,7 +286,25 @@ def _backfill_windows(
     # first, with the independent minute backlog ordered after the daily work.
     tail = tuple(window for window in windows if window.phase == "tail")
     historical = tuple(window for window in windows if window.phase != "tail")
-    return tail + upgrade + historical + minute
+    return tail + gap_retry + upgrade + historical + minute
+
+
+def _asset_gap_windows(
+    gap_store: Any, epoch: datetime.date, end: datetime.date
+) -> tuple[BackfillWindow, ...]:
+    """Retry unresolved asset-level daily gaps even when their date has other rows."""
+    ranges: set[tuple[datetime.date, datetime.date]] = set()
+    for record in gap_store.active():
+        if record.dataset != "daily_bars" or not record.asset or record.is_cooling():
+            continue
+        start = max(epoch, record.start)
+        stop = min(end, record.end)
+        if start <= stop:
+            ranges.add((start, stop))
+    return tuple(
+        BackfillWindow(start, stop, "gap_retry", ("daily_bars",))
+        for start, stop in sorted(ranges, reverse=True)
+    )
 
 
 def _minute_stage_windows(
@@ -516,6 +578,14 @@ def _build_backfill_sync_params(window: BackfillWindow) -> SyncParams:
             stages=["daily_bars"],
             daily_refetch_dates=refetch,
         )
+    if window.phase == "gap_retry":
+        return SyncParams(
+            window.start,
+            window.end,
+            include_minute=False,
+            stages=["daily_bars"],
+            daily_refetch_dates=sorted(trading_sessions(calendar, window.start, window.end)),
+        )
     if window.phase != "tail":
         return SyncParams(
             window.start,
@@ -536,9 +606,46 @@ def _build_backfill_sync_params(window: BackfillWindow) -> SyncParams:
     )
 
 
-def _run_backfill_window(window: BackfillWindow) -> str:
-    from quantide.data.fetchers.budget import BudgetDecision, DataSourceErrorKind, retryable
+def _check_asset_gap_retry(window: BackfillWindow) -> str:
+    from quantide.service.data_gaps import DataGapStore
+
+    gaps = [
+        record
+        for record in DataGapStore().active()
+        if record.dataset == "daily_bars"
+        and record.asset
+        and record.overlaps(window.start, window.end)
+    ]
+    if gaps:
+        return f"missing_adj_factor: {len(gaps)} 个资产日期仍待补齐"
+    return "ok"
+
+
+def _record_backfill_failure(window: BackfillWindow, result: Any, budget: Any) -> str:
+    from quantide.data.fetchers.budget import DataSourceErrorKind, retryable
     from quantide.service.data_gaps import record_data_gap
+
+    error = str(result.error or result.message) if result else "数据维护失败"
+    kind = budget.classify(error)
+    budget.observe(RuntimeError(error))
+    for dataset in window.datasets:
+        record_data_gap(
+            dataset=dataset,
+            start=window.start,
+            end=window.end,
+            reason_code=kind.value,
+            source=get_settings().data_source,
+            retryable=retryable(kind),
+        )
+    if kind in {DataSourceErrorKind.AUTH_ERROR, DataSourceErrorKind.PERMISSION_DENIED}:
+        return f"{kind.value}: {error}"
+    if retryable(kind):
+        return f"{kind.value}: {error}"
+    return "skip"
+
+
+def _run_backfill_window(window: BackfillWindow) -> str:
+    from quantide.data.fetchers.budget import BudgetDecision
 
     budget = _source_budget()
     decision = budget.acquire()
@@ -557,27 +664,13 @@ def _run_backfill_window(window: BackfillWindow) -> str:
         result = None if ran else data_sync_service.get_task(task.task_id)
         return _confirm_upgrade(window, result)
     if ran:
+        if window.phase == "gap_retry":
+            return _check_asset_gap_retry(window)
         for dataset in window.datasets:
             _resolve_gap(dataset, window)
         return "ok"
     result = data_sync_service.get_task(task.task_id)
-    error = str(result.error or result.message) if result else "数据维护失败"
-    kind = budget.classify(error)
-    budget.observe(RuntimeError(error))
-    for dataset in window.datasets:
-        record_data_gap(
-            dataset=dataset,
-            start=window.start,
-            end=window.end,
-            reason_code=kind.value,
-            source=get_settings().data_source,
-            retryable=retryable(kind),
-        )
-    if kind in {DataSourceErrorKind.AUTH_ERROR, DataSourceErrorKind.PERMISSION_DENIED}:
-        return f"{kind.value}: {error}"
-    if retryable(kind):
-        return f"{kind.value}: {error}"
-    return "skip"
+    return _record_backfill_failure(window, result, budget)
 
 
 def _confirm_upgrade(window: BackfillWindow, result: Any = None) -> str:
@@ -657,10 +750,10 @@ def _upgrade_target_dates(window: BackfillWindow) -> set[datetime.date]:
     return _days_missing_limit_fields(sessions) | _days_missing_supported_market(sessions)
 
 
-def _resolve_gap(dataset: str, window: BackfillWindow) -> None:
+def _resolve_gap(dataset: str, window: BackfillWindow, asset: str = "") -> None:
     from quantide.service.data_gaps import resolve_data_gap
 
-    resolve_data_gap(dataset=dataset, start=window.start, end=window.end)
+    resolve_data_gap(dataset=dataset, start=window.start, end=window.end, asset=asset)
 
 
 def _trigger_factor_refresh() -> None:

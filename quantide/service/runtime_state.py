@@ -535,6 +535,7 @@ class RuntimeStatePersistence:
         message: str,
         severity: str,
         blocked: bool,
+        action_href: str = "",
     ) -> None:
         event = {
             "event_id": uuid.uuid4().hex[:8],
@@ -546,6 +547,8 @@ class RuntimeStatePersistence:
             "blocked": blocked,
             "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
         }
+        if action_href:
+            event["action_href"] = action_href
         self._risk_events.insert(0, event)
         self._risk_events = self._risk_events[:100]
         self._save_specs()

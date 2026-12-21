@@ -49,6 +49,8 @@ def test_maintain_data_uses_epoch_and_stops_on_pause(monkeypatch) -> None:
 
     assert seen == [dt.date(2025, 10, 1)]
     assert "已暂停" in message
+    assert message.status == "blocked"
+    assert message.remaining_windows == 2
     assert refreshed == []
 
 

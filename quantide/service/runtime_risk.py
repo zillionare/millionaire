@@ -26,7 +26,15 @@ class _RiskHost(Protocol):
     def _runtime_to_row(self, runtime: StrategyRuntime) -> dict[str, Any]: ...
     def list_runtime_rows(self) -> list[dict[str, Any]]: ...
     def _record_risk_event(
-        self, *, scope: str, target_id: str, title: str, message: str, severity: str, blocked: bool
+        self,
+        *,
+        scope: str,
+        target_id: str,
+        title: str,
+        message: str,
+        severity: str,
+        blocked: bool,
+        action_href: str = "",
     ) -> None: ...
 
 
@@ -165,6 +173,7 @@ class RuntimeRiskControls:
         severity: str = "warning",
         blocked: bool = True,
         target_id: str = "system",
+        action_href: str = "",
     ) -> None:
         """记录系统级事件（数据就绪、行情中断等）。
 
@@ -185,6 +194,7 @@ class RuntimeRiskControls:
             message=message,
             severity=severity,
             blocked=blocked,
+            action_href=action_href,
         )
 
     def list_risk_events(self: _RiskHost, limit: int = 20) -> list[dict[str, Any]]:

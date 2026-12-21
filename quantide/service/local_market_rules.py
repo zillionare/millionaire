@@ -523,13 +523,29 @@ def covered_daily_universe(
     aux_window_only: bool = False,
 ) -> tuple[str, ...]:
     """Select every asset covering its listed, non-suspended sessions inside ``expected``."""
+    if not expected:
+        return ()
     candidates, grouped = _daily_candidates(typed, expected, explicit_suspensions)
+    blocked_assets: set[str] = set()
+    try:
+        from quantide.service.data_gaps import DataGapStore
+
+        blocked_assets = {
+            record.asset
+            for record in DataGapStore().active()
+            if record.dataset == "daily_bars"
+            and record.asset
+            and record.overlaps(expected[0], expected[-1])
+        }
+    except Exception:
+        blocked_assets = set()
     lifespans = security_lifespans(security_list)
     explicit_set = set(explicit_suspensions)
     susp_keys = set(flagged) | explicit_set
     return tuple(
         asset
         for asset in candidates
+        if asset not in blocked_assets
         if _is_daily_candidate_kept(
             asset,
             grouped.get(asset),
