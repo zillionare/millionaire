@@ -1,286 +1,175 @@
-# AI 数据源通用化、分数据集接口与复权换算收敛 — 方案草案（待 Review）
+# AI 数据源通用化、分数据集接口、凭据管理与复权换算收敛 — 定稿规格
 
 - **Spec ID**：`v0.6-006-provider-interface-contract`
-- **状态**：`Draft for review`，尚未开工；等待外部 Agent 审查后再定稿实施。
+- **状态**：`Approved / Final`（已完成外部 Review 并经产品负责人确认定稿）
 - **日期**：2026-12-21
-- **基线**：`release/rc03`，`9d66774e fix(wind-tunnel): scope required case coverage to request market`
-- **范围**：历史行情数据源（AI 数据源工坊 + 自定义 Dataset Provider）的通用化契约、分数据集接口、数据能力核查、预检与复权换算。实时行情工坊的同类硬编码只在 §2 中列出审计结果，是否同批修改待 Review 决定。
+- **基线**：`release/rc03`，`24dfa5c6`
+- **范围**：
+  1. 历史行情数据源（AI 数据源工坊 + 自定义 Dataset Provider）的通用化契约、分数据集 7 接口协议、全量准入/可选返空策略、风洞复权连续性校验、预检与复权换算解耦、平台层写时原子合表物化；
+  2. 通用自定义数据源凭据（Secret）配置 UI 与 AI 会话跳转闭环；
+  3. 历史数据源与实时行情工坊提示词、`skills/` 文档同步去厂商化，并补充“开源参考实现仓库可借鉴接入”指引。
+
+---
 
 ## 1. 背景与已确认的问题
 
-本轮在 `mini-two` 接入 AI 生成的 Tushare 历史 Provider 时，暴露了四个相互关联的问题。
+在 `mini-two` 真实接入外部数据源及实时行情源的过程中，暴露出以下相互关联的问题：
 
-### 1.1 AI 提示词写死了具体数据源的接入配方
+### 1.1 AI 提示词写死了具体数据源配方，且误拒“参考实现型”开源仓库
+- 历史 Provider 提示词和契约中残留面向 Tushare/BaoStock 的具体接口、字段名与环境变量硬编码（`ai_provider_context.py`、`ai_workbench.py`、`skills/millionaire-provider-authoring/SKILL.md`）。
+- 实时行情工坊曾发生因为用户提供的开源项目（如 AxData）本身不直接提供在线数据端点、只提供获取上游行情的封装实现，而导致模型以“不是可直接接入的实时行情接口端点”为由拒绝接入。
+- **原则**：Millionaire 只规定标准数据集清单、接口签名、schema、质量/缺失语义与验证门禁；具体上游接口探索完全交给 AI Studio 模型。用户给出的 URL 既可能是官方 API 文档，也可能是封装了上游请求的开源参考实现——若是后者，模型必须阅读源码/协议并借鉴其底层实现完成接入，不得拒接。
 
-当前 Provider 提示词和契约中包含面向 Tushare/BaoStock 的具体接入指令，例如：
+### 1.2 数据集能力策略不清（必选/可选边界与“可选被跳过”）
+- 必须明确当前阶段的产品策略：**要么完全接入最小核心数据集，要么拒绝接入**（当前不做跨源拼接核心数据集；未来版本再开放多源拼接）。
+- 同时区分“不阻断接入的可选能力”与“可以不查不写”：只要数据源实际能提供可选数据，就必须实现并返回真实数据通过风洞；只有确认数据源不提供或无权限时，才允许返回标准空表并注明原因。
 
-- `quantide/service/ai_provider_context.py:82-84`：
-  - “Tushare 历史接入：token 只从 TUSHARE_TOKEN 环境变量读取；日历用 trade_cal，股票列表用 stock_basic，日线用 daily，复权因子用 adj_factor，涨跌停用 stk_limit”
-  - “ST 没有 PIT 依据时不要声明 st_status”
-- `quantide/service/ai_workbench.py:122-123`：写死“用户已保存的 Tushare Token 会作为 TUSHARE_TOKEN 注入”
-- `quantide/service/ai_workbench.py:190`：写死“不声明 BaoStock 不提供的 limit_price”
-- `quantide/service/ai_workbench.py:144-179`：示例 Provider 用单一 `read(request)` 只实现 `st_status`，与新接口契约和“可选数据集仍要尽力实现”的方向不一致。
+### 1.3 接入预检复用 `bars:1d` 做复权换算导致全市场重拉与限频
+- `mini-two` 本地已有 240 万+ 行日线、5,636 只证券。旧预检把全部 5,636 只资产传给 `bars:1d`，导致逐只拉取日线+复权+涨跌停、触发子进程 512 MB 内存溢出与上游限频。
+- 覆盖率预检与复权换算必须解耦，复权换算阶段只能调用独立复权因子接口，绝不重拉日线或涨跌停。
 
-问题在于：**Millionaire 只应该规定“必须交付哪些标准数据集、每个数据集的数据格式和接口签名、质量/缺失语义与验证门禁”**。具体数据源用什么 HTTP 接口、哪些上游字段、如何分页/限流、如何映射到标准接口，必须由 AI Studio 中的模型根据用户提供的公开资料自行探索。若靠 Millionaire 内置的具体厂商映射才能通过验收，则测试环境表现良好、用户接入未出现过的数据源时就会失败。
+### 1.4 复权换算过度要求全量全窗口重拉，且缺少样本期乘性连续校验
+- 旧 `factor_switch.py` 在 5,636 只股票的全重叠窗口上做全区间残差校验，网络代价不可接受，且会被历史已退市股阻断。
+- 正确分层：
+  - **风洞阶段（仅 13 只样本股，零额外网络压力）**：对 `adj_factor` 增加全样本期乘性比值恒定校验（`max |r(t)/k - 1| <= 1e-4`），拦住单次事件因子/未累乘因子/倒数因子等错误实现；
+  - **全市场切换预检与换算**：跳过本地最新交易日之前已退市、未来不再产生新数据的股票；仅对需继续拼接的在市资产取其最后重叠交易日 `t_a`，只请求 `read_adj_factor` 计算 `k_a = f_new(t_a) / f_old(t_a)`，保证拼接处连续。
 
-### 1.2 数据集是“可选”，但被模型当成“可以跳过”
+### 1.5 当前契约未在 `schema.py` 规定分数据集接口，且混合宽表与旧单 `read()` 存在歧义
+- Provider 插件只导出单一 `read(request)`，且 `bars:1d` 与 `adj_factor`/`limit_price`/`st_status` 混用列，导致接口职责重叠、同步易写入不一致列集。
+- **不考虑旧 Provider 文件迁移**：Millionaire 尚未发布；即使未来用户在 AI Studio 生成的 Provider 文件也属于用户自有产物，Millionaire 不维护旧单 `read(request)` 兼容层或迁移逻辑，直接执行干净的新分接口契约。
 
-当前提示词对 ST 的表述是“没有 PIT ST 就不要声明”，且没有要求先核查数据源是否实际提供 ST、复权因子、涨跌停等能力。结果：
+### 1.6 通用自定义数据源缺少凭据（Secret）配置入口
+- 当前 `provider_env.py` 与设置页只支持 `TUSHARE_TOKEN`，无法为任意需要 Token 或用户名/密码的自定义数据源保存和注入凭据。
 
-- Provider 只声明了 `calendar`、`security_list`、`bars:1d` 三项能力；
-- 虽然 Tushare 有 `stock_st`、`st`、`namechange` 等历史 ST 能力，Provider 没有实现 `st_status`；
-- 注册结果 `st_verified=false`，只能按警告处理、不存储 ST；
-- 页面提示“未声明独立 st_status”只说出了“Provider 没声明”，并不代表“数据源没有 ST”。
+---
 
-需要区分两件事：
+## 2. 清理与泛化范围（全部纳入本规格）
 
-- **ST 不是接入阻断项**（没有可信 PIT ST 时允许接入，但必须警告且不存储）；
-- **但任何可选数据集都不能因为“可选”就不核查、不实现**：只要数据源实际提供且能通过标准接口交付，Provider 就必须实现并声明。只有确认数据源不提供、无权限或无法构成 PIT 数据时，才允许不声明，并必须留下能力核查证据/原因。
-
-### 1.3 接入预检复用 `bars:1d` 做复权换算，导致全市场重拉与限频
-
-`mini-two` 本地已有 `2,406,140` 行日线、`5,636` 只证券（`2025-03-03 ~ 2026-12-18`）。当前预检链路：
-
-- `quantide/service/provider_preview.py`：
-  - `_bars_preview_plan()` → `_overlap_preview_plan()` → `_overlap_assets()` 取本地重叠窗口内全部 5,636 只资产；
-  - `_collect_previews()` 读取核心数据集 `bars:1d`，同时把结果存入 `factor_frames`；
-  - `_factor_preview_frame()` 再从 `bars:1d` 帧里取 `adjust` 做复权计划。
-- Tushare 自定义 Provider 的 `_read_bars_1d()` 在 `request.assets` 非空时走 `_collect_by_codes()`，对每只证券依次请求 `daily`、`adj_factor`、`stk_limit`。
-- 结果：预检对 5,636 只证券逐只请求 `daily`，无节流；默认 512 MB 子进程内存溢出（`945504256 > 536870912`），提高内存后又在约 68 秒触发 Tushare `daily` 300 次/分钟限频，复权因子全部缺失。
-
-价格类数据已经通过风洞，复权换算阶段只需要复权因子，不应该请求 `bars:1d`、`daily` 或 `stk_limit`。同时，`provider_preview` 也不应该为了覆盖率检查把本地全量重叠资产完整重拉一次。
-
-### 1.4 复权换算要求“全重叠窗口残差”，超出“拼接处连续”的需求
-
-当前 `quantide/data/datasets/factor_switch.py` 的 `build_factor_plan()`：
-
-- 要求新旧复权因子在**整个重叠窗口**每一天的比值都只差同一个常数；
-- 取比值中位数和最大残差，残留超过 `1e-4` 就拒绝；
-- 因此必须拉取每只资产重叠区间内的所有因子日期。
-
-按用户明确要求，复权换算只需要保证**旧历史与新 Provider 数据的拼接处连续**：
-
-- 对每只资产，取其自己的**最后一个有旧复权因子的重叠交易日** `t*`；
-- `k_a = f_new(t*) / f_old(t*)`；
-- 旧行 `adjust *= k_a`，其余字段不变；
-- 不需要全区间比例恒定的阻塞校验，也就只需要每只资产在 `t*` 的因子值。
-
-### 1.5 当前契约没有在 `schema.py` 中规定分数据集接口
-
-当前：
-
-- `quantide/data/datasets/schema.py` 只定义数据 schema、ID、主键、dtype；
-- `quantide/data/datasets/ports.py` 定义 `DatasetRequest`、`DatasetCapability`、`ProviderPlugin` 和分数据集 Port，但 Provider 插件本身只导出**一个**通用 `read(request)` 分发函数；
-- `bars:1d` schema 又把 `adjust`、`is_st`、`up_limit`、`down_limit` 混在日线列中，与独立的 `adj_factor`、`st_status`、`limit_price` 数据集重叠；
-- 多个品种即使来自同一个上游接口，Provider 端也没有被强制实现为独立接口。
-
-用户要求：
-
-1. `schema.py` 不仅规定数据格式，也规定接口格式（抽象接口），Provider 必须具体实现；
-2. Millionaire 在接入历史数据源时，应优先核查/要求 Provider 分别实现 `calendar`、证券列表、OHLCVA、复权因子、ST、涨跌停等品种接口，便于后续 Millionaire 自己按标准接口调用校验与同步，也避免 Provider 漏掉某种能力；
-3. 即使数据源中某两个品种通过同一上游接口提供，Provider 端也必须通过两个接口分别实现。
-
-## 2. Millionaire 内同类问题审计
-
-已检索 AI 提示词、工具描述、技能文档及环境变量注入路径。结论：**历史 Provider 的提示词/技能存在多处具体数据源硬编码；实时行情工坊也有一套独立的厂商硬编码逻辑；凭证注入目前只识别 Tushare。** 建议按范围分级处理。
-
-### 2.1 明确应在本规格内移除/泛化的历史 Provider 内容
-
-| 位置 | 现状 | 处理方向 |
+| 位置 | 现状 | 本规格处理 |
 | --- | --- | --- |
-| `quantide/service/ai_provider_context.py:82-84` | Tushare 接口/字段/环境变量映射；ST “无 PIT 依据不要声明” | 删除全部厂商 API 映射，换成通用数据集接口与能力核查规则 |
-| `quantide/service/ai_provider_context.py:71-72` | ST 可选表述容易被理解为跳过 | 改为“可选仅在数据源不具备时豁免阻断；有能力必须实现并通过验证” |
-| `quantide/service/ai_workbench.py:122-123` | 写死 TUSHARE_TOKEN 注入和 Tushare 用户提示 | 改为通用 `env_requirements` 凭据注入机制描述 |
-| `quantide/service/ai_workbench.py:190` | “不声明 BaoStock 不提供的 limit_price” | 删除厂商名；改为通用“未实现/无权限/不提供的数据集不声明并给出证据” |
-| `quantide/service/ai_workbench.py:144-179` | 单一 `read()` + 只实现 `st_status` 的 CSV 示例 | 按新分接口契约替换或简化；避免示例只声明可选数据集、与核心能力要求冲突 |
-| `skills/millionaire-provider-authoring/SKILL.md` 及 `.github/skills/...` | 文档来源固定写 Tushare/AxData；命令/契约仍基于单 `read` 与旧数据格式（含 `price_status` 等旧列名）；提到腾讯演示 | 更新为通用能力探索、分数据集接口和当前 schema；移除对具体上游的固定指引（产品内置功能的说明可留在用户文档中） |
+| `quantide/service/ai_provider_context.py` | 含 Tushare 字段/API 配方、模糊的 ST 可选表述 | 删除全部厂商配方，改写为通用 7 接口契约与能力核查规则 |
+| `quantide/service/ai_workbench.py` | 写死 `TUSHARE_TOKEN`、BaoStock、旧单 `read()` 示例 | 替换为新分接口黄金模板、通用 `env_requirements` 规则、参考实现仓库指引 |
+| `quantide/service/ai_quote_tools.py` | 未说明开源参考实现仓库需借鉴其底层协议接入 | 补充“文档网址 / 参考实现仓库均可借鉴接入，不得以非在线端点拒接”通用指引，清理不必要厂商特判 |
+| `skills/millionaire-provider-authoring/SKILL.md` 及 `.github/skills/...` | 旧单 `read()`、Tushare/AxData 固定指引、旧列名 | 同步更新为通用 7 接口契约、参考实现指引与当前 schema（两份镜像保持字节一致） |
+| `quantide/config/settings.py`、`provider_env.py`、`/system/datasource/` | 仅支持 `TUSHARE_TOKEN` | 新增通用自定义数据源 Secret 配置存储、Web 设置区及 AI 会话直达链接闭环 |
 
-### 2.2 需要 Review 决定是否同批处理的类似问题
+---
 
-| 位置 | 现状 | 风险/建议 |
-| --- | --- | --- |
-| `quantide/service/ai_quote_tools.py:43`、`ai_quote_selection.py:77-108` | 实时行情工坊提示/选择逻辑含 `tushare`、`tencent`、`腾讯财经` 等特定源分支和提示 | 属于实时行情方案/内置权限检查，不是历史 Provider；但同样存在“提示词按具体源给规则”的问题。建议拆到独立规格，由运行时能力元数据替代固定厂商提示 |
-| `quantide/service/ai_provider_context.py:62-66` | 历史/实时分流提示中直接提“腾讯 30 天演示、rt_k” | 可作为产品边界文案保留或泛化为“内置演示/实时扩展”；若坚持提示词完全厂商中立，应同步改写 |
-| `quantide/config/settings.py:310-319`、Web 数据源设置页、`provider_env.py` | `provider_environment()` 只返回 `TUSHARE_TOKEN`；设置页只有 Tushare Token 输入 | 通用 Provider 的多数据源凭据需要通用保存/注入机制，否则“去掉 Tushare 特殊提示”后其它源仍无法保存 token。至少需明确是否纳入本规格 |
-| `docs/ai-development.md`、`docs/initialization.md` 等 | 描述内置 Tushare/BaoStock 功能及向导规则 | 这是内置产品能力文档，不是 AI 接入配方，可保留；不要把内置说明复制进 AI 提示词 |
-
-## 3. 目标方案
+## 3. 目标设计方案
 
 ### 3.1 总原则
+1. **Millionaire 只规定标准**：标准数据集清单、准入策略、schema、分接口协议、缺失/单位/时间/PIT 语义、风洞与注册门禁、凭据安全原则。
+2. **模型负责探索数据源**：模型根据用户确认过的公开文档或开源参考实现仓库，自行分析接口、字段、分页与限流，不得依赖内置厂商配方。
+3. **一品种一接口（7 个标准方法必须全部实现）**：Provider 必须实现全部 7 个标准数据集方法；即使两个品种来自同一上游 API，Provider 端也必须分成两个方法返回各自标准 schema（内部可共享节流 fetch helper）。
+4. **全量准入或拒接（5 必交 + 2 可选可返空）**：5 个核心必需数据集任一不能交付即不合格、拒绝接入；2 个可选数据集（`bars:30m`、`st_status`）接口必须实现，源能提供就必须交付真实数据并过风洞，确认不提供/无权限时允许返回标准空表并注明原因，不阻断接入。
+5. **接口拆纯 + 写时原子合表物化（为读优化）**：Provider 端日线只返回纯 OHLCVA；平台层在同步落盘时按 `(date, asset)` 一次性合表，原子写入固定列集的月分区宽表 `data/bars/daily`，确保下游回测与因子读取零 Join、可享受 Parquet 列裁剪、绝不出现半截行或混合列分区。
+6. **不考虑旧 Provider 迁移**：直接采用单一干净的新分接口契约，不编写旧单 `read(request)` 兼容适配器。
 
-1. **Millionaire 只规定标准**：数据集清单、必选/可选策略、schema、接口签名、缺失语义、单位/时间/PIT 语义、风洞与注册门禁、性能/凭据安全原则。
-2. **模型负责探索数据源**：AI Studio 在用户提供网址/资料后，自行阅读公开文档、识别上游接口与字段、拆分品种、设计分页/限流、生成 Provider 并修复风洞差异；提示词不提供任何具体厂商的接口或字段映射。
-3. **一品种一接口**：每个标准数据集在 `schema.py` 有独立抽象接口；Provider 必须分别实现对应方法，即使内部共享上游请求/解析 helper。Millionaire 只通过对应接口请求该数据集，不依赖 Provider 的通用分发器。
-4. **能提供就必须实现**：可选数据集不阻断接入，但必须优先核查；有权限且能构成标准数据的，必须实现并通过验证。只有确认不提供/无权限/无法构成 PIT 时才省略并给出原因。
-5. **复权换算只保证拼接连续**：只调用复权因子接口，逐资产取最后重叠交易日，计算乘数，不做全区间比例恒定门禁。
-6. **预检分离与有界**：覆盖率预检只做小样本/声明核查；复权预检只读必要因子；不得在全量本地资产上重拉行情。
+---
 
-### 3.2 标准数据集与 Provider 接口契约
+### 3.2 标准数据集与 7 个分数据集接口契约
 
-建议将所有核心/辅助数据集统一放入 `quantide/data/datasets/schema.py` 定义，格式如下（实现时可按导入依赖调整模块拆分，但 `schema.py` 必须是 schema + interface 的单一事实来源）：
+`quantide/data/datasets/schema.py` 作为公开契约的单一事实入口（若为满足 `docs/quality.md` 文件长度门禁，可拆内部 `_interfaces.py` 并由 `schema.py` 统一导出）：
 
-```python
-@dataclass(frozen=True)
-class DatasetRequest:
-    dataset: DatasetId
-    markets: tuple[str, ...] = ()
-    assets: tuple[str, ...] = ()
-    start: str | None = None
-    end: str | None = None
-    interval: str | None = None
-
-class CalendarProviderInterface(Protocol):
-    def read_calendar(self, request: DatasetRequest) -> pl.DataFrame: ...
-```
-
-每个数据集对应唯一方法，建议方法名与数据集一一对应：
-
-| 数据集 | 抽象方法 | Provider 输出内容 | 连接要求 | 能力核查策略 |
+| 数据集 ID | 必须实现的抽象方法 | Provider 输出内容 | 准入策略 | 返回空表规则 |
 | --- | --- | --- | --- | --- |
-| `calendar` | `read_calendar` | 交易所日历，`exchange` 用 `SSE/SZSE/BSE` | 必需 | 必须实现并声明覆盖市场 |
-| `security_list` | `read_security_list` | PIT 证券主数据（上市/退市/类型） | 必需 | 必须实现并声明覆盖市场 |
-| `bars:1d` | `read_bars_1d` | **OHLCVA + 原始未复权价** | 必需 | 必须实现并声明覆盖市场；不含 `adjust/up_limit/down_limit/is_st` |
-| `adj_factor` | `read_adj_factor` | 独立累计乘性复权因子 | 必需 | 必须实现并声明；不得用 `1.0` 填充未知 |
-| `limit_price` | `read_limit_price` | 独立权威涨跌停价 | 必需 | 必须实现并声明；不得推算/伪造 |
-| `st_status` | `read_st_status` | 独立 PIT 历史 ST 状态 | 可选（不阻断接入） | **必须优先核查；数据源有能力则必须实现并通过 664 行样本** |
-| `bars:30m` | `read_bars_30m` | 30 分钟 OHLCVA | 可选 | 有能力则实现；缺失给 daily_only 警告 |
-| `security_history` | `read_security_history` | 历史名称/代码继承等 | 可选 | 有能力则实现；缺失不阻断 |
+| `calendar` | `read_calendar(request)` | 交易所日历（`exchange` 用 `SSE/SZSE/BSE`） | **必需（缺则拒接）** | 不允许为空 |
+| `security_list` | `read_security_list(request)` | PIT 证券主数据（上市/退市/类型） | **必需（缺则拒接）** | 不允许为空 |
+| `bars:1d` | `read_bars_1d(request)` | **日线纯 OHLCVA**（原始未复权价，不含 `adjust/up_limit/down_limit/is_st`） | **必需（缺则拒接）** | 不允许为空 |
+| `adj_factor` | `read_adj_factor(request)` | 独立累计乘性复权因子（不得用 `1.0` 填未知） | **必需（缺则拒接）** | 不允许为空 |
+| `limit_price` | `read_limit_price(request)` | 独立权威涨跌停价（不得推算/伪造） | **必需（缺则拒接）** | 不允许为空 |
+| `bars:30m` | `read_bars_30m(request)` | **30 分钟纯 OHLCVA**（原始未复权价，上海时区闭合槽位） | **可选（接口必实现）** | 仅确认数据源不提供或无权限时允许返回 `empty_frame("bars:30m")` 且填报 `unavailable_reasons["bars:30m"]` |
+| `st_status` | `read_st_status(request)` | 独立 PIT 历史 ST 状态 | **可选（接口必实现）** | 仅确认数据源不提供或无权限时允许返回 `empty_frame("st_status")` 且填报 `unavailable_reasons["st_status"]` |
 
 关键约定：
+- `ProviderPlugin` 改为接收实现了全部 7 个方法的接口对象（如 `provider: DatasetProviderInterface` 或显式绑定的 7 个方法）以及可选 `unavailable_reasons: Mapping[str, str] = ()`。
+- 加载与静态校验（`discovery.py`、`ports.py`）：
+  - 缺少 7 个方法中的任意一个 → 明确拒绝加载（`invalid_provider_interface`）；
+  - 5 个必需数据集未在 `capabilities` 中声明或被放入 `unavailable_reasons` → 明确拒绝（当前不允许部分接入）；
+  - 可选数据集（`bars:30m`、`st_status`）：
+    - 若未列入 `unavailable_reasons`：必须进入风洞并交付真实数据通过验证（若此时返空，判 `INCONCLUSIVE/FAIL`，防止静默跳过）；
+    - 若列入 `unavailable_reasons`（非空原因说明，区分“数据源不提供/无权限/无法构成 PIT”）：调用对应方法仍须合法返回对应 `empty_frame`（不抛错），风洞将其标记为 `NOT_APPLICABLE` + 警告提示，不阻断接入；
+    - 特别规定：当新源 `bars:30m` 不可用（返空）时，切换启用新源**不得切掉或覆盖既有 30 分钟线数据源（如 BaoStock）**，仅给出 `daily_only` 提示；`st_status` 不可用时，不写入 ST（`is_st` 保持 NULL）并给 ST 警告，绝不用 `bars:1d` 伪造 ST。
+- `security_history` 本轮不列入 7 个必实现准入接口，不阻断接入（保留其 schema 定义供已有内置测试使用）。
 
-- `schema.py` 中 `DatasetSchema` 增加/关联接口元数据（如方法名、必要/可选策略），并导出 `DATASET_INTERFACES` 或等价映射；Provider 作者只导入 `schema.py` / `ports.py` 白名单模块即可实现。
-- `ProviderPlugin` 不再接受通用的 `read(request)` 作为新 Provider 契约；改为持有实现对象（实现全部声明接口）或显式按数据集注册实现。框架检查：
-  - 声明的每个 capability 必须有对应接口方法；
-  - 实现方法必须匹配其数据集接口签名；
-  - 未声明但实现的方法如何处理需统一（建议记录并警告/拒绝，避免声明与实现漂移）；
-  - 同一个上游 API 同时返回日线/复权/涨跌停时，Provider 仍分别实现 `read_bars_1d`、`read_adj_factor`、`read_limit_price`，内部可共享一个有节流的 fetch helper，但返回各自标准 schema。
-- **日线 schema 拆分**：Provider 的 `bars:1d` 输出只包含 `date, asset, open, high, low, close, volume, amount` 等 OHLCVA 字段（基准 schema 以最终接口评审为准）；`adjust` 由 `adj_factor` 提供，`up_limit/down_limit` 由 `limit_price` 提供，`is_st` 由 `st_status` 提供。Millionaire 本地存储/读取层可以继续物化兼容的合并列（`data/bars/daily` 物理列和下游消费视图），但该物化是平台内部实现，不能再要求 Provider 在 `bars:1d` 中重复返回辅助列。
-- 对旧 Provider 文件（单 `read(request)`、旧 schema）需要明确迁移策略：
-  - 建议新 Provider API 版本直接要求分接口实现；旧文件在发现/检查时报 `legacy_provider_contract`/`UNVERIFIED`，提示重新生成，不静默回退通用分发器；
-  - 或者保留只读兼容适配器并给明确弃用警告，但 AI Studio 绝不再生成旧格式。Review 时确认选择。
+---
 
-### 3.3 可选数据集的“必须核查、有能力就实现”规则
+### 3.3 AI 提示词、工具描述与 Skill 通用化
 
-1. 在 AI Provider 提示词中加入**通用能力核查清单**，要求模型开始编码前按数据源资料确认：
-   - `calendar`、`security_list`、`bars:1d`（OHLCVA）、`adj_factor`、`limit_price`；
-   - `st_status`、`bars:30m`、`security_history`（可选但必须核查）；
-   - 每个品种的支持市场、日期范围、权限/积分、字段、单位、PIT 语义、按日批量能力、限频。
-2. 对每个数据集记录三态结论：`supported` / `unsupported` / `permission_or_evidence_missing`；只有后两者可省略声明，前者必须实现并进入风洞。
-3. `st_status` 仍不阻断接入，但没有声明时页面提示不能只写“未声明”，应同时区分“Provider 未实现”与“数据源不提供/无权限”（可先沿用警告，把能力核查结果放进会话/Provider 诊断）。
-4. 现有 ST 规则保持不变：
-   - 只有独立 `st_status` 通过风洞验证才 `st_verified=true`；
-   - 未验证不写入 ST（`is_st` 保持 NULL）；
-   - `bars:1d.is_st` 永远不是验收证据。
-5. 风洞/接入预检若声明 `st_status`，按独立数据集校验 664 行样本及 `st_on/st_off` case；若数据源只有 ST 名单接口，模型需自行补全非 ST 资产为 `false` 并处理 PIT 语义，不能只返回 ST 行。
+1. **彻底去厂商化**：清除 `PROVIDER_PROMPT`、`provider_contract()`、`ai_provider_tools.py`、`ai_quote_tools.py`、`skills/millionaire-provider-authoring/SKILL.md`（及 `.github/skills/...` 镜像）中的所有具体厂商 API 配方、字段映射与默认环境变量硬编码。
+2. **参考实现仓库指引（历史 + 实时两套提示词同步增加）**：
+   - 明确说明：用户给出的 URL 可能是官方接口文档，也可能是开源封装库或参考实现仓库；若是后者，必须阅读其源码与请求协议，借鉴它访问底层数据源的方式编写标准接入方案或插件，**不得以“该项目本身不是在线数据端点”为由拒绝接入**。
+3. **通用能力核查与工程原则**：
+   - 编码前按 7 个标准接口逐一核查数据源能力；可选数据集能提供则必须实现并过风洞，确认不提供/无权限时返回标准空表并在 `unavailable_reasons` 写明原因。
+   - 若数据源支持按交易日或批量接口获取全市场/多证券数据，优先按交易日批量请求，避免逐证券循环；合理分页、节流，尊重限频。
+   - 凭据只通过 `env_requirements` 声明变量名；禁止在代码、日志、对话中索要或写入密钥。
+4. **防回归测试**：
+   - 自动化单测断言历史提示词、契约文本与 Skill 不含具体第三方厂商接口配方。
 
-### 3.4 AI 提示词、工具提示与 Skill 改写
+---
 
-1. 删除所有厂商 API、字段名、环境变量名、积分/限流阈值和特定源限制（Tushare/BaoStock/腾讯/AKShare 等）从：
-   - `PROVIDER_PROMPT`
-   - `provider_contract()`
-   - 工具描述/错误提示中属于接入配方的部分
-   - `skills/millionaire-provider-authoring/SKILL.md` 及 `.github` 镜像
-2. 提示词只保留：
-   - 业务边界（历史数据 vs 实时行情、哪些需要用户授权、不能绕过权限和限速）；
-   - 标准数据集清单、接口必须分别实现、schema/单位/时间/缺失语义；
-   - 能力核查要求（必须查全所有数据集，可选不等于跳过）；
-   - 通用性能原则：**如果数据源支持按交易日/批量获取全市场或区间数据，优先按交易日批量请求，避免逐证券循环**；必须分页、节流、尊重供应商限频，失败可重试但不能绕过；
-   - 通用凭据规则：Provider 用 `env_requirements` 只声明变量名，Millionaire 只在隔离环境注入用户已保存的对应值；缺失时报告 `missing_env`，不得在代码、日志、对话或提交中写密钥；
-   - 工具与证据门禁：先读用户确认的资料 → 能力核查 → 实现分接口 → 风洞修复 → 注册；不能把文档阅读/格式通过当验证通过。
-3. 用自动化测试/扫描防止回归：
-   - 对 `PROVIDER_PROMPT`、`provider_contract()`、历史 Provider 相关 tool description 做断言，禁止出现具体厂商名及上游 API 字段名（注意标准数据集 ID `adj_factor` 等自身可保留）；
-   - Skill 文件同样检查是否回到厂商固定指引。
-4. 如需“查阅资料”能力，继续沿用用户确认过的公开 HTTPS URL 工具；模型自行从资料中找到接口，不内置厂商文档接口映射。是否新增更通用的文档检索在本规格中不做强制要求，现有 URL 读取能力先满足流程。
+### 3.4 通用自定义数据源 Secret 配置与 AI 会话闭环
 
-### 3.5 接入预检：覆盖率检查与复权换解决耦
+1. **凭据存储（`quantide/data/datasets/provider_secrets.py` + `provider_env.py`）**：
+   - 在配置目录下持久化自定义数据源凭据映射（如 `provider-secrets.json`，权限 `0600`，原子写入，仅存 `env_name -> secret_value` 或按 provider 作用域映射；为保持简洁直观且避免与不同 provider 共用同名变量冲突，支持按 `ENV_NAME` 键值保存，并保留对已有 `TUSHARE_TOKEN` 配置项的向后兼容读取）。
+   - 子进程注入：仅向隔离的 Provider 子进程注入该插件在 `env_requirements` 中显式声明的变量名对应值（最小权限原则，不把全部密钥全量暴露给无关插件！）；任何日志、错误信息、页面回显、AI 上下文中**绝不出现明文密钥**。
+2. **Web 设置 UI（「系统维护 → 系统设置 → 数据源」`/system/datasource/`）**：
+   - 新增「自定义数据源凭据（Secret）」卡片（锚点 `#provider-secrets`，管理员权限保护）：
+     - 展示已配置的变量名列表与掩码状态（如 `已设置（****1234）`），支持更新、删除；
+     - 提供新增/保存表单（变量名 + 凭据值，密码框输入），支持通过 URL 查询参数 `?secret_names=VAR1,VAR2#provider-secrets` 自动预填待配置的变量名，用户只需填入值并点击保存即可。
+     - 严格遵循 `docs/ui.md` 样式规范（次要表内操作使用 `q-btn q-btn--sm q-btn--ghost`）。
+3. **AI 会话闭环（`ai_agent.py` + `factors_studio.py`）**：
+   - 当风洞或预检返回 `code="missing_env"`（携带缺失变量名列表 `missing_vars`）时：
+     - 会话不消耗自动修复轮次，状态进入 `awaiting_input`（等待用户补充凭据，而非冷冰冰的失败）；
+     - 助手消息与卡片直接展示交易员易懂的说明、缺失的凭据项名称，以及可点击直达链接：`/system/datasource/?secret_names=...#provider-secrets`（「前往数据源设置填写凭据」）；
+     - 用户在设置页保存后回到 AI 会话点击继续/发送“已配置”，风洞自动注入已保存的凭据继续运行。
 
-1. **覆盖率预检**
-   - 不再通过一次全量 `bars:1d` 请求同时做覆盖和因子检查。
-   - 对每个声明接口分别做有界的小样本预览（使用样本集的少量资产/短日期范围，或复用最近风洞 PASS 证据 + 少量接口存在性检查）；禁止把 `old_daily` 的全部资产传给 `bars:1d`。
-   - 检查项按新数据集映射：
-     - `calendar`、`security_list`、`bars:1d`、`adj_factor`、`limit_price` 为必需；
-     - `bars:30m` 缺失 → daily_only 警告；
-     - `st_status` 缺失/未声明 → ST 警告；
-     - 日线必需字段仅校验 OHLCVA（不再把 `adjust/up_limit/down_limit` 塞进 `bars:1d` 必需字段）。
-   - 预览异常写入结构化诊断并记录到服务日志（仅记录 provider_id/dataset/市场/请求范围和错误摘要，不记录 token/URL 查询串等敏感内容），避免当前“页面可见、服务日志不可见”。
+---
 
-2. **复权换算预检与执行**
-   - 只调用 Provider 的 `read_adj_factor`（或者框架统一的 `read_adjust_factor` 端口），完全不请求 `bars:1d`/`daily`/`stk_limit`。
-   - 算法：
-     1. 读取本地旧日线的 `(asset, date, adjust)`；对每个 `adjust` 非空的资产，求其最后一个日期 `t_a = max(date)`。
-     2. 按 `t_a` 分组构建 `DatasetRequest(dataset="adj_factor", markets=..., assets=该日期资产, start=t_a, end=t_a)`。
-        - 对单日全市场接口，Provider 可内部按 `trade_date` 一次取全市场（分页过滤请求资产）；不同资产的“最后一个重叠日”若有多个，也只按这些日期分别请求，不拉整个历史区间。
-        - 请求必须只包含旧数据最后一个重叠日，不传全量窗口。
-     3. 校验新因子存在且为正有限值；`k_a = f_new(t_a) / f_old(t_a)`。
-     4. 用 `k_a` 改写旧行 `adjust *= k_a`；保持备份与回滚；非正/缺失因子必须明确失败，不得用默认值替代。
-     5. 删除/停用 `factor_switch.py` 中基于全重叠窗口的 median/max_residual 阻塞门禁（可保留非阻塞日志或 debug 统计，但不再为此请求全窗口数据）；保留旧值正数校验、资产级失败诊断和事务回滚。
-   - 复权换算预检结果只需要包含每个资产的 `t_a`、`f_old`、`f_new`、`k_a` 及缺失/异常列表；不再包含全区间残差字段（或标记废弃）。
-   - 需要明确 `preview` 的请求预算、超时和内存；分组日期多时由 Provider 自行批量化/节流，不能退回逐资产全量请求。
+### 3.5 风洞校验、接入预检、复权换算与平台原子合表落盘
 
-3. **与同步/存储的衔接**
-   - 预检只读，不写盘；通过后 `provider_switch` 仍按既有事务顺序改写旧 `adjust` → 启用切片 → 创建仅追加新数据的同步任务，失败继续回滚。
-   - 由于 Provider 端已拆成独立 `bars:1d` 与 `adj_factor`，接入时启用/同步必须同时覆盖所有必需接口切片；本地存储读取视图继续能提供下游需要的合并列（`adjust`/`up_limit`/`down_limit`/`is_st`），但由平台按独立接口数据合并或写入兼容物化表；需专门验证不影响现有回测/研究读取契约。
-   - 新 Provider 同步新日期时只追加新数据，不覆盖旧历史；复权换算只改写旧行的 `adjust` 列。
+1. **风洞校验（`wind_tunnel.py`、`compare.py`）**：
+   - 按 7 个独立方法分别请求并校验对应数据集，样本集沿用 `v3`（仅按样本集 `assets` 与日期范围请求）。
+   - **`adj_factor` 样本期乘性连续性校验**：在风洞 L2 阶段（仅 13 只样本股，零额外网络请求），除现有非空/正数校验外，逐样本股计算 `r(t) = f_new(t) / f_old(t)`，取中位数 `k`，校验 `max |r(t)/k - 1| <= 1e-4`。借此拦截单次除权因子、未累乘因子、倒数因子或动态前复权因子。
+   - **可选数据集校验**：`bars:30m`、`st_status` 若在 `unavailable_reasons` 中声明不可用，验证对应方法返回合法空表后标记 `NOT_APPLICABLE` 并记录原因；否则正常走 L1/L2/L3 全校验。
+   - **数值容差保持不变**（`PRICE_ABS_TOLERANCE=1e-9`、`VOLUME_ABS_TOLERANCE=1e-9`、`AMOUNT_RELATIVE_TOLERANCE=1e-6`），继续保留已验证的 `minor_only` 轻微取整差异人工确认接受机制。
 
-## 4. 主要文件与模块影响面
+2. **覆盖率预检与复权预检解耦（`provider_preview.py`、`factor_switch.py`）**：
+   - **覆盖率预检**：只校验 5 个必需接口全部声明并过风洞（+ 2 个可选接口的可用/不可用状态），必要时仅做有界小样本探活，**严禁把本地 5,636 只全量资产传给 `bars:1d`**。预览异常需结构化记录到服务日志（不含密钥）。
+   - **复权换算预检与执行**：
+     - **只调用 `read_adj_factor`**，完全不调用 `read_bars_1d` / `read_limit_price` / `read_st_status`。
+     - 筛选需拼接资产：读取本地旧日线 `(asset, date, adjust)`，**跳过在本地全局最新交易日之前已退市（不再产生新数据）的资产**（在计划中记录跳过数量供诊断）；对仍在市/需拼接资产，取各自最后有旧复权因子的交易日 `t_a`。
+     - 按 `t_a` 分组向 `read_adj_factor` 发出单日请求 `DatasetRequest(dataset="adj_factor", markets=..., assets=该日资产, start=t_a, end=t_a)`；
+     - 校验 `f_new(t_a)` 为有限正数，计算 `k_a = f_new(t_a) / f_old(t_a)`；
+     - 切换事务中仅改写对应资产旧行的 `adjust *= k_a`（带备份与失败回滚）；任何在市资产缺失或非正因子直接拒绝切换，绝不用 `1.0` 填充。
+     - `factor_switch.py` 取消全市场全重叠窗口残差阻塞门禁，切换为“最后重叠日单点换算”（全区间连续性已由风洞 13 股样本前置担保）。
 
-- `quantide/data/datasets/schema.py`：数据集/接口协议、请求类型（若迁移）、必选/可选用途、`bars:1d` 与辅助数据集拆分、接口元数据。
-- `quantide/data/datasets/ports.py`：`ProviderPlugin` 改分接口实现或兼容层；`ProviderDatasetPorts` 按接口调用；补充接口缺失诊断。
-- `quantide/data/datasets/discovery.py`、`provider_service.py`、`provider_runner.py`、`provider_preview.py`、`provider_sync.py`：
-  - 能力声明与接口一致性检查；
-  - 预检拆分、因子接口调用、请求范围有界化；
-  - 覆盖率门禁字段调整（`provider_coverage.py`）、错误诊断/日志；
-  - 同步/存储合并兼容。
-- `quantide/data/datasets/factor_switch.py`：最新重叠日乘法计划；移除全区间残差门禁；更新数据结构/测试。
-- `quantide/data/datasets/wind_tunnel.py`、`samples.py`、`scope.py`、`provider_coverage.py`、内置 Provider `builtin.py`/`builtin_fetch.py`：按接口逐数据集调用；OHLCVA 与独立因子/限价/ST 样本比对；更新内置 Tushare/BaoStock 适配入口为分方法实现；移除 `bars:1d` 对辅助列的依赖（或仅在内部存储物化层保留）。
-- `quantide/service/ai_provider_context.py`、`ai_workbench.py`、`ai_provider_tools.py`：提示词/契约/工具描述去厂商化；新接口模板；能力核查与通用性能/凭据规则。
-- `skills/millionaire-provider-authoring/SKILL.md` 与 `.github/skills/millionaire-provider-authoring/SKILL.md`：同步更新（保持字节一致）。
-- 相关文档：`docs/data-providers.md`、`docs/data-wind-tunnel.md`、`docs/ai-development.md`、`docs/initialization.md`、`docs/SQEP.md`（更新当前实现与接口说明，区分内置能力与 AI 通用规则）。
-- 测试：`tests/unit/quantide/data/datasets/`、`tests/unit/quantide/service/`、Provider CLI/Web/preview/wind tunnel 相关测试；样本/校验器版本与指纹需要随契约变更升级。
+3. **平台层写时原子合表物化（`store.py`、`provider_sync.py`）**：
+   - 为满足量化“一次写入、多次读取”的性能诉求，本地 `data/bars/daily` 继续保持**统一固定列集的月分区物化宽表**（读时零 Join，兼得 Parquet 列裁剪）。
+   - 同步新日期写入 `data/bars/daily` 时，由平台层依次调用 `read_bars_1d`、`read_adj_factor`、`read_limit_price`（以及若 `st_status` 可用则调用 `read_st_status`），在内存中按 `(date, asset)` 合表齐备后原子写入目标月分区：
+     - 必需列（OHLCVA + 有效正数 `adjust` + `up_limit`/`down_limit`）缺一拒绝落盘，**绝不写入半截行，绝不用 `1.0` 替代缺失复权因子**（同时清理/收紧此前 `DailyBars._normalize_bar_schema` 中静默补 `1.0` 的兜底，避免掩盖缺失）；
+     - 统一固定分区列集，彻底杜绝跨月分区列数不一致问题。
+   - `bars:30m` 可用时写入 `data/bars/minute30`；不可用（返空）时不覆盖或禁用原有 30 分钟线数据源。
 
-## 5. 验收与测试要点
+---
 
-1. **接口契约**
-   - `schema.py` 定义每个数据集的抽象接口与方法；Provider 声明 capability 但没实现对应方法时，写入/加载/风洞/注册均明确失败。
-   - 两个数据集来自同一上游接口时，Provider 分别实现两个接口方法仍能通过；若合并成单一输出或只实现其中一个，被门禁识别。
-   - 旧单 `read()` Provider 的迁移路径和明确诊断有测试覆盖（不允许静默当成新契约通过）。
+## 4. 分阶段实施计划（交由 Claude Code 实施，协调者 Review 与验收）
 
-2. **能力与 ST**
-   - 提示词/技能中不再出现 Tushare/BaoStock 等具体接入字段/API 配方（回归断言）。
-   - 可选数据集缺失时：`st_status` 仍允许接入但警告且不写 ST；`bars:30m` daily_only 警告；`adj_factor`/`limit_price` 缺失阻止接入。
-   - 若数据源支持 ST，Provider 必须能声明并通过独立 `st_status` 校验；`bars:1d.is_st` 不成为 oracle/存储源。
+- **Phase 1：分接口契约 + 风洞复权校验 + 预检/复权解耦 + 原子合表落盘**
+  - 改动范围：`schema.py`（及内部拆分）、`ports.py`、`discovery.py`、`builtin.py`、`builtin_fetch.py`、`compare.py`、`wind_tunnel.py`、`provider_coverage.py`、`factor_switch.py`、`provider_preview.py`、`provider_service.py`、`provider_runner.py`、`provider_sync.py`、`store.py`、`daily_bars.py` 及对应单测。
+- **Phase 2：通用自定义 Secret 存储/UI/会话闭环 + 提示词与 Skill 全面泛化（含参考实现指引）**
+  - 改动范围：`provider_secrets.py`（新增）、`provider_env.py`、`settings.py`、`datasource.py`、`provider_panel.py`、`ai_agent.py`、`factors_studio.py`、`ai_workbench.py`、`ai_provider_context.py`、`ai_provider_tools.py`、`ai_quote_tools.py`、`skills/millionaire-provider-authoring/SKILL.md`（及 `.github` 镜像）、相关文档与单测。
+- **Phase 3：源码 Patch 同步 Mini-two 与端到端真机验收**
+  - 验证：① 开源参考实现仓库（AxData）实时行情接入不再拒接；② 需凭据的历史数据源走完 `missing_env` → `/system/datasource/#provider-secrets` 填密 → 回到会话继续 → 7 接口风洞（含复权连续性）→ `read_adj_factor` 极速预检无全量日线重拉 → 原子合表写入与下游读取。
 
-3. **预检与限频/内存回归**
-   - 构造本地 5,636 只资产数据与“只计数请求并校验请求参数”的模拟 Provider：
-     - 覆盖率预检不得传入全部旧资产做 `bars:1d` 全量读取；
-     - 复权预检/换算阶段只收到 `adj_factor` 请求，绝不收到 `bars:1d`/`daily`/`stk_limit` 请求；
-     - 每只资产只请求其最后重叠日所属日期分组，不请求完整重叠区间；
-     - 内存不超预算，分组请求可在时间/限频预算内完成。
-   - 模拟 HTTP/Provider 限频与异常：错误应结构化上报且服务日志可追踪（无密钥泄露），不把 “INCONCLUSIVE/限频” 伪装成 PASS 或覆盖旧数据。
+---
 
-4. **复权数学与事务**
-   - 单资产/多资产/不同最后重叠日/停牌退市/缺失因子/非正因子/回滚等测试；
-   - 验证 `k = f_new(t_last)/f_old(t_last)` 仅改旧 `adjust`，拼接日新旧因子连续，不要求全区间比例恒定；
-   - 接入切换失败时旧因子/注册表/启用表回滚。
+## 5. 验收硬门禁
 
-5. **端到端 AI Studio 验收**
-   - 用全新会话，只提供用户确认的公开资料 URL，不注入任何厂商 API 提示，要求 AI：
-     - 自行发现并实现 `calendar`、`security_list`、`bars:1d`、`adj_factor`、`limit_price`，以及该源实际支持的可选数据集（包括 ST）；
-     - 通过风洞（包括独立 ST 样本，若源支持）并完成注册；
-     - 接入预检只查复权因子接口，不触发 `daily` 全市场重拉/限频；
-     - 同步/读取后本地下游功能保持可用。
-   - 至少用两个不同数据源验证通用性（包含 Tushare 以及一个提示词从未提及的数据源），防止重新退化为厂商提示词依赖。
-
-## 6. 待 Review 决策点
-
-1. `bars:1d` Provider 输出是否按本草案彻底拆为纯 OHLCVA（推荐），还是保留 `adjust/up_limit/down_limit/is_st` 兼容列但仍要求独立接口（会产生重复/歧义）。
-2. 旧单 `read(request)` Provider 文件是直接判定旧契约/需重生，还是保留版本化兼容适配器。
-3. 通用 Provider 凭据存储/UI 是否纳入本规格（现仅支持 `TUSHARE_TOKEN`）；若不纳入，需确定其它源凭据注入方式。
-4. `skills/` 文档和实时行情工坊的厂商硬编码是否同批清理，还是拆分单独规格。
-5. `security_history`、`bars:30m` 的“可选但必须核查”要求细节及对应警告/诊断级别。
-6. `st_status` 缺失是否只保留现有警告，还是要求 AI 在能力核查结论中显式区分“源无能力/无权限/未实现”。
-
-## 7. 本轮不做
-
-- 不在本轮修改任何代码、Provider、配置或部署。
-- 不重新触发 `mini-two` 的 AI Studio 接入；等待 Review 结论后再按实施计划动手。
+1. **分接口契约**：7 个标准方法全部定义在 `schema.py` 公开契约中；少实现任一方法即拒载；5 必需缺一拒接；`bars:30m`/`st_status` 确认不可用时返空且带 `unavailable_reasons` 放行，未声明不可用却返空判不通过；无任何旧单 `read()` 兼容代码。
+2. **风洞复权连续性**：在 13 只样本股上，单次事件因子/未累乘因子/倒数因子被 L2 拦截 `FAIL`，合法累计乘性因子通过。
+3. **预检与切换回归**：5,636 股本地数据下，覆盖率预检不拉全量 `bars:1d`；复权预检与换算只调 `read_adj_factor`、只查在市资产最后重叠日、自动跳过已退市股、不触发限频与 OOM；切换失败完整回滚。
+4. **原子合表与读性能**：写入 `data/bars/daily` 的分区保持固定统一列集、不写半截行、不静默补 `adjust=1.0`，`DailyBars` 与内置因子/策略直接零 Join 读回。
+5. **通用 Secret 闭环**：在 `/system/datasource/` 可增删改任意变量名 Secret（权限 `0600`、掩码显示、最小权限按 `env_requirements` 注入、无明文泄露）；AI 遇 `missing_env` 直接给带预填参数的设置链接，用户配完回来可继续跑通。
+6. **提示词泛化与参考实现**：回归测试确保提示词与 Skill 无具体厂商配方；真机验证参考实现型开源仓库（如 AxData）可借鉴底层协议正常生成接入方案，不再拒接。
+7. **质量与布局门禁**：受影响单测、`scripts.check_quality`、`mypy quantide`、`scripts.artifact_paths --check-layout` 全部 PASS。
