@@ -90,7 +90,7 @@ def step_history(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for item in cards:
         if item.get("stage") == "repair":
             title = str(item.get("title", "")).replace("自动修复第", "第")
-            item = dict(item, title=title + "校验", status="failed", status_text="未通过")
+            item = dict(item, title=f"自动修复{title}校验", status="failed", status_text="未通过")
         elif item.get("status") == "running":
             item = dict(item, status="done", status_text="已记录")
         result.append(item)
