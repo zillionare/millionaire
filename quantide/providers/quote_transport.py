@@ -62,7 +62,14 @@ def _get(host: str, path: str) -> bytes:
     try:
         with socket.create_connection((ip, 443), timeout=6) as sock:
             client.sock = context.wrap_socket(sock, server_hostname=host)
-            client.request("GET", path, headers={"Accept": "application/json, text/plain, */*"})
+            client.request(
+                "GET",
+                path,
+                headers={
+                    "Accept": "application/json, text/plain, */*",
+                    "User-Agent": "millionaire/0.6",
+                },
+            )
             response = client.getresponse()
             if response.status in {401, 403, 429}:
                 raise QuoteError("行情服务拒绝访问或已限流，请检查授权和请求频率。")

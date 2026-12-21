@@ -28,7 +28,7 @@ from tests.unit.quantide.service.test_quote_workshop import (
 
 ID = "quote_harness"
 PAGE_URL = "https://docs.example.org/guide.html"
-PAGE = "<h1>腾讯财经实时快照</h1><pre>install-external-package</pre><script>bad()</script>" + (
+PAGE = "<!doctype html><html><h1>腾讯财经实时快照</h1><pre>install-external-package</pre><script>bad()</script>" + (
     "<p>fixture-only:开盘价、涨停价、跌停价、成交量与累计成交额，仅供参考，不是原始报文。</p>" * 4
 )
 ENDPOINT = "https://qt.gtimg.cn/q="
@@ -322,11 +322,90 @@ def test_reference_limits_and_refusal(monkeypatch):
     monkeypatch.setattr(quote_transport, "_get", fetch)
     monkeypatch.setattr("quantide.service.source_references.validate_public_url", lambda u: "93.184.216.34")
     desk = ReferenceDesk(approved_urls=(PAGE_URL,))
-    for _ in range(7):
+    for _ in range(11):
         result = desk.run("read_user_source_url", {"url": PAGE_URL})
         assert not result["ok"] and "private-info" not in str(result)
-    assert fetch.call_count == 6 and "次数" in result["message"]
+    assert fetch.call_count == 10 and "次数" in result["message"]
     assert not desk.run("unknown", {})["ok"]
+
+
+def test_reference_desk_allows_same_repository_documents_and_sources(monkeypatch):
+    body = ("# Reference implementation\n" + "protocol fields documented here " * 8).encode()
+    fetch = Mock(return_value=body)
+    monkeypatch.setattr(quote_transport, "_get", fetch)
+    monkeypatch.setattr(
+        "quantide.service.source_references.validate_public_url",
+        lambda target: "93.184.216.34",
+    )
+    desk = ReferenceDesk(approved_urls=("https://github.com/org/repo",))
+    for url in (
+        "https://github.com/org/repo",
+        "https://github.com/org/repo/tree/main/src",
+        "https://raw.githubusercontent.com/org/repo/main/README.md",
+        "https://api.github.com/repos/org/repo/contents/src",
+    ):
+        result = desk.run("read_user_source_url", {"url": url})
+        assert result["ok"], (url, result)
+        assert "Reference implementation" in result["untrusted_text"]
+        assert "protocol fields documented here" in result["untrusted_text"]
+    for url in (
+        "https://github.com/org/other",
+        "https://raw.githubusercontent.com/other/repo/main/a.py",
+        "https://api.github.com/repos/org/other/contents/",
+        "https://evil.example/a",
+        "https://github.com/org/repo/../other",
+        "https://raw.githubusercontent.com/org/repo/main/../other/a.py",
+        "https://api.github.com/repos/org/repo/contents/../../other",
+    ):
+        result = desk.run("read_user_source_url", {"url": url})
+        assert not result["ok"], (url, result)
+        assert "确认" in result["message"] or "资料" in result["message"]
+    assert fetch.call_count == 4
+
+
+def test_reference_desk_allows_same_host_directory_only(monkeypatch):
+    body = ("{\"columns\": \"documented reference fields\", \"note\": \"" + "x" * 120 + "\"}").encode()
+    fetch = Mock(return_value=body)
+    monkeypatch.setattr(quote_transport, "_get", fetch)
+    monkeypatch.setattr(
+        "quantide.service.source_references.validate_public_url",
+        lambda target: "93.184.216.34",
+    )
+    desk = ReferenceDesk(approved_urls=("https://docs.example.com/api/index.html",))
+    allowed = desk.run("read_user_source_url", {"url": "https://docs.example.com/api/bars.html"})
+    assert allowed["ok"] and "documented reference fields" in allowed["untrusted_text"]
+    for url in (
+        "https://docs.example.com/admin/secret",
+        "https://evil.example/api/bars.html",
+        "https://docs.example.org/api/bars.html",
+        "https://docs.example.com/api/../admin/secret",
+    ):
+        assert not desk.run("read_user_source_url", {"url": url})["ok"], url
+    assert fetch.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"import json\n\nUPSTREAM_URL = 'https://api.example.com/quotes'\n" + b"# field notes\n" * 8,
+        b'{"name": "contents", "entries": [{"name": "quotes.py", "type": "file"}], '
+        b'"path": "src/quotes.py", "note": "upstream snapshot field protocol reference"}\n',
+    ],
+)
+def test_reference_desk_reads_non_html_payloads_without_heading_markup(monkeypatch, payload):
+    fetch = Mock(return_value=payload)
+    monkeypatch.setattr(quote_transport, "_get", fetch)
+    monkeypatch.setattr(
+        "quantide.service.source_references.validate_public_url",
+        lambda target: "93.184.216.34",
+    )
+    url = "https://raw.githubusercontent.com/org/repo/main/src/quotes.py"
+    desk = ReferenceDesk(approved_urls=("https://github.com/org/repo",))
+    result = desk.run("read_user_source_url", {"url": url})
+    assert result["ok"], result
+    expected = " ".join(payload.decode("utf-8", errors="replace").split())[:12000]
+    assert result["untrusted_text"] == expected
+    assert fetch.call_count == 1
 
 
 def test_json_wire_sample_and_bad_repair_do_not_replace_good_draft(profile, monkeypatch):
