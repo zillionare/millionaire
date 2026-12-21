@@ -132,19 +132,7 @@ def maintain_data() -> MaintenanceResult:
             status="completed",
         )
 
-    completed = 0
-    skipped = 0
-    paused = ""
-    for window in windows[:MAX_BACKFILL_WINDOWS_PER_RUN]:
-        outcome = _run_backfill_window(window)
-        if outcome == "ok":
-            completed += 1
-            continue
-        if outcome == "skip":
-            skipped += 1
-            continue
-        paused = outcome
-        break
+    completed, skipped, paused = _run_backfill_windows(windows)
     if completed:
         _trigger_factor_refresh()
     processed = completed + skipped
@@ -167,6 +155,21 @@ def maintain_data() -> MaintenanceResult:
         remaining_windows=remaining,
         reason_code=reason_code,
     )
+
+
+def _run_backfill_windows(windows: list[BackfillWindow]) -> tuple[int, int, str]:
+    completed = skipped = 0
+    paused = ""
+    for window in windows[:MAX_BACKFILL_WINDOWS_PER_RUN]:
+        outcome = _run_backfill_window(window)
+        if outcome == "ok":
+            completed += 1
+        elif outcome == "skip":
+            skipped += 1
+        else:
+            paused = outcome
+            break
+    return completed, skipped, paused
 
 
 def _deferred_gap_summary() -> str:
@@ -654,7 +657,7 @@ def _run_backfill_window(window: BackfillWindow) -> str:
     if decision is BudgetDecision.DELAY:
         return "rate_limited"
     task = data_sync_service.create_task(_build_backfill_sync_params(window))
-    ran = data_sync_service.run(task.task_id)
+    ran = data_sync_service.run(task.task_id, background=True)
     # An upgrade window always re-reads stored rows for verification, whether the
     # task reported success (a source that returned NULL limits) or failure (a
     # transient stop that may have written only part).  The failed task's own

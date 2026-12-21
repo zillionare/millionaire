@@ -8,6 +8,7 @@ from unittest.mock import patch
 from quantide.service.data_sync import (
     DataSyncService,
     SyncParams,
+    _lower_background_priority,
     _month_end_snapshots,
 )
 
@@ -35,6 +36,29 @@ def test_sync_params_round_trip():
     assert restored.start_date == params.start_date
     assert restored.end_date == params.end_date
     assert restored.index_codes == params.index_codes
+
+
+def test_lower_background_priority_is_best_effort_and_once(monkeypatch):
+    import quantide.service.data_sync as module
+
+    calls: list[int] = []
+    monkeypatch.setattr(module.os, "name", "posix", raising=False)
+    monkeypatch.setattr(module.os, "nice", lambda value: calls.append(value) or 5)
+    monkeypatch.setattr(module, "_BACKGROUND_PRIORITY_APPLIED", False)
+
+    assert _lower_background_priority() is True
+    assert _lower_background_priority() is True
+    assert calls == [5]
+
+
+def test_lower_background_priority_ignores_permission_error(monkeypatch):
+    import quantide.service.data_sync as module
+
+    monkeypatch.setattr(module.os, "name", "posix", raising=False)
+    monkeypatch.setattr(module.os, "nice", lambda _value: (_ for _ in ()).throw(PermissionError()))
+    monkeypatch.setattr(module, "_BACKGROUND_PRIORITY_APPLIED", False)
+
+    assert _lower_background_priority() is False
 
 
 def test_task_lifecycle_is_persisted(db):

@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime
 import inspect
 import json
+import os
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -58,6 +59,31 @@ from quantide.service.minute_backfill import (
 
 #: 同步进度主题
 SYNC_PROGRESS_TOPIC = "data_sync_progress"
+
+_BACKGROUND_PRIORITY_LOCK = threading.Lock()
+_BACKGROUND_PRIORITY_APPLIED = False
+
+
+def _lower_background_priority(increment: int = 5) -> bool:
+    """Best-effort lower priority for the dedicated background sync worker.
+
+    The service runs scheduled synchronization in a background thread. POSIX
+    ``nice`` is process-scoped on some platforms, so apply it once and never
+    accumulate a larger penalty on every retry. Failure to change priority must
+    not make a data task fail. Windows has no portable equivalent here.
+    """
+    global _BACKGROUND_PRIORITY_APPLIED
+    if os.name == "nt":
+        return False
+    with _BACKGROUND_PRIORITY_LOCK:
+        if _BACKGROUND_PRIORITY_APPLIED:
+            return True
+        try:
+            os.nice(increment)
+        except (AttributeError, OSError):
+            return False
+        _BACKGROUND_PRIORITY_APPLIED = True
+        return True
 
 
 @dataclass
@@ -323,7 +349,7 @@ class DataSyncService:
         self._cancel.set()
         return True
 
-    def run(self, task_id: str) -> bool:
+    def run(self, task_id: str, *, background: bool = False) -> bool:
         """执行一个同步任务（同步调用）。
 
         Args:
@@ -332,6 +358,8 @@ class DataSyncService:
         Returns:
             bool: 是否成功完成。
         """
+        if background:
+            _lower_background_priority()
         task = self.get_task(task_id)
         if task is None:
             return False
@@ -569,11 +597,7 @@ class DataSyncService:
         completes so the verification (not a raised exception) decides what is
         resolved versus a visible gap.
         """
-        from quantide.config.settings import get_data_source
-        from quantide.data.coverage import require_date_coverage
-        from quantide.data.fetchers.registry import get_data_fetcher
-        from quantide.data.models.daily_bars import _invalid_adjustment_rows
-        from quantide.service.data_gaps import DataGapStore, record_data_gap
+        from quantide.service.data_gaps import DataGapStore
 
         if not refetch:
             return
@@ -582,28 +606,9 @@ class DataSyncService:
             for record in DataGapStore().active()
             if record.dataset == "daily_bars" and record.asset
         }
-        frame, errors = get_data_fetcher().fetch_bars_ext(refetch)
-        other_errors = [error for error in errors if str(error[0]) != "adj_factor"]
-        invalid = _invalid_adjustment_rows(frame)
-        if other_errors:
-            raise RuntimeError(f"日线字段补齐失败: {other_errors}")
-        for row in invalid.itertuples(index=False):
-            day = pd.Timestamp(row.date).date()
-            record_data_gap(
-                dataset="daily_bars",
-                start=day,
-                end=day,
-                asset=str(row.asset),
-                reason_code="missing_adj_factor",
-                source=get_data_source(),
-                retryable=True,
-            )
-        if not invalid.empty:
-            frame = frame.loc[~frame.index.isin(invalid.index)].copy()
+        frame, covered = DataSyncService._prepare_daily_refetch(refetch)
         if frame.empty:
             return
-        covered = {pd.Timestamp(value).date() for value in frame["date"].tolist()}
-        require_date_coverage(frame, covered, "daily_bars")
         repaired = _sanitize_refetch_frame(daily_bars, frame, covered)
         if repaired is not None and len(repaired):
             daily_bars.append_data(repaired)
@@ -619,6 +624,31 @@ class DataSyncService:
                     end=day,
                     asset=str(row.asset),
                 )
+
+    @staticmethod
+    def _prepare_daily_refetch(
+        refetch: list[datetime.date],
+    ) -> tuple[pd.DataFrame, set[datetime.date]]:
+        """Fetch and validate an explicit daily-bar refetch before upserting it."""
+        from quantide.config.settings import get_data_source
+        from quantide.data.coverage import require_date_coverage
+        from quantide.data.fetchers.registry import get_data_fetcher
+        from quantide.data.models.daily_bars import _invalid_adjustment_rows
+        from quantide.service.data_gaps import record_adjustment_gaps
+
+        frame, errors = get_data_fetcher().fetch_bars_ext(refetch)
+        other_errors = [error for error in errors if str(error[0]) != "adj_factor"]
+        invalid = _invalid_adjustment_rows(frame)
+        if other_errors:
+            raise RuntimeError(f"日线字段补齐失败: {other_errors}")
+        record_adjustment_gaps(invalid.itertuples(index=False), source=get_data_source())
+        if not invalid.empty:
+            frame = frame.loc[~frame.index.isin(invalid.index)].copy()
+        if frame.empty:
+            return frame, set()
+        covered = {pd.Timestamp(value).date() for value in frame["date"].tolist()}
+        require_date_coverage(frame, covered, "daily_bars")
+        return frame, covered
 
     @staticmethod
     def _dataset_available(dataset: str) -> bool:

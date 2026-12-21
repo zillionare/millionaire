@@ -271,6 +271,21 @@ def record_data_gap(
     return record
 
 
+def record_adjustment_gaps(rows: Any, *, source: str) -> None:
+    """Persist one asset/date gap for every invalid adjustment-factor row."""
+    for row in rows:
+        day = row.date.date() if hasattr(row.date, "date") else row.date
+        record_data_gap(
+            dataset="daily_bars",
+            start=day,
+            end=day,
+            asset=str(row.asset),
+            reason_code="missing_adj_factor",
+            source=source,
+            retryable=True,
+        )
+
+
 def resolve_data_gap(
     *,
     dataset: str,
