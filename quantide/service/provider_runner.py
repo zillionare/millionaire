@@ -99,19 +99,12 @@ def scrub_environment() -> None:
 
 
 def _prepare_child(payload: dict[str, Any]) -> None:
-    """Scrub sample env, bind the caller's profile, then isolate the cwd.
-
-    The spawned child does not inherit the parent's in-process config-directory
-    override, so it is passed explicitly; without it a web discovery would scan
-    the developer's real profile instead of the active one.
-    """
+    """Scrub sample env and bind the caller's profile (the child cannot inherit it)."""
     from quantide.config.paths import set_app_config_dir_override
 
     scrub_environment()
-    config_home = str(payload.get("config_home") or "").strip()
-    if config_home:
+    if config_home := str(payload.get("config_home") or "").strip():
         set_app_config_dir_override(config_home)
-    apply_environment(payload.get("provider_env"))
 
 
 # ---------------------------------------------------------------------------
@@ -129,6 +122,12 @@ def _resolve_child_provider(provider_id_or_path: str, directory: str | None) -> 
         path = candidate.resolve()
         return load_provider(path, source_hash_for(path))
     return discover_providers(directory).get(provider_id_or_path)
+
+
+def _apply_child_provider_env(payload: dict[str, Any], provider: Any) -> None:
+    """Inject only the credentials the resolved provider declared in its contract."""
+    values = payload.pop("provider_env", None)
+    apply_environment(values, allowed=getattr(provider, "env_requirements", ()) or ())
 
 
 def _mount_provider_private_site(provider: str) -> None:
@@ -178,12 +177,12 @@ def _produce_inside(payload: dict[str, Any]) -> dict[str, Any]:
             "message": f"找不到 Provider：{payload['provider']}",
         }
     meta = provider_metadata(provider).as_dict()
+    _apply_child_provider_env(payload, provider)
+    if (blocked := missing_environment_error(provider, meta)) is not None:
+        return blocked
     from quantide.data.datasets.ports import effective_capabilities
 
     effective = effective_capabilities(provider.capabilities, provider.unavailable_reasons)
-    blocked = missing_environment_error(provider, meta)
-    if blocked is not None:
-        return blocked
     # Static scan (Step 1) still runs first; a hit refuses before any data.
     scan = scan_file(provider.path)
     if not scan.ok:
@@ -638,16 +637,21 @@ def _verify_artifacts(plan: list[dict[str, Any]], produced: list[dict[str, Any]]
     return None
 
 
-def _payload(provider: str | None, directory: str | Path | None) -> dict[str, Any]:
+def _payload(
+    provider: str | None, directory: str | Path | None, *, with_env: bool = True
+) -> dict[str, Any]:
     from quantide.config.paths import get_app_config_dir
-    from quantide.config.settings import provider_environment
 
-    return {
+    payload: dict[str, Any] = {
         "provider": provider,
         "directory": None if directory is None else str(Path(directory).expanduser().absolute()),
         "config_home": str(Path(get_app_config_dir()).expanduser().absolute()),
-        "provider_env": provider_environment(),
     }
+    if with_env:
+        from quantide.config.settings import provider_environment
+
+        payload["provider_env"] = provider_environment()
+    return payload
 
 
 def _finish(outcome: Any) -> IsolatedOutcome:
@@ -690,7 +694,7 @@ def _run_compare(
     boundary_record: str | None = None,
 ) -> IsolatedOutcome:
     payload = {
-        **_payload(None, None),
+        **_payload(None, None, with_env=False),
         "provider_id": provider_id,
         "metadata": metadata,
         "shards": shards or [],
@@ -857,7 +861,7 @@ def run_provider_discovery(
     return _finish(
         run_isolated(
             _discovery_child,
-            _payload(None, directory),
+            _payload(None, directory, with_env=False),
             timeout=timeout,
             memory_bytes=memory_bytes,
             cancel=cancel,
@@ -928,19 +932,29 @@ def _bind_data_home(value: Any) -> str:
     return text
 
 
+def _prepare_sync_env(payload: dict[str, Any]) -> dict[str, Any] | None:
+    from quantide.data.datasets.discovery import provider_metadata
+
+    provider = _resolve_child_provider(payload["provider"], payload.get("directory"))
+    if provider is None:
+        return None
+    _apply_child_provider_env(payload, provider)
+    return missing_environment_error(provider, provider_metadata(provider).as_dict())
+
+
 def _sync_child(payload: dict[str, Any]) -> dict[str, Any]:
     """Import the provider, run the gated sync and return a plain plan.
 
-    The child performs the registration, current-fingerprint and enable-key
-    checks and does the actual reads/writes. The parent receives only the
-    serialised ``SyncPlan`` or a classified refusal; no provider object,
-    callable or module crosses the boundary.
+    The child verifies registration, current fingerprint and enable keys; the
+    parent receives only the serialised ``SyncPlan`` or a classified refusal.
     """
     from quantide.data.datasets.registry import ProviderRegistryError
     from quantide.service.provider_sync import SyncRefused, sync_provider
 
     _prepare_child(payload)
     _mount_provider_private_site(payload["provider"])
+    if (blocked := _prepare_sync_env(payload)) is not None:
+        return blocked
     data_home = _bind_data_home(payload.get("data_home"))
     with isolated_cwd():
         try:

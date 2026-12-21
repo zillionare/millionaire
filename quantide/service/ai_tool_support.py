@@ -67,10 +67,6 @@ def prepare_isolated_worker(payload: dict[str, Any]) -> None:
         from quantide.config.paths import get_app_db_path
 
         db.init(get_app_db_path())
-    from quantide.config.settings import provider_environment
-
-    for name, value in provider_environment().items():
-        os.environ.setdefault(name, value)
 
 
 def run_process(

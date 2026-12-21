@@ -20,6 +20,7 @@ SESSION_STATUSES = {
     "failed",
     "completed",
     "awaiting_confirmation",
+    "awaiting_input",
 }
 #: Workbench artifact families; a session keeps its kind for its whole life.
 ARTIFACT_KINDS = {"factor", "data_provider", "quote_provider", "strategy"}

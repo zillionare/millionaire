@@ -475,15 +475,29 @@ def _assess_factor(
     return _factor_summary(scoped_daily, local_error, state, delisted_assets=delisted)
 
 
-def _preview_inside(payload: Mapping[str, Any], data_home: str) -> dict[str, Any]:
+def _prepare_preview_provider(
+    payload: dict[str, Any],
+) -> tuple[Any, dict[str, Any]] | dict[str, Any]:
+    """Resolve the provider, apply its declared env only, and validate metadata."""
     from quantide.data.datasets.discovery import provider_metadata
-    from quantide.service.provider_runner import _resolve_child_provider
+    from quantide.data.datasets.provider_env import missing_environment_error
+    from quantide.service.provider_runner import _apply_child_provider_env, _resolve_child_provider
 
     provider = _resolve_child_provider(payload["provider"], payload.get("directory"))
     if provider is None:
         message = f"找不到 Provider：{payload['provider']}"
         return {"status": "error", "code": "invalid_request", "message": message}
+    _apply_child_provider_env(payload, provider)
     metadata = provider_metadata(provider).as_dict()
+    blocked = missing_environment_error(provider, metadata)
+    return blocked if blocked is not None else (provider, metadata)
+
+
+def _preview_inside(payload: dict[str, Any], data_home: str) -> dict[str, Any]:
+    prepared = _prepare_preview_provider(payload)
+    if isinstance(prepared, dict):
+        return prepared
+    provider, metadata = prepared
     old_daily, local_error = _local_daily(data_home)
     try:
         coverage, coverage_requests = _assess_coverage(provider)

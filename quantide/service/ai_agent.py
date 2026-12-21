@@ -43,7 +43,9 @@ from quantide.service.ai_progress import (
 from quantide.service.ai_protocol import tool_call_parts as _tool_call_parts
 from quantide.service.ai_provider_context import (
     REALTIME_GUIDANCE,
+    missing_env_names,
     no_comparable_rows,
+    provider_secrets_url,
     realtime_request,
 )
 from quantide.service.ai_quote_selection import quote_arguments, replacement_pending
@@ -321,11 +323,38 @@ _PROVIDER_BLOCKING_CODES = frozenset(
 )
 
 
+def _missing_env_state(state: _RoundState, result: dict[str, Any]) -> dict[str, Any]:
+    """Enter awaiting_input without spending a repair round or marking failure."""
+    names = missing_env_names(result)
+    url = provider_secrets_url(names)
+    detail = str(result.get("message") or "").strip()
+    listed = "、".join(names) if names else "（未返回具体变量名）"
+    note = f"{detail}。" if detail and names and all(name in detail for name in names) else ""
+    content = (
+        f"风洞未能开始有效校验：缺少数据源凭证 {listed}，已停止本轮而不消耗自动修复轮次。"
+        f"{note}"
+        f"请点击前往设置页填写凭证：[前往设置自定义数据源凭证]({url})。"
+        "保存后请回到本会话回复“已保存”（也可以点下方按钮），我会自动带上最新凭证继续校验。"
+        "请勿在对话中发送 token 或密码明文。"
+    )
+    return _finish_state(state, "awaiting_input", content)
+
+
+def _invalid_wind_message(result: dict[str, Any]) -> str:
+    return (
+        "风洞未能给出有效结论，已停止本轮而不消耗自动修复轮次。"
+        f"{_provider_failure_note(result)}"
+        "请核对数据或配置后再让我继续。"
+    )
+
+
 def _provider_wind_error(
     state: _RoundState, result: dict[str, Any], arguments: dict[str, Any]
 ) -> dict[str, Any] | None:
     """Repair runtime provider failures; stop early on environment/config blockers."""
     code = str(result.get("code") or "")
+    if code == "missing_env":
+        return _missing_env_state(state, result)
     if code in _PROVIDER_BLOCKING_CODES:
         return _fail_state(
             state,
@@ -358,9 +387,28 @@ def _provider_minor_diff(
     return None
 
 
+def _needs_missing_env(state: _RoundState, result: dict[str, Any]) -> bool:
+    return result.get("code") == "missing_env" and state.profile.kind in {
+        "data_provider",
+        "quote_provider",
+    }
+
+
+def _maybe_auto_study(state: _RoundState) -> None:
+    """Run the profile's follow-up tool once while the per-round tool budget lasts."""
+    if (
+        state.profile.followup_tool
+        and not state.ic_done
+        and state.used_steps < state.config.max_tool_steps
+    ):
+        _auto_study(state, state.active_factor_id)
+
+
 def _wind_followup(
     state: _RoundState, result: dict[str, Any], arguments: dict[str, Any]
 ) -> dict[str, Any] | None:
+    if _needs_missing_env(state, result):
+        return _missing_env_state(state, result)
     if (
         state.profile.kind == "data_provider"
         and result.get("status") == "FAIL"
@@ -371,20 +419,10 @@ def _wind_followup(
         if state.profile.kind == "data_provider":
             return _provider_wind_error(state, result, arguments)
         # Load/syntax/env failure: not a strategy finding, so no repair budget is spent.
-        return _fail_state(
-            state,
-            "风洞未能给出有效结论，已停止本轮而不消耗自动修复轮次。"
-            f"{_provider_failure_note(result)}"
-            "请核对数据或配置后再让我继续。",
-        )
+        return _fail_state(state, _invalid_wind_message(result))
     state.active_factor_id = state.profile.active_id(result, arguments) or state.active_factor_id
     if result.get("status") == "PASS":
-        if (
-            state.profile.followup_tool
-            and not state.ic_done
-            and state.used_steps < state.config.max_tool_steps
-        ):
-            _auto_study(state, state.active_factor_id)
+        _maybe_auto_study(state)
         return None
     if state.profile.kind == "strategy" and result["status"] == "INCONCLUSIVE":
         reason = next(

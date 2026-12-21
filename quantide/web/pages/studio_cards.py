@@ -60,6 +60,7 @@ def status_badge(item: dict[str, Any]) -> Span:
         "passed": "通过",
         "INCONCLUSIVE": "证据不足",
         "running": "进行中",
+        "waiting": "待配置凭证",
     }.get(status, status)
     return Span(label or "—", cls="rounded-full px-2 py-0.5 text-xs bg-gray-100 text-gray-600")
 
@@ -600,6 +601,36 @@ def error_note(item: dict[str, Any]) -> Any:
     return P(str(item["message"]), cls="mt-1 text-xs text-red-700")
 
 
+_SECRETS_SETTINGS_URL = "/system/datasource/#provider-secrets"
+
+
+def _missing_env_url(item: dict[str, Any]) -> str:
+    url = str(item.get("settings_url") or "").strip()
+    if url:
+        return url
+    return _SECRETS_SETTINGS_URL if item.get("code") == "missing_env" else ""
+
+
+def missing_env_note(item: dict[str, Any]) -> Any:
+    """Direct the trader to the prefilled credential settings page."""
+    settings_url = _missing_env_url(item)
+    if not settings_url:
+        return None
+    names = [str(name) for name in item.get("missing_env") or [] if str(name).strip()]
+    listed = "、".join(names) or "所需凭证"
+    message = f"缺少数据源凭证：{listed}。请前往设置页填写，保存后回到本会话回复“已保存”。"
+    return Div(
+        P(message, cls="mt-2 text-xs text-amber-800"),
+        A(
+            "前往配置凭证 →",
+            href=settings_url,
+            cls="q-btn q-btn--sm q-btn--ghost mt-2",
+            data_missing_env_link="1",
+        ),
+        cls="mt-2",
+    )
+
+
 def card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) -> Any:
     stage = str(item.get("stage") or "")
     title = str(item.get("title") or stage)
@@ -624,16 +655,32 @@ def card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) 
         children.append(error_note(item))
         children.append(orthogonality(item))
         children.append(coverage_note(item))
+    if stage == "wind_tunnel":
+        children.append(missing_env_note(item))
     if stage in {"register", "sync", "backtest", "mapping"}:
         children.append(detail_rows(item))
-    if stage in {"wind_tunnel", "repair", "register", "sync", "backtest"}:
-        for diagnostic in item.get("diagnostics") or []:
-            children.append(
-                P(
-                    f"{diagnostic.get('code')}: {diagnostic.get('message')}",
-                    cls="mt-1 text-xs text-gray-600",
-                )
-            )
+    children.extend(_diagnostic_notes(item, stage))
+    children.extend(_study_and_budget(item, stage, index))
+    if stage == "preset":
+        children.append(preset_section(item))
+    children.append(card_actions(item, session_id, factor_id))
+    return Div(*children, cls="rounded-xl border border-gray-100 bg-white p-4 shadow-sm")
+
+
+def _diagnostic_notes(item: dict[str, Any], stage: str) -> list[Any]:
+    if stage not in {"wind_tunnel", "repair", "register", "sync", "backtest"}:
+        return []
+    return [
+        P(
+            f"{diagnostic.get('code')}: {diagnostic.get('message')}",
+            cls="mt-1 text-xs text-gray-600",
+        )
+        for diagnostic in item.get("diagnostics") or []
+    ]
+
+
+def _study_and_budget(item: dict[str, Any], stage: str, index: int) -> list[Any]:
+    children: list[Any] = []
     if stage == "study":
         children.append(study_universe(item, index))
         children.append(ic_missing(item))
@@ -641,10 +688,7 @@ def card(item: dict[str, Any], session_id: str, factor_id: str, index: int = 0) 
         children.append(orthogonality(item))
     if stage in {"wind_tunnel", "repair", "study"}:
         children.append(budget_note(item))
-    if stage == "preset":
-        children.append(preset_section(item))
-    children.append(card_actions(item, session_id, factor_id))
-    return Div(*children, cls="rounded-xl border border-gray-100 bg-white p-4 shadow-sm")
+    return children
 
 
 def coverage_note(item: dict[str, Any]) -> Any:

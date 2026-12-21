@@ -48,6 +48,11 @@ from quantide.web.pages.provider_panel import (
     provider_panel,
 )
 from quantide.web.pages.system._flash import flash_banner, flash_banners
+from quantide.web.pages.system._provider_secrets import (
+    delete_secret_submission,
+    provider_secrets_card,
+    save_secret_submission,
+)
 from quantide.web.theme import AppTheme
 
 # 定义子路由应用
@@ -258,6 +263,7 @@ def _render_page(
         ),
         *flashes,
         Div(_build_config_card(config, viewer_is_admin=viewer_is_admin), cls="mb-6"),
+        provider_secrets_card(req, viewer_is_admin=viewer_is_admin),
         Div(provider_panel(listing), cls="mb-6", data_provider_section="1"),
         cls="max-w-4xl mx-auto p-4 md:p-8",
     )
@@ -335,6 +341,43 @@ async def connect_provider(req: Request) -> Any:
         success_message=None if failed else message,
         error_message=message if failed else None,
         listing=listing,
+    )
+
+
+@rt("/secrets/save", methods=["POST"])
+async def save_provider_secret(req: Request) -> Any:
+    """Batch or single save of generic custom data-source credentials."""
+    from quantide.service.background import run_blocking
+    from quantide.web.pages.system._auth import require_admin
+
+    denied = require_admin(req)
+    if denied is not None:
+        return denied
+    form = await req.form()
+    saved, error = save_secret_submission(form)
+    config = await run_blocking(_load_datasource_config)
+    listing = await run_blocking(provider_listing)
+    success = "已保存凭证：" + "、".join(saved) if saved else None
+    return _render_page(
+        req, config, success_message=success, error_message=error or None, listing=listing
+    )
+
+
+@rt("/secrets/delete", methods=["POST"])
+async def delete_provider_secret(req: Request) -> Any:
+    """Delete one saved generic custom data-source credential."""
+    from quantide.service.background import run_blocking
+    from quantide.web.pages.system._auth import require_admin
+
+    denied = require_admin(req)
+    if denied is not None:
+        return denied
+    form = await req.form()
+    message, error = delete_secret_submission(form)
+    config = await run_blocking(_load_datasource_config)
+    listing = await run_blocking(provider_listing)
+    return _render_page(
+        req, config, success_message=message or None, error_message=error or None, listing=listing
     )
 
 

@@ -496,7 +496,7 @@ def test_provider_environment_blocker_stops_without_spending_repair(studio_db, m
                 "source_hash": "hash1",
                 "smoke_check": {"passed": True},
             },
-            {"ok": False, "code": "missing_env", "message": "缺少环境变量 MY_TOKEN"},
+            {"ok": False, "code": "missing_env", "missing_env": ["MY_TOKEN"]},
         ]
     )
     monkeypatch.setattr(ai_agent, "_execute", executor)
@@ -511,8 +511,9 @@ def test_provider_environment_blocker_stops_without_spending_repair(studio_db, m
     finally:
         ai_agent._TRANSPORTS.pop(session_id, None)
 
-    assert result["status"] == "failed"
+    assert result["status"] == "awaiting_input"
     assert "不消耗自动修复轮次" in result["content"]
+    assert "/system/datasource/?secret_names=MY_TOKEN#provider-secrets" in result["content"]
     assert "插件文件" not in result["content"] and "worker" not in result["content"]
     assert [name for name, _ in executor.calls] == [
         "write_provider_plugin",

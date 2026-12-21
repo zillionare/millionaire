@@ -97,7 +97,9 @@ def read_user_page(monkeypatch, url=PAGE_URL):
     desk = ReferenceDesk(approved_urls=(url,))
     detail = desk.run("read_user_source_url", {"url": url})
     assert detail["ok"] and "fixture-only" in detail["untrusted_text"]
-    assert "bad()" not in str(detail) and "install-external-package" not in str(detail)
+    # Script blocks are stripped; <pre> code blocks from repository docs are
+    # retained as untrusted reference so the model can read upstream examples.
+    assert "bad()" not in str(detail) and "install-external-package" in detail["untrusted_text"]
     assert fetch.call_count == 1
     return desk, detail["document"]
 

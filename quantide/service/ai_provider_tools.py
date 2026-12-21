@@ -21,6 +21,7 @@ from typing import Any
 from quantide.config.paths import get_app_config_dir
 from quantide.data.datasets.provider_envs import RESERVED_PROVIDER_IDS
 from quantide.data.datasets.registry import provider_dir
+from quantide.service.ai_provider_context import missing_env_names
 from quantide.service.ai_tool_support import (
     ARTIFACT_ID,
     AIToolError,
@@ -275,8 +276,23 @@ def write_provider_plugin(
     }
 
 
+def _apply_declared_environment(payload: dict[str, Any]) -> None:
+    """Inject only the credentials the target provider declared in its contract."""
+    from quantide.config.settings import provider_environment
+    from quantide.data.datasets.discovery import discover_providers
+    from quantide.data.datasets.provider_env import apply_environment
+
+    provider_id = str(payload.get("provider_id") or "")
+    provider = discover_providers(payload.get("directory")).get(provider_id)
+    if provider is None:
+        return
+    required = tuple(getattr(provider, "env_requirements", ()) or ())
+    apply_environment(provider_environment(required), allowed=required)
+
+
 def _check_worker(payload: dict[str, Any]) -> dict[str, Any]:
     prepare_isolated_worker(payload)
+    _apply_declared_environment(payload)
     from quantide.data.datasets.discovery import discover_providers
     from quantide.data.datasets.registry import ProviderRegistryError
     from quantide.service.provider_service import check_provider
@@ -297,6 +313,7 @@ def _check_worker(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _register_worker(payload: dict[str, Any]) -> dict[str, Any]:
     prepare_isolated_worker(payload)
+    _apply_declared_environment(payload)
     from quantide.service.provider_service import register_provider
 
     outcome = register_provider(
@@ -311,6 +328,7 @@ def _register_worker(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _sync_worker(payload: dict[str, Any]) -> dict[str, Any]:
     prepare_isolated_worker(payload)
+    _apply_declared_environment(payload)
     from quantide.service.provider_sync import sync_provider
 
     plan = sync_provider(
@@ -445,6 +463,7 @@ def _check_summary(report: dict[str, Any]) -> dict[str, Any]:
         "minor_only": minor_only,
         "difference_summary": difference_summary,
         "diagnostics": diagnostics,
+        "missing_env": missing_env_names({"diagnostics": diagnostics}),
         "warnings": warnings,
         "report": report,
     }

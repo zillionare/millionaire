@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from fasthtml.common import A, Div, Form, Input, P
+from fasthtml.common import Button as ActionButton
 from starlette.requests import Request
 from starlette.responses import RedirectResponse
 from starlette.responses import Response as StarletteResponse
@@ -66,9 +68,60 @@ def provider_session_id(
     return provider_id, None
 
 
+def provider_missing_env_panel(
+    session: dict[str, Any], cards: list[dict[str, Any]], running: bool
+) -> Any:
+    """Offer a one-click deep link + continue button while awaiting credentials."""
+    if running or str(session.get("status") or "") != "awaiting_input":
+        return None
+    settings_url = ""
+    names: list[str] = []
+    for card in reversed(cards):
+        if not isinstance(card, dict) or str(card.get("code") or "") != "missing_env":
+            continue
+        settings_url = str(card.get("settings_url") or "").strip()
+        names = [str(name) for name in card.get("missing_env") or [] if str(name).strip()]
+        break
+    from quantide.service.ai_provider_context import provider_secrets_url
+
+    settings_url = settings_url or provider_secrets_url(names)
+    listed = "、".join(names) if names else "所需凭证"
+    session_id = str(session.get("session_id") or "")
+    form = (
+        Form(
+            Input(type="hidden", name="message", value="已保存"),
+            ActionButton("已保存，继续校验", type="submit", cls="q-btn q-btn--sm"),
+            action=f"/factors/studio/sessions/{session_id}/messages",
+            method="post",
+            cls="mt-2 inline-flex",
+        )
+        if session_id
+        else None
+    )
+    return Div(
+        P(
+            f"等待配置数据源凭证：{listed}。请在设置页保存后回到本会话继续校验。",
+            cls="text-sm text-amber-900",
+        ),
+        Div(
+            A(
+                "前往配置凭证 →",
+                href=settings_url,
+                cls="q-btn q-btn--sm q-btn--ghost",
+                data_missing_env_link="1",
+            ),
+            form,
+            cls="mt-3 flex flex-wrap items-center gap-2",
+        ),
+        cls="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-4",
+        data_missing_env_panel="1",
+    )
+
+
 __all__ = [
     "is_data_provider",
     "provider_kind",
+    "provider_missing_env_panel",
     "provider_session_id",
     "provider_status",
     "session_provider_id",

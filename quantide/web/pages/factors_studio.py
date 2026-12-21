@@ -69,6 +69,7 @@ from quantide.web.pages.studio_provider_accept import (
     accept_differences_response,
     provider_accept_panel,
 )
+from quantide.web.pages.studio_provider_common import provider_missing_env_panel
 from quantide.web.pages.studio_provider_connect import (
     provider_connect_panel,
     register_provider_routes,
@@ -513,6 +514,7 @@ def _conversation_content(session: dict[str, Any], sidebar_version: str = "") ->
         _continue_repair(session, cards, running, messages),
         provider_accept_panel(session, cards, running),
         provider_connect_panel(session, cards, running),
+        provider_missing_env_panel(session, cards, running),
         url_confirmation_panel(session),
         quote_view,
         cls="pb-2",

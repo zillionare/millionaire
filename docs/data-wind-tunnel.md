@@ -6,9 +6,11 @@
 
 | 层 | 检查 | 判定 |
 | --- | --- | --- |
-| **L1 契约** | 列名、dtype、主键唯一、空结果带标准列、`*_status` 取值合法且与空值一致、价格/`adjust` 为正（`down_limit` 除外）、`volume`/`amount ≥ 0`、额外列放行（建议按主键排序，不作为 L1 拒检项） | 违规即 `FAIL` |
-| **L2 样本比对** | 只在“样本集 ∩ 声明覆盖范围”内逐行逐字段比较 | 有差异即 `FAIL`；交集不足即 `INCONCLUSIVE` |
+| **L1 契约** | 7 个分数据集方法均已实现；列名、dtype、主键唯一、空结果带标准列、`status` 取值合法且与空值一致、价格/`adjust` 为正（`down_limit` 除外）、`volume`/`amount ≥ 0`；5 个必需数据集齐全，可选数据集不可用时返回标准空表并填报 `unavailable_reasons` | 违规即 `FAIL`；缺任一方法判 `invalid_provider_interface` 拒载 |
+| **L2 样本比对** | 只在“样本集 ∩ 声明覆盖范围”内逐行逐字段比较；`adj_factor` 额外做样本期乘性连续性校验（13 只样本股，`r(t)=f_new(t)/f_old(t)`，`max |r(t)/k − 1| ≤ 1e-4`） | 有差异即 `FAIL`；交集不足即 `INCONCLUSIVE` |
 | **L3 不变量与跨周期一致性** | `L3.invariants` 检验 `high ≥ max(open, close)`、`low ≤ min(open, close)`、`down_limit ≤ up_limit`、`adjust > 0`；若同时声明 `bars:1d` 与 `bars:30m`，触发 `L3.minute_daily_consistency`（首根 `open`/末根 `close` 绝对差 ≤ 0.005，30m `high`/`low` 包含于日线范围内，`volume`/`amount` 相对差 ≤ 2%，停牌标注一致） | `L3.invariants` 违反即 `FAIL`；`L3.minute_daily_consistency` 为非阻塞 `WARN`（同样在 CLI/Web/AI `enable`、向导完成页与 30m 报告徽章展示） |
+
+`bars:30m` 与 `st_status` 若在 `unavailable_reasons` 中声明不可用，风洞会调用其方法确认返回合法标准空表后标记 `NOT_APPLICABLE` + 警告，不阻断接入；未声明不可用却返回空表按不通过处理。
 
 ## 容差
 
@@ -17,8 +19,8 @@
 | 价格、涨跌停 | 精确相等（`abs ≤ 1e-9`，不放宽到 0.01 带） |
 | 成交量（手） | 精确相等 |
 | 成交额（千元） | 相对误差 ≤ 1e-6 |
+| 复权因子 | 只比较非空与正负，并校验 13 只样本股乘性连续性（`max |r(t)/k − 1| ≤ 1e-4`） |
 | 名称、拼音 | 不比较 |
-| 复权因子 | 只比较非空与正负，不比较数值 |
 
 价格不放宽到 0.01 元，是因为“被舍入到 1 位小数”正是要检出的缺陷之一。
 
@@ -42,9 +44,9 @@
 
 ## 已知限制
 
-外部接口在停牌日可能不返回行（例如 Tushare `daily` 省略停牌日）。风洞在 L2 缺键检查中排除样本里 `price_status == "suspended"` 的键：停牌日缺行不判缺键，若接口确实返回了该日行则仍照常逐字段比对，停牌行带有价格会在 L1 被拒绝。`bars:1d`/`bars:30m` 的必测 case 因此不再包含 `suspended`/`resumed`。
-
-风洞按声明逐市场并携带样本 `assets` 与起止日期范围请求 Provider；`sec_types` 默认 `("stock",)`，只有声明包含 `index` 时才会请求并比对样本中的指数日线。全量同步时 `assets=()` 表示拉取该市场全部证券。
+- `bars:1d`/`bars:30m` 只接受纯 OHLCVA（`date`/`asset`/`open`/`high`/`low`/`close`/`volume`/`amount`）；复权因子、涨跌停价与 ST 状态是独立数据集，不再混入日线行，也不再有 `price_status="suspended"` 或 `*_status` 列。
+- 风洞按声明逐市场并携带样本 `assets` 与起止日期范围请求 Provider；`sec_types` 默认 `("stock",)`，只有声明包含 `index` 时才会请求并比对样本中的指数日线。全量同步时 `assets=()` 表示拉取该市场全部证券。
+- 凭据只按声明的 `env_requirements` 注入 Provider 子进程；缺失时风洞返回 `missing_env`（携带缺失变量名），AI 工坊据此引导在 `/system/datasource/#provider-secrets` 保存凭证后继续，不消耗修复轮次。
 
 ## 诊断
 
@@ -79,7 +81,7 @@ millionaire sample install --json
 
 ## 防硬编码
 
-- 风洞在隔离子进程运行，Provider 进程的环境与工作目录不含样本路径。
+- 风洞在隔离子进程运行，Provider 进程的环境与工作目录不含样本路径；凭据按 `env_requirements` 最小权限注入，未声明的凭证不可见。
 - L3 当前基于 Provider 返回的样本窗数据校验 `L3.invariants` 与 `L3.minute_daily_consistency`（样本外固定种子抽样规划于后续版本扩展）。
 - AST 静态扫描严格限制 `quantide.*` 导入白名单（`ports` / `schema` / `errors`），拒绝样本路径字面量、超过 50 项的单个字面量集合、相对导入、包属性访问及 `importlib`/`builtins`/`_imp`/`runpy`/`sys.modules`/动态执行绕过（`CHECKER_VERSION = "1.1.0+scan-1.2.0"`），详见[数据集与 Provider](data-providers.md)。
 

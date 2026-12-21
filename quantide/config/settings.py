@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime
 import urllib.parse
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -307,16 +308,29 @@ def get_tushare_token() -> str:
     return str(getattr(state, "tushare_token", "") or "")
 
 
-def provider_environment() -> dict[str, str]:
+def provider_environment(required: Iterable[str] | None = None) -> dict[str, str]:
     """Credentials a provider child may read, passed by value only.
 
-    Providers declare the variable *names* they need.  The framework supplies
-    only values the user already saved in settings, and never logs or persists
-    this mapping.  A missing value stays absent so the wind tunnel can report a
-    configuration blocker instead of calling the upstream API.
+    Providers declare the variable *names* they need in
+    ``ProviderPlugin.env_requirements``.  Values come from the legacy
+    ``TUSHARE_TOKEN`` setting and the generic saved
+    ``provider_secrets.json`` (the latter wins on a name collision).  When
+    ``required`` is given, only those declared names are returned so a child
+    receives the minimum set of credentials it asked for.  The mapping is
+    never logged or persisted, and a missing value stays absent so the wind
+    tunnel can report a configuration blocker before calling the upstream API.
     """
+    from quantide.data.datasets.provider_secrets import load_secrets
+
+    values: dict[str, str] = {}
     token = get_tushare_token().strip()
-    return {"TUSHARE_TOKEN": token} if token else {}
+    if token:
+        values["TUSHARE_TOKEN"] = token
+    values.update(load_secrets())
+    if required is None:
+        return values
+    wanted = {str(name) for name in required}
+    return {name: value for name, value in values.items() if name in wanted}
 
 
 def get_dingtalk_access_token() -> str:

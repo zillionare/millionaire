@@ -15,6 +15,7 @@ _LABELS = {
     "failed": "失败",
     "completed": "已完成",
     "awaiting_confirmation": "待确认网址",
+    "awaiting_input": "待配置凭证",
 }
 
 

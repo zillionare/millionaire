@@ -190,7 +190,7 @@ def _run_scope(cancel: Any) -> IsolatedOutcome:
     return _finish(
         run_isolated(
             _scope_child,
-            _payload(None, None),
+            _payload(None, None, with_env=False),
             timeout=COMPARISON_TIMEOUT_SECONDS,
             memory_bytes=COMPARISON_MEMORY_BYTES,
             cancel=cancel,
