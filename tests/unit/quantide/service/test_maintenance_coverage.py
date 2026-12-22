@@ -83,6 +83,24 @@ def test_maintain_data_continues_after_unfillable_window(monkeypatch) -> None:
     assert refreshed == [True]
 
 
+def test_missing_adjustment_gap_does_not_pause_other_windows(monkeypatch) -> None:
+    import datetime as dt
+
+    from quantide.service import maintenance
+    from quantide.service.data_backfill import BackfillWindow
+
+    windows = [
+        BackfillWindow(dt.date(2025, 2, 14), dt.date(2025, 2, 14), "gap_retry", ("daily_bars",)),
+        BackfillWindow(dt.date(2025, 2, 1), dt.date(2025, 2, 28), "historical", ("daily_bars",)),
+    ]
+    outcomes = iter(["missing_adj_factor: 1 个资产日期仍待补齐", "ok"])
+    monkeypatch.setattr(maintenance, "_run_backfill_window", lambda _window: next(outcomes))
+
+    completed, skipped, paused = maintenance._run_backfill_windows(windows)
+
+    assert (completed, skipped, paused) == (1, 1, "")
+
+
 def test_run_backfill_window_pauses_before_request_when_budget_exhausted(monkeypatch) -> None:
     import datetime as dt
 

@@ -138,6 +138,7 @@ def maintain_data() -> MaintenanceResult:
     processed = completed + skipped
     remaining = max(0, len(windows) - processed)
     suffix = f"，剩余 {remaining} 个窗口" if remaining else ""
+    skipped_text = f"，跳过 {skipped} 个窗口" if skipped else ""
     pause_text = f"，已暂停：{paused}" if paused else ""
     if paused:
         status = "blocked" if completed == 0 else "partial"
@@ -145,11 +146,14 @@ def maintain_data() -> MaintenanceResult:
     elif remaining:
         status = "partial"
         reason_code = "window_limit"
+    elif skipped:
+        status = "partial"
+        reason_code = "skipped_windows"
     else:
         status = "completed"
         reason_code = ""
     return MaintenanceResult(
-        f"数据维护完成 {completed} 个窗口{suffix}{pause_text}",
+        f"数据维护完成 {completed} 个窗口{suffix}{skipped_text}{pause_text}",
         status=status,
         completed_windows=completed,
         remaining_windows=remaining,
@@ -165,6 +169,11 @@ def _run_backfill_windows(windows: list[BackfillWindow]) -> tuple[int, int, str]
         if outcome == "ok":
             completed += 1
         elif outcome == "skip":
+            skipped += 1
+        elif window.phase == "gap_retry" and outcome.startswith("missing_adj_factor:"):
+            # The source-side gap is isolated to its asset/date.  It remains in
+            # the gap store and risk-event center for manual retry, while other
+            # maintenance windows continue in this pass.
             skipped += 1
         else:
             paused = outcome
@@ -304,9 +313,12 @@ def _asset_gap_windows(
         stop = min(end, record.end)
         if start <= stop:
             ranges.add((start, stop))
+    # Retry one asset/date per maintenance pass.  A source-side gap must remain
+    # visible and retryable, while a long run of dates for one asset must not
+    # consume the whole normal backfill window budget.
     return tuple(
         BackfillWindow(start, stop, "gap_retry", ("daily_bars",))
-        for start, stop in sorted(ranges, reverse=True)
+        for start, stop in sorted(ranges, reverse=True)[:1]
     )
 
 
