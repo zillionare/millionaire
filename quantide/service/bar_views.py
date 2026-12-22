@@ -9,8 +9,8 @@
 设计原则：
 1. 数据层不做任何时点冻结，也不落盘 forming bar；形成 bar 只在内存中拼装，
    策略按需一次性取走；
-2. 只有当 `end_dt` 落在“今日且晚于 09:30”时才会注入 forming bar，否则与
-   已完结日线完全一致；
+2. 只有当 `end_dt` 落在“今日且晚于 09:30”时才会注入 forming bar。盘中没有
+   forming bar 时隐藏当日半成品，15:00 之后保留已经写入存储的当日收盘 bar；
 3. 回测与实盘走同一套代码路径，回测侧永远不注入 forming bar。
 """
 
@@ -479,8 +479,11 @@ class LiveBarView(HistBarView):
         assets = assets or completed["asset"].unique().to_list()
         forming = self._forming_rows(assets, today)
         if forming.is_empty():
-            # 没有今日行情：按“昨日结束”处理，丢掉已完成部分的今日行（若有）
-            completed = completed.filter(pl.col("date") < today)
+            # 盘中没有今日行情时，不能把可能存在的半成品日线当作收盘数据。
+            # 15:00 之后，日线同步可能已经写入今日已收盘 bar，此时应保留它，
+            # 让 next_open 在 T+0 收盘后生成 T+1 委托意图。
+            if end_dt.time() < datetime.time(15, 0):
+                completed = completed.filter(pl.col("date") < today)
             return completed
         forming = forming.with_columns(pl.col("date").cast(pl.Date))
         if "adjust" in completed.columns and not completed.is_empty():
