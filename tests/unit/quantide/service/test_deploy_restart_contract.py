@@ -149,8 +149,8 @@ def test_deploy_refuses_unqualified_user_strategy(monkeypatch, tmp_path):
     assert verdict.paper_eligible is False
 
 
-def test_deploy_refuses_illegal_execution_model(monkeypatch):
-    """A non-aligned fill model stays a legality refusal, not a qualification one."""
+def test_deploy_admits_daily_close_execution_model(monkeypatch):
+    """Daily close mode is legal when the strategy has a live close contract."""
     _forbid_market(monkeypatch)
     verdict = deploy_gate_verdict(
         DualMAStrategy,
@@ -159,8 +159,7 @@ def test_deploy_refuses_illegal_execution_model(monkeypatch):
         start=START,
         end=END,
     )
-    assert verdict.badge is Status.INCONCLUSIVE
-    assert "next_open" in verdict.reason
+    assert verdict.badge is Status.PASS
 
 
 # --------------------------------------------------------- restart (positive)
@@ -282,47 +281,39 @@ def _patch_resolver(monkeypatch) -> None:
     )
 
 
-def test_same_illegal_config_is_refused_by_both_deploy_and_restart(tmp_path, monkeypatch):
-    """An execution model deploy rejects must not be accepted by restart.
-
-    DualMAStrategy with ``cheat_on_close`` is refused at deploy by
-    ``paper_execution_gap``; restart must apply the same legality check and also
-    refuse, even though the structural qualification fingerprint is unchanged.
-    """
+def test_same_daily_close_config_is_accepted_by_both_deploy_and_restart(tmp_path, monkeypatch):
+    """The daily close contract survives deploy and restart validation."""
     _forbid_market(monkeypatch)
     _patch_resolver(monkeypatch)
     illegal = {**CFG, "fill_mode": "cheat_on_close"}
 
-    # Deploy refuses the illegal execution model.
+    # Deploy accepts the daily close execution model.
     deploy = deploy_gate_verdict(
         DualMAStrategy, config=illegal, preset_id=None, start=START, end=END
     )
-    assert deploy.badge is Status.INCONCLUSIVE
-    with pytest.raises(SimulationGateError, match="next_open"):
-        require_backtest_paper_gate(_run(config=illegal), None)
+    assert deploy.badge is Status.PASS
+    require_backtest_paper_gate(_run(config=illegal), None)
 
-    # The structural identity is unchanged by the illegal config, so a naive
-    # restart would pass; restart must instead refuse on legality too.
+    # The structural identity is unchanged by the execution mode, and restart
+    # applies the same accepted daily contract.
     fingerprint = qualification_for(DualMAStrategy, config=illegal).fingerprint
     assert fingerprint == qualification_for(DualMAStrategy, config=CFG).fingerprint
     manager = _manager(tmp_path)
     manager._backtest_history["bt-deploy"] = _run()
-    with pytest.raises(SimulationGateError, match="成交方式"):
-        manager._require_restart_gate(
-            "paper",
-            "bt-deploy",
-            illegal,
-            strategy_name="DualMAStrategy",
-            gate_fingerprint=fingerprint,
-            gate_snapshot={
-                "fingerprint": fingerprint,
-                "strategy_id": "DualMAStrategy",
-                "preset_id": None,
-                "start": START.isoformat(),
-                "end": END.isoformat(),
-            },
-        )
-    assert any("仿真未能启动" in event.get("title", "") for event in manager._risk_events)
+    manager._require_restart_gate(
+        "paper",
+        "bt-deploy",
+        illegal,
+        strategy_name="DualMAStrategy",
+        gate_fingerprint=fingerprint,
+        gate_snapshot={
+            "fingerprint": fingerprint,
+            "strategy_id": "DualMAStrategy",
+            "preset_id": None,
+            "start": START.isoformat(),
+            "end": END.isoformat(),
+        },
+    )
 
 
 def test_legal_config_passes_both_deploy_and_restart(tmp_path, monkeypatch):

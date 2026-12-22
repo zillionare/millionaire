@@ -1,9 +1,10 @@
-"""Paper admission and runtime assembly for the trusted 30m close plan.
+"""Paper admission and runtime assembly for close-execution plans.
 
-The paper entry mirrors the accepted backtest entry: one validated plan is
-resolved from the exact built-in ``LightGBM30mStrategy`` and handed to strategy
-construction and to the scheduler.  Everything else keeps the public resolver,
-whose 30m ``cheat_on_close`` guard is unchanged.
+The paper entry mirrors the accepted backtest entry.  Daily
+``cheat_on_close`` uses the public execution contract and is available when the
+runtime has live quotes.  The built-in 30m strategy keeps its separately
+validated close-window entry.  Everything else keeps the public resolver and
+its interval-specific guards.
 """
 
 from __future__ import annotations
@@ -19,10 +20,10 @@ _UNALIGNED = (
 def paper_execution_gap(strategy_cls: Any, config: dict[str, Any] | None) -> str | None:
     """Refuse when paper simulation cannot align with the backtest's timing.
 
-    The built-in ``LightGBM30mStrategy`` has an admitted paper path for 30m
-    ``cheat_on_close``: the same trusted resolver the backtest uses decides the
-    plan and its lead must stay inside 1..29.  Every other class, interval or
-    variant still falls through to the public guard, so subclasses, same-named
+    Daily ``cheat_on_close`` is admitted through the public resolver.  Its
+    strategy callback is restricted to the close window and the runtime must
+    provide live quotes.  The built-in ``LightGBM30mStrategy`` has a separate
+    trusted path whose lead must stay inside 1..29.  Subclasses, same-named
     impostors and non-built-in 30m strategies keep their refusal.
     """
     from quantide.service import strategy_gate as sg
@@ -52,6 +53,8 @@ def paper_execution_gap(strategy_cls: Any, config: dict[str, Any] | None) -> str
         return str(exc)
     plan = resolve_paper_execution(merged, strategy_cls)
     if plan.mode == "cheat_on_close":
+        if interval == "1d" and plan.lead_minutes:
+            return None
         if trusted and plan.lead_minutes:
             return None
         return _UNALIGNED.format(interval=interval, variant=plan.variant)
@@ -92,8 +95,9 @@ def trusted_runtime_plan(
     """Resolve the admitted paper plan for one runtime, or ``None`` otherwise.
 
     Only paper (never live) may use the trusted 30m close entry, and only when
-    the loaded class is the exact built-in ``LightGBM30mStrategy``.  Everything
-    else keeps the public resolver's refusal.
+    the loaded class is the exact built-in ``LightGBM30mStrategy``.  Daily
+    close plans use the strategy's public resolver and therefore do not need an
+    injected trusted plan.
     """
     if mode != "paper":
         return None

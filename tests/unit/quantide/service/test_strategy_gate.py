@@ -480,18 +480,18 @@ def test_nfr6003_fill_identity_binds_mode_lead_and_cutoffs():
     assert signed(base, triple)[0] != fingerprint_n3
 
 
-def test_unaligned_fill_modes_are_explicitly_rejected(market):
+def test_daily_close_fill_modes_are_admitted(market):
     from quantide.strategies.example.dual_ma import DualMAStrategy
 
-    # 1d cheat_on_close / auction_close are not aligned in paper simulation.
+    # Daily close modes share the live close-window contract with paper.
     for cfg in (
         {"fill_mode": "cheat_on_close"},
         {"fill_timing": "auction_close"},
         {"cheat_on_close": True},
     ):
         verdict = _verdict(market, config=cfg)
-        assert verdict.badge is Status.INCONCLUSIVE
-        assert "next_open" in verdict.reason
+        assert verdict.badge is not Status.INCONCLUSIVE
+        assert "next_open" not in verdict.reason
 
     # Implicit DualMA (without fill_mode) runs immediate 9:30 in backtest vs queued in paper.
     implicit = _verdict(market, strategy_cls=DualMAStrategy, config={"invest": 100_000})

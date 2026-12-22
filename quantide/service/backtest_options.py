@@ -60,7 +60,7 @@ FillVariant = Literal["next_open", "cheat_on_close"]
 _FILL_KEYS = ("fill_mode", "fill_timing")
 #: Legacy input aliases that all mean "decide just before the close" (D-47).
 _CLOSE_ALIASES = frozenset({"auction_close", "auction", "close", "cheat", "cheat_on_close"})
-#: Message raised when 30m strategies request unsupported cheat-on-close execution.
+#: Message raised when a non-admitted 30m strategy requests close execution.
 _UNSUPPORTED_30M_CHEAT_MESSAGE = "30 分钟策略暂不支持收盘价成交（cheat_on_close），计划 v0.6"
 
 
@@ -283,9 +283,10 @@ def resolve_execution(
     ``auction_close``, ``close`` and ``cheat_on_close`` all resolve to one
     ``cheat_on_close`` plan whose decision instant is ``close − n`` minutes
     (D-47); ``n`` is resolved and validated here so every caller reads one value.
-    30-minute strategies do not support ``cheat_on_close`` in v0.5; an explicit
-    lead outside the last-slot window (1..29) is reported first so the user sees
-    the range that the future design must satisfy.
+    Daily strategies support ``cheat_on_close`` when their runtime has live
+    quotes.  The public resolver still rejects 30m close execution so that only
+    the exact built-in 30m strategy can enter its separately validated path.
+    An explicit 30m lead outside the last-slot window (1..29) is reported first.
     """
     variant = resolve_fill_variant(config, strategy_cls)
     if variant == "cheat_on_close":
@@ -460,11 +461,11 @@ def resolve_paper_execution(
 ) -> ExecutionPlan:
     """Resolve the one plan the trusted paper entry passes to a session.
 
-    Paper deployment and restore share the same admission as the backtest entry:
-    only the built-in ``LightGBM30mStrategy`` definition may resolve a 30m
-    ``cheat_on_close`` plan, and its lead must be inside 1..29.  Every other
-    class, interval or execution variant still goes through the public
-    :func:`resolve_execution`, whose 30m close guard is unchanged.
+    Paper deployment and restore share the same admission as the backtest entry.
+    The built-in ``LightGBM30mStrategy`` definition may resolve a 30m
+    ``cheat_on_close`` plan with a lead inside 1..29.  Daily close plans use the
+    public resolver.  Every other class and interval goes through the public
+    interval guard.
     """
     values = _values_with_interval(config, interval)
     plan = _trusted_30m_close_plan(values, strategy_cls)

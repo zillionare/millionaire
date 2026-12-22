@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -229,6 +230,8 @@ class StrategySession:
             await self._minute_signal(now)
         elif self.interval == "1M":
             await self._run_direct(now)
+        elif self.interval.lower() == "1d" and self.timing in _CLOSE_TIMINGS:
+            await self._daily_close_window_signal(now)
         elif self.queued:
             if self.runtime.mode == "paper":
                 await self.manager.process_next_open_intents(self.runtime.runtime_id, now)
@@ -455,9 +458,11 @@ class StrategySession:
         except Exception as exc:  # noqa: BLE001 - persistence is diagnostic here
             logger.warning("收盘决策去重日期保存失败 {}: {}", self.runtime.runtime_id, exc)
 
-    def _handle_missed_close_window(self, day: datetime.date, decision: Any) -> None:
+    def _handle_missed_close_window(
+        self, day: datetime.date, decision: Any, *, slot: str | None = None
+    ) -> None:
         """Close out a missed window, reconciling any uncertain earlier claim."""
-        slot = bar_slot_text(decision.data_bar)
+        slot = slot or bar_slot_text(decision.data_bar)
         try:
             claim = self.manager.tracking_store.get_close_window_claim(
                 self.runtime.runtime_id, day.isoformat()
@@ -484,7 +489,7 @@ class StrategySession:
                 return
         self._conclude_close_day(day)
         logger.warning(
-            "30m 收盘决策窗口已错过 {} {}（计划 {}），本次不补发",
+            "收盘决策窗口已错过 {} {}（计划 {}），本次不补发",
             self.runtime.runtime_id,
             day.isoformat(),
             decision.planned_time.isoformat(),
@@ -667,6 +672,78 @@ class StrategySession:
             day.isoformat(),
             reason,
         )
+
+    async def _daily_close_window_signal(self, now: datetime.datetime) -> None:
+        """Run a daily close decision while live quotes are available.
+
+        Daily ``cheat_on_close`` follows the same durable claim and delegation
+        guard as the admitted 30m path.  The strategy remains responsible for
+        deciding whether its live panel is complete.  A retryable
+        ``awaiting_data`` result releases the claim for another tick in the
+        window, while a submitted order or terminal decision closes the day.
+        """
+        day = now.date()
+        if self.close_day == day:
+            return
+        from quantide.service.execution_clock import (
+            cheat_on_close_decision_time,
+            session_close_time,
+        )
+
+        naive = self._exchange_naive(now)
+        close_at = datetime.datetime.combine(day, session_close_time(None, day))
+        planned_at = datetime.datetime.combine(
+            day,
+            cheat_on_close_decision_time(self._close_lead_minutes(), day=day),
+        )
+        slot = day.isoformat()
+        if naive >= close_at:
+            self._handle_missed_close_window(
+                day,
+                SimpleNamespace(planned_time=planned_at, data_bar=close_at),
+                slot=slot,
+            )
+            return
+        if naive < planned_at:
+            return
+        claim = self._claim_close_window(day, slot)
+        if claim is None:
+            return
+        if self._adopt_concluded_slot(day, slot):
+            return
+        original = self.strategy.broker
+        guard = _CloseWindowBroker(
+            original,
+            lambda: self.manager.tracking_store.mark_close_window_order_attempt(
+                self.runtime.runtime_id, day.isoformat()
+            ),
+            lambda: self._verify_close_submit(day, now),
+        )
+        self.strategy.broker = guard
+        signal_date = day.isoformat()
+        try:
+            self.strategy._current_time = now
+            await self.strategy.on_bar(now)
+        except CloseSubmitWindowMissed as exc:
+            self._finish_guard_refusal(day, slot, guard, exc)
+            return
+        except Exception as exc:
+            if self._close_attempted(day):
+                self._mark_needs_reconciliation(
+                    day,
+                    slot,
+                    reason=f"收盘决策异常且已尝试委托，结果未知，需人工对账: {exc}",
+                )
+            else:
+                self._record_actual_signal(slot=slot, signal_date=signal_date, error=exc)
+                self._finish_close_claim(day, "no_order", f"异常且未尝试委托: {exc}")
+            raise
+        finally:
+            self.strategy.broker = original
+        if guard.missed is not None:
+            self._finish_guard_refusal(day, slot, guard, guard.missed)
+            return
+        self._conclude_close_outcome(day, slot, signal_date)
 
     async def _close_window_signal(
         self, now: datetime.datetime, completed: datetime.datetime | None

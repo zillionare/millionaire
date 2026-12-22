@@ -122,7 +122,7 @@ millionaire strategy check LightGBM1DStrategy --preset example:ml_stock_selectio
   费用与资金、风控程序、预设 ID、回测起止日期与本地行情内容签名。它们保留为该次运行证据，
   改动后**无需**重新运行 `strategy check` 即可部署。
 - `benchmark` 与 `save_logs` 等纯展示/日志字段不参与决策、撮合或账本重放。
-- 当前 `1d`、`30m` 与 `1M` 仿真均仅支持显式 `next_open` 成交模式对齐（下一交易日开盘 / 下一根 30m bar 开盘 / 下月首个交易日开盘）；`cheat_on_close` / `auction_close` 或未显式声明 `next_open` 的回测会在门禁侧显式拒绝，不能转入仿真。这属于成交模型合法性，与 S1–S5 报告无关。
+- `1d` 仿真支持显式 `next_open` 或 `cheat_on_close`。日线 `cheat_on_close` 要求运行时有实时行情，并在收盘前 n 分钟提交。`30m` 仍按下一根 bar 开盘执行，只有内置 `LightGBM30mStrategy` 的受信收盘入口例外。`1M` 仍按下月首个交易日开盘执行。未显式声明成交模式的回测会在门禁侧拒绝。这属于成交模型合法性，与 S1–S5 报告无关。
 
 ## 相关
 
