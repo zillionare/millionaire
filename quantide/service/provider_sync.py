@@ -15,7 +15,11 @@ from typing import Any, cast
 import polars as pl
 
 from quantide.data.datasets.discovery import LoadedProvider, discover_providers
-from quantide.data.datasets.ports import DatasetCapability, DatasetRequest
+from quantide.data.datasets.ports import (
+    DatasetCapability,
+    DatasetRequest,
+    release_provider_memory,
+)
 from quantide.data.datasets.registry import (
     USABLE_STATUSES,
     ProviderRegistryError,
@@ -78,6 +82,12 @@ class SyncOutcome:
     @property
     def ok(self) -> bool:
         return self.status == "succeeded" and self.plan is not None
+
+
+# Keep the peak of the four-way daily join well below the isolated 512 MiB
+# budget.  The window is inclusive and is deliberately a calendar window so a
+# provider can still use its normal full-market-by-day request strategy.
+DAILY_SYNC_CHUNK_DAYS = 31
 
 
 def _registered(provider: LoadedProvider) -> None:
@@ -236,12 +246,22 @@ def _read_scoped(
     start: dt.date | None,
     end: dt.date | None,
     assets: tuple[str, ...],
+    *,
+    request_assets: tuple[str, ...] | None = None,
 ) -> pl.DataFrame:
     """Read one dataset slice with the dataset's own capability, then scope it."""
     capability = _capability_for(provider, dataset)
     if capability is None:
         return schema_for(dataset).empty()
-    frame = _read_for(provider, dataset, capability, market, start, end, assets)
+    frame = _read_for(
+        provider,
+        dataset,
+        capability,
+        market,
+        start,
+        end,
+        assets if request_assets is None else request_assets,
+    )
     if frame.is_empty():
         return frame
     scoped, _ = _scoped_frame(frame, dataset, market, assets, start, end)
@@ -266,8 +286,27 @@ def _compose_daily(
         return SyncResult("bars:1d", 0, 0, 0, (*refused, "empty_after_scope"))
     _require_contract("bars:1d", bars)
     scope_assets = tuple(sorted({str(item) for item in bars["asset"].unique().to_list()}))
-    adjust = _read_scoped(provider, "adj_factor", market, start, end, scope_assets)
-    limits = _read_scoped(provider, "limit_price", market, start, end, scope_assets)
+    # An empty asset list is the contract's full-market request.  Requesting
+    # each auxiliary dataset by date lets providers use one efficient market
+    # call, while the framework still scopes the response to the bar assets.
+    adjust = _read_scoped(
+        provider,
+        "adj_factor",
+        market,
+        start,
+        end,
+        scope_assets,
+        request_assets=(),
+    )
+    limits = _read_scoped(
+        provider,
+        "limit_price",
+        market,
+        start,
+        end,
+        scope_assets,
+        request_assets=(),
+    )
     _require_contract("adj_factor", adjust)
     _require_contract("limit_price", limits)
     st = _optional_st(provider, market, start, end, scope_assets)
@@ -293,7 +332,7 @@ def _optional_st(
         return None
     if not _st_verified(provider.provider_id):
         return None
-    frame = _read_for(provider, "st_status", capability, market, start, end, assets)
+    frame = _read_for(provider, "st_status", capability, market, start, end, ())
     if frame.is_empty():
         return None
     scoped, _ = _scoped_frame(frame, "st_status", market, assets, start, end)
@@ -610,6 +649,37 @@ def _execute_slice(
         }
 
 
+def _daily_chunks(
+    bounds: tuple[dt.date | None, dt.date | None],
+) -> tuple[tuple[dt.date | None, dt.date | None], ...]:
+    """Split a bounded daily request into small inclusive calendar windows."""
+    start, end = bounds
+    if start is None or end is None or end <= start:
+        return (bounds,)
+    chunks: list[tuple[dt.date, dt.date]] = []
+    cursor = start
+    step = dt.timedelta(days=DAILY_SYNC_CHUNK_DAYS - 1)
+    while cursor <= end:
+        chunk_end = min(cursor + step, end)
+        chunks.append((cursor, chunk_end))
+        cursor = chunk_end + dt.timedelta(days=1)
+    return tuple(chunks)
+
+
+def _merge_sync_result(previous: SyncResult | None, current: SyncResult) -> SyncResult:
+    """Aggregate date chunks while retaining one result per dataset/market."""
+    if previous is None:
+        return current
+    return SyncResult(
+        dataset=current.dataset,
+        rows_written=previous.rows_written + current.rows_written,
+        rows_merged_into_daily=(previous.rows_merged_into_daily + current.rows_merged_into_daily),
+        rows_written_to_aux=previous.rows_written_to_aux + current.rows_written_to_aux,
+        skipped=tuple(dict.fromkeys((*previous.skipped, *current.skipped))),
+        rows_received=previous.rows_received + current.rows_received,
+    )
+
+
 def _run_writes(
     provider: LoadedProvider,
     plan: SyncPlan,
@@ -617,29 +687,45 @@ def _run_writes(
     home: str | Path | None,
     assets: tuple[str, ...] = (),
 ) -> tuple[list[SyncResult], list[dict[str, Any]], list[dict[str, Any]]]:
-    results: list[SyncResult] = []
+    result_by_slice: dict[tuple[DatasetId, str], SyncResult] = {}
     written_slices: list[dict[str, Any]] = []
     failed_slices: list[dict[str, Any]] = []
     for capability in provider.capabilities:
         owned = [market for dataset, market in plan.allowed if dataset == capability.dataset]
         for market in owned:
             key = enable_key(capability.dataset, market, capability.interval)
-            prior = bool(written_slices or failed_slices or results)
-            result, failed = _execute_slice(
-                provider, capability, market, bounds, home, prior, assets
-            )
-            if failed is not None:
-                failed_slices.append(failed)
-                continue
-            assert result is not None
-            results.append(result)
-            if result.rows_written > 0:
-                written_slices.append(
-                    {
-                        "key": key,
-                        "dataset": capability.dataset,
-                        "market": market,
-                        "rows_written": result.rows_written,
-                    }
+            chunks = _daily_chunks(bounds) if capability.dataset == "bars:1d" else (bounds,)
+            for chunk in chunks:
+                prior = bool(written_slices or failed_slices or result_by_slice)
+                result, failed = _execute_slice(
+                    provider, capability, market, chunk, home, prior, assets
                 )
-    return results, written_slices, failed_slices
+                if failed is not None:
+                    failed_slices.append(failed)
+                    if capability.dataset == "bars:1d":
+                        release_provider_memory(provider.provider)
+                    continue
+                assert result is not None
+                slice_key = (capability.dataset, market)
+                result_by_slice[slice_key] = _merge_sync_result(
+                    result_by_slice.get(slice_key), result
+                )
+                if result.rows_written > 0:
+                    existing = next((item for item in written_slices if item["key"] == key), None)
+                    if existing is None:
+                        written_slices.append(
+                            {
+                                "key": key,
+                                "dataset": capability.dataset,
+                                "market": market,
+                                "rows_written": result.rows_written,
+                            }
+                        )
+                    else:
+                        existing["rows_written"] += result.rows_written
+                if capability.dataset == "bars:1d":
+                    # Provider instances are reused across date chunks.  Drop
+                    # any optional response cache before the next chunk so the
+                    # isolated worker's RSS stays proportional to one window.
+                    release_provider_memory(provider.provider)
+    return list(result_by_slice.values()), written_slices, failed_slices

@@ -382,10 +382,11 @@ def test_preview_5636_assets_coverage_bounded_and_factor_only_adj_grouped(tmp_pa
     factor = preview_module._assess_factor(provider, str(tmp_path), old_daily, None)
     assert factor["skipped_delisted_assets"] == 100
     assert len(factor["assets"]) == 0
-    assert len(factor_requests) == 2
+    assert len(factor_requests) == 12
     assert all(request.dataset == "adj_factor" for request in factor_requests)
     assert all(request.start == request.end for request in factor_requests)
     assert sum(len(request.assets) for request in factor_requests) == 5536
+    assert all(len(request.assets) <= 500 for request in factor_requests)
     assert not any(request.dataset in {"bars:1d", "limit_price", "st_status"} for request in factor_requests)
 
 

@@ -8,6 +8,7 @@ provider code runs.
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -282,6 +283,27 @@ class ProviderDatasetPorts:
         if request.dataset != dataset:
             request = _replace_dataset(request, dataset)
         return self.read(request)
+
+
+def release_provider_memory(provider: object) -> None:
+    """Release optional read caches between bounded provider work units.
+
+    The provider contract does not require a cache, but generated providers
+    commonly keep response pages in a private ``_cache``.  A provider may
+    expose the explicit ``release_memory`` hook when it needs custom cleanup.
+    Clearing only that optional cache and collecting unreachable objects keeps
+    long historical syncs bounded without changing the provider's data API.
+    """
+    releaser = getattr(provider, "release_memory", None)
+    if callable(releaser):
+        try:
+            releaser()
+        except Exception:
+            pass
+    cache = getattr(provider, "_cache", None)
+    if isinstance(cache, dict):
+        cache.clear()
+    gc.collect()
 
 
 def _replace_dataset(request: DatasetRequest, dataset: DatasetId) -> DatasetRequest:

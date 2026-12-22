@@ -845,6 +845,45 @@ def test_daily_bars_scans_and_saves_across_provider_and_legacy_schemas(tmp_path)
     assert nov_after.filter(pl.col("date") == dt.date(2025, 11, 3))["adjust"].item() == 1.0
 
 
+def test_daily_sync_splits_windows_and_releases_provider_cache(tmp_path, monkeypatch):
+    """Historical daily writes keep one bounded window in provider memory."""
+    import datetime as dt
+
+    from quantide.data.datasets.ports import DatasetCapability
+    from quantide.data.datasets.store import SyncResult
+    from quantide.service import provider_sync
+
+    class _Provider:
+        provider = type("_Source", (), {"_cache": {"stale": [1, 2, 3]}})()
+        capabilities = (
+            DatasetCapability(dataset="bars:1d", markets=("SH",), interval="1d"),
+        )
+
+    calls: list[tuple[dt.date | None, dt.date | None]] = []
+
+    def _fake_execute(_provider, _capability, _market, bounds, _home, _prior, _assets):
+        calls.append(bounds)
+        return SyncResult("bars:1d", 1, 1, 0, rows_received=1), None
+
+    monkeypatch.setattr(provider_sync, "_execute_slice", _fake_execute)
+    plan = provider_sync.SyncPlan(allowed=(("bars:1d", "SH"),))
+    results, written, failed = provider_sync._run_writes(
+        _Provider(),
+        plan,
+        (dt.date(2024, 1, 1), dt.date(2024, 3, 31)),
+        tmp_path,
+    )
+
+    assert len(calls) == 3
+    assert calls[0] == (dt.date(2024, 1, 1), dt.date(2024, 1, 31))
+    assert calls[-1] == (dt.date(2024, 3, 3), dt.date(2024, 3, 31))
+    assert results[0].rows_written == 3
+    assert results[0].rows_received == 3
+    assert written[0]["rows_written"] == 3
+    assert failed == []
+    assert _Provider.provider._cache == {}
+
+
 def fixture_caps(dataset: str, markets: tuple[str, ...], interval: str | None = None):
     from quantide.data.datasets.ports import DatasetCapability
 

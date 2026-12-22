@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+from quantide.data.datasets.ports import release_provider_memory
 from quantide.service.process_runner import isolated_cwd, run_isolated
 from quantide.service.provider_runner import (
     DEFAULT_MEMORY_BYTES,
@@ -33,6 +34,7 @@ from quantide.service.provider_runner import (
 )
 
 PREVIEW_TIMEOUT_SECONDS = 150.0
+FACTOR_REQUEST_ASSET_LIMIT = 500
 
 
 @dataclass
@@ -75,7 +77,9 @@ class _FactorState:
     """Collect single-day ``read_adj_factor`` responses for market in-session assets."""
 
     ports: Any
-    frames: list[Any] = field(default_factory=list)
+    # Keep only the requested overlap rows.  A provider may return a full
+    # market frame, but the factor plan needs at most one row per asset.
+    factor_rows: list[tuple[Any, Any, Any]] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
     requests: list[dict[str, Any]] = field(default_factory=list)
 
@@ -348,39 +352,69 @@ def _collect_factor_frames(
     old_daily = _scope_daily_to_markets(old_daily, markets)
     if old_daily is None or old_daily.is_empty():
         return state
-    for day, assets in factor_request_groups(old_daily, delisted_assets=delisted_assets):
-        if not _assets_market_compatible(assets, markets):
-            assets = tuple(
-                asset for asset in assets if _assets_market_compatible((asset,), markets)
+    for day, grouped_assets in factor_request_groups(old_daily, delisted_assets=delisted_assets):
+        if not _assets_market_compatible(grouped_assets, markets):
+            grouped_assets = tuple(
+                asset for asset in grouped_assets if _assets_market_compatible((asset,), markets)
             )
+        for offset in range(0, len(grouped_assets), FACTOR_REQUEST_ASSET_LIMIT):
+            assets = grouped_assets[offset : offset + FACTOR_REQUEST_ASSET_LIMIT]
             if not assets:
                 continue
-        request = _factor_request(day, assets, tuple(sorted(markets)))
-        state.requests.append(
-            {
-                "dataset": request.dataset,
-                "markets": list(request.markets),
-                "assets": list(request.assets),
-                "start": request.start,
-                "end": request.end,
-            }
-        )
-        try:
-            frame = state.ports.read(request)
-        except Exception as exc:
-            state.errors.append(
+            request = _factor_request(day, assets, tuple(sorted(markets)))
+            state.requests.append(
                 {
-                    "dataset": "adj_factor",
-                    "day": day,
-                    "code": type(exc).__name__,
-                    "message": str(exc)[:200],
+                    "dataset": request.dataset,
+                    "markets": list(request.markets),
+                    "assets": list(request.assets),
+                    "start": request.start,
+                    "end": request.end,
                 }
             )
-            continue
-        if frame is None or frame.is_empty():
-            continue
-        state.frames.append(_filter_preview_markets(frame, "adj_factor", markets))
+            try:
+                frame = state.ports.read(request)
+            except Exception as exc:
+                state.errors.append(
+                    {
+                        "dataset": "adj_factor",
+                        "day": day,
+                        "code": type(exc).__name__,
+                        "message": str(exc)[:200],
+                    }
+                )
+                release_provider_memory(getattr(state.ports, "_provider", None))
+                continue
+            if frame is not None and not frame.is_empty():
+                state.factor_rows.extend(_factor_overlap_rows(frame, day, assets, markets))
+            # Do not retain a provider's raw response cache between batches.
+            release_provider_memory(getattr(state.ports, "_provider", None))
     return state
+
+
+def _factor_overlap_rows(
+    frame: Any, day: str, assets: tuple[str, ...], markets: frozenset[str]
+) -> list[tuple[Any, Any, Any]]:
+    """Extract only exact requested overlap rows from one provider response."""
+    import polars as pl
+
+    if frame is None or frame.is_empty() or not {"date", "asset", "adjust"} <= set(frame.columns):
+        return []
+    try:
+        selected = (
+            _filter_preview_markets(frame, "adj_factor", markets)
+            .select(["date", "asset", "adjust"])
+            .with_columns(
+                pl.col("date").cast(pl.Date),
+                pl.col("asset").cast(pl.Utf8),
+                pl.col("adjust").cast(pl.Float64),
+            )
+            .filter(
+                (pl.col("date") == dt.date.fromisoformat(day)) & pl.col("asset").is_in(list(assets))
+            )
+        )
+    except Exception:
+        return []
+    return list(selected.iter_rows())
 
 
 def _factor_error(plan: Any) -> str:
@@ -406,7 +440,15 @@ def _factor_summary(
 
     from quantide.data.datasets.factor_switch import FactorSwitchError, build_factor_plan
 
-    new_frame = pl.concat(state.frames, how="diagonal_relaxed") if state.frames else pl.DataFrame()
+    new_frame = (
+        pl.DataFrame(
+            state.factor_rows,
+            schema={"date": pl.Date, "asset": pl.Utf8, "adjust": pl.Float64},
+            orient="row",
+        )
+        if state.factor_rows
+        else pl.DataFrame(schema={"date": pl.Date, "asset": pl.Utf8, "adjust": pl.Float64})
+    )
     try:
         plan = build_factor_plan(old_daily, new_frame, delisted_assets=delisted_assets)
         result = {"ok": plan.ok, "error": _factor_error(plan), **plan.as_dict()}
