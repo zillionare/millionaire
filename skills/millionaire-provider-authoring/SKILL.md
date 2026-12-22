@@ -117,6 +117,15 @@ interface object passed to `ProviderPlugin(provider=...)`.
   data. Always qualify symbols, e.g. `600000.SH` and `000001.SZ`.
 - Prefer batch-by-trading-day endpoints over per-security loops; paginate and
   throttle responsibly to respect rate limits.
+- Keep every individual read bounded. Honor the requested date range and asset
+  scope, and for `assets=()` fetch one market in bounded trade-day windows
+  instead of loading its full history. Do not accumulate all pages or dates in
+  Python lists when a smaller batch can be mapped and released first.
+- Treat in-process response caches as bounded caches. Keep only the current
+  batch, cap any retained cache, and expose an optional `release_memory()` hook
+  when the upstream client needs explicit cleanup. The host may call this hook
+  between sync and preview batches, but a provider must remain correct after it
+  is called.
 - Use `schema_for(dataset).required_columns()`, `.optional_columns`,
   `.primary_key` and `empty_frame(dataset).schema`. If the upstream mapping
   or permission is unknown, ask for the contract instead of guessing.

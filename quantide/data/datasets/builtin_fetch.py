@@ -55,21 +55,42 @@ def _pro() -> Any:
 
 def _per_asset(assets: tuple[str, ...], call: Callable[[str], Any]) -> pl.DataFrame:
     """Call a per-asset vendor endpoint and stack the frames."""
-    frames = [_guard(partial(call, asset)) for asset in assets]
+    frames = []
+    for asset in assets:
+        frame = _guard(partial(call, asset))
+        if not frame.is_empty():
+            frames.append(frame)
     return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
 
 
-def _require_assets(request: DatasetRequest, dataset: str) -> tuple[str, ...]:
-    assets = tuple(request.assets or ())
-    if not assets:
-        raise SchemaMismatchError(f"{dataset} 需要显式 assets，避免全市场抓取")
-    return assets
+def _per_trade_date(
+    start: str,
+    end: str,
+    call: Callable[[str], Any],
+) -> pl.DataFrame:
+    """Call a full-market endpoint one bounded calendar day at a time."""
+    frames = []
+    current = dt.date.fromisoformat(start)
+    last = dt.date.fromisoformat(end)
+    while current <= last:
+        frame = _guard(partial(call, current.strftime("%Y%m%d")))
+        if not frame.is_empty():
+            frames.append(frame)
+        current += dt.timedelta(days=1)
+    return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
 
 
 def _range(request: DatasetRequest) -> tuple[str, str]:
     start = (request.start or "1990-12-19").replace("-", "")
     end = (request.end or dt.date.today().isoformat()).replace("-", "")
     return start, end
+
+
+def _bounded_range(request: DatasetRequest, dataset: str) -> tuple[str, str]:
+    """Require explicit bounds before issuing a full-market historical read."""
+    if not request.start or not request.end:
+        raise SchemaMismatchError(f"{dataset} 全市场读取需要明确 start 和 end")
+    return _range(request)
 
 
 def _guard(call: Callable[[], Any]) -> pl.DataFrame:
@@ -123,8 +144,15 @@ def fetch_tushare_security_list(request: DatasetRequest) -> pl.DataFrame:
 def fetch_tushare_bars(request: DatasetRequest) -> pl.DataFrame:
     """Fetch ``daily`` bars for the requested assets and window."""
     pro = _pro()
+    assets = tuple(request.assets or ())
+    if not assets:
+        start, end = _bounded_range(request, "bars:1d")
+        return _per_trade_date(
+            start,
+            end,
+            lambda day: pro.daily(trade_date=day),
+        )
     start, end = _range(request)
-    assets = _require_assets(request, "bars:1d")
     return _per_asset(
         assets, lambda asset: pro.daily(ts_code=asset, start_date=start, end_date=end)
     )
@@ -139,8 +167,15 @@ def fetch_tushare_st(request: DatasetRequest) -> pl.DataFrame:
 def fetch_tushare_limit(request: DatasetRequest) -> pl.DataFrame:
     """Fetch ``stk_limit`` for the requested assets and window."""
     pro = _pro()
+    assets = tuple(request.assets or ())
+    if not assets:
+        start, end = _bounded_range(request, "limit_price")
+        return _per_trade_date(
+            start,
+            end,
+            lambda day: pro.stk_limit(trade_date=day),
+        )
     start, end = _range(request)
-    assets = _require_assets(request, "limit_price")
     return _per_asset(
         assets, lambda asset: pro.stk_limit(ts_code=asset, start_date=start, end_date=end)
     )
@@ -149,8 +184,15 @@ def fetch_tushare_limit(request: DatasetRequest) -> pl.DataFrame:
 def fetch_tushare_adjust(request: DatasetRequest) -> pl.DataFrame:
     """Fetch ``adj_factor`` for the requested assets and window."""
     pro = _pro()
+    assets = tuple(request.assets or ())
+    if not assets:
+        start, end = _bounded_range(request, "adj_factor")
+        return _per_trade_date(
+            start,
+            end,
+            lambda day: pro.adj_factor(trade_date=day),
+        )
     start, end = _range(request)
-    assets = _require_assets(request, "adj_factor")
     return _per_asset(
         assets, lambda asset: pro.adj_factor(ts_code=asset, start_date=start, end_date=end)
     )
