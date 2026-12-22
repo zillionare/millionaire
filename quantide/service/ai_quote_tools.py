@@ -60,7 +60,8 @@ prev_close 为交易所昨收。价格、涨跌停为未复权价。volume、amo
 "last":10,"open":10,"high":10,"low":10,"prev":10,"vol":10000,"money":100000,"up":11,"down":9}}
 3. 写入时自动执行离线校验，查看 smoke_check，不通过按诊断修正。需要单独复查已有方案
 时调用 check_quote_schema。通过仅代表离线格式通过，不是实测。
-请用户安排一日观察，默认沪深各 6 只，沪深都要有、合计至少 10 只不同证券，北交所可另选。
+本地格式校验通过后系统会自动安排一日观察，默认沪深各 6 只，沪深都要有、合计至少 10 只不同证券，
+北交所可另选。
 只有系统对照通过后，用户才能在页面选择启用。证据不足不能声称通过。
 4. 收到一日观察差异后，按证券、字段核对映射、单位、累计口径、时间和未复权日线，
 用通俗语言区分事实和可能原因。证据充分时修正映射并重新检查格式，不能放宽容差、
@@ -121,7 +122,9 @@ def checked_draft_summary(provider_id: str, cards: list[dict[str, Any]]) -> str:
         checked_source(draft_path(provider_id), fingerprint)
     except (AIToolError, OSError, ValueError):
         return ""
-    return "已生成实时行情方案，离线格式校验通过，尚未实测或启用。请确认使用权限后安排一日观察。"
+    return (
+        "已生成实时行情方案，离线格式校验通过，系统已自动安排一日观察。观察通过后仍需用户手动启用。"
+    )
 
 
 def _write(args: dict[str, Any]) -> dict[str, Any]:
@@ -149,8 +152,27 @@ def _write(args: dict[str, Any]) -> dict[str, Any]:
         raise AIToolError("contract", "请检查 JSON 格式及字段类型。") from exc
     write_plugin_file(draft_path(provider_id), source, label="行情方案")
     verification = _check(args)
-    message = (
-        replay_message or verification.get("message") or verification["diagnostics"][0]["message"]
+    schedule_message = ""
+    if verification.get("ok") and args.get("session_id"):
+        try:
+            from quantide.service.quote_observation import observation
+
+            schedule_message = observation.auto_schedule(
+                provider_id,
+                digest(source),
+                endpoint=str(plan.get("endpoint") or ""),
+            )
+        except (AIToolError, OSError, ValueError, QuoteError) as exc:
+            schedule_message = f"本地校验通过，但自动安排观察失败：{exc}"
+    message = " ".join(
+        item
+        for item in (
+            replay_message,
+            verification.get("message") if verification.get("ok") else "",
+            schedule_message,
+            verification["diagnostics"][0]["message"] if not verification.get("ok") else "",
+        )
+        if item
     )
     return {
         "ok": True,

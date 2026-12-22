@@ -166,6 +166,7 @@ def _build_config_card(config: dict[str, Any], *, viewer_is_admin: bool = True) 
         ("all_shsz", "全部沪深股票"),
         ("none", "不自动下载"),
     )
+
     return fh.Form(
         Div(
             H3("历史行情", cls="text-base font-semibold"),
@@ -223,6 +224,42 @@ def _build_config_card(config: dict[str, Any], *, viewer_is_admin: bool = True) 
     )
 
 
+def _workshop_switchable_card() -> Any:
+    """Show verified realtime plans that are ready for explicit activation."""
+    try:
+        from quantide.providers.quote_plan import NAMES
+        from quantide.service.quote_observation import switchable_plans
+
+        plans = switchable_plans()
+    except (OSError, ValueError, TypeError):
+        return None
+    if not plans:
+        return None
+    return Div(
+        H3("实时行情方案", cls="text-base font-semibold"),
+        P(
+            "以下 AI 工坊方案已完成一日观察，可以切换使用。系统不会自动切换，"
+            "请打开对应会话并确认启用。",
+            cls="mt-1 text-sm text-gray-600",
+        ),
+        *(
+            Div(
+                Span(NAMES.get(item["source"], item["source"]), cls="text-sm font-medium"),
+                fh.A(
+                    "打开观察会话",
+                    href=f"/factors/studio/?session_id={item['session_id']}",
+                    cls="q-btn q-btn--sm q-btn--ghost ml-3",
+                )
+                if item.get("session_id")
+                else None,
+                cls="mt-2 flex items-center",
+            )
+            for item in plans
+        ),
+        cls="card p-5 mb-6",
+    )
+
+
 def _render_page(
     req: Request,
     config: dict[str, Any],
@@ -262,6 +299,7 @@ def _render_page(
             cls="mb-6",
         ),
         *flashes,
+        _workshop_switchable_card(),
         Div(_build_config_card(config, viewer_is_admin=viewer_is_admin), cls="mb-6"),
         provider_secrets_card(req, viewer_is_admin=viewer_is_admin),
         Div(provider_panel(listing), cls="mb-6", data_provider_section="1"),

@@ -118,6 +118,7 @@ def quote_arguments(state: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     return dict(
         arguments,
         provider_id=state.active_factor_id or "quote_" + state.session_id,
+        session_id=state.session_id,
         limits=request_limits(state.messages),
         replay=state.replay,
         cancel_event=state.cancel,

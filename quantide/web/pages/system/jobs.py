@@ -45,11 +45,13 @@ from monsterui.all import (
 from starlette.requests import Request
 
 from quantide.config.settings import get_timezone
+from quantide.core.message import msg_hub
 from quantide.core.scheduler import scheduler
 from quantide.data.models.calendar import calendar as trade_calendar
 from quantide.data.models.stocks import stock_list
 from quantide.data.sqlite import db
 from quantide.service import maintenance
+from quantide.service.data_sync import DATA_SYNC_COMPLETED_TOPIC
 from quantide.web.application import fast_app
 from quantide.web.components.baostock_usage import minute30_background_notice
 from quantide.web.layouts.main import MainLayout
@@ -492,6 +494,17 @@ def _run_job_now(job_id: str) -> str:
         raise
     finally:
         lock.release()
+        if job_id == "daily_bars_sync" and not skipped:
+            msg_hub.publish(
+                DATA_SYNC_COMPLETED_TOPIC,
+                {
+                    "job_id": job_id,
+                    "status": status,
+                    "completed": status in {"success", "partial"},
+                    "message": message,
+                    "finished_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                },
+            )
         if skipped:
             logger.info("任务 {} 跳过本次执行：{}", job_id, message)
         else:

@@ -9,9 +9,11 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from quantide.core.market_time import market_now
+from quantide.core.message import msg_hub
 from quantide.core.scheduler import scheduler
 from quantide.data.models.calendar import calendar
 from quantide.service.background import start_background
+from quantide.service.data_sync import DATA_SYNC_COMPLETED_TOPIC
 from quantide.service.model_store import model_store
 from quantide.service.shadow_broker import ShadowBroker
 from quantide.service.shadow_daily import DailyReplay
@@ -72,8 +74,6 @@ def _record_signal(
     )
 
 
-_EOD_HOUR = 18
-_EOD_MINUTE = 45
 _MORNING_HOUR = 8
 _MORNING_MINUTE = 30
 
@@ -153,6 +153,7 @@ class StrategyTaskManager:
         self._next_open_attached: set[str] = set()
         self._intraday_attached: set[str] = set()
         self._next_open_tasks: dict[str, asyncio.Task[Any]] = {}
+        msg_hub.subscribe(DATA_SYNC_COMPLETED_TOPIC, self._on_sync_completed)
 
     @staticmethod
     def _interval_and_slot(runtime: StrategyRuntime) -> tuple[str, str]:
@@ -163,20 +164,6 @@ class StrategyTaskManager:
         return interval, bar_slot_text(anchor) if anchor is not None else ""
 
     def _add_base_jobs(self, runtime_id: str) -> None:
-        scheduler.add_job(
-            self.run_eod,
-            "cron",
-            hour=_EOD_HOUR,
-            minute=_EOD_MINUTE,
-            day_of_week="mon-fri",
-            args=[runtime_id],
-            id=f"{_job_prefix(runtime_id)}:eod",
-            name=f"strategy tracking eod {runtime_id}",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-            misfire_grace_time=None,
-        )
         scheduler.add_job(
             self.run_morning,
             "cron",
@@ -191,6 +178,18 @@ class StrategyTaskManager:
             coalesce=True,
             misfire_grace_time=None,
         )
+
+    def _on_sync_completed(self, payload: object) -> None:
+        """Run the daily shadow pass after maintenance publishes completion."""
+        if not isinstance(payload, dict) or not payload.get("completed"):
+            return
+        if market_now().time() < datetime.time(15, 30):
+            return
+        for runtime_id in tuple(self._attached):
+            try:
+                self.run_eod(runtime_id)
+            except Exception as exc:  # pragma: no cover - callback isolation
+                logger.warning("同步完成后策略任务失败 {}: {}", runtime_id, exc)
 
     def _add_intraday_job(self, runtime_id: str) -> None:
         scheduler.add_job(
@@ -266,7 +265,7 @@ class StrategyTaskManager:
         self._attached.add(runtime_id)
 
     def detach(self, runtime_id: str) -> None:
-        suffixes = ["eod", "morning"]
+        suffixes = ["morning"]
         if runtime_id in self._intraday_attached:
             suffixes.append("30m")
         if runtime_id in self._next_open_attached:

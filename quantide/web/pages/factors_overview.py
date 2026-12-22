@@ -264,7 +264,7 @@ def tracking_onboarding(entries: list[tuple[FactorDefinition, TrackingView]]) ->
     return Div(
         P("还没有因子跟踪结果", cls="text-sm font-medium text-gray-900"),
         P(
-            "系统会在每日 18:45 自动更新；错过后会在服务启动时补查。",
+            "日线行情维护完成后自动更新；错过后会在服务启动时补查。",
             cls="mt-1 text-sm text-gray-600",
         ),
         cls="rounded-xl border border-dashed border-gray-300 bg-gray-50 p-4",

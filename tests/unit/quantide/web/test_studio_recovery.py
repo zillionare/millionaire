@@ -218,7 +218,7 @@ def test_quote_ui_no_code_review_or_cli_and_no_activation_without_day(monkeypatc
             endpoint=ENDPOINT,
         )
         obs._save(path, state)
-        assert "重新对照日线" in client.get(url + "/panel").text
+        assert "日线同步完成后自动对照" in client.get(url + "/panel").text
         assert "发送给 AI 分析" not in client.get(url + "/panel").text
         monkeypatch.setattr(obs, "history", lambda d, s: _references())
         client.post(url + "/observation", data={**data, "action": "compare"})

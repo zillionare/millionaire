@@ -40,14 +40,14 @@ def test_attach_and_detach_registers_two_jobs(tmp_path, monkeypatch):
     )
 
     manager.attach(runtime)
-    assert len(added) == 2
-    assert {job["id"].rsplit(":", 1)[-1] for job in added} == {"eod", "morning"}
+    assert len(added) == 1
+    assert {job["id"].rsplit(":", 1)[-1] for job in added} == {"morning"}
     assert all(job["max_instances"] == 1 for job in added)
     assert store.get_run(runtime.runtime_id) is not None
     assert store.get_shadow_state(runtime.runtime_id)["cash"] == 100000.0
 
     manager.detach(runtime.runtime_id)
-    assert fake_scheduler.remove_job.call_count == 2
+    assert fake_scheduler.remove_job.call_count == 1
 
 
 def test_attach_ignores_backtest_runtime(tmp_path, monkeypatch):
@@ -70,6 +70,25 @@ def test_attach_ignores_backtest_runtime(tmp_path, monkeypatch):
         )
     )
     assert added == []
+
+
+def test_sync_completion_drives_eod_shadow_pass(tmp_path, monkeypatch):
+    import datetime
+
+    import quantide.service.strategy_tasks as module
+
+    monkeypatch.setattr(module, "tracking_store", TrackingStore(tmp_path / "t.db"))
+    manager = StrategyTaskManager()
+    manager._attached.add("paper:one")
+    monkeypatch.setattr(module, "market_now", lambda: datetime.datetime(2026, 6, 1, 18, 45))
+    run = MagicMock()
+    monkeypatch.setattr(manager, "run_eod", run)
+
+    manager._on_sync_completed({"completed": True, "status": "partial"})
+    run.assert_called_once_with("paper:one")
+    run.reset_mock()
+    manager._on_sync_completed({"completed": False, "status": "blocked"})
+    run.assert_not_called()
 
 
 def test_run_shadow_writes_daily_snapshot(tmp_path, monkeypatch):
@@ -254,7 +273,7 @@ def test_attach_30m_registers_intraday_job(tmp_path, monkeypatch):
     )
 
     manager.attach(runtime)
-    assert {job["id"].rsplit(":", 1)[-1] for job in added} == {"eod", "morning", "30m"}
+    assert {job["id"].rsplit(":", 1)[-1] for job in added} == {"morning", "30m"}
     intraday = next(job for job in added if job["id"].endswith(":30m"))
     assert intraday["hour"] == "10-11,13-15"
     assert intraday["minute"] == "0,30"

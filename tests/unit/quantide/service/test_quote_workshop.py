@@ -435,7 +435,7 @@ def test_observer_replay_wait_resume_and_no_live_poll_after_close(profile, monke
     state.update(_replay())
     frame = Mock(return_value=pl.DataFrame())
     monkeypatch.setattr(daily_bars, "get_bars_in_range", frame)
-    now = _time(15, 2)
+    now = _time(15, 30)
     obs._tick(state, feed, threading.Event(), now)
     assert state["status"] == "WAITING"
     obs._save(path, state)
@@ -464,7 +464,8 @@ def test_realtime_session_end_to_end_with_isolated_schema(db, profile):
         ai_agent._TRANSPORTS.pop(sid, None)
     assert result["status"] == "completed" and result["cards"][-1]["status_text"] == "PASS"
     assert get_session(sid)["active_factor_id"] == "quote_" + sid
-    assert tools.draft_path("quote_" + sid).is_file()
+    path = tools.draft_path("quote_" + sid)
+    assert path.is_file()
     assert not tools.draft_path("unrelated").exists()
     assert set(PROFILES["quote_provider"].handlers) == {
         "write_quote_plan",
@@ -498,10 +499,10 @@ def test_forward_job_polls_real_mapping_including_close_then_reconciles(profile,
     def wait(seconds):
         nonlocal now
         now += dt.timedelta(seconds=seconds)
-        assert now <= _time(15, 8)
+        assert now <= _time(15, 35)
 
     def ref(day, symbols):
-        assert now >= _time(15, 2) and day == DATE
+        assert now >= _time(15, 30) and day == DATE
         return _references() if now >= _time(15, 7) else {}
 
     monkeypatch.setattr(http, "_get", fetch)
@@ -509,10 +510,41 @@ def test_forward_job_polls_real_mapping_including_close_then_reconciles(profile,
     manager = obs.Observation()
     monkeypatch.setattr(manager._stop, "wait", wait)
     manager._observe(path, source, state)
+    assert obs.report(path, source)["status"] == "WAITING", state
+    manager._on_sync_completed({"completed": True})
     assert obs.report(path, source)["status"] == "PASS", state
     assert calls[0] == _time(9, 25) and calls[-1] == _time(15, 1)
     assert all(not (_time(11, 31) < tm < _time(13, 0)) for tm in calls)
     assert not realtime_source()
+
+
+def test_sync_completion_auto_sends_failed_observation_to_original_session(profile, monkeypatch):
+    path, digest = _draft()
+    source = path.read_text()
+    state = _replay()
+    state.update(
+        fingerprint=digest,
+        status="FAIL",
+        message="样本不一致",
+        run_id="run-1",
+        endpoint=ENDPOINT,
+        identity=plans.binding(source, ENDPOINT),
+        differences={SYMBOLS[0]: {"close": [10.0, 10.1]}},
+    )
+    obs._save(path, state)
+    controller = obs.Observation()
+    called = Mock()
+    monkeypatch.setattr(obs, "market_now", lambda: _time(18, 45))
+    refs = _references()
+    refs[SYMBOLS[0]]["close"] = 10.2
+    monkeypatch.setattr(obs, "history", lambda *_: refs)
+    monkeypatch.setattr(obs, "quote_sessions", lambda: {ID: "session-1"})
+    monkeypatch.setattr(controller, "analyze", called)
+    waiting = dict(state, status="WAITING", message="等待日线")
+    obs._save(path, waiting)
+    controller._on_sync_completed({"completed": True})
+    assert called.call_args.args == ("session-1", digest, "run-1")
+    assert obs.report(path, source)["auto_feedback_sent"] is True
 
 
 @pytest.mark.parametrize("vendor", ["tencent", "tushare"])
@@ -602,7 +634,7 @@ def test_user_text_feed_offline_example_and_full_day_across_markets(profile, mon
     def wait(seconds):
         nonlocal now
         now += dt.timedelta(seconds=seconds)
-        assert now <= _time(15, 3)
+        assert now <= _time(15, 35)
 
     monkeypatch.setattr(http, "_get", get)
     monkeypatch.setattr(obs, "history", lambda *_: _references())
@@ -613,6 +645,7 @@ def test_user_text_feed_offline_example_and_full_day_across_markets(profile, mon
     controller.request(
         ID, result["source_hash"], "start", ",".join(SYMBOLS), endpoint, authorized=True
     )
+    controller._on_sync_completed({"completed": True})
     saved = obs.report(tools.draft_path(ID), source)
     assert saved["status"] == "PASS", saved["message"]
     assert calls[0] == _time(9, 25) and calls[-1] == _time(15, 1) and len(calls) == len(set(calls))

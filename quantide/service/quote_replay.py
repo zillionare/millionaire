@@ -207,5 +207,5 @@ class Repair:
             conclusion = "与原交易日未复权日线一致"
         return (
             f"已回放 {len(self.frames)} 批、{len(replayed['assets'])} 只证券，{conclusion}。"
-            "仍需重新安排一日观察。"
+            "系统会自动重新安排一日观察。"
         )

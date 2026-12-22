@@ -174,3 +174,21 @@ def test_run_job_now_records_blocked_maintenance_result(db):
         jobs_mod._run_job_now("daily_bars_sync")
     assert mock_save.call_args.args[2] == "blocked"
     assert "剩余 2 个窗口" in mock_save.call_args.args[3]
+
+
+def test_run_job_now_publishes_completion_for_success_and_partial(db):
+    """Downstream work receives only successful or partial maintenance completion."""
+    from quantide.service.maintenance import MaintenanceResult
+
+    result = MaintenanceResult("partial", status="partial", remaining_windows=1)
+    with (
+        patch.dict(jobs_mod.JOB_FUNCTIONS, {"daily_bars_sync": lambda: result}, clear=False),
+        patch.object(jobs_mod, "_save_job_history"),
+        patch.object(jobs_mod.msg_hub, "publish") as publish,
+    ):
+        jobs_mod._run_job_now("daily_bars_sync")
+    publish.assert_called_once()
+    topic, payload = publish.call_args.args
+    assert topic == "data_sync_completed"
+    assert payload["completed"] is True
+    assert payload["status"] == "partial"

@@ -8,8 +8,11 @@ import threading
 from pathlib import Path
 from uuid import uuid4
 
+from loguru import logger
+
 from quantide.core.atomic_files import read_json_dict, write_json
 from quantide.core.market_time import market_now
+from quantide.core.message import msg_hub
 from quantide.providers.quote_plan import NAMES, Feed, binding, parse_plan
 from quantide.providers.quote_plan import digest as fingerprint
 from quantide.providers.workshop import (
@@ -38,6 +41,7 @@ from quantide.service.quote_day import (
 )
 
 ACTIVE = {"SCHEDULED", "OBSERVING", "WAITING"}
+_OBSERVATION_END = dt.time(15, 30)
 
 
 def saved_plans() -> dict[str, str]:
@@ -53,6 +57,30 @@ def saved_plans() -> dict[str, str]:
         if vendor in NAMES:
             plans[path.stem] = f"{NAMES[vendor]} · {path.stem[-6:]}"
     return plans
+
+
+def switchable_plans() -> list[dict[str, str]]:
+    """Return observed plans that passed and are waiting for explicit activation."""
+    from quantide.config.realtime_source import workshop_choice
+
+    selected = str(workshop_choice().get("identity") or "")
+    owners = quote_sessions()
+    result: list[dict[str, str]] = []
+    for path in sorted(draft_root().glob("quote_*.json")):
+        if not re.fullmatch(r"quote_[0-9a-f]{16}", path.stem) or not path.is_file():
+            continue
+        source = path.read_text(encoding="utf-8")
+        state = report(path, source)
+        if state.get("status") != "PASS" or str(state.get("identity") or "") == selected:
+            continue
+        result.append(
+            {
+                "provider_id": path.stem,
+                "session_id": owners.get(path.stem, ""),
+                "source": str(read_json_dict(path).get("source") or ""),
+            }
+        )
+    return result
 
 
 def _session_key(session_id: str) -> str:
@@ -199,8 +227,9 @@ def _tick(
     state: Row, feed: Feed, stop: threading.Event, now: dt.datetime, path: Path | None = None
 ) -> None:
     day = dt.date.fromisoformat(state["day"])
-    if now.date() > day or (now.date() == day and now.time() >= dt.time(15, 2)):
-        _compare(state)
+    if now.date() > day or (now.date() == day and now.time() >= _OBSERVATION_END):
+        state["status"] = "WAITING"
+        state["message"] = "观察采样已结束，等待日线同步完成后自动对照。"
         return
     if now.date() != day or not polling_time(now):
         return
@@ -247,7 +276,7 @@ def _new_feed(source: str, endpoint: str, authorized: bool) -> Feed:
 
 
 class Observation:
-    """One active sampling job. Restart requires renewed user consent, never a silent fetch."""
+    """One active sampling job, resumed from its durable observation record."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -255,6 +284,52 @@ class Observation:
         self._thread: threading.Thread | None = None
         self._path: Path | None = None
         self._digest = ""
+        self._subscribed = False
+
+    def start(self) -> None:
+        """Subscribe to maintenance completion and resume pending observations."""
+        from quantide.service.data_sync import DATA_SYNC_COMPLETED_TOPIC
+
+        with self._lock:
+            if not self._subscribed:
+                msg_hub.subscribe(DATA_SYNC_COMPLETED_TOPIC, self._on_sync_completed)
+                self._subscribed = True
+        self.resume_pending()
+
+    def resume_pending(self) -> None:
+        """Resume the one durable observation that was scheduled before a restart."""
+        if self._thread and self._thread.is_alive():
+            return
+        for path in sorted(draft_root().glob("quote_*.json")):
+            if not re.fullmatch(r"quote_[0-9a-f]{16}", path.stem) or not path.is_file():
+                continue
+            try:
+                source = path.read_text(encoding="utf-8")
+                digest = fingerprint(source)
+                state = report(path, source)
+                if state.get("status") not in ACTIVE:
+                    continue
+                self.request(path.stem, digest, "resume")
+                return
+            except (OSError, ValueError, QuoteError) as exc:
+                logger.warning("恢复实时行情观察失败 {}: {}", path.stem, exc)
+
+    def auto_schedule(self, provider_id: str, digest: str, *, endpoint: str = "") -> str:
+        """Schedule observation immediately after a plan passes local validation."""
+        from quantide.service.quote_day import DEFAULT_SYMBOLS
+
+        path = draft_path(provider_id)
+        if self.running(path, digest):
+            return "已通过本地校验，观察任务正在运行。"
+        self.request(
+            provider_id,
+            digest,
+            "start",
+            ", ".join(DEFAULT_SYMBOLS),
+            endpoint,
+            authorized=True,
+        )
+        return "已通过本地校验并自动安排一日观察。"
 
     def running(self, path: Path, digest: str) -> bool:
         with self._lock:
@@ -412,6 +487,9 @@ class Observation:
                 state.update(status="INCONCLUSIVE", message="草稿已变更，旧观察停止。")
                 break
             _tick(state, feed, self._stop, now, path)
+            if state["status"] == "WAITING":
+                _save(path, state)
+                break
             if state["status"] not in ACTIVE or _wait_expired(state, now):
                 break
             if state["status"] != "SCHEDULED":
@@ -422,8 +500,54 @@ class Observation:
         with self._lock:
             self._stop.set()
             worker = self._thread
+            if self._subscribed:
+                from quantide.service.data_sync import DATA_SYNC_COMPLETED_TOPIC
+
+                msg_hub.unsubscribe(DATA_SYNC_COMPLETED_TOPIC, self._on_sync_completed)
+                self._subscribed = False
         if worker:
             worker.join(timeout=6)
+
+    def _on_sync_completed(self, payload: object) -> None:
+        """Compare after a successful daily maintenance completion event."""
+        if not isinstance(payload, dict) or not payload.get("completed"):
+            return
+        now = market_now()
+        if now.time() < _OBSERVATION_END:
+            return
+        pending: list[tuple[Path, Row]] = []
+        for path in sorted(draft_root().glob("quote_*.json")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                source = path.read_text(encoding="utf-8")
+                state = report(path, source)
+                day = dt.date.fromisoformat(str(state.get("day")))
+            except (OSError, ValueError, TypeError):
+                continue
+            if state.get("status") in {"WAITING", "OBSERVING"} and day <= now.date():
+                pending.append((path, state))
+        for path, state in pending:
+            _compare(state)
+            _save(path, state)
+            if state.get("status") == "FAIL":
+                self._auto_feedback(path, state)
+
+    def _auto_feedback(self, path: Path, state: Row) -> None:
+        """Send one failed comparison to the owning AI session automatically."""
+        if state.get("auto_feedback_sent"):
+            return
+        session_id = quote_sessions().get(path.stem)
+        if not session_id:
+            return
+        try:
+            state["auto_feedback_sent"] = True
+            _save(path, state)
+            self.analyze(session_id, str(state["fingerprint"]), str(state["run_id"]))
+        except Exception as exc:
+            state["auto_feedback_sent"] = False
+            state["auto_feedback_error"] = str(exc)
+            _save(path, state)
 
 
 observation = Observation()

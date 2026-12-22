@@ -124,10 +124,8 @@ def _controls(
     status = state.get("status")
     if running:
         return _form(session_id, digest, "stop", "暂停观察")
-    if status == "WAITING":
-        return _form(session_id, digest, "compare", "重新对照日线")
     if status in ACTIVE:
-        return _form(session_id, digest, "resume", "继续观察")
+        return P("观察任务已自动安排，后台服务会继续处理。", cls="text-xs text-gray-600")
     if status == "PASS":
         if state.get("identity") == workshop_choice().get("identity"):
             return P("已选用。重启后台服务后生效，不会中断正在运行的仿真。")
@@ -212,10 +210,10 @@ def _progress(state: dict[str, Any], running: bool) -> Any:
     status = state["status"]
     label = _STATUS[status]
     if not running and status in {"SCHEDULED", "OBSERVING"}:
-        label = "已暂停"
+        label = "已安排，等待服务恢复"
     note = state["message"]
     if status == "WAITING":
-        note += "。每 5 分钟自动重试。" if running else "。请同步日线后重新对照。"
+        note += "。日线同步完成后自动对照。"
     return Div(
         P(f"{state['day']} · {label} · {note}"),
         _previous_result(state.get("previous") or {}),

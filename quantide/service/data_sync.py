@@ -59,6 +59,8 @@ from quantide.service.minute_backfill import (
 
 #: 同步进度主题
 SYNC_PROGRESS_TOPIC = "data_sync_progress"
+#: High-level daily maintenance completion event for downstream consumers.
+DATA_SYNC_COMPLETED_TOPIC = "data_sync_completed"
 
 _BACKGROUND_PRIORITY_LOCK = threading.Lock()
 _BACKGROUND_PRIORITY_APPLIED = False

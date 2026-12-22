@@ -291,7 +291,7 @@ def simulate_day(monkeypatch, manager, provider, digest, *, mismatch=False, read
     def wait(seconds):
         nonlocal now
         now += dt.timedelta(seconds=seconds)
-        assert now <= _time(15, 3)
+        assert now <= _time(15, 35)
 
     monkeypatch.setattr(quote_transport, "_get", fetch)
     monkeypatch.setattr(obs, "market_now", lambda: now)
@@ -300,7 +300,9 @@ def simulate_day(monkeypatch, manager, provider, digest, *, mismatch=False, read
     monkeypatch.setattr(obs, "history", lambda *_: _references())
     monkeypatch.setattr(manager._stop, "wait", wait)
     monkeypatch.setattr(manager, "_start", manager._observe)
+    monkeypatch.setattr(manager, "_auto_feedback", lambda path, state: None)
     manager.request(provider, digest, "start", ",".join(SYMBOLS), authorized=True)
+    manager._on_sync_completed({"completed": True})
     return calls
 
 

@@ -117,11 +117,15 @@ def start_runtime_services(app: Starlette, *, catch_up: bool = True) -> bool:
     if getattr(app.state, "runtime_services_started", False) is True:
         return True
     from quantide.service.data_readiness import data_readiness_monitor
+    from quantide.service.quote_observation import observation
 
     data_readiness_monitor.start()
     try:
         from quantide.service.factor_tracking import factor_tracking_service
 
+        # Subscribe before catch-up maintenance is scheduled so pending quote
+        # observations and the first completion event cannot be missed.
+        observation.start()
         if not getattr(app.state, "scheduler_jobs_started", False):
             from quantide.web.pages.system.jobs import _init_scheduler_jobs
 
@@ -139,6 +143,7 @@ def start_runtime_services(app: Starlette, *, catch_up: bool = True) -> bool:
         app.state.runtime_services_error = None
         return True
     except Exception as exc:
+        observation.shutdown()
         app.state.runtime_services_error = str(exc)
         logger.exception("定时任务注册失败: {}", exc)
         return False
