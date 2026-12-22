@@ -53,8 +53,8 @@ def test_get_app_config_dir_prefers_explicit_override(tmp_path: Path):
 
 def test_normalize_data_home_expands_user_and_defaults_blank(monkeypatch):
     monkeypatch.delenv("QUANTIDE_DATA_HOME", raising=False)
-    from quantide.config.output_paths import temporary_runtime_dir
-    assert paths_module.normalize_data_home("") == str(temporary_runtime_dir() / "market")
+    expected = Path.home() / ".millionaire"
+    assert paths_module.normalize_data_home("") == str(expected)
     assert paths_module.normalize_data_home("~/market-data") == str(Path("~/market-data").expanduser())
 
 

@@ -31,16 +31,14 @@ def test_symlink_cannot_redirect_runtime_output_into_checkout(tmp_path):
         output_paths.external_runtime_path(alias / "data")
 
 
-def test_temporary_fallback_is_per_user_and_independent_of_cwd(monkeypatch, tmp_path):
+def test_durable_fallback_is_per_user_and_independent_of_cwd(monkeypatch, tmp_path):
     monkeypatch.delenv("QUANTIDE_DATA_HOME", raising=False)
     first = Path(paths.normalize_data_home())
     monkeypatch.chdir(tmp_path)
     assert Path(paths.normalize_data_home("   ")) == first
-    assert first.is_relative_to(output_paths.temporary_runtime_dir())
-    if os.name != "nt":
-        assert first.is_relative_to(Path("/tmp"))
+    assert first == Path.home() / ".millionaire"
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path / "another-user"))
-    assert Path(paths.normalize_data_home()) != first
+    assert Path(paths.normalize_data_home()) == tmp_path / "another-user" / ".millionaire"
 
 
 def test_windows_fallback_uses_native_temp(monkeypatch, tmp_path):

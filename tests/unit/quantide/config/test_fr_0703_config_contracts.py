@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from quantide.config import branding
-from quantide.config.output_paths import temporary_runtime_dir
 from quantide.config.paths import normalize_data_home
 
 
@@ -21,12 +20,10 @@ def test_branding_environment_override_is_opt_in_and_restored(monkeypatch):
     assert active.runtime_name == "quantide"
 
 
-def test_normalize_data_home_uses_temporary_storage_for_blank_values(monkeypatch, tmp_path):
-    """AC-FR-0703-1: unconfigured runs never write into HOME or the checkout."""
+def test_normalize_data_home_uses_durable_user_storage_for_blank_values(monkeypatch, tmp_path):
+    """AC-FR-0703-1: unconfigured runs use the user's durable market directory."""
     monkeypatch.delenv("QUANTIDE_DATA_HOME", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
 
-    assert normalize_data_home("") == str(temporary_runtime_dir() / "market")
-    assert not (tmp_path / ".quantide").exists()
-    assert not (tmp_path / ".millionaire").exists()
+    assert normalize_data_home("") == str(tmp_path / ".millionaire")
