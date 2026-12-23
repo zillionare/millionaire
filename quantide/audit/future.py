@@ -92,15 +92,9 @@ def frame_digest(frame: pl.DataFrame) -> str:
     if frame.height:
         # ``rechunk`` does not consistently discard an all-valid validity
         # bitmap across the Arrow versions used by our supported runners. A
-        # filtered prefix can therefore hash differently from an equal fresh
-        # frame. Rebuild the series from values so the IPC representation is
-        # canonical while preserving nulls and dtypes.
-        canonical = pl.DataFrame(
-            {
-                name: pl.Series(name, frame[name].to_list(), dtype=frame[name].dtype)
-                for name in frame.columns
-            }
-        )
+        # full-length slice forces Polars to re-export the buffers natively,
+        # preserving nulls and dtypes without materialising Python lists.
+        canonical = frame.slice(0, frame.height).rechunk()
     else:
         canonical = frame
     sink = _DigestSink()

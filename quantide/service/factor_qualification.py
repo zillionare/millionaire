@@ -11,7 +11,7 @@ from quantide.factors.minute_factors import MINUTE_FACTOR_PLUGINS
 
 # Pin the implementation and the rules that produced the release evidence.
 # Update only after the complete daily and intraday certification tests pass.
-_RELEASE_DIGEST = "dbde86c539ede9991ccde9611adb6cd1df9b75466b1327382373d4dda4730edd"
+_RELEASE_DIGEST = "fe8ededd24b04fb44df5024b5ebfd8691630bea5c75beab57dff5fbd124d4d32"
 _SOURCES = (
     "factors/alpha.py",
     "factors/metadata.py",
