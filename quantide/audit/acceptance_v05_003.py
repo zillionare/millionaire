@@ -162,7 +162,7 @@ _V05_003_EVIDENCE: dict[str, tuple[str, ...]] = {
         f"{_S}/test_deploy_restart_contract.py",
         "test_official_builtin_with_no_any_report_deploys",
         "test_restart_passes_on_structural_identity_without_any_report",
-        "test_same_illegal_config_is_refused_by_both_deploy_and_restart",
+        "test_same_daily_close_config_is_accepted_by_both_deploy_and_restart",
         "test_legal_config_passes_both_deploy_and_restart",
         "test_restart_refuses_bad_or_empty_snapshot_identity",
     ),

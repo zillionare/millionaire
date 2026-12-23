@@ -82,14 +82,14 @@ def frame_digest(frame: pl.DataFrame) -> str:
     different IPC bytes when one keeps a source validity bitmap or a multi-chunk
     layout — e.g. a filtered prefix of a column that had nulls later on.  The
     future-invariance check compares digests, so hashing raw bytes would report a
-    spurious leak (the built-in ``m30_limit_distance`` hit exactly that).  Gather
+    spurious leak (the built-in ``m30_limit_distance`` hit exactly that). Rechunk
     into one fresh, tightly packed copy first; it is content-preserving and
     leaves genuinely different frames different.
 
     The copy is hashed as a stream: a 10M-row audit otherwise holds both the
     canonical frame and its complete IPC serialization in memory at once.
     """
-    canonical = frame.gather(pl.arange(frame.height, eager=True)) if frame.height else frame
+    canonical = frame.rechunk() if frame.height else frame
     sink = _DigestSink()
     canonical.write_ipc(cast(IO[bytes], sink), compression="uncompressed")
     return sink.hexdigest()
@@ -405,8 +405,8 @@ def _changed_cells(
 ) -> int:
     changed = 0
     for column in columns:
-        before = original[column].gather(indices)
-        after = perturbed[column].gather(indices)
+        before = original[column][indices]
+        after = perturbed[column][indices]
         different = (before != after) | (before.is_null() != after.is_null())
         changed += int(different.fill_null(False).sum())
     return changed
@@ -536,7 +536,7 @@ def _run_prefix_truncation(
         )
     future = {int(index) for index in positions.to_list()}
     keep = [index for index in range(frame.height) if index not in future]
-    prefix = frame.head(0) if not keep else frame.gather(pl.Series("row", keep, dtype=pl.UInt32))
+    prefix = frame.head(0) if not keep else frame[keep]
     output, actual_digest = _output_result(prefix, options)
     # IPC digests can retain different validity-buffer layouts after deleting
     # rows even when Polars considers the frames equal.  Prefix comparison is

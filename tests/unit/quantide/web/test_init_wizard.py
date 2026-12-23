@@ -427,7 +427,7 @@ async def test_handle_step_data_setup_uses_canonical_field_names(monkeypatch):
             "data_source": "tushare",
             "tushare_token": "ts-token",
             "history_years": 3,
-            "minute30_mode": "example_pool",
+                "minute30_mode": "all_shsz",
         }
     ]
     assert fake_wizard.updated_step == 6
@@ -586,12 +586,9 @@ async def test_run_data_sync_uses_complete_durable_pipeline(monkeypatch):
     # separate task (FR-5208/AC-5218).
     assert params.include_minute is False
     assert params.index_codes == wizard_sync.MAJOR_INDICES
-    # Core pipeline and the example-pool minute job; the all-market follow-up
-    # is a detached background job owned by the background sync helper.
-    assert [call.args[0] for call in pipeline.run.call_args_list] == [
-        "wizard-test",
-        "wizard-test",
-    ]
+    # The wizard runs only the core pipeline. Minute bars start after the
+    # completion handoff as a detached background task.
+    assert [call.args[0] for call in pipeline.run.call_args_list] == ["wizard-test"]
     assert wizard_state._sync_status["current_task"] == "wizard-test"
     assert fake_wizard.complete_calls == 1
     assert wizard_state._sync_status["completed"] is True
@@ -611,8 +608,6 @@ async def test_run_data_sync_skips_minutes_when_the_wizard_chose_none(monkeypatc
 
 @pytest.mark.asyncio
 async def test_run_data_sync_downloads_the_example_pool_after_core_init(monkeypatch):
-    from quantide.data.datasets.example_pool import EXAMPLE_POOL_30M
-
     fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
     fake_wizard.state.minute30_mode = "example_pool"
     backgrounds: list[dict[str, object]] = []
@@ -622,10 +617,9 @@ async def test_run_data_sync_downloads_the_example_pool_after_core_init(monkeypa
         lambda **kw: backgrounds.append(kw) or True,
     )
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
-    core, minute = [call.args[0] for call in pipeline.create_task.call_args_list]
+    assert len(pipeline.create_task.call_args_list) == 1
+    core = pipeline.create_task.call_args_list[0].args[0]
     assert core.include_minute is False
-    assert minute.include_minute is True
-    assert minute.minute_assets == list(EXAMPLE_POOL_30M)
     assert backgrounds == [
         {
             "mode": "all_shsz",
@@ -643,19 +637,15 @@ async def test_run_data_sync_downloads_the_example_pool_after_core_init(monkeypa
 
 @pytest.mark.asyncio
 async def test_run_data_sync_clamps_minute30_window_to_one_year(monkeypatch):
-    from quantide.data.datasets.example_pool import EXAMPLE_POOL_30M
-
     fake_wizard, pipeline = _mock_wizard_pipeline(monkeypatch)
     fake_wizard.state.history_start_date = datetime.date(2022, 1, 1)
     fake_wizard.state.minute30_mode = "example_pool"
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
-    core, minute = [call.args[0] for call in pipeline.create_task.call_args_list]
+    assert len(pipeline.create_task.call_args_list) == 1
+    core = pipeline.create_task.call_args_list[0].args[0]
     assert core.start_date == datetime.date(2022, 1, 1)
     assert core.end_date == datetime.date(2024, 12, 31)
-    assert minute.include_minute is True
-    assert minute.minute_assets == list(EXAMPLE_POOL_30M)
-    assert minute.start_date == datetime.date(2023, 12, 31)
-    assert minute.end_date == datetime.date(2024, 12, 31)
+    assert wizard_state._sync_status["minute30_running"] is False
 
 
 @pytest.mark.asyncio
@@ -672,7 +662,7 @@ async def test_a_failing_minute_download_does_not_undo_core_initialization(monke
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
     assert fake_wizard.complete_calls == 1
     assert wizard_state._sync_status["completed"] is True
-    assert wizard_state._sync_status["minute30_error"]
+    assert wizard_state._sync_status["minute30_error"] is None
 
 
 @pytest.mark.asyncio
@@ -704,7 +694,7 @@ async def test_deferred_catch_up_waits_for_background_all_shsz(monkeypatch):
     )
     app = SimpleNamespace(state=SimpleNamespace(root_app=None))
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date, app)
-    assert observed == [(False, False, 2)]
+    assert observed == [(False, False, 1)]
     assert backgrounds and backgrounds[0]["catch_up_after"] is True
     assert wizard_state._sync_status["completed"] is True
 
@@ -886,9 +876,10 @@ async def test_run_data_sync_failed_example_pool_does_not_chain_all_shsz(monkeyp
 
     pipeline.create_task.side_effect = _create
     await wizard_sync._run_data_sync(fake_wizard.state.history_start_date)
-    # Core + failed example-pool task only; no all-market follow-up.
-    assert pipeline.create_task.call_count == 2
-    assert backgrounds == []
+    # The core task succeeds independently. The minute task is detached and
+    # therefore cannot roll back core initialization.
+    assert pipeline.create_task.call_count == 1
+    assert len(backgrounds) == 1
 
 
 @pytest.mark.asyncio
@@ -970,7 +961,7 @@ def test_step5_blank_token_keeps_optional_tushare_and_baostock_hint():
     assert "数据起始日" in html
     assert "首次下载时长（年）" in html
     assert (
-        "30分钟线由 BaoStock 提供，在请求时可能受限额影响，建议保持默认以便快速演示；后续可在系统设置中打开"
+        "向导只检测权限，不在此阶段下载 30 分钟线；完成初始化后会自动以低优先级补齐。"
         in html
     )
 

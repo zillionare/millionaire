@@ -75,7 +75,7 @@ def test_frame_digest_hashes_the_same_ipc_bytes_through_a_stream() -> None:
     import io
 
     frame = _frame()
-    canonical = frame.gather(pl.arange(frame.height, eager=True))
+    canonical = frame.rechunk()
     buffer = io.BytesIO()
     canonical.write_ipc(buffer, compression="uncompressed")
     assert frame_digest(frame) == hashlib.sha256(buffer.getvalue()).hexdigest()
