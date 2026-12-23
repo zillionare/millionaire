@@ -828,7 +828,7 @@ def test_build_status_dot_disabled():
 def test_build_job_status_badge_enabled():
     """[AC-NFR1101-01] test_build_job_status_badge_enabled."""
     out = _build_job_status_badge(True)
-    assert "运行" in str(out) or "Running" in str(out)
+    assert "等待调度" in str(out)
 
 
 def test_build_job_status_badge_disabled():

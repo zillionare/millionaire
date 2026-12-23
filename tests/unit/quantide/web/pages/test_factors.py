@@ -72,7 +72,7 @@ def test_factor_index_opens_from_header(client, isolated_tracking) -> None:
     assert "D1-D10" not in response.text and "sort=d1d10" not in response.text
     assert "当前 28 / 共 28 个因子" in response.text
     assert "还没有因子跟踪结果" in response.text
-    assert "每日 18:45 自动更新" in response.text
+    assert "日线行情维护完成后自动更新" in response.text
     assert "应用筛选" in response.text
     assert "刷新全部跟踪" not in response.text
     assert "点击数值列标题可切换排序" in response.text

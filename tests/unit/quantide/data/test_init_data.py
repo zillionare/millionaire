@@ -89,20 +89,20 @@ def test_blank_home_reads_saved_config_even_after_database_restart(
         db.init(previous)
 
 
-def test_no_home_uses_environment_then_tmp_without_creating_cwd_data(
+def test_no_home_uses_environment_then_durable_home_without_creating_cwd_data(
     monkeypatch, tmp_path, offline_data_loader
 ):
     from quantide.config import paths, settings
 
     monkeypatch.setattr(settings, "_load_app_state", lambda: None)
-    monkeypatch.setattr(paths, "temporary_runtime_dir", lambda: tmp_path / "fallback")
+    monkeypatch.setattr(paths.Path, "home", classmethod(lambda _cls: tmp_path / "home"))
     monkeypatch.setenv("QUANTIDE_DATA_HOME", str(tmp_path / "environment"))
     monkeypatch.chdir(tmp_path)
     data_module.init_data("", init_db=False)
     assert (tmp_path / "environment/data/bars/daily").is_dir()
     monkeypatch.delenv("QUANTIDE_DATA_HOME")
     data_module.init_data(init_db=False)
-    assert (tmp_path / "fallback/market/data/bars/daily").is_dir()
+    assert (tmp_path / "home/.millionaire/data/bars/daily").is_dir()
     assert not (tmp_path / "data").exists()
 
 

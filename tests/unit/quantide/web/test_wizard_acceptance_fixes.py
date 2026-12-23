@@ -33,15 +33,12 @@ def test_wizard_page_sets_millionaire_title_not_fasthtml_default(monkeypatch):
     assert "FastHTML page" not in resp.text
 
 
-def test_step5_layout_optional_tushare_link_comparison_and_friendly_baostock_hint():
+def test_step5_layout_optional_tushare_link_and_comparison():
     html = str(Step5_DataSetup({"tushare_token": "", "history_years": 1, "epoch": "2005-01-01"}))
     assert "https://tushare.pro" in html
     assert "数据源差异" in html
     assert "/init-wizard/data-source-comparison" in html
-    assert (
-        "30分钟线由 BaoStock 提供，在请求时可能受限额影响，建议保持默认以便快速演示；后续可在系统设置中打开"
-        in html
-    )
+    assert "检测数据源权限" in html
     assert "本地观测" not in html
     assert "高级设置" in html
     assert 'value="1"' in html

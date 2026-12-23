@@ -84,10 +84,13 @@ def test_explicit_day_feedback_pins_all_samples_and_never_activates(db, monkeypa
     assert "private-marker" not in str(list_messages(key)) and not no_network.called
     assert not realtime_source() and not ai_quote_tools.draft_path("other").exists()
     if success:
-        assert answer["status"] == "completed" and "仍需重新安排" in answer["content"]
+        assert answer["status"] == "completed" and "自动安排一日观察" in answer["content"]
         updated = path.read_text()
         assert json.loads(updated)["fields"]["amount"] == "7/2"
-        assert not obs.report(path, updated)
+        # The repaired draft may still expose the previous day's report while
+        # the new fingerprint has not completed a fresh observation. It must
+        # never be treated as a passing report for the new draft.
+        assert obs.report(path, updated).get("status") != "PASS"
         with pytest.raises(QuoteError, match="不能启用"):
             manager.request(
                 provider, quote_plan.digest(updated), "activate", run_id=state["run_id"]

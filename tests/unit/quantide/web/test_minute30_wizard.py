@@ -21,14 +21,12 @@ def test_three_options_are_rendered():
         DATA_INIT_FORM_FIELDS["minute30_mode"]: "example_pool",
     }
     html = str(wizard_step_views.Step5_DataSetup(state))
-    assert "示例标的" in html
-    assert "完成后后台补齐全部沪深" in html
     assert "全部沪深标的" in html
     assert "暂不下载" in html
     assert "minute30_mode" in html
 
 
-def test_default_is_example_pool():
+def test_default_is_all_market_background_download():
     from quantide.web.pages import wizard_step_views
 
     state = {
@@ -38,15 +36,15 @@ def test_default_is_example_pool():
         DATA_INIT_FORM_FIELDS["history_years"]: 1,
     }
     html = str(wizard_step_views.Step5_DataSetup(state))
-    assert 'value="example_pool" selected' in html
+    assert 'value="all_shsz" selected' in html
 
 
-def test_normalizer_falls_back_to_example_pool():
+def test_normalizer_falls_back_to_all_market():
     from quantide.web.pages.wizard_state import _normalize_minute30_mode
 
     field = DATA_INIT_FORM_FIELDS["minute30_mode"]
-    assert _normalize_minute30_mode({}) == "example_pool"
-    assert _normalize_minute30_mode({field: "bogus"}) == "example_pool"
+    assert _normalize_minute30_mode({}) == "all_shsz"
+    assert _normalize_minute30_mode({field: "bogus"}) == "all_shsz"
     assert _normalize_minute30_mode({field: "all_shsz"}) == "all_shsz"
     assert _normalize_minute30_mode({field: "none"}) == "none"
 
@@ -58,7 +56,7 @@ def test_app_state_round_trips_the_mode(mode):
 
 
 def test_app_state_rejects_unknown_mode():
-    assert AppState(minute30_mode="bogus").minute30_mode == "example_pool"
+    assert AppState(minute30_mode="bogus").minute30_mode == "all_shsz"
 
 
 def test_save_config_persists_the_mode(tmp_path, monkeypatch):

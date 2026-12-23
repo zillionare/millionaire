@@ -130,7 +130,7 @@ def test_format_cron_4_parts_returns_unchanged():
 def test_build_job_status_badge_enabled():
     badge = _build_job_status_badge(True)
     text = str(badge)
-    assert "运行中" in text
+    assert "等待调度" in text
 
 
 def test_build_job_status_badge_disabled():

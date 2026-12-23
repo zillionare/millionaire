@@ -5,11 +5,17 @@ import sys
 from pathlib import Path
 
 from quantide.config.output_paths import external_runtime_path
+from quantide.config.output_paths import temporary_runtime_dir as _temporary_runtime_dir
 
 DEFAULT_DATA_HOME = str(Path.home() / ".millionaire")
 _APP_CONFIG_NAME = "millionaire"
 _LEGACY_APP_CONFIG_NAME = "quantide"
 _APP_CONFIG_DIR_OVERRIDE: Path | None = None
+
+
+def temporary_runtime_dir() -> Path:
+    """Keep the historical paths-module hook for callers and tests."""
+    return _temporary_runtime_dir()
 
 
 def normalize_data_home(home: str | Path | None = None) -> str:

@@ -28,7 +28,7 @@ from quantide.service.strategy_runtime import StrategyRuntimeManager
 from quantide.service.strategy_tracking import TrackingStore
 
 S = "600519.SH"
-OPEN = dt.datetime(2024, 1, 3, 9, 25)
+OPEN = dt.datetime(2024, 1, 3, 9, 30)
 
 
 @pytest.fixture

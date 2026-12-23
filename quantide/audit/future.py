@@ -89,7 +89,20 @@ def frame_digest(frame: pl.DataFrame) -> str:
     The copy is hashed as a stream: a 10M-row audit otherwise holds both the
     canonical frame and its complete IPC serialization in memory at once.
     """
-    canonical = frame.rechunk() if frame.height else frame
+    if frame.height:
+        # ``rechunk`` does not consistently discard an all-valid validity
+        # bitmap across the Arrow versions used by our supported runners. A
+        # filtered prefix can therefore hash differently from an equal fresh
+        # frame. Rebuild the series from values so the IPC representation is
+        # canonical while preserving nulls and dtypes.
+        canonical = pl.DataFrame(
+            {
+                name: pl.Series(name, frame[name].to_list(), dtype=frame[name].dtype)
+                for name in frame.columns
+            }
+        )
+    else:
+        canonical = frame
     sink = _DigestSink()
     canonical.write_ipc(cast(IO[bytes], sink), compression="uncompressed")
     return sink.hexdigest()

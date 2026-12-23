@@ -134,6 +134,18 @@ async def test_strategy_loop_starts_and_stops_without_lifecycle_type_error(
         runtime_module.strategy_loader, "load_from_cache", lambda: {"Host": _Host}
     )
     monkeypatch.setattr(runtime_module.asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(
+        "quantide.service.runtime_quotes.RuntimeQuotes.live_quotes_fresh",
+        lambda *_args, **_kwargs: True,
+    )
+
+    async def _direct_close(self, now):
+        await self._run_direct(now)
+
+    monkeypatch.setattr(
+        "quantide.service.strategy_session.StrategySession._daily_close_window_signal",
+        _direct_close,
+    )
 
     stop_event = threading.Event()
     runtime = StrategyRuntime(

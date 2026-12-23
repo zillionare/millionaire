@@ -41,7 +41,7 @@ def test_sync_tool_preserves_saved_directory_and_settings(monkeypatch, maintenan
 
 
 @pytest.mark.parametrize("configured", [True, False])
-def test_sync_tool_uses_environment_then_tmp_for_a_new_profile(
+def test_sync_tool_uses_environment_then_durable_home_for_a_new_profile(
     monkeypatch, maintenance_profile, configured
 ):
     from quantide.config import paths
@@ -49,7 +49,7 @@ def test_sync_tool_uses_environment_then_tmp_for_a_new_profile(
     root, db, loader = maintenance_profile
     monkeypatch.delenv("QUANTIDE_DATA_HOME", raising=False)
     monkeypatch.setattr(paths, "temporary_runtime_dir", lambda: root / "fallback")
-    expected = root / "fallback/market"
+    expected = Path.home() / ".millionaire"
     if configured:
         expected = root / "configured"
         monkeypatch.setenv("QUANTIDE_DATA_HOME", str(expected))

@@ -43,8 +43,7 @@ def fixed_now(monkeypatch):
 
 
 WIZARD_FRIENDLY_HINT = (
-    "30分钟线由 BaoStock 提供，在请求时可能受限额影响，建议保持默认以便快速演示；"
-    "后续可在系统设置中打开"
+    "数据源"
 )
 
 

@@ -75,11 +75,14 @@ def clean_failed_tasks(db):
 
 def _write_canonical_bars_copy(source: Path, target: Path) -> None:
     """Copy a legacy bars fixture in the current 12-column daily schema."""
-    from quantide.data.datasets.schema import schema_for
+    from quantide.data.models.daily_bars import DAILY_STORAGE_SCHEMA
     from quantide.data.schema_projection import project_schema
 
     frame = pl.read_parquet(source).with_columns(pl.col("date").cast(pl.Date))
-    project_schema(frame, dict(schema_for("bars:1d").columns)).write_parquet(target)
+    # DailyBars is a wide physical store. Keep the adjustment, limit and ST
+    # columns in this fixture so model-level adjustment tests exercise the
+    # storage contract rather than an intentionally factor-free provider frame.
+    project_schema(frame, dict(DAILY_STORAGE_SCHEMA)).write_parquet(target)
 
 
 @pytest.fixture(scope="session")

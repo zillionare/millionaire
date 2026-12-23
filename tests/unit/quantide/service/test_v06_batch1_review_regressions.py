@@ -326,7 +326,11 @@ def test_r6_maintenance_respects_saved_minute30_mode(
         "create_task",
         lambda params: captured.append(params) or SimpleNamespace(task_id="t1"),
     )
-    monkeypatch.setattr(maintenance.data_sync_service, "run", lambda _tid: True)
+    monkeypatch.setattr(
+        maintenance.data_sync_service,
+        "run",
+        lambda _tid, **_kwargs: True,
+    )
     monkeypatch.setattr("quantide.service.data_gaps.resolve_data_gap", lambda **kw: None)
 
     window = BackfillWindow(

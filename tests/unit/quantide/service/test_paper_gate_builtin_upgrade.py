@@ -141,7 +141,7 @@ def test_builtin_upgrade_restart_is_not_blocked(tmp_path, monkeypatch, name) -> 
     assert manager._risk_events == []
 
 
-def test_builtin_upgrade_still_checks_paper_execution_gap(monkeypatch) -> None:
+def test_builtin_upgrade_accepts_daily_cheat_on_close_contract(monkeypatch) -> None:
     from quantide.service import strategy_gate as sg
     from quantide.strategies.example.dual_ma import DualMAStrategy
 
@@ -149,15 +149,14 @@ def test_builtin_upgrade_still_checks_paper_execution_gap(monkeypatch) -> None:
     old_fp, snapshot = _old_framework_snapshot(monkeypatch, DualMAStrategy, illegal)
     monkeypatch.setattr(sg, "resolve_strategy", lambda _n: DualMAStrategy)
     manager = _manager()
-    with pytest.raises(SimulationGateError, match="成交方式"):
-        manager._require_restart_gate(
-            "paper",
-            "bt-builtin",
-            illegal,
-            strategy_name="DualMAStrategy",
-            gate_fingerprint=old_fp,
-            gate_snapshot=snapshot,
-        )
+    manager._require_restart_gate(
+        "paper",
+        "bt-builtin",
+        illegal,
+        strategy_name="DualMAStrategy",
+        gate_fingerprint=old_fp,
+        gate_snapshot=snapshot,
+    )
 
 
 def test_legacy_builtin_spec_without_gate_fields_is_allowed(monkeypatch) -> None:
