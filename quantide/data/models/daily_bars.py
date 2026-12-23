@@ -157,7 +157,7 @@ class DailyBars(ParquetStorage):
         assert self._data_fetcher is not None
         frame, errors = self._data_fetcher.fetch_bars_ext(dates, phase_callback=phase_callback)
         requested = [dates] if isinstance(dates, datetime.date) else dates
-        requested_dates = {pd.Timestamp(value).date() for value in requested}
+        requested_dates = [pd.Timestamp(value).date() for value in requested]
         return _sanitize_daily_fetch(frame, errors, requested_dates, get_data_source()), []
 
     def rec_counts_per_date(

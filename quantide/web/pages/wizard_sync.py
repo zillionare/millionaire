@@ -653,7 +653,7 @@ def _prepare_minute_follow_up(state: object, request: Any) -> bool:
     if mode != "example_pool" and mode != "all_shsz":
         return False
     if mode == "example_pool":
-        state.minute30_mode = "all_shsz"
+        cast(Any, state).minute30_mode = "all_shsz"
         persist_state = getattr(init_wizard, "save_state", None)
         if callable(persist_state):
             persist_state(state)

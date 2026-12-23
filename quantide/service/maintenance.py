@@ -132,7 +132,7 @@ def maintain_data() -> MaintenanceResult:
             status="completed",
         )
 
-    completed, skipped, paused = _run_backfill_windows(windows)
+    completed, skipped, paused = _run_backfill_windows(list(windows))
     if completed:
         _trigger_factor_refresh()
     processed = completed + skipped

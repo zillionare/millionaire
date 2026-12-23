@@ -410,7 +410,7 @@ def _factor_overlap_rows(
         return []
     try:
         selected = (
-            _filter_preview_markets(frame, "adj_factor", markets)
+            _filter_preview_markets(frame, "adj_factor", tuple(sorted(markets)))
             .select(["date", "asset", "adjust"])
             .with_columns(
                 pl.col("date").cast(pl.Date),

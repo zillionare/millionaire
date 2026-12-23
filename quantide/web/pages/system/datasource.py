@@ -15,6 +15,7 @@ from fasthtml.common import (
     Div,
     Option,
     P,
+    Span,
 )
 
 # Use FastHTML's plain Label/Input for form elements to avoid MonsterUI's uk-label/uk-input styling

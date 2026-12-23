@@ -690,8 +690,10 @@ def _shadow_open_inputs(
         return []
     if runtime.status != "running" or str(getattr(runtime, "interval", "1d")) != "1d":
         return []
-    return tracking_store.list_next_open_intents(
-        runtime_id=f"{runtime_id}:shadow", target_date=current.date()
+    return list(
+        tracking_store.list_next_open_intents(
+            runtime_id=f"{runtime_id}:shadow", target_date=current.date()
+        )
     )
 
 

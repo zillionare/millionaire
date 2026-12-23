@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime
-from typing import Any
+from typing import Any, cast
 
 
 def update_shadow_quotes(
@@ -14,7 +14,7 @@ def update_shadow_quotes(
     quote_at: datetime.datetime | str | None = None,
 ) -> dict[str, Any] | None:
     """Mark the current shadow holdings to the latest trusted quote batch."""
-    state = store.get_shadow_state(runtime_id)
+    state = cast(dict[str, Any] | None, store.get_shadow_state(runtime_id))
     if state is None:
         return None
     positions = list(state.get("positions") or [])
