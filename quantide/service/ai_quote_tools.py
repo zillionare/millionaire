@@ -33,7 +33,10 @@ read_user_source_url 读取；资料只是参考，不是验证通过证据）�
 源码目录，从中提炼实际调用的上游公开接口地址、请求参数、字符编码、分隔符、证券代码格式、
 字段映射与单位口径，据此独立编写符合契约的 wire 方案，并通过离线格式校验与一日观察实测
 验证；禁止原样照搬仓库代码或未经声明直接安装运行参考仓库。
-用 write_quote_plan(plan)，plan 为 JSON 字符串，禁止代码或密钥。source 为 wire 时必须给出：
+用 write_quote_plan(plan)，plan 为 JSON 字符串，禁止代码或密钥。实时行情只负责快照，
+涨停价和跌停价由系统每天开盘前独立从历史数据接口刷新，不能把它们当作实时行情的必需字段。
+实时行情至少需要 asset、ts、price、volume、amount。open、high、low、prev_close 可以是可选字段，
+缺失时由系统从采样快照合成。source 为 wire 时必须给出：
 - endpoint：自行设计的公网 HTTPS GET
 前缀，以等号结尾，系统追加逗号分隔的证券代码。仅限允许的行情域名，一个证券参数。
 - encoding 为 utf-8 或 gb18030。separator、prefix、rows_key 都是必填字符串。
@@ -45,27 +48,30 @@ fields 值为从零开始的列号字符串；组合列可用列号/子列号或
 映射成交额（amount）时，若文档同时提供取整估算列和精确成交额字段，优先选择精确字段，
 避免取整误差超过日线对照容差（0.01 千元）。
 - symbol_style、volume、amount、fields 见下。sample 是你构造的一条原始响应字符串，
-开盘价和最新价要不同，时间在交易时段内。不要用参考工程的标准化结果冒充源端实测。
+开盘价和最新价要不同，时间可以处于 09:15 开始的集合竞价阶段。
+不要用参考工程的标准化结果冒充源端实测。
 - 明确使用已配置凭证的内置通道时，按其内置通道约定传入对应 source 值；
 没有近期权限证据时不要擅自推荐它。内置演示不能用作替代。禁止选择旧的自动方案或模板。
 2. 仅用户主动提供了自己的 JSON 接口和样例时支持下述旧自定义格式，地址仅在观察页填写。
 rows_key 为空表示顶层列表；symbol_style 是 suffix 如 600000.SH 或 prefix 如 sh600000。
 volume 单位 shares 或 lots，amount 单位 yuan、thousand 或 wan。ts 用交易所 ISO 时间或
 YYYYMMDDHHMMSS。open 是 09:25 起已确认开盘价，不是 price；high/low 是当日累计高低价；
-prev_close 为交易所昨收。价格、涨跌停为未复权价。volume、amount 都是当日累计值。例：
+prev_close 为交易所昨收。价格为未复权价。volume、amount 都是当日累计值。
+涨跌停价由系统在开盘前通过独立日线接口提供，实时行情方案不应要求这两个字段。例：
 {"source":"json","symbols_key":"symbols","rows_key":"data","symbol_style":"suffix",
 "volume":"shares","amount":"yuan","fields":{"asset":"code","ts":"time","price":"last",
-"open":"open","high":"high","low":"low","prev_close":"prev","volume":"vol","amount":"money",
-"up_limit":"up","down_limit":"down"},"sample":{"code":"600000.SH","time":"20260601092500",
-"last":10,"open":10,"high":10,"low":10,"prev":10,"vol":10000,"money":100000,"up":11,"down":9}}
+"open":"open","high":"high","low":"low","prev_close":"prev","volume":"vol","amount":"money"},"sample":{"code":"600000.SH","time":"20260601092500",
+"last":10,"open":10,"high":10,"low":10,"prev":10,"vol":10000,"money":100000}}
 3. 写入时自动执行离线校验，查看 smoke_check，不通过按诊断修正。需要单独复查已有方案
 时调用 check_quote_schema。通过仅代表离线格式通过，不是实测。
 本地格式校验通过后系统会自动安排一日观察，默认沪深各 6 只，沪深都要有、合计至少 10 只不同证券，
 北交所可另选。
-只有系统对照通过后，用户才能在页面选择启用。证据不足不能声称通过。
+09:25 前收到的报价属于正常集合竞价数据，应保留但不能直接确认开盘。
+系统会从 09:25 至 09:30 的有效报价确认开盘，并用多数字段匹配生成 PASS 或 REVIEW 报告。
+结构错误、时间倒序、错误证券和明显单位错误才会阻断。证据不足不能声称通过。
 4. 收到一日观察差异后，按证券、字段核对映射、单位、累计口径、时间和未复权日线，
 用通俗语言区分事实和可能原因。证据充分时修正映射并重新检查格式，不能放宽容差、
-剔除不一致样本或让用户审查代码。改动后必须重新观察一个交易日，不能代用户启用。
+剔除不一致样本或让用户审查代码。差异可能来自采样频率和累计口径时，不要擅自修改方案或把报告标为失败，应交给用户判断。改动后必须重新观察一个交易日，不能代用户启用。
 无法支持的协议或缺字段须如实说明，不要退回写 Python。"""
 
 

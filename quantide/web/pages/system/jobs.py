@@ -443,12 +443,15 @@ def _run_job_now(job_id: str) -> str:
     start = time.monotonic()
     status, message = "success", "更新完成"
     skipped = False
+    result: Any = None
     try:
         result = JOB_FUNCTIONS[job_id]()
         if isinstance(result, maintenance.SkippedJob):
             skipped, status, message = True, "skipped", result.message
         elif isinstance(result, maintenance.MaintenanceResult):
             message = str(result)
+            if result.reason_code:
+                message = f"{message}（原因：{result.reason_code}）"
             status = {
                 "completed": "success",
                 "partial": "partial",
@@ -471,6 +474,9 @@ def _run_job_now(job_id: str) -> str:
                     "status": status,
                     "completed": status in {"success", "partial"},
                     "message": message,
+                    "reason_code": getattr(result, "reason_code", ""),
+                    "completed_windows": getattr(result, "completed_windows", 0),
+                    "remaining_windows": getattr(result, "remaining_windows", 0),
                     "finished_at": datetime.datetime.now().isoformat(timespec="seconds"),
                 },
             )

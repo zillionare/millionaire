@@ -9,9 +9,18 @@ import re
 from typing import Any
 
 from quantide.providers import quote_wire
-from quantide.providers.workshop import NUMBERS, QuoteError, Row, read_batch, snapshot
+from quantide.providers.workshop import (
+    LIMIT_FIELDS,
+    OPTIONAL_QUOTE_FIELDS,
+    REQUIRED_QUOTE_FIELDS,
+    QuoteError,
+    Row,
+    read_batch,
+    snapshot,
+)
 
-FIELDS = ("asset", "ts", *NUMBERS)
+FIELDS = ("asset", "ts", *REQUIRED_QUOTE_FIELDS, *OPTIONAL_QUOTE_FIELDS, *LIMIT_FIELDS)
+REQUIRED_FIELDS = ("asset", "ts", *REQUIRED_QUOTE_FIELDS)
 UNITS = {
     "volume": {"shares": 0.01, "lots": 1.0},
     "amount": {"yuan": 0.001, "thousand": 1.0, "wan": 10.0},
@@ -48,10 +57,10 @@ def _key(key: Any) -> bool:
 
 def _contract(raw: Row) -> Row:
     fields = raw.get("fields")
-    if not isinstance(fields, dict) or set(fields) != set(FIELDS):
-        raise QuoteError("fields 必须完整映射：" + ", ".join(FIELDS))
-    if not all(_key(k) for k in fields.values()) or len(set(fields.values())) != len(FIELDS):
-        raise QuoteError("每个字段必须来自独立的原始列，不能用最新价代替开盘价。")
+    if not isinstance(fields, dict) or not set(REQUIRED_FIELDS) <= set(fields) <= set(FIELDS):
+        raise QuoteError("fields 至少需要映射：" + ", ".join(REQUIRED_FIELDS))
+    if not all(_key(k) for k in fields.values()) or len(set(fields.values())) != len(fields):
+        raise QuoteError("每个字段必须来自独立的原始列。")
     if not _key(raw.get("symbols_key")) or (
         raw.get("rows_key") != "" and not _key(raw.get("rows_key"))
     ):
@@ -100,14 +109,24 @@ def normalize(plan: Row, raw: Row, *, live: bool = False) -> Row:
         return raw
     try:
         fields = plan["fields"]
-        values = {key: raw[fields[key]] for key in ("asset", "open")}
+        asset_value = raw[fields["asset"]]
+        if plan["symbol_style"] == "prefix":
+            asset_value = f"{asset_value[2:]}.{asset_value[:2].upper()}"
+        if live and quote_wire.pending_price(raw[fields["price"]]):
+            return {"asset": asset_value, "open": 0.0}
+        values = {
+            "asset": raw[fields["asset"]],
+            "price": raw[fields["price"]],
+            "volume": raw[fields["volume"]],
+            "amount": raw[fields["amount"]],
+        }
         if plan["symbol_style"] == "prefix":
             symbol = values["asset"]
             values["asset"] = f"{symbol[2:]}.{symbol[:2].upper()}"
-        if live and quote_wire.pending_price(values["open"]):
-            return {"asset": values["asset"], "open": 0.0}
         values["ts"] = raw[fields["ts"]]
-        for key in NUMBERS:
+        for key in (*REQUIRED_QUOTE_FIELDS, *OPTIONAL_QUOTE_FIELDS, *LIMIT_FIELDS):
+            if key not in fields:
+                continue
             if isinstance(raw[fields[key]], bool):
                 raise ValueError(key)
             values[key] = float(raw[fields[key]])

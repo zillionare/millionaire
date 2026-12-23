@@ -9,7 +9,13 @@ from urllib.parse import urlsplit
 
 from quantide.core.market_time import market_now
 from quantide.providers import quote_transport
-from quantide.providers.workshop import SYMBOL, QuoteError, Row, request_slot, snapshot
+from quantide.providers.workshop import (
+    SYMBOL,
+    QuoteError,
+    Row,
+    request_slot,
+    snapshot,
+)
 
 # Egress policy only. No URL templates, request parameters, field maps or samples.
 ORIGINS = {
@@ -59,9 +65,9 @@ def _text_row(plan: Row, record: str, *, live: bool) -> Row:
         raise QuoteError("文本列过多。")
     try:
         fields = plan["fields"]
-        if live and pending_price(_value(columns, fields["open"])):
+        if live and pending_price(_value(columns, fields["price"])):
             # The composite trade column can be empty before the first print.
-            fields = {key: fields[key] for key in ("asset", "open")}
+            fields = {key: fields[key] for key in ("asset", "price")}
         return {s: label if s == "@" else _value(columns, s) for s in fields.values()}
     except IndexError as exc:
         raise QuoteError("文本记录缺少指定列或子列。") from exc
@@ -111,7 +117,7 @@ def _format(plan: Row) -> None:
 
 
 def validate(plan: Row) -> Row:
-    from quantide.providers.quote_plan import FIELDS, UNITS
+    from quantide.providers.quote_plan import FIELDS, REQUIRED_FIELDS, UNITS
 
     keys = {
         "source",
@@ -129,10 +135,10 @@ def validate(plan: Row) -> Row:
         raise QuoteError("行情声明字段不完整或类型不正确。")
     origin(plan["endpoint"])
     fields = plan["fields"]
-    if not isinstance(fields, dict) or set(fields) != set(FIELDS):
-        raise QuoteError("每个标准行情字段都需要映射。")
+    if not isinstance(fields, dict) or not set(REQUIRED_FIELDS) <= set(fields) <= set(FIELDS):
+        raise QuoteError("至少需要映射证券、时间、最新价、成交量和成交额。")
     if not all(isinstance(v, str) for v in fields.values()) or len(set(fields.values())) != len(
-        FIELDS
+        fields
     ):
         raise QuoteError("不同字段不能重复使用同一列。")
     if any(plan[k] not in units for k, units in UNITS.items()) or len(plan["sample"]) > 3000:
@@ -148,7 +154,7 @@ def verify(plan: Row) -> None:
     if len(rows) != 1:
         raise QuoteError("请构造一条可区分开盘价与最新价的离线记录。")
     row = snapshot(normalize(plan, rows[0]))
-    if row["open"] == row["price"]:
+    if "open" in plan["fields"] and row.get("open") == row["price"]:
         raise QuoteError("请构造开盘价与最新价不同的样例，再检查对应列。")
 
 

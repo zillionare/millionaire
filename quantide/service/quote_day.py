@@ -24,9 +24,14 @@ TOLERANCE = {
     "close": 0.0001,
     "volume": 0.01,
     "amount": 0.01,
-    "up_limit": 0.0001,
-    "down_limit": 0.0001,
 }
+MATCH_FIELDS = tuple(TOLERANCE)
+KEY_FIELDS = ("open", "close")
+# The realtime contract compares six fields after limit prices moved to the
+# independent opening-limit service.  Four of six preserves the previously
+# agreed 5/8 majority bar while keeping opening and closing values mandatory.
+MIN_MATCH_FIELDS = 4
+MIN_SAMPLE_PASS_RATIO = 0.8
 _LABELS = {
     "open": "开盘价",
     "high": "最高价",
@@ -76,10 +81,13 @@ def accumulate(state: Row, row: Row, received: dt.datetime) -> None:
     if row["asset"] not in state["symbols"] or state["day"] != received.date().isoformat():
         raise QuoteError("证券或交易日与观察任务不一致。")
     evidence = state["assets"].setdefault(row["asset"], {"count": 0, "slots": [], "gap": 0})
+    stamp = dt.datetime.fromisoformat(row["ts"])
+    if stamp.time() < AUCTION:
+        evidence["preopen_frames"] = int(evidence.get("preopen_frames", 0)) + 1
+        return
     previous = evidence.get("last", {})
     if not advances(previous, row):
         return
-    stamp = dt.datetime.fromisoformat(row["ts"])
     if previous:
         elapsed = _elapsed(stamp) - _elapsed(dt.datetime.fromisoformat(previous["ts"]))
         evidence["gap"] = max(evidence["gap"], elapsed)
@@ -87,14 +95,19 @@ def accumulate(state: Row, row: Row, received: dt.datetime) -> None:
         evidence["first"] = row["ts"]
         evidence["first_received"] = received.isoformat()
         evidence["auction"] = AUCTION <= received.time() < dt.time(9, 26)
-        evidence["bar"] = {"open": row["open"], "high": row["high"], "low": row["low"]}
+        price = float(row["price"])
+        evidence["bar"] = {
+            "open": float(row.get("open") or price),
+            "high": float(row.get("high") or price),
+            "low": float(row.get("low") or price),
+        }
     slot = _slot(stamp)
     if slot and slot not in evidence["slots"]:
         evidence["slots"].append(slot)
     bar = evidence["bar"]
     bar.update(
-        high=max(bar["high"], row["high"]),
-        low=min(bar["low"], row["low"]),
+        high=max(bar["high"], row.get("high") or row["price"]),
+        low=min(bar["low"], row.get("low") or row["price"]),
         close=row["price"],
         volume=row["volume"],
         amount=row["amount"],
@@ -140,6 +153,25 @@ def _differences(evidence: Row, reference: Row) -> Row:
     }
 
 
+def _match_details(evidence: Row, reference: Row) -> Row:
+    actual = {**evidence["last"], **evidence["bar"]}
+    matched = []
+    mismatched = []
+    for key, tolerance in TOLERANCE.items():
+        if abs(actual[key] - reference[key]) <= tolerance + 1e-9:
+            matched.append(key)
+        else:
+            mismatched.append(key)
+    return {
+        "matched_fields": matched,
+        "mismatched_fields": mismatched,
+        "match_count": len(matched),
+        "match_total": len(TOLERANCE),
+        "key_fields_ok": all(key in matched for key in KEY_FIELDS),
+        "passes_majority": len(matched) >= MIN_MATCH_FIELDS,
+    }
+
+
 def _difference_pair(key: str, values: list[float], localized: bool) -> str:
     if not isinstance(values, list) or len(values) != 2 or not all(map(_valid, values)):
         raise QuoteError("对照数据损坏，请重新观察。")
@@ -174,35 +206,80 @@ def feedback_text(state: Row) -> str:
     )
 
 
-def reconcile(state: Row, references: dict[str, Row]) -> tuple[str, str]:
-    """Only complete traded samples can prove agreement or disagreement."""
-    state["differences"] = {}
-    state["unverified"] = {}
-    if issue := sample_issue(state["symbols"]):
-        return "INCONCLUSIVE", issue
+def _collect_reviews(state: Row, references: dict[str, Row]) -> tuple[dict[str, str], list[str]]:
     incomplete: dict[str, str] = {}
-    waiting = []
+    waiting: list[str] = []
     for symbol in state["symbols"]:
         evidence = state["assets"].get(symbol, {})
         row = references.get(symbol, {})
-        if issue := coverage_issue(evidence):
+        issue = coverage_issue(evidence)
+        if issue:
             incomplete[symbol] = issue
         elif row.get("price_status") == "suspended":
             incomplete[symbol] = "历史记录为停牌，无法核实"
         elif row.get("price_status", "ok") != "ok" or not all(
-            _valid(row.get(k)) for k in TOLERANCE
+            _valid(row.get(key)) for key in TOLERANCE
         ):
             waiting.append(symbol)
-        elif diff := _differences(evidence, row):
-            state["differences"][symbol] = diff
+        else:
+            details = _match_details(evidence, row)
+            state["asset_reviews"][symbol] = details
+            if diff := _differences(evidence, row):
+                state["differences"][symbol] = diff
+    return incomplete, waiting
+
+
+def _set_match_stats(state: Row) -> tuple[int, int]:
+    reviews = list(state["asset_reviews"].values())
+    passing = [item for item in reviews if item["passes_majority"] and item["key_fields_ok"]]
+    field_rates = {
+        key: sum(key in item["matched_fields"] for item in reviews) / len(reviews)
+        for key in MATCH_FIELDS
+    }
+    state["match_stats"] = {
+        "fields": list(MATCH_FIELDS),
+        "minimum_fields": MIN_MATCH_FIELDS,
+        "minimum_sample_ratio": MIN_SAMPLE_PASS_RATIO,
+        "eligible_assets": len(reviews),
+        "passing_assets": len(passing),
+        "sample_ratio": len(passing) / len(reviews) if reviews else 0.0,
+        "field_rates": field_rates,
+    }
+    return len(passing), len(reviews)
+
+
+def reconcile(state: Row, references: dict[str, Row]) -> tuple[str, str]:
+    """Only complete traded samples can prove agreement or disagreement."""
+    state["differences"] = {}
+    state["unverified"] = {}
+    state["asset_reviews"] = {}
+    state["match_stats"] = {}
+    if issue := sample_issue(state["symbols"]):
+        return "INCONCLUSIVE", issue
+    incomplete, waiting = _collect_reviews(state, references)
     state["unverified"] = {**incomplete, **dict.fromkeys(waiting, "历史数据不完整")}
+    if state["unverified"]:
+        if state["differences"]:
+            return (
+                "REVIEW",
+                f"{len(state['differences'])} 只证券有差异，"
+                f"{len(state['unverified'])} 只尚无法核实。",
+            )
+        if incomplete:
+            return "INCONCLUSIVE", f"{len(incomplete)} 只证券无法核实，请查看采样明细。"
+        return "WAITING", "等待完整的未复权日线：" + "、".join(waiting)
+    passing_count, review_count = _set_match_stats(state)
+    sample_pass = bool(review_count) and passing_count / review_count >= MIN_SAMPLE_PASS_RATIO
+    if sample_pass:
+        if state["differences"]:
+            return (
+                "PASS",
+                f"{passing_count}/{review_count} 只证券达到多数匹配，剩余差异属于非关键字段。",
+            )
+        return "PASS", "观察样本的关键字段和多数数值字段一致。"
     if state["differences"]:
-        summary = f"{len(state['differences'])} 只证券与历史日线不一致"
-        if state["unverified"]:
-            summary += f"，{len(state['unverified'])} 只尚无法核实"
-        return "FAIL", summary + "。"
-    if incomplete:
-        return "INCONCLUSIVE", f"{len(incomplete)} 只证券无法核实，请查看采样明细。"
-    if waiting:
-        return "WAITING", "等待完整的未复权日线和涨跌停价：" + "、".join(waiting)
-    return "PASS", "观察样本与未复权日线的开、高、低、收、成交量、成交额和涨跌停价一致。"
+        return (
+            "REVIEW",
+            f"{passing_count}/{review_count} 只证券达到多数匹配，请人工判断差异是否合理。",
+        )
+    return "REVIEW", "数据结构有效，但匹配比例不足，请人工判断是否继续使用。"

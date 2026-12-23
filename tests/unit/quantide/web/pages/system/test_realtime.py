@@ -136,7 +136,8 @@ def test_realtime_limit_badge_uses_clear_text(monkeypatch):
     monkeypatch.setattr("quantide.data.get_limit_price_store", lambda: _Limits())
     monkeypatch.setattr(realtime, "stock_list", _Stocks())
     html = to_xml(realtime._render_content(now, ""))
-    assert "涨跌停价已获取：2/4（50%）" in html
+    assert "涨跌停价缓存：2/4（证券列表参考 50%）" in html
+    assert "停牌、尚未进入交易期" in html
 
 
 def test_realtime_post_market_uses_latest_persisted_snapshot(monkeypatch, tmp_path):

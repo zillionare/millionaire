@@ -283,11 +283,17 @@ def _data_health(now: datetime.datetime) -> list[Any]:
             if coverage >= 0.9
             else ("bg-gray-100 text-gray-700" if coverage >= 0.5 else "bg-red-50 text-red-600")
         )
-        label = "涨跌停价已获取" if count else "涨跌停价未获取"
+        label = "涨跌停价缓存" if count else "涨跌停价尚未缓存"
         items.append(
             Span(
-                f"{label}：{count}/{expected or '?'}（{coverage * 100:.0f}%）",
+                f"{label}：{count}/{expected or '?'}（证券列表参考 {coverage * 100:.0f}%）",
                 cls=f"rounded-full px-2.5 py-1 text-xs {tone}",
+            )
+        )
+        items.append(
+            Span(
+                "涨跌停价由开盘前的历史行情任务获取。停牌、尚未进入交易期或数据源未返回的证券可以没有记录，不能据此判断实时行情接入失败。",
+                cls="ml-2 text-xs text-gray-500",
             )
         )
     except Exception:

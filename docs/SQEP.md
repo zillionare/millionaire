@@ -10,7 +10,7 @@ SQEP 是本项目统一行情数据约定的名称，涵盖字段、证券编码
 | --- | --- | --- |
 | 证券列表、交易日历、日线及辅助字段 | Tushare / BaoStock（内置）及自定义 [Dataset Provider](data-providers.md) | Tushare 覆盖沪深北（依赖账号权限）；BaoStock 免 token 覆盖沪深 `calendar`/`security_list`/`bars:1d`/`st_status`/`adj_factor`（不含 `limit_price`/`daily_basic`/指数）；自定义 Provider 经数据风洞后支持 3 项核心（`calendar`/`security_list`/`bars:1d`）与可选 `bars:30m`（旧辅助数据集兼容可选） |
 | 30 分钟历史 | BaoStock 分钟路径 / 自定义 `bars:30m` Provider | 沪深历史回补起点为 2020-01-02；北交所分钟线需通过自定义 Dataset Provider 扩展 |
-| 盘中实时行情 | Tushare `rt_k`、用户扩展或可选腾讯演示 | Tushare 股票快照每 60 秒，需独立权限与当日限价；腾讯默认关闭，一次 30 天，覆盖全部 A 股和主要指数，约每 30 秒刷新一轮，仅交易时段运行 |
+| 盘中实时行情 | Tushare `rt_k`、用户扩展或可选腾讯演示 | 实时源提供证券、时间戳、最新价、累计成交量和累计成交额，OHLC 与昨收可选；当日涨跌停价由开盘前独立历史任务获取。腾讯默认关闭，一次 30 天，覆盖全部 A 股和主要指数，约每 30 秒刷新一轮，仅交易时段运行 |
 
 抓取适配层可以处理更多分钟粒度，但策略正式运行合同支持日线（`1d`）、30 分钟（`30m`）和月线（`1M`，由日线按交易日历闭合交易月聚合）。显式请求不支持的市场会失败，不能静默改周期或把缺口当停牌。
 

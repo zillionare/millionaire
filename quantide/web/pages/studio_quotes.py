@@ -26,6 +26,7 @@ _STATUS = {
     "OBSERVING": "采样中",
     "WAITING": "等待历史日线",
     "PASS": "样本一致",
+    "REVIEW": "待人工判断",
     "FAIL": "未通过",
     "INCONCLUSIVE": "证据不足",
 }
@@ -85,6 +86,7 @@ def _form(
     source: str = "",
     run_id: str = "",
     endpoint: str = "",
+    consent_text: str = "我确认有权使用此行情源",
 ) -> Any:
     return Form(
         Input(type="hidden", name="fingerprint", value=digest),
@@ -105,7 +107,7 @@ def _form(
         else None,
         Label(
             Input(type="checkbox", name="authorized", value="yes", required=True),
-            " 我确认有权使用此行情源",
+            f" {consent_text}",
             cls="text-xs text-gray-600",
         )
         if source in {"qt_text", "wire"}
@@ -130,6 +132,17 @@ def _controls(
         if state.get("identity") == workshop_choice().get("identity"):
             return P("已选用。重启后台服务后生效，不会中断正在运行的仿真。")
         return _form(session_id, digest, "activate", "下次启动使用此行情源", run_id=state["run_id"])
+    if status == "REVIEW":
+        return _form(
+            session_id,
+            digest,
+            "accept_review",
+            "确认接入并保留风险提示",
+            run_id=state["run_id"],
+            consent_text="我已阅读差异并接受风险提示",
+        )
+    if status == "FAIL":
+        return P("观察未通过，系统会把失败证据交给原 AI 会话分析。", cls="text-xs text-gray-600")
     symbols = ", ".join(state.get("symbols", DEFAULT_SYMBOLS))
     return _form(
         session_id,
@@ -163,8 +176,30 @@ def _sample_details(state: dict[str, Any]) -> Any:
     )
 
 
+def _match_summary(state: dict[str, Any]) -> Any:
+    stats = state.get("match_stats") or {}
+    if not stats:
+        return None
+    ratio = float(stats.get("sample_ratio") or 0) * 100
+    rates = stats.get("field_rates") or {}
+    fields = "，".join(f"{key} {float(value) * 100:.0f}%" for key, value in rates.items())
+    return Details(
+        Summary("日线对照统计", cls="cursor-pointer"),
+        P(
+            f"{stats.get('passing_assets', 0)}/{stats.get('eligible_assets', 0)} 只证券"
+            "达到多数匹配，"
+            f"样本比例 {ratio:.0f}%。单只证券至少匹配 {stats.get('minimum_fields', 0)} 个字段。",
+            cls="text-xs text-gray-600",
+        ),
+        P(f"字段匹配率 · {fields}", cls="text-xs text-gray-600") if fields else None,
+        id="quote-match-summary",
+    )
+
+
 def _mismatch(session: dict[str, Any], digest: str, state: dict[str, Any]) -> Any:
-    if state.get("status") != "FAIL":
+    if state.get("status") not in {"FAIL", "REVIEW"}:
+        return None
+    if state.get("status") == "REVIEW" and not state.get("differences"):
         return None
     if state.get("protocol_failed") and not session["phase"].endswith("中"):
         return _form(
@@ -182,9 +217,9 @@ def _mismatch(session: dict[str, Any], digest: str, state: dict[str, Any]) -> An
             id="quote-difference-details",
         ),
         None
-        if session["phase"].endswith("中")
+        if state.get("status") == "REVIEW" or session["phase"].endswith("中")
         else _form(
-            session["session_id"], digest, "analyze", "发送给 AI 分析", run_id=state["run_id"]
+            session["session_id"], digest, "analyze", "重试 AI 修复", run_id=state["run_id"]
         ),
     )
 
@@ -217,6 +252,7 @@ def _progress(state: dict[str, Any], running: bool) -> Any:
     return Div(
         P(f"{state['day']} · {label} · {note}"),
         _previous_result(state.get("previous") or {}),
+        _match_summary(state),
         P(f"本地已留存 {state['frames']} 批报文，可用于修复回放。", cls="text-xs text-gray-600")
         if state.get("frames")
         else None,
@@ -289,8 +325,12 @@ def quote_panel(session: dict[str, Any]) -> tuple[str, Any]:
         _progress(state, running),
         _mismatch(session, digest, state),
         P(
-            "系统每分钟采样，公开文本或 AI 接口在 09:25 可补查两次未确认开盘的证券。"
-            "收盘后自动与本地日线对照。观察不参与仿真。",
+            (
+                "系统每分钟采样。09:25 前收到的集合竞价数据会保留，但不会直接作为开盘证据。"
+                "收盘后使用 09:25 至 09:30 的有效报价和本地未复权日线进行对照。观察不参与仿真。"
+            )
+            if not state or state.get("status") in ACTIVE
+            else "本次观察已生成判定报告，请查看字段差异和系统建议。",
             cls="text-xs text-gray-600",
         ),
         _controls(key, digest, state, running, plan["source"])

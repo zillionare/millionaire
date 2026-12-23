@@ -91,10 +91,12 @@ def frame_digest(frame: pl.DataFrame) -> str:
     """
     if frame.height:
         # ``rechunk`` does not consistently discard an all-valid validity
-        # bitmap across the Arrow versions used by our supported runners. A
-        # full-length slice forces Polars to re-export the buffers natively,
-        # preserving nulls and dtypes without materialising Python lists.
-        canonical = frame.slice(0, frame.height).rechunk()
+        # bitmap across the Arrow versions used by our supported runners. The
+        # native implode/explode round trip clears retained validity buffers
+        # while preserving row order, nulls and dtypes.
+        canonical = frame.select(
+            [pl.col(column).implode().explode().alias(column) for column in frame.columns]
+        ).rechunk()
     else:
         canonical = frame
     sink = _DigestSink()

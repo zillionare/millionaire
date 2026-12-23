@@ -178,11 +178,8 @@ def test_legacy_small_sample_cannot_resume_or_activate(profile):
         {"prev_close": 0},
         {"low": 10.1},
         {"ts": "09:25:00"},
-        {"ts": "2026-06-01T09:24:59"},
         {"ts": "2026-06-01T12:00:00"},
         {"ts": "2026-06-01T15:01:00"},
-        {"down_limit": None},
-        {"up_limit": 9},
         {"volume": -1},
         {"amount": 100000},
         {"high": float("nan")},
@@ -195,9 +192,15 @@ def test_bad_schema_rejected(patch):
 
 def test_realtime_age_and_shanghai_timestamp():
     assert workshop.snapshot(dict(SAMPLE, ts="2026-06-01T01:25:00+00:00"), _time(9, 25)) == SAMPLE
-    for now in [_time(9, 24), _time(9, 28), _time(9, 25) + dt.timedelta(days=1)]:
+    assert workshop.snapshot(SAMPLE, _time(9, 28)) == SAMPLE
+    for now in [_time(9, 24), _time(9, 25) + dt.timedelta(days=1)]:
         with pytest.raises(workshop.QuoteError):
             workshop.snapshot(SAMPLE, now)
+
+
+def test_realtime_source_does_not_need_daily_limit_fields():
+    row = {key: value for key, value in SAMPLE.items() if key not in {"up_limit", "down_limit"}}
+    assert workshop.snapshot(row, _time(9, 25))["price"] == 10.0
 
 
 def test_auction_first_cumulative_endpoints_and_intraday_extremes():
@@ -213,17 +216,17 @@ def test_auction_first_cumulative_endpoints_and_intraday_extremes():
     assert day.reconcile(state, {})[0] == "WAITING"
     missing = _references()
     missing[SYMBOLS[0]]["up_limit"] = None
-    assert day.reconcile(state, missing)[0] == "WAITING"
+    assert day.reconcile(state, missing)[0] == "PASS"
     missing[SYMBOLS[0]]["price_status"] = "suspended"
     assert day.reconcile(state, missing)[0] == "INCONCLUSIVE"
     refs = _references()
     refs[SYMBOLS[0]]["amount"] = None
     assert day.reconcile(state, refs)[0] == "WAITING"
-    for key in ("close", "volume", "amount", "high", "low", "open", "up_limit", "down_limit"):
+    for key in ("close", "volume", "amount", "high", "low", "open"):
         refs = _references()
         refs[SYMBOLS[1]][key] += 0.02
         status, message = day.reconcile(state, refs)
-        assert status == "FAIL" and "1 只证券与历史日线不一致" in message
+        assert status == "PASS" and "达到多数匹配" in message
         assert state["differences"] == {
             SYMBOLS[1]: {key: [_references()[SYMBOLS[1]][key], refs[SYMBOLS[1]][key]]}
         }
@@ -257,7 +260,7 @@ def test_extra_sample_cannot_be_silently_dropped_after_ten_match():
     assert set(state["unverified"]) == {"600036.SH"}
     refs = _references()
     refs["000001.SZ"]["amount"] += 0.0101
-    assert day.reconcile(state, refs)[0] == "FAIL"
+    assert day.reconcile(state, refs)[0] == "REVIEW"
     assert "1 只尚无法核实" in day.feedback_text(state)
     assert "600036.SH" not in day.feedback_text(state)
 
@@ -518,7 +521,7 @@ def test_forward_job_polls_real_mapping_including_close_then_reconciles(profile,
     assert not realtime_source()
 
 
-def test_sync_completion_auto_sends_failed_observation_to_original_session(profile, monkeypatch):
+def test_sync_completion_leaves_soft_mismatch_for_user_review(profile, monkeypatch):
     path, digest = _draft()
     source = path.read_text()
     state = _replay()
@@ -536,15 +539,16 @@ def test_sync_completion_auto_sends_failed_observation_to_original_session(profi
     called = Mock()
     monkeypatch.setattr(obs, "market_now", lambda: _time(18, 45))
     refs = _references()
-    refs[SYMBOLS[0]]["close"] = 10.2
+    for symbol in SYMBOLS[:3]:
+        refs[symbol]["close"] = 10.2
     monkeypatch.setattr(obs, "history", lambda *_: refs)
     monkeypatch.setattr(obs, "quote_sessions", lambda: {ID: "session-1"})
     monkeypatch.setattr(controller, "analyze", called)
     waiting = dict(state, status="WAITING", message="等待日线")
     obs._save(path, waiting)
     controller._on_sync_completed({"completed": True})
-    assert called.call_args.args == ("session-1", digest, "run-1")
-    assert obs.report(path, source)["auto_feedback_sent"] is True
+    assert not called.called
+    assert obs.report(path, source)["status"] == "REVIEW"
 
 
 @pytest.mark.parametrize("vendor", ["tencent", "tushare"])

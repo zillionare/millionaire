@@ -30,6 +30,11 @@ NUMBERS = (
     "up_limit",
     "down_limit",
 )
+# Realtime feeds need only the fields required to reconstruct a price stream.
+# Daily limit prices are refreshed by the independent limit-price service.
+REQUIRED_QUOTE_FIELDS = ("price", "volume", "amount")
+OPTIONAL_QUOTE_FIELDS = ("open", "high", "low", "prev_close")
+LIMIT_FIELDS = ("up_limit", "down_limit")
 JOB = "workshop_quote_snapshots"
 OPEN_RETRIES = (15, 40)
 Row = dict[str, Any]
@@ -67,9 +72,13 @@ def _stamp(value: Any, now: dt.datetime | None) -> dt.datetime:
     if stamp.tzinfo:
         stamp = stamp.astimezone(DEFAULT_TIMEZONE).replace(tzinfo=None)
     tm = stamp.time()
-    if not (dt.time(9, 25) <= tm <= dt.time(11, 30) or dt.time(13) <= tm <= dt.time(15)):
-        raise QuoteError("ts 不在开盘集合竞价结束至收盘的交易时段内。")
-    if now and (stamp.date() != now.date() or not 0 <= (now - stamp).total_seconds() <= 150):
+    # Public feeds commonly expose call-auction quotes before 09:25.  They are
+    # valid raw evidence, although the observation layer must not use them as
+    # the confirmed opening print.
+    if not (dt.time(9, 15) <= tm <= dt.time(11, 30) or dt.time(13) <= tm <= dt.time(15)):
+        raise QuoteError("ts 不在开盘前集合竞价至收盘的交易时段内。")
+    max_age = 300 if tm < dt.time(9, 30) else 150
+    if now and (stamp.date() != now.date() or not 0 <= (now - stamp).total_seconds() <= max_age):
         raise QuoteError("ts 跨日、超前或延迟超过 150 秒。")
     return stamp
 
@@ -80,16 +89,30 @@ def _positive(value: Any, key: str) -> float:
     return float(value)
 
 
+def _optional_positive(value: Any, key: str) -> float | None:
+    if value is None or value == "":
+        return None
+    return _positive(value, key)
+
+
 def snapshot(row: Any, now: dt.datetime | None = None) -> Row:
     """Return only canonical fields. Without a clock this checks a fixture, not freshness."""
     if not isinstance(row, dict) or not SYMBOL.fullmatch(str(row.get("asset"))):
         raise QuoteError("asset 必须是带市场后缀的六位代码，如 600000.SH。")
-    values = {k: _positive(row.get(k), k) for k in NUMBERS}
-    low, high = values["low"], values["high"]
-    if not all(low <= values[k] <= high for k in ("open", "price")):
-        raise QuoteError("open、price 必须在当日 low 和 high 之间。")
-    if not values["down_limit"] <= low <= high <= values["up_limit"]:
-        raise QuoteError("当日最高、最低价超出涨跌停价格带。")
+    values: dict[str, Any] = {k: _positive(row.get(k), k) for k in REQUIRED_QUOTE_FIELDS}
+    for key in OPTIONAL_QUOTE_FIELDS:
+        values[key] = _optional_positive(row.get(key), key)
+    for key in LIMIT_FIELDS:
+        if row.get(key) is not None:
+            values[key] = _positive(row.get(key), key)
+    price = values["price"]
+    low = values.get("low") or price
+    high = values.get("high") or price
+    if not low <= price <= high:
+        raise QuoteError("price 必须位于当日 low 和 high 之间。")
+    opening = values.get("open")
+    if opening is not None and not low <= opening <= high:
+        raise QuoteError("open 必须位于当日 low 和 high 之间。")
     average = values["amount"] * 10 / values["volume"]
     if not low - 0.02 <= average <= high + 0.02:
         raise QuoteError("成交均价超出当日价格范围；volume 用累计手，amount 用累计千元。")
@@ -140,12 +163,17 @@ def advances(previous: Row, row: Row) -> bool:
         return True
     if previous["ts"] >= row["ts"]:
         raise QuoteError("ts 倒序或同一时间的快照冲突。")
-    for key in ("open", "prev_close", "up_limit", "down_limit"):
-        if previous[key] != row[key]:
+    for key in ("open", "prev_close"):
+        if previous.get(key) != row.get(key):
             raise QuoteError(f"{key} 盘中改变。")
+    previous_high = previous.get("high") or previous["price"]
+    current_high = row.get("high") or row["price"]
+    previous_low = previous.get("low") or previous["price"]
+    current_low = row.get("low") or row["price"]
     if (
-        any(previous[k] > row[k] for k in ("volume", "amount", "high"))
-        or previous["low"] < row["low"]
+        any(previous[k] > row[k] for k in ("volume", "amount"))
+        or previous_high > current_high
+        or previous_low < current_low
     ):
         raise QuoteError("累计量额回退或日内高低价范围缩小。")
     return True
@@ -234,7 +262,10 @@ class WorkshopPublisher:
                 logger.warning("{} 实时行情已拒绝：{}", asset, exc)
                 continue
             quotes[asset] = {**row, "ts": dt.datetime.fromisoformat(row["ts"])}
-            limits[asset] = {key: row[key] for key in ("up_limit", "down_limit")}
+            if row.get("up_limit") is not None or row.get("down_limit") is not None:
+                limits[asset] = {
+                    key: row[key] for key in ("up_limit", "down_limit") if row.get(key) is not None
+                }
         if quotes:
             self.publish(quotes, limits)
             self._pending.difference_update(quotes)

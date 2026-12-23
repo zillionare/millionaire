@@ -13,6 +13,7 @@ from quantide.core.market_time import market_now
 from quantide.core.message import msg_hub
 from quantide.core.scheduler import scheduler
 from quantide.data.models.calendar import calendar
+from quantide.data.sqlite import db
 from quantide.service.background import start_background
 from quantide.service.data_sync import DATA_SYNC_COMPLETED_TOPIC
 from quantide.service.model_store import model_store
@@ -21,6 +22,7 @@ from quantide.service.shadow_broker import ShadowBroker
 from quantide.service.shadow_daily import DailyReplay
 from quantide.service.shadow_intraday import first_slot_at_or_after, intraday_shadow_runner
 from quantide.service.shadow_support import build_shadow_strategy, position_snapshots
+from quantide.service.strategy_close_reconciliation import canonical_bars, canonicalize_row
 from quantide.service.strategy_signals import (
     FAILED,
     SHADOW,
@@ -145,6 +147,90 @@ def _model_hash(strategy: object) -> str:
         return meta.model_hash if meta else ""
     except Exception:
         return ""
+
+
+def _close_assets(rows: tuple[dict[str, Any], ...]) -> list[str]:
+    assets: set[str] = set()
+    for row in rows:
+        assets.update(
+            str(item.get("asset"))
+            for field in ("positions", "trades")
+            for item in (row.get(field) or [])
+            if item.get("asset")
+        )
+    return sorted(assets)
+
+
+def _close_bars(day: datetime.date, assets: list[str]) -> dict[str, dict[str, Any]]:
+    if not assets:
+        return {}
+    from quantide.data.models.daily_bars import daily_bars
+
+    frame = daily_bars.get_bars_in_range(day, day, assets=assets, adjust=None, eager_mode=True)
+    return canonical_bars(frame)
+
+
+def _save_corrected_close_rows(
+    runtime: StrategyRuntime,
+    day: datetime.date,
+    rows: tuple[dict[str, Any], ...],
+    bars: dict[str, dict[str, Any]],
+    fill_field: str,
+) -> tuple[list[dict[str, Any]], float]:
+    details: list[dict[str, Any]] = []
+    corrected_nav: list[float] = []
+    for row in rows:
+        corrected, row_details, _ = canonicalize_row(
+            row, bars, row.get("trades"), fill_field=fill_field
+        )
+        details.extend(row_details)
+        corrected_nav.append(float(corrected["nav"]))
+        tracking_store.save_daily(
+            runtime_id=runtime.runtime_id,
+            portfolio_id=runtime.portfolio_id,
+            day=day,
+            source=str(corrected["source"]),
+            nav=float(corrected["nav"]),
+            cash=float(corrected["cash"]),
+            market_value=float(corrected["market_value"]),
+            positions=list(corrected.get("positions") or []),
+            trades=list(corrected.get("trades") or []),
+            model_hash=str(corrected.get("model_hash") or ""),
+            bar_interval=str(corrected.get("bar_interval") or "1d"),
+        )
+    return details, abs(corrected_nav[0] - corrected_nav[1]) if len(corrected_nav) == 2 else 0.0
+
+
+def _record_close_event(
+    runtime: StrategyRuntime,
+    day: datetime.date,
+    fill_field: str,
+    details: list[dict[str, Any]],
+    nav_gap: float,
+) -> None:
+    if not details and nav_gap <= 0.01:
+        return
+    from quantide.service.strategy_runtime import strategy_runtime_manager
+
+    detail = (
+        "；".join(
+            f"{item['asset']} 成交 {item['stored_price']:.4f}，"
+            f"日线{fill_field} {item['canonical_price']:.4f}"
+            for item in details[:12]
+        )
+        or f"仿真与影子净值差 {nav_gap:.2f}"
+    )
+    strategy_runtime_manager.record_system_event(
+        title="策略收盘价已按日线校正",
+        message=(
+            f"{day} 的原始成交记录已保留，跟踪净值按未复权日线{fill_field}重算。"
+            f" 实盘成交可能早于收盘修正，详情：{detail}"
+        ),
+        severity="info",
+        blocked=False,
+        target_id=f"strategy-close:{runtime.runtime_id}:{day}",
+        action_href=f"/strategy/metrics?runtime_id={runtime.runtime_id}",
+    )
 
 
 class StrategyTaskManager:
@@ -392,16 +478,49 @@ class StrategyTaskManager:
         except Exception as exc:
             logger.warning("实际账户快照失败 {}: {}", runtime.runtime_id, exc)
             return
+        trades: list[dict[str, Any]] = []
+        try:
+            trade_frame = db.get_trades(day, runtime.portfolio_id)
+            if trade_frame is not None and not trade_frame.is_empty():
+                trades = trade_frame.to_dicts()
+        except Exception as exc:
+            logger.debug("实际成交明细读取失败 {}：{}", runtime.runtime_id, exc)
+        values = {
+            "nav": float(getattr(asset, "total", 0) or 0),
+            "cash": float(getattr(asset, "cash", 0) or 0),
+            "market_value": float(getattr(asset, "market_value", 0) or 0),
+        }
         tracking_store.save_daily(
             runtime_id=runtime.runtime_id,
             portfolio_id=runtime.portfolio_id,
             day=day,
             source="actual",
-            nav=float(getattr(asset, "total", 0) or 0),
-            cash=float(getattr(asset, "cash", 0) or 0),
-            market_value=float(getattr(asset, "market_value", 0) or 0),
             positions=positions,
+            trades=trades,
+            **values,
         )
+
+    def _reconcile_close(self, runtime: StrategyRuntime, day: datetime.date) -> None:
+        """Repair end-of-day tracking values after the raw daily bar is ready."""
+        actual = tracking_store.latest_daily(runtime.runtime_id, "actual")
+        shadow = tracking_store.latest_daily(runtime.runtime_id, "dry_run")
+        if not actual or not shadow:
+            return
+        rows = (actual, shadow)
+        assets = _close_assets(rows)
+        if not assets:
+            return
+        try:
+            bars = _close_bars(day, assets)
+        except Exception as exc:
+            logger.warning("收盘校正读取日线失败 {} {}：{}", runtime.runtime_id, day, exc)
+            return
+        if not bars:
+            return
+        fill_mode = str((runtime.config or {}).get("fill_mode") or "next_open")
+        fill_field = "open" if fill_mode == "next_open" else "close"
+        differences, nav_gap = _save_corrected_close_rows(runtime, day, rows, bars, fill_field)
+        _record_close_event(runtime, day, fill_field, differences, nav_gap)
 
     @staticmethod
     def _shadow_decision_moment(plan: Any, day: datetime.date) -> datetime.datetime:
@@ -554,6 +673,7 @@ class StrategyTaskManager:
             return
         self._actual_snapshot(runtime, day)
         self._replay_through(runtime, day)
+        self._reconcile_close(runtime, day)
         self._ensure_model(runtime, day)
 
     def run_morning(self, runtime_id: str) -> None:

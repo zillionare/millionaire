@@ -390,6 +390,10 @@ class Observation:
                 raise QuoteError("请刷新会话，让 AI 查阅资料后生成方案。")
             if action == "analyze":
                 self.analyze(session_id, digest, run_id)
+            elif action == "accept_review":
+                path = draft_path(key)
+                source = checked_source(path, digest)
+                _activate(path, source, report(path, source), run_id, review=True)
             else:
                 self.request(key, digest, action, symbols, endpoint, run_id, authorized=authorized)
 
@@ -584,15 +588,19 @@ def _bound_feed(source: str, state: Row) -> Feed:
     return Feed(parse_plan(source), state["endpoint"])
 
 
-def _activate(path: Path, source: str, state: Row, run_id: str) -> None:
+def _activate(path: Path, source: str, state: Row, run_id: str, *, review: bool = False) -> None:
     from quantide.config.realtime_source import select_workshop
 
-    if not run_id or state.get("run_id") != run_id or state.get("status") != "PASS":
-        raise QuoteError("当前方案未通过一日观察，不能启用。")
+    allowed = {"PASS", "REVIEW"} if review else {"PASS"}
+    if not run_id or state.get("run_id") != run_id or state.get("status") not in allowed:
+        raise QuoteError("当前方案未达到可启用状态，不能启用。")
     feed = _bound_feed(source, state)
     _check_access(feed)
     _compare(state)
-    if state["status"] != "PASS":
+    if state["status"] not in allowed:
         _save(path, state)
         raise QuoteError("日线对照结果已改变：" + state["message"])
+    if review:
+        state["review_acknowledged"] = True
+        _save(path, state)
     select_workshop(source, feed.endpoint, state["identity"])
