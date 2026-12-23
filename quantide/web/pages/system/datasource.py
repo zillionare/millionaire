@@ -84,7 +84,7 @@ def _load_datasource_config() -> dict[str, Any]:
         "tushare_token": settings.tushare_token if hasattr(settings, "tushare_token") else "",
         "epoch": settings.epoch,
         "history_years": 1,
-        "minute30_mode": "example_pool",
+        "minute30_mode": "all_shsz",
     }
 
 
@@ -159,7 +159,7 @@ def _token_input_group(raw_token: object, *, viewer_is_admin: bool) -> Any:
 def _build_config_card(config: dict[str, Any], *, viewer_is_admin: bool = True) -> Div:
     """构建配置信息卡片（绝不在 HTML 表单中回传明文 Token）。"""
     epoch = config.get("epoch")
-    mode = config.get("minute30_mode") or "example_pool"
+    mode = config.get("minute30_mode") or "all_shsz"
     source = "Tushare Pro" if str(config.get("tushare_token") or "").strip() else "BaoStock"
     choices = (
         ("example_pool", "示例标的（完成后后台补齐全部沪深）"),
@@ -444,7 +444,7 @@ def _extract_save_payload(form: Any, current: dict[str, Any]) -> dict[str, Any]:
     minute30_mode = (
         minute30_raw
         if minute30_raw in {"example_pool", "all_shsz", "none"}
-        else str(current.get("minute30_mode") or "example_pool")
+        else str(current.get("minute30_mode") or "all_shsz")
     )
     return {
         "data_source": data_source,

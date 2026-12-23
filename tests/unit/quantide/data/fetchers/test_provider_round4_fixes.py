@@ -167,6 +167,28 @@ def test_probe_accepts_row_inside_the_requested_day_window() -> None:
     assert report["minute_ready"] is True
 
 
+def test_stk_mins_trial_rows_do_not_prove_formal_permission() -> None:
+    """A few returned rows can be the vendor's limited trial allowance."""
+    from quantide.service import data_source_access as access
+
+    class _TrialClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def query(self, endpoint: str, *, fields: str, **params: object) -> pd.DataFrame:
+            if endpoint != "stk_mins":
+                return pd.DataFrame()
+            self.calls += 1
+            if self.calls > 2:
+                raise RuntimeError("抱歉，您今天最多访问该接口2次")
+            return pd.DataFrame([_sample_row("2024-01-02 10:00:00")])
+
+    client = _TrialClient()
+    result = access._probe_tushare_minute_access(client, "20240102", probe_calls=5)
+    assert result["status"] == "denied"
+    assert "试用或受限频次" in result["message"]
+
+
 @pytest.mark.parametrize(
     ("trade_time", "expected_local"),
     [

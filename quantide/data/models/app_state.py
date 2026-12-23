@@ -209,8 +209,8 @@ class AppState(Entity):
     history_years: int = 1
     """首次历史数据下载年数"""
 
-    minute30_mode: str = "example_pool"
-    """初始化时 30 分钟线下载档位：example_pool/all_shsz/none"""
+    minute30_mode: str = "all_shsz"
+    """初始化后自动后台补齐的 30 分钟线范围：all_shsz/none"""
 
     # ========== 历史数据下载配置 ==========
     history_start_date: datetime.date | None = None
@@ -227,7 +227,7 @@ class AppState(Entity):
         _normalize_state_dates(self)
         _normalize_state_ints(self)
         if self.minute30_mode not in {"example_pool", "all_shsz", "none"}:
-            self.minute30_mode = "example_pool"
+            self.minute30_mode = "all_shsz"
         if isinstance(self.cheat_on_close_lead_minutes, bool) or not isinstance(
             self.cheat_on_close_lead_minutes, int
         ):

@@ -15,7 +15,12 @@ from quantide.core.order_identity import client_order_id
 from quantide.core.ports.broker import ExecutionResult
 from quantide.data.models.calendar import calendar
 from quantide.service.intent_execution import reconcile_processing_intents
-from quantide.service.paper_open import AUCTION_END, SESSION_END, intent_asset, opening_print
+from quantide.service.paper_open import (
+    AUCTION_END,
+    SESSION_END,
+    intent_asset,
+    opening_print,
+)
 from quantide.service.paper_support import exchange_naive
 from quantide.service.runtime_proxies import (
     StrategyBrokerProxy,

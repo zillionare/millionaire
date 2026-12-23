@@ -59,6 +59,9 @@ CREATE TABLE IF NOT EXISTS strategy_shadow_state (
     cash REAL NOT NULL,
     positions TEXT NOT NULL,
     last_bar_slot TEXT NOT NULL DEFAULT '',
+    market_value REAL NOT NULL DEFAULT 0,
+    nav REAL NOT NULL DEFAULT 0,
+    last_quote_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS strategy_tracking_runs (
@@ -217,7 +220,12 @@ class TrackingStore:
             self._ensure_columns(
                 connection,
                 "strategy_shadow_state",
-                {"last_bar_slot": "TEXT NOT NULL DEFAULT ''"},
+                {
+                    "last_bar_slot": "TEXT NOT NULL DEFAULT ''",
+                    "market_value": "REAL NOT NULL DEFAULT 0",
+                    "nav": "REAL NOT NULL DEFAULT 0",
+                    "last_quote_at": "TEXT NOT NULL DEFAULT ''",
+                },
             )
             self._ensure_columns(
                 connection,
@@ -396,6 +404,9 @@ class TrackingStore:
         cash: float,
         positions: list[dict[str, Any]],
         last_bar_slot: str = "",
+        market_value: float | None = None,
+        nav: float | None = None,
+        last_quote_at: str = "",
     ) -> None:
         with self._connect() as connection:
             self._write_shadow_state(
@@ -405,6 +416,9 @@ class TrackingStore:
                 cash=cash,
                 positions=positions,
                 last_bar_slot=last_bar_slot,
+                market_value=market_value,
+                nav=nav,
+                last_quote_at=last_quote_at,
             )
 
     @staticmethod
@@ -416,17 +430,30 @@ class TrackingStore:
         cash: float,
         positions: list[dict[str, Any]],
         last_bar_slot: str,
+        market_value: float | None = None,
+        nav: float | None = None,
+        last_quote_at: str = "",
     ) -> None:
+        total_market_value = float(
+            market_value
+            if market_value is not None
+            else sum(float(item.get("mv") or 0) for item in positions)
+        )
+        total_nav = float(nav if nav is not None else float(cash) + total_market_value)
         connection.execute(
             """
             INSERT INTO strategy_shadow_state
-            (runtime_id, portfolio_id, cash, positions, last_bar_slot, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            (runtime_id, portfolio_id, cash, positions, last_bar_slot,
+             market_value, nav, last_quote_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(runtime_id) DO UPDATE SET
                 portfolio_id=excluded.portfolio_id,
                 cash=excluded.cash,
                 positions=excluded.positions,
                 last_bar_slot=excluded.last_bar_slot,
+                market_value=excluded.market_value,
+                nav=excluded.nav,
+                last_quote_at=excluded.last_quote_at,
                 updated_at=excluded.updated_at
             """,
             (
@@ -435,6 +462,9 @@ class TrackingStore:
                 float(cash),
                 _json(positions),
                 last_bar_slot,
+                total_market_value,
+                total_nav,
+                last_quote_at,
                 datetime.datetime.now().isoformat(timespec="seconds"),
             ),
         )
@@ -450,6 +480,55 @@ class TrackingStore:
         data = dict(row)
         data["positions"] = _load_json(data.get("positions"), [])
         return data
+
+    def update_shadow_quotes(
+        self,
+        runtime_id: str,
+        quotes: dict[str, Any],
+        *,
+        quote_at: datetime.datetime | str | None = None,
+    ) -> dict[str, Any] | None:
+        """Mark the current shadow holdings to the latest trusted quote batch."""
+        state = self.get_shadow_state(runtime_id)
+        if state is None:
+            return None
+        positions = list(state.get("positions") or [])
+        changed = False
+        for position in positions:
+            asset = str(position.get("asset") or "")
+            raw = quotes.get(asset)
+            if not isinstance(raw, dict):
+                continue
+            value = raw.get("price", raw.get("lastPrice"))
+            try:
+                price = float(value or 0)
+            except (TypeError, ValueError):
+                continue
+            if price <= 0:
+                continue
+            position["mv"] = float(position.get("shares") or 0) * price
+            changed = True
+        if not changed:
+            return state
+        market_value = sum(float(item.get("mv") or 0) for item in positions)
+        nav = float(state.get("cash") or 0) + market_value
+        stamp = (
+            quote_at.isoformat(timespec="seconds")
+            if isinstance(quote_at, datetime.datetime)
+            else str(quote_at or "")
+        )
+        self.save_shadow_state(
+            runtime_id,
+            str(state.get("portfolio_id") or ""),
+            cash=float(state.get("cash") or 0),
+            positions=positions,
+            last_bar_slot=str(state.get("last_bar_slot") or ""),
+            market_value=market_value,
+            nav=nav,
+            last_quote_at=stamp,
+        )
+        state.update(market_value=market_value, nav=nav, last_quote_at=stamp, positions=positions)
+        return state
 
     def save_daily(
         self,

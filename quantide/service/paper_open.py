@@ -9,6 +9,10 @@ from quantide.core.domain.events import QuoteSnapshot
 from quantide.service.paper_support import exchange_naive
 
 AUCTION_END = dt.time(9, 25)
+# The 09:25 call auction quote is not the executable opening print.  A
+# next-open order may only be matched after continuous trading starts and a
+# quote carrying the same day's opening price has arrived.
+OPEN_CONFIRMATION = dt.time(9, 30)
 SESSION_END = dt.time(15)
 opening_print: ContextVar[QuoteSnapshot | None] = ContextVar("opening_print", default=None)
 
@@ -18,8 +22,18 @@ def intent_asset(row: dict[str, Any]) -> str:
     return str(args[0] if args else (row.get("kwargs") or {}).get("asset", ""))
 
 
-def confirmed_open(snapshot: QuoteSnapshot | None, now: dt.datetime) -> QuoteSnapshot | None:
-    """Never infer a trade date, auction price or positive volume from receipt time."""
+def confirmed_open(
+    snapshot: QuoteSnapshot | None,
+    now: dt.datetime,
+    *,
+    require_continuous_open: bool = False,
+) -> QuoteSnapshot | None:
+    """Validate a dated opening snapshot.
+
+    ``require_continuous_open`` is used by executable paper orders.  The
+    default keeps the lower-level quote observer compatible with auction
+    diagnostics, while order matching never accepts the 09:25 auction print.
+    """
     if snapshot is None or not snapshot.price or not math.isfinite(snapshot.price):
         return None
     if snapshot.price <= 0 or not snapshot.open or not math.isfinite(snapshot.open):
@@ -27,7 +41,8 @@ def confirmed_open(snapshot: QuoteSnapshot | None, now: dt.datetime) -> QuoteSna
     stamp = exchange_naive(snapshot.ts)
     if stamp is None or stamp.date() != now.date() or stamp > now:
         return None
-    if stamp.time() < AUCTION_END or snapshot.open <= 0:
+    earliest = OPEN_CONFIRMATION if require_continuous_open else AUCTION_END
+    if stamp.time() < earliest or snapshot.open <= 0:
         return None
     if snapshot.volume is None or not math.isfinite(snapshot.volume) or snapshot.volume <= 0:
         return None

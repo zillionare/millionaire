@@ -49,6 +49,27 @@ def test_tracking_store_roundtrip(tmp_path):
     assert state is not None and state["cash"] == 100000
 
 
+def test_shadow_state_marks_positions_to_realtime_quotes(tmp_path):
+    store = TrackingStore(tmp_path / "quote-mark.db")
+    store.save_shadow_state(
+        "paper:p1",
+        "p1",
+        cash=90000,
+        positions=[{"asset": "000001.SZ", "shares": 100, "mv": 1000}],
+    )
+
+    state = store.update_shadow_quotes(
+        "paper:p1",
+        {"000001.SZ": {"price": 12.5}},
+        quote_at=datetime.datetime(2026, 12, 23, 10, 0),
+    )
+
+    assert state is not None
+    assert state["market_value"] == pytest.approx(1250)
+    assert state["nav"] == pytest.approx(91250)
+    assert state["positions"][0]["mv"] == pytest.approx(1250)
+
+
 def test_shadow_broker_buy_and_sell_uses_backtest_close(monkeypatch):
     class _Bars:
         @staticmethod

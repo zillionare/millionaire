@@ -326,7 +326,7 @@ class PaperBroker(BarViewFacade, PaperMatching, PaperOrders, PaperHistory, Abstr
     def opening_snapshot(self, asset: str, now: datetime.datetime) -> QuoteSnapshot | None:
         """Read only the configured source's dated opening print."""
         hub = self._market_data or market_data_hub
-        return confirmed_open(hub.snapshot([asset]).get(asset), now)
+        return confirmed_open(hub.snapshot([asset]).get(asset), now, require_continuous_open=True)
 
     def _get_quote(self, asset: str) -> dict[str, Any] | None:
         """获取行情快照."""

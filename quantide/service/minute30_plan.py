@@ -188,7 +188,7 @@ def saved_minute_sync_fields() -> MinuteSyncFields:
         state = init_wizard.get_state()
     except Exception:
         return sync_params_fields(minute30_request("none"))
-    raw_mode = str(getattr(state, "minute30_mode", "example_pool") or "none")
+    raw_mode = str(getattr(state, "minute30_mode", "all_shsz") or "none")
     mode = raw_mode if raw_mode in {"example_pool", "all_shsz", "none"} else "none"
     return sync_params_fields(
         _clamped_mode_request(

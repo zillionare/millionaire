@@ -206,7 +206,7 @@ def HistoryConfirmation(state: Any) -> Any:
         "none": "暂不启用，仅研究回测",
     }
     history_source = str(state.get("data_source") or "baostock")
-    minute_mode = str(state.get("minute30_mode") or "example_pool")
+    minute_mode = str(state.get("minute30_mode") or "all_shsz")
     report = load_access_report(init_wizard.get_state()) or {}
     minute_source_val = str(report.get("minute_source") or "")
     if minute_source_val == "tushare":

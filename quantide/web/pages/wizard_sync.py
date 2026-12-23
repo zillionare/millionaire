@@ -255,7 +255,7 @@ def _minute30_request(state: object) -> "Minute30Request":
     """Resolve the wizard's 30-minute choice into a download request."""
     from quantide.service.minute30_plan import minute30_request
 
-    mode = str(getattr(state, "minute30_mode", "example_pool") or "example_pool")
+    mode = str(getattr(state, "minute30_mode", "all_shsz") or "all_shsz")
     return minute30_request(mode)
 
 
@@ -643,14 +643,22 @@ async def _finish_sync_and_follow_up(
     follow_up = False
     try:
         mode = str(getattr(minute_request, "mode", "") or "")
-        if mode == "example_pool":
-            minute_owner = _claim_minute30_for_request(minute_request)
-            if minute_owner is not None:
-                follow_up = await _run_minute30_phase(
-                    state, start, end, minute_request, minute_owner
-                )
-        elif mode == "all_shsz":
+        if mode in {"example_pool", "all_shsz"}:
+            # Minute bars are intentionally never downloaded inside the
+            # initialization request.  The complete market backfill starts
+            # after the wizard has completed and owns its own low-priority
+            # task slot, so a new user can reach the application promptly.
             follow_up = True
+            # The old example-pool choice is retained for backwards-compatible
+            # form submissions, but after initialization the durable policy is
+            # the full low-priority background backfill.  This prevents the
+            # nightly maintenance planner from silently shrinking coverage to
+            # the sample pool after the detached task completes.
+            if mode == "example_pool":
+                state.minute30_mode = "all_shsz"
+                persist_state = getattr(init_wizard, "save_state", None)
+                if callable(persist_state):
+                    persist_state(state)
         _update_sync_status(100, "初始化数据下载完成", "初始化数据下载完成", completed=True)
         # The all-market backfill runs as a detached background task after
         # initialization completes; its maintenance catch-up waits for that

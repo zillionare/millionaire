@@ -342,6 +342,30 @@ def _minute30_completion() -> tuple[bool, datetime.datetime | None]:
     return True, _parse_task_time(task.get("finished_at"))
 
 
+def _job_progress_detail(job_id: str) -> Any:
+    """Render durable progress for a running data task."""
+    if job_id != "minute30":
+        return Span()
+    task = _latest_minute30_oneoff_task()
+    if not task:
+        return Span()
+    status = str(task.get("status") or "")
+    progress = max(0, min(100, int(task.get("progress") or 0)))
+    message = str(task.get("message") or "")
+    return Div(
+        P(f"本次进度：{progress}% · {message or status}", cls="text-sm text-gray-600"),
+        Div(
+            Div(style=f"width:{progress}%", cls="h-2 rounded bg-green-500"),
+            cls="h-2 rounded bg-gray-200 overflow-hidden",
+        ),
+        data_job_progress="minute30",
+        hx_get=f"/progress/{job_id}",
+        hx_trigger="every 2s",
+        hx_swap="outerHTML",
+        cls="mb-4",
+    )
+
+
 # ========== 任务执行函数 ==========
 
 
@@ -514,6 +538,21 @@ def _run_job_now(job_id: str) -> str:
 
 def _get_job_status(job_id: str) -> dict[str, Any]:
     """获取任务状态"""
+    if job_id == "minute30":
+        task = _latest_minute30_oneoff_task() or {}
+        task_status = str(task.get("status") or "")
+        return {
+            "id": job_id,
+            "name": "沪深 30 分钟线",
+            "cron": "后台任务",
+            "description": MINUTE30_TOOLTIP,
+            "tooltip": MINUTE30_TOOLTIP,
+            "enabled": True,
+            "running": task_status in {"pending", "running"},
+            "has_scheduler_job": False,
+            "next_run": None,
+            "last_run": None,
+        }
     sched_obj = getattr(scheduler, "scheduler", None)
     job = sched_obj.get_job(job_id) if sched_obj is not None else None
     job_def = PREDEFINED_JOBS.get(job_id, {})
@@ -529,6 +568,7 @@ def _get_job_status(job_id: str) -> dict[str, Any]:
         "description": job_def.get("description", ""),
         "tooltip": job_def.get("tooltip", ""),
         "enabled": enabled,
+        "running": bool(_JOB_LOCKS.get(job_id) and _JOB_LOCKS[job_id].locked()),
         "has_scheduler_job": job is not None,
         "next_run": job.next_run_time.isoformat() if job and job.next_run_time else None,
         "last_run": last_run,
@@ -558,10 +598,12 @@ def _format_cron(cron: str) -> str:
 # ========== UI 组件 ==========
 
 
-def _build_job_status_badge(enabled: bool) -> Span:
+def _build_job_status_badge(enabled: bool, *, running: bool = False) -> Span:
     """构建状态徽章"""
+    if running:
+        return Span("运行中", cls="text-blue-600 font-medium")
     if enabled:
-        return Span("运行中", cls="text-green-600 font-medium")
+        return Span("等待调度", cls="text-green-600 font-medium")
     return Span("已停止", cls="text-red-600 font-medium")
 
 
@@ -612,7 +654,7 @@ def _build_history_table(history: list[JobHistoryRecord]) -> Table:
                     cls="px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase",
                 ),
                 Th(
-                    "定时状态",
+                    "执行结果",
                     cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase",
                 ),
                 Th("说明", cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase"),
@@ -698,7 +740,15 @@ def _minute_row(completion: tuple[bool, datetime.datetime | None] | None = None)
             colspan=4,
             cls="px-4 py-3 text-sm text-gray-500",
         ),
-        Td(action, cls="px-4 py-3"),
+        Td(
+            action,
+            A(
+                "详情",
+                href="/system/jobs/detail/minute30",
+                cls="q-btn q-btn--sm q-btn--ghost ml-2",
+            ),
+            cls="px-4 py-3",
+        ),
         id="minute30-sync",
         data_job_id="minute30",
     )
@@ -718,7 +768,10 @@ def _build_jobs_table(jobs_status: list[dict[str, Any]]) -> Table:
             Tr(
                 _name_cell(job["name"], tooltip),
                 Td(_format_cron(job["cron"]), cls="px-4 py-3 text-sm text-gray-500"),
-                Td(_build_job_status_badge(job["enabled"]), cls="px-4 py-3 text-sm"),
+                Td(
+                    _build_job_status_badge(job["enabled"], running=bool(job.get("running"))),
+                    cls="px-4 py-3 text-sm",
+                ),
                 Td(
                     job["last_run"].executed_at.strftime("%Y-%m-%d %H:%M")
                     if job["last_run"]
@@ -756,7 +809,7 @@ def _build_jobs_table(jobs_status: list[dict[str, Any]]) -> Table:
                     cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase",
                 ),
                 Th(
-                    "定时状态",
+                    "运行状态",
                     cls="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase",
                 ),
                 Th(
@@ -790,7 +843,11 @@ def _build_detail_panel(job_id: str) -> Div:
         Div(
             P(f"调度时间: {_format_cron(job['cron'])}", cls="text-sm text-gray-600 mb-1"),
             P(f"描述: {job['description']}", cls="text-sm text-gray-600 mb-1"),
-            P("定时状态：", _build_job_status_badge(job["enabled"]), cls="text-sm mb-3"),
+            P(
+                "运行状态：",
+                _build_job_status_badge(job["enabled"], running=bool(job.get("running"))),
+                cls="text-sm mb-3",
+            ),
             cls="mb-4",
         ),
         Div(
@@ -962,7 +1019,15 @@ async def run_job(req: Request, job_id: str) -> Any:
 async def job_detail(job_id: str) -> Any:
     """任务详情（HTMX 局部更新）"""
     job_def = PREDEFINED_JOBS.get(job_id)
-    if not job_def or job_id in HIDDEN_JOB_IDS:
+    if job_id != "minute30" and (not job_def or job_id in HIDDEN_JOB_IDS):
         return Div("任务不存在", cls="text-red-500 p-4")
 
     return _build_detail_panel(job_id)
+
+
+@rt("/progress/{job_id}")
+async def job_progress(job_id: str) -> Any:
+    """Return the live minute task progress fragment used by the detail panel."""
+    if job_id != "minute30":
+        return Span()
+    return _job_progress_detail(job_id)

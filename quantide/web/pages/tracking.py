@@ -95,6 +95,45 @@ def _bar_facts(bar: Mapping[str, Any] | None) -> Any:
     )
 
 
+def _current_shadow_section(runtime_id: str) -> Any:
+    """Show the live shadow account mark alongside closed daily rows."""
+    state = tracking_store.get_shadow_state(runtime_id)
+    if not state:
+        return Span()
+    positions = list(state.get("positions") or [])
+    rows = [
+        Tr(
+            Td(str(item.get("asset") or "-")),
+            Td(f"{float(item.get('shares') or 0):g}", cls="text-right"),
+            Td(f"{float(item.get('mv') or 0):,.2f}", cls="text-right"),
+        )
+        for item in positions
+        if float(item.get("shares") or 0) > 0
+    ]
+    if not rows:
+        rows = [Tr(Td("暂无持仓", colspan=3, cls="text-center text-gray-500"))]
+    quote_at = str(state.get("last_quote_at") or "") or "尚未收到实时估值"
+    return Div(
+        H2("当前影子账户", cls="mt-6 text-base font-semibold text-gray-900"),
+        Div(
+            Span(f"净值 {float(state.get('nav') or state.get('cash') or 0):,.2f}"),
+            Span(f"现金 {float(state.get('cash') or 0):,.2f}"),
+            Span(f"行情时间 {quote_at}"),
+            cls="flex flex-wrap gap-4 text-xs text-gray-600",
+        ),
+        Table(
+            Thead(Tr(Th("标的"), Th("数量", cls="text-right"), Th("市值", cls="text-right"))),
+            Tbody(*rows),
+            cls="mt-2 w-full text-sm",
+        ),
+        id=f"current-shadow-{runtime_id.replace(':', '-')}",
+        hx_get=f"/tracking/{runtime_id}/shadow-current",
+        hx_trigger="every 5s",
+        hx_swap="outerHTML",
+        cls="border-t pt-3",
+    )
+
+
 def _intraday_row(slot: str, sources: Mapping[str, Mapping[str, Any]]) -> Any:
     shadow = sources.get("dry_run")
     actual = sources.get("actual")
@@ -351,6 +390,7 @@ def _tracking_page_body(
         ),
     ]
     if not demo:
+        nav_body.append(_current_shadow_section(str((run or {}).get("runtime_id") or "")))
         nav_body.append(_intraday_section(portfolio_id, run))
 
     selected = (
@@ -486,6 +526,14 @@ async def toggle_tracking(req: Request) -> Any:
             dry_run_enabled=not bool(run.get("dry_run_enabled")),
         )
     return RedirectResponse(f"/tracking/{portfolio_id}", status_code=303)
+
+
+@rt("/{portfolio_id}/shadow-current")
+async def current_shadow(portfolio_id: str) -> Any:
+    """Return the live shadow account fragment for polling clients."""
+    runs = [run for run in tracking_store.list_runs() if run.get("portfolio_id") == portfolio_id]
+    runtime_id = str(runs[0].get("runtime_id") or "") if runs else ""
+    return _current_shadow_section(runtime_id)
 
 
 __all__ = ["tracking_app", "tracking_page", "toggle_tracking", "rt"]

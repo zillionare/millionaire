@@ -473,7 +473,7 @@ class InitWizardService:
         tushare_token: str,
         history_years: int,
         data_source: str = "auto",
-        minute30_mode: str = "example_pool",
+        minute30_mode: str = "all_shsz",
     ) -> None:
         """保存数据初始化配置.
 

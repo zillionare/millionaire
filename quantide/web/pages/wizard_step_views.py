@@ -423,15 +423,13 @@ def _data_source_description(source: Any) -> Any:
 
 
 _MINUTE30_OPTIONS = (
-    ("example_pool", "示例标的（默认勾选，约 30 只沪深标的、最近 1 年；完成后后台补齐全部沪深）"),
     ("all_shsz", "全部沪深标的（最近 1 年，后台下载，可中断续传；北交所不在覆盖内）"),
     ("none", "暂不下载（后续可在系统设置中打开）"),
 )
 
 
 _MINUTE30_BAOSTOCK_HINT = (
-    "30分钟线由 BaoStock 提供，在请求时可能受限额影响，建议保持默认以便快速演示；"
-    "后续可在系统设置中打开"
+    "向导只检测权限，不在此阶段下载 30 分钟线；完成初始化后会自动以低优先级补齐。"
 )
 
 
@@ -443,8 +441,8 @@ def _tushare_has_verified_minute_permission(values: dict[str, Any]) -> bool:
 
 
 def _minute30_form_row(values: dict[str, Any]) -> Any:
-    """Render the three documented 30-minute download choices."""
-    current = str(values.get(DATA_INIT_FORM_FIELDS["minute30_mode"]) or "example_pool")
+    """Render the post-initialization 30-minute background choice."""
+    current = str(values.get(DATA_INIT_FORM_FIELDS["minute30_mode"]) or "all_shsz")
     row = FormRow(
         "30 分钟线",
         PlainSelect(

@@ -193,7 +193,7 @@ DATA_INIT_DEFAULTS = {
     DATA_INIT_FORM_FIELDS["data_source"]: "tushare",
     DATA_INIT_FORM_FIELDS["tushare_token"]: "",
     DATA_INIT_FORM_FIELDS["history_years"]: 1,
-    DATA_INIT_FORM_FIELDS["minute30_mode"]: "example_pool",
+    DATA_INIT_FORM_FIELDS["minute30_mode"]: "all_shsz",
 }
 
 
@@ -232,4 +232,4 @@ MINUTE30_MODES = frozenset({"example_pool", "all_shsz", "none"})
 def _normalize_minute30_mode(values: Mapping[str, object]) -> str:
     """Normalize the wizard's 30-minute choice to one of the three modes."""
     value = str(values.get(DATA_INIT_FORM_FIELDS["minute30_mode"]) or "").strip()
-    return value if value in MINUTE30_MODES else "example_pool"
+    return value if value in MINUTE30_MODES else "all_shsz"

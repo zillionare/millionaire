@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
+from quantide.core.enums import Topics
 from quantide.core.market_time import market_now
 from quantide.core.message import msg_hub
 from quantide.core.scheduler import scheduler
@@ -15,6 +16,7 @@ from quantide.data.models.calendar import calendar
 from quantide.service.background import start_background
 from quantide.service.data_sync import DATA_SYNC_COMPLETED_TOPIC
 from quantide.service.model_store import model_store
+from quantide.service.paper_open import OPEN_CONFIRMATION, confirmed_open
 from quantide.service.shadow_broker import ShadowBroker
 from quantide.service.shadow_daily import DailyReplay
 from quantide.service.shadow_intraday import first_slot_at_or_after, intraday_shadow_runner
@@ -154,6 +156,7 @@ class StrategyTaskManager:
         self._intraday_attached: set[str] = set()
         self._next_open_tasks: dict[str, asyncio.Task[Any]] = {}
         msg_hub.subscribe(DATA_SYNC_COMPLETED_TOPIC, self._on_sync_completed)
+        msg_hub.subscribe(Topics.QUOTES_ALL.value, self._on_quotes)
 
     @staticmethod
     def _interval_and_slot(runtime: StrategyRuntime) -> tuple[str, str]:
@@ -191,6 +194,20 @@ class StrategyTaskManager:
             except Exception as exc:  # pragma: no cover - callback isolation
                 logger.warning("同步完成后策略任务失败 {}: {}", runtime_id, exc)
 
+    def _on_quotes(self, payload: object) -> None:
+        """Mark daily shadow holdings to each trusted realtime quote batch."""
+        if not isinstance(payload, dict) or not payload:
+            return
+        stamp = market_now()
+        for runtime_id in tuple(self._attached):
+            runtime = self._runtime(runtime_id)
+            if runtime is None or str(getattr(runtime, "interval", "1d")) != "1d":
+                continue
+            try:
+                tracking_store.update_shadow_quotes(runtime_id, payload, quote_at=stamp)
+            except Exception as exc:  # pragma: no cover - callback isolation
+                logger.debug("影子行情估值失败 {}: {}", runtime_id, exc)
+
     def _add_intraday_job(self, runtime_id: str) -> None:
         scheduler.add_job(
             self.run_30m,
@@ -213,7 +230,7 @@ class StrategyTaskManager:
             self.run_next_open,
             "cron",
             hour=9,
-            minute=25,
+            minute="30-34",
             day_of_week="mon-fri",
             args=[runtime_id],
             id=f"{_job_prefix(runtime_id)}:next_open",
@@ -223,12 +240,27 @@ class StrategyTaskManager:
             coalesce=True,
             misfire_grace_time=None,
         )
+        scheduler.add_job(
+            self.run_shadow_next_open,
+            "cron",
+            hour=9,
+            minute="30-34",
+            day_of_week="mon-fri",
+            args=[runtime_id],
+            id=f"{_job_prefix(runtime_id)}:shadow_open",
+            name=f"strategy shadow open {runtime_id}",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=None,
+        )
         self._next_open_attached.add(runtime_id)
-        # A process may restart after the 09:25 trigger. Reconcile durable
+        # A process may restart after the 09:30 trigger. Reconcile durable
         # orders once at attach time; never invokes the strategy.
         now = market_now()
-        if now.time() >= datetime.time(9, 25):
+        if now.time() >= OPEN_CONFIRMATION:
             self.run_next_open(runtime_id, now)
+            self.run_shadow_next_open(runtime_id, now)
 
     def attach(self, runtime: StrategyRuntime) -> None:
         runtime_id = str(getattr(runtime, "runtime_id", "") or "")
@@ -269,7 +301,7 @@ class StrategyTaskManager:
         if runtime_id in self._intraday_attached:
             suffixes.append("30m")
         if runtime_id in self._next_open_attached:
-            suffixes.append("next_open")
+            suffixes.extend(["next_open", "shadow_open"])
         for suffix in suffixes:
             try:
                 job = scheduler.scheduler.get_job(f"{_job_prefix(runtime_id)}:{suffix}")
@@ -625,6 +657,108 @@ class StrategyTaskManager:
             self._next_open_tasks[runtime_id] = task
             task.add_done_callback(lambda done: self._clear_next_open_task(runtime_id, done))
         return task
+
+    def run_shadow_next_open(self, runtime_id: str, now: datetime.datetime | None = None) -> int:
+        """Fill queued shadow intents from the confirmed continuous-session open.
+
+        The daily bar is not available at 09:30, so this path deliberately uses
+        the realtime opening print and only marks the account state.  The normal
+        close replay later persists the complete daily ledger row.
+        """
+        current = now or market_now()
+        if current.time() < OPEN_CONFIRMATION:
+            return 0
+        runtime = self._runtime(runtime_id)
+        if (
+            runtime is None
+            or runtime.status != "running"
+            or str(getattr(runtime, "interval", "1d")) != "1d"
+        ):
+            return 0
+        rows = tracking_store.list_next_open_intents(
+            runtime_id=f"{runtime_id}:shadow", target_date=current.date()
+        )
+        if not rows:
+            return 0
+        state = tracking_store.get_shadow_state(runtime_id) or {}
+        try:
+            strategy_cls = _runtime_strategy_class(runtime)
+            broker = ShadowBroker(
+                portfolio_id=runtime.portfolio_id,
+                principal=float(getattr(runtime, "principal", 0) or 0),
+                config=dict(runtime.config or {}),
+                trade_date=current.date(),
+                cash=float(state.get("cash") or 0),
+                positions=list(state.get("positions") or []),
+                portfolio_name=f"{runtime.portfolio_id}-dry-run",
+                strategy_cls=strategy_cls,
+                execution_plan=_execution_plan(runtime),
+                bar_time=current,
+            )
+            port = getattr(runtime.broker, "port", runtime.broker)
+            read_open = getattr(port, "opening_snapshot", None)
+            if not callable(read_open):
+                from quantide.service.market_data_hub import market_data_hub
+
+                def read_open(asset: str, when: datetime.datetime) -> Any:
+                    return confirmed_open(
+                        market_data_hub.snapshot([asset]).get(asset),
+                        when,
+                        require_continuous_open=True,
+                    )
+
+            for row in rows:
+                asset = str(row.get("args", [""])[0] if row.get("args") else "")
+                snapshot = read_open(asset, current)
+                if snapshot is None:
+                    return 0
+                broker._open_cache[asset] = float(snapshot.open)
+                broker._price_cache[asset] = float(snapshot.price)
+                broker._limit_cache[asset] = (0.0, 0.0)
+            run = tracking_store.get_run(runtime_id) or {}
+            last = run.get("last_tracking_date")
+            missing = broker.adjust_session(datetime.date.fromisoformat(last) if last else None)
+            if missing:
+                return 0
+            broker.settle_t1()
+            processed = 0
+            for pending in rows:
+                row = tracking_store.claim_next_open_intent(pending["intent_id"])
+                if row is None:
+                    continue
+                kwargs = dict(row.get("kwargs") or {})
+                kwargs["order_time"] = current
+                try:
+                    result = asyncio.run(
+                        getattr(broker, row["method"])(*(row.get("args") or []), **kwargs)
+                    )
+                except Exception as exc:
+                    tracking_store.mark_next_open_intent(
+                        row["intent_id"], status="failed", error=str(exc)
+                    )
+                    continue
+                if not getattr(result, "qt_oid", ""):
+                    tracking_store.mark_next_open_intent(
+                        row["intent_id"], status="failed", error="开盘未成交"
+                    )
+                    continue
+                tracking_store.mark_next_open_intent(row["intent_id"], status="processed")
+                processed += 1
+            positions = position_snapshots(broker)
+            tracking_store.save_shadow_state(
+                runtime_id,
+                runtime.portfolio_id,
+                cash=broker.cash,
+                positions=positions,
+                last_bar_slot=str(state.get("last_bar_slot") or ""),
+                market_value=broker.total_assets - broker.cash,
+                nav=broker.total_assets,
+                last_quote_at=current,
+            )
+            return processed
+        except Exception as exc:
+            logger.warning("影子 next_open 执行失败 {}: {}", runtime_id, exc)
+            return 0
 
 
 strategy_task_manager = StrategyTaskManager()

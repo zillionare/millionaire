@@ -45,7 +45,7 @@ class DailyReplay:
         if not all(self._usable(broker, asset) for asset in required):
             return False
         for row in rows:
-            opening = dt.datetime.combine(self.day, dt.time(9, 25))
+            opening = dt.datetime.combine(self.day, dt.time(9, 30))
             args, kwargs = stamp_submit_time(tuple(row["args"]), row["kwargs"], opening)
             try:
                 result = asyncio.run(getattr(broker, row["method"])(*args, **kwargs))
