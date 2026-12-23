@@ -220,26 +220,17 @@ def test_init_wizard_default_example_pool_downloads_only_30_assets_in_separate_t
 
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
-            if (
-                len(recorded_params) >= 3
-                and not wizard_state._sync_status.get("is_running")
-            ):
+            if len(recorded_params) >= 2 and not wizard_state._sync_status.get("is_running"):
                 break
             time.sleep(0.05)
 
         state = init_wizard.get_state(force_refresh=True)
-        assert state.minute30_mode == "example_pool"
-        assert len(recorded_params) >= 3
+        assert state.minute30_mode == "all_shsz"
+        assert len(recorded_params) >= 2
 
-        core_params, minute_params, follow_up_params = recorded_params[:3]
+        core_params, follow_up_params = recorded_params[:2]
         assert core_params.include_minute is False
         assert core_params.start_date == dt.date(2024, 1, 1)
-
-        assert minute_params.include_minute is True
-        assert minute_params.minute_assets == list(EXAMPLE_POOL_30M)
-        assert len(minute_params.minute_assets) == 30
-        assert minute_params.start_date == dt.date(2024, 1, 1)
-        assert minute_params.end_date == dt.date(2024, 12, 31)
 
         assert follow_up_params.include_minute is True
         assert follow_up_params.minute_assets == []

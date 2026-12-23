@@ -112,7 +112,7 @@ def test_next_open_across_two_sessions(tmp_path, monkeypatch):
         jobs.run_eod("r")
         now = dt.datetime.combine(NEXT, dt.time(8, 30))
         jobs.run_morning("r")
-        now = now.replace(hour=9, minute=25)
+        now = now.replace(hour=9, minute=30)
         jobs.run_next_open("r", now)
         assert len(store.list_next_open_intents()) == 2 and not handle.orders
         publish_quotes(
