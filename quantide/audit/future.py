@@ -508,6 +508,59 @@ def _run_perturbation(
     )
 
 
+def _run_prefix_truncation(
+    frame: pl.DataFrame,
+    options: _RunOptions,
+) -> PerturbationResult:
+    """Recompute with unavailable rows removed, catching non-numeric leaks.
+
+    Numeric perturbation is useful for proving that price changes after the
+    cutoff do not matter, but it leaves dates, categories, row counts and
+    availability metadata intact.  A prefix run is the complementary causal
+    check: the pipeline must produce the same pre-cutoff result when every row
+    unavailable at the cutoff is removed entirely.
+    """
+    positions = _future_positions(frame, options.cutoff, options.available_col)
+    compared_rows = options.baseline.height
+    evidence = effective_values(options.baseline)
+    if positions.len() == 0:
+        return PerturbationResult(
+            mode="prefix",
+            seed=0,
+            passed=False,
+            message="no future rows to remove at this cutoff",
+            expected_digest=options.expected_digest,
+            actual_digest=options.expected_digest,
+            compared_rows=compared_rows,
+            effective_values=evidence,
+        )
+    future = {int(index) for index in positions.to_list()}
+    keep = [index for index in range(frame.height) if index not in future]
+    prefix = frame.head(0) if not keep else frame.gather(pl.Series("row", keep, dtype=pl.UInt32))
+    output, actual_digest = _output_result(prefix, options)
+    # IPC digests can retain different validity-buffer layouts after deleting
+    # rows even when Polars considers the frames equal.  Prefix comparison is
+    # about logical values and schema, so use the frame equality contract here.
+    passed = options.baseline.equals(output)
+    if passed:
+        actual_digest = options.expected_digest
+    return PerturbationResult(
+        mode="prefix",
+        seed=0,
+        passed=passed,
+        message="" if passed else "removing future rows changed pre-cutoff output",
+        expected_digest=options.expected_digest,
+        actual_digest=actual_digest,
+        perturbed_rows=positions.len(),
+        changed_cells=positions.len(),
+        compared_rows=compared_rows,
+        effective_values=evidence,
+        first_difference=(
+            {} if passed else _first_difference(options.baseline, output, options.date_col)
+        ),
+    )
+
+
 def assert_future_invariance(
     pipeline: FramePipeline,
     frame: pl.DataFrame,
@@ -518,6 +571,7 @@ def assert_future_invariance(
     date_col: str = "date",
     available_col: str = "available_at",
     positive_columns: Iterable[str] = (),
+    include_prefix: bool = False,
 ) -> list[PerturbationResult]:
     baseline = _before_cutoff(pipeline(frame), date_col, cutoff)
     options = _RunOptions(
@@ -529,7 +583,10 @@ def assert_future_invariance(
         available_col=available_col,
         positive_columns=tuple(positive_columns),
     )
-    return [_run_perturbation(frame, mode, seed, options) for mode in modes for seed in seeds]
+    results = [_run_perturbation(frame, mode, seed, options) for mode in modes for seed in seeds]
+    if include_prefix:
+        results.append(_run_prefix_truncation(frame, options))
+    return results
 
 
 def cutoff_from_frame(frame: pl.DataFrame, date_col: str = "date") -> Any:

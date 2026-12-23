@@ -173,7 +173,7 @@ def _metadata_check(factor: str) -> AuditCheck:
     )
 
 
-def _interior_cutoffs(frame: pl.DataFrame, count: int = 2) -> tuple[dt.date, ...]:
+def _interior_cutoffs(frame: pl.DataFrame, count: int = 3) -> tuple[dt.date, ...]:
     if "date" not in frame.columns:
         return ()
     return interior_cutoffs(frame["date"].to_list(), count)

@@ -33,6 +33,14 @@ def future_invariance_check(
     available_col: str = "available_at",
     positive_columns: Iterable[str] = (),
 ) -> AuditCheck:
+    if not modes or not seeds:
+        return AuditCheck(
+            check_id=check_id,
+            required=True,
+            status=AuditStatus.INCONCLUSIVE,
+            message="no perturbation runs were requested",
+            sample_size=frame.height,
+        )
     results = assert_future_invariance(
         pipeline,
         frame,
@@ -42,6 +50,7 @@ def future_invariance_check(
         date_col=date_col,
         available_col=available_col,
         positive_columns=positive_columns,
+        include_prefix=True,
     )
     if not results:
         return AuditCheck(

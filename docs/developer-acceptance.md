@@ -136,7 +136,7 @@ ce_artifacts=$(.venv/bin/python -m scripts.artifact_paths)
 当改动涉及策略页、交易页、runtime 装配、gateway/tushare stub 或导航时，至少手工检查下面几项：
 
 1. 使用 `QUANTIDE_ENABLE_DEV_STUBS=1` 启动后，日志能确认本地 stub 已启动；CE 不要求配置真实 live gateway。
-2. 策略页能正常打开，已有已完成且采用显式 `next_open` 并通过本地策略风洞（当前指纹 `PASS`）的回测报告时，"转仿真运行"可用；未通过风洞时应被门禁明确阻止并提示重检；"转实盘"在 CE 中应保持隐藏或不可用。
+2. 策略页能正常打开。已有已完成且采用显式 `next_open` 或日线 `cheat_on_close` 的回测报告时，官方内置且只用内置因子的策略按发布认证放行，用户策略或叠加外部因子时要求当前结构身份匹配的策略风洞 `PASS`。未通过风洞时应被门禁明确阻止并提示重检；"转实盘"在 CE 中应保持隐藏或不可用。
 3. `/trade/simulation` 可访问。
 4. `/trade/live` 在 CE 中返回明确的不可用响应（当前为 HTTP 503）。
 5. 旧入口 `/strategy/live` 不得绕过 CE 的 live feature gate。

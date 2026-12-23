@@ -1,5 +1,6 @@
 """Per-session quote demand, independent of other accounts using the same symbols."""
 
+import datetime as dt
 from typing import Any
 
 from quantide.service.paper_open import intent_asset
@@ -45,6 +46,24 @@ class RuntimeQuotes:
         broker = getattr(self.runtime, "broker", None)
         port = getattr(broker, "port", broker)
         return not isinstance(port, PaperBroker) or port.factors_ready(self.symbols)
+
+    def live_quotes_fresh(self, now: dt.datetime, *, max_age_seconds: float = 60.0) -> bool:
+        """Return whether the process has received a recent live quote batch.
+
+        The monitor records receipt time rather than trusting a publisher's
+        timestamp.  A daily close decision must not run on a stale or absent
+        feed, even when the runtime was admitted earlier in the day.
+        """
+        from quantide.service.quote_monitor import quote_monitor
+
+        status = quote_monitor.status()
+        if not status.get("started"):
+            return False
+        received = status.get("last_received_at")
+        if not isinstance(received, dt.datetime):
+            return False
+        age = (now - received).total_seconds()
+        return 0.0 <= age <= max_age_seconds
 
     def release_clock(self) -> None:
         """Release the stopped strategy's clock so the account can keep settling."""

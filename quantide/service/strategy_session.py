@@ -231,6 +231,11 @@ class StrategySession:
         elif self.interval == "1M":
             await self._run_direct(now)
         elif self.interval.lower() == "1d" and self.timing in _CLOSE_TIMINGS:
+            if not self.quotes.live_quotes_fresh(now):
+                alarm = getattr(self.manager, "_sync_strategy_data_alarm", None)
+                if callable(alarm):
+                    alarm(self.runtime, True)
+                return
             await self._daily_close_window_signal(now)
         elif self.queued:
             if self.runtime.mode == "paper":

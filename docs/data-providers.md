@@ -107,7 +107,7 @@ millionaire provider sync my_source --dataset bars:1d --market SH --start 2024-0
 millionaire provider list --json
 ```
 
-退出码：`0` 成功/`PASS`，`2` 参数或契约错误（含 `NOT_WRITABLE`、`PARTIAL` 含拒绝切片，或 `registry.json` 损坏），`3` 风洞 `FAIL`，`4` 证据不足（`INCONCLUSIVE`/`STALE`/`UNVERIFIED`，以及子进程失败或切片异常的 `PARTIAL`/`FAILED`）。Web 管理员确认后，注册表可以保存 `ACCEPTED` 状态；它表示仅由成交量或成交额轻微跨源取整造成的差异已被明确接受，仍绑定当前源码、声明、样本和校验器指纹。`ACCEPTED` 是注册表状态，不改变普通 `check/register` 的风洞退出码。
+退出码：`0` 成功/`PASS`，`2` 参数或契约错误（含 `NOT_WRITABLE`、未启用的切片、拒绝的请求或 `registry.json` 损坏），`3` 风洞 `FAIL`，`4` 证据不足（`INCONCLUSIVE`/`STALE`/`UNVERIFIED`，以及子进程失败、超时、取消或切片异常的 `PARTIAL`/`FAILED`）。部分切片已经写入但另一些切片失败时仍返回 `4`，因为这表示同步证据不完整，不是参数契约错误。Web 管理员确认后，注册表可以保存 `ACCEPTED` 状态；它表示仅由成交量或成交额轻微跨源取整造成的差异已被明确接受，仍绑定当前源码、声明、样本和校验器指纹。`ACCEPTED` 是注册表状态，不改变普通 `check/register` 的风洞退出码。
 
 `sync` 只允许已注册且当前指纹为 `PASS` 或已明确接受轻微差异的 `ACCEPTED` Provider。它只写启用表里归属于该 Provider 的键，遇到别人的键会报 `not_enabled` 而不覆盖；超出该切片所属市场的行会被过滤并记为 `refused_market_rows:*`，请求携带的 `assets` 范围也由框架侧强制过滤并统计 `refused_assets`。当前可写入 `calendar`、`security_list`、`bars:1d`（落盘到 `data/bars/daily`，固定 12 列物理 schema；写入时按 `(date, asset)` 合并 `read_bars_1d`/`read_adj_factor`/`read_limit_price` 及可用的 `read_st_status`，缺必需值拒绝落盘）、`bars:30m`（落盘到 `data/bars/minute30`，固定 8 列物理 schema；声明不可用时跳过且不覆盖既有 30 分钟线）和 `st_status`/`limit_price`/`adj_factor`（落盘到 `data/aux/<dataset>`）；`security_history` 仅保留 schema。Provider 一旦被启用，其所属数据类型/市场的切片即归该 Provider 所有，内置源停止写这些切片；读取仍融合在同一份本地存储中，不区分来源。注册记录保存完整能力声明、自定义目录解析后的 `source_path`、样本版本与内容摘要、校验器版本和指纹；任一输入变化（包括同版本样本内容变化、样本文件校验失败或自定义目录源文件被删除）都会显示 `STALE` 并要求重新 `check`/`register`。若 `<config_dir>/providers/registry.json` 结构损坏或为非法 JSON，加载会显式抛出 `ProviderRegistryError`（CLI 退出码 `2` 并给出修复/清理提示），不会静默回退到内置数据源。
 

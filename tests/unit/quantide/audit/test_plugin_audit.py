@@ -133,6 +133,28 @@ def test_future_shift_fails_future_invariance(tmp_path: Path) -> None:
     assert failed.first_difference.kind == "future_dependency"
 
 
+def test_future_metadata_and_row_presence_fail_prefix_invariance(tmp_path: Path) -> None:
+    """Future checks must cover non-numeric metadata and future-row presence."""
+    plugin = _plugin(
+        tmp_path,
+        'lambda panel: panel.select('
+        'pl.col("date").dt.epoch("d").max().over("asset").cast(pl.Float64)'
+        ').to_series()',
+    )
+    frame = _frame()
+
+    report = audit_factor_plugin(plugin, frame, cutoffs=_cutoffs(frame))
+
+    assert report.status is AuditStatus.FAIL
+    failed = next(
+        check
+        for check in report.checks
+        if check.status is AuditStatus.FAIL and check.check_id == "plugin.future_invariance"
+    )
+    assert failed.first_difference is not None
+    assert failed.first_difference.kind == "future_dependency"
+
+
 def test_stateful_global_cache_cannot_hide_future_dependency(tmp_path: Path) -> None:
     plugin_path = tmp_path / "ai_plugin.py"
     plugin_path.write_text(

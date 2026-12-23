@@ -367,19 +367,31 @@ def _sync_failure_response(outcome: Any) -> tuple[dict[str, Any], int]:
 
 def _sync_success_response(plan: Any) -> tuple[dict[str, Any], int]:
     diagnostics = [{"code": item["code"], "message": item["message"]} for item in plan.refused]
-    if any("not_writable" in result.skipped for result in plan.results):
+    not_writable = any("not_writable" in result.skipped for result in plan.results)
+    if not_writable:
         diagnostics.append(
             {
                 "code": "NOT_WRITABLE",
                 "message": "部分数据集不支持写入，仅用于验证与转发（not_writable）",
             }
         )
-    has_failures = bool(plan.refused or plan.failed_slices)
-    exit_code = EXIT_CONTRACT if has_failures else 0
+    has_refusals = bool(plan.refused)
+    has_failures = bool(plan.failed_slices)
+    has_problem = not_writable or has_refusals or has_failures
+    # Refused ownership/contract requests are invocation errors.  A provider
+    # slice that failed after execution started is evidence-incomplete and must
+    # stay on the resource/data exit code, even when another slice was written.
+    exit_code = (
+        EXIT_CONTRACT
+        if (not_writable or has_refusals)
+        else EXIT_INSUFFICIENT
+        if has_failures
+        else 0
+    )
     payload = envelope(
         "provider.sync",
-        ok=not has_failures,
-        status="PARTIAL" if has_failures else "OK",
+        ok=not has_problem,
+        status="PARTIAL" if has_problem else "OK",
         exit_code=exit_code,
         data=plan.as_dict(),
         diagnostics=diagnostics,

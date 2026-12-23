@@ -56,7 +56,7 @@ def test_factor_audit_passes_determinism_and_future_invariance() -> None:
 def test_default_audit_uses_multiple_interior_cutoffs() -> None:
     frame = _raw()
     report = audit_factor(frame, "ma20_slope")
-    assert len(report.spec.truncation_points) >= 2
+    assert len(report.spec.truncation_points) >= 3
     assert report.status is AuditStatus.PASS
 
 
