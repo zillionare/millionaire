@@ -17,102 +17,7 @@ from quantide.config.output_paths import external_runtime_path
 from quantide.config.paths import get_app_db_path
 from quantide.service.sqlite_support import open_connection
 from quantide.service.tracking_bars import bar_fields
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS strategy_tracking_daily (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    runtime_id TEXT NOT NULL,
-    portfolio_id TEXT NOT NULL,
-    date TEXT NOT NULL,
-    source TEXT NOT NULL,
-    nav REAL NOT NULL DEFAULT 0,
-    cash REAL NOT NULL DEFAULT 0,
-    market_value REAL NOT NULL DEFAULT 0,
-    positions TEXT NOT NULL DEFAULT '[]',
-    trades TEXT NOT NULL DEFAULT '[]',
-    model_hash TEXT NOT NULL DEFAULT '',
-    bar_slot TEXT NOT NULL DEFAULT '',
-    bar_interval TEXT NOT NULL DEFAULT '1d',
-    created_at TEXT NOT NULL,
-    UNIQUE(runtime_id, date, source)
-);
-CREATE TABLE IF NOT EXISTS strategy_tracking_bars (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    runtime_id TEXT NOT NULL,
-    portfolio_id TEXT NOT NULL,
-    bar_slot TEXT NOT NULL,
-    bar_interval TEXT NOT NULL DEFAULT '30m',
-    source TEXT NOT NULL,
-    nav REAL NOT NULL DEFAULT 0,
-    cash REAL NOT NULL DEFAULT 0,
-    market_value REAL NOT NULL DEFAULT 0,
-    positions TEXT NOT NULL DEFAULT '[]',
-    trades TEXT NOT NULL DEFAULT '[]',
-    model_hash TEXT NOT NULL DEFAULT '',
-    model_ref TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    UNIQUE(runtime_id, bar_slot, source)
-);
-CREATE TABLE IF NOT EXISTS strategy_shadow_state (
-    runtime_id TEXT PRIMARY KEY,
-    portfolio_id TEXT NOT NULL,
-    cash REAL NOT NULL,
-    positions TEXT NOT NULL,
-    last_bar_slot TEXT NOT NULL DEFAULT '',
-    market_value REAL NOT NULL DEFAULT 0,
-    nav REAL NOT NULL DEFAULT 0,
-    last_quote_at TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS strategy_tracking_runs (
-    runtime_id TEXT PRIMARY KEY,
-    portfolio_id TEXT NOT NULL,
-    backtest_id TEXT NOT NULL DEFAULT '',
-    start_date TEXT NOT NULL,
-    fill_timing TEXT NOT NULL DEFAULT 'auction_close',
-    dry_run_enabled INTEGER NOT NULL DEFAULT 1,
-    last_tracking_date TEXT NOT NULL DEFAULT '',
-    last_retrain_date TEXT NOT NULL DEFAULT '',
-    gap_dates TEXT NOT NULL DEFAULT '[]',
-    bar_interval TEXT NOT NULL DEFAULT '1d',
-    last_tracking_slot TEXT NOT NULL DEFAULT '',
-    last_signal_slot TEXT NOT NULL DEFAULT '',
-    gap_slots TEXT NOT NULL DEFAULT '[]',
-    shadow_start_slot TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS strategy_next_open_intents (
-    intent_id TEXT PRIMARY KEY,
-    intent_key TEXT NOT NULL,
-    runtime_id TEXT NOT NULL,
-    portfolio_id TEXT NOT NULL,
-    strategy_id TEXT NOT NULL DEFAULT '',
-    signal_date TEXT NOT NULL,
-    target_date TEXT NOT NULL,
-    signal_bar TEXT NOT NULL DEFAULT '',
-    target_bar TEXT NOT NULL DEFAULT '',
-    method TEXT NOT NULL,
-    args TEXT NOT NULL DEFAULT '[]',
-    kwargs TEXT NOT NULL DEFAULT '{}',
-    status TEXT NOT NULL DEFAULT 'pending',
-    error TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    processed_at TEXT NOT NULL DEFAULT '',
-    UNIQUE(runtime_id, intent_key)
-);
-CREATE TABLE IF NOT EXISTS strategy_close_window_claims (
-    runtime_id TEXT NOT NULL,
-    trade_day TEXT NOT NULL,
-    slot TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'claimed',
-    order_attempted INTEGER NOT NULL DEFAULT 0,
-    detail TEXT NOT NULL DEFAULT '',
-    claimed_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (runtime_id, trade_day)
-);
-"""
-
+from quantide.service.tracking_schema import SCHEMA
 
 CST = datetime.timezone(datetime.timedelta(hours=8), name="Asia/Shanghai")
 
@@ -488,47 +393,9 @@ class TrackingStore:
         *,
         quote_at: datetime.datetime | str | None = None,
     ) -> dict[str, Any] | None:
-        """Mark the current shadow holdings to the latest trusted quote batch."""
-        state = self.get_shadow_state(runtime_id)
-        if state is None:
-            return None
-        positions = list(state.get("positions") or [])
-        changed = False
-        for position in positions:
-            asset = str(position.get("asset") or "")
-            raw = quotes.get(asset)
-            if not isinstance(raw, dict):
-                continue
-            value = raw.get("price", raw.get("lastPrice"))
-            try:
-                price = float(value or 0)
-            except (TypeError, ValueError):
-                continue
-            if price <= 0:
-                continue
-            position["mv"] = float(position.get("shares") or 0) * price
-            changed = True
-        if not changed:
-            return state
-        market_value = sum(float(item.get("mv") or 0) for item in positions)
-        nav = float(state.get("cash") or 0) + market_value
-        stamp = (
-            quote_at.isoformat(timespec="seconds")
-            if isinstance(quote_at, datetime.datetime)
-            else str(quote_at or "")
-        )
-        self.save_shadow_state(
-            runtime_id,
-            str(state.get("portfolio_id") or ""),
-            cash=float(state.get("cash") or 0),
-            positions=positions,
-            last_bar_slot=str(state.get("last_bar_slot") or ""),
-            market_value=market_value,
-            nav=nav,
-            last_quote_at=stamp,
-        )
-        state.update(market_value=market_value, nav=nav, last_quote_at=stamp, positions=positions)
-        return state
+        from quantide.service.tracking_quotes import update_shadow_quotes
+
+        return update_shadow_quotes(self, runtime_id, quotes, quote_at=quote_at)
 
     def save_daily(
         self,

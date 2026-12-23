@@ -342,7 +342,6 @@ def _collect_factor_frames(
     delisted_assets: set[str],
 ) -> _FactorState:
     from quantide.data.datasets.factor_switch import factor_request_groups
-    from quantide.data.datasets.ports import _assets_market_compatible
 
     state = _FactorState(ports=provider.ports())
     capability = next(iter(_capabilities_for(provider, "adj_factor")), None)
@@ -353,42 +352,52 @@ def _collect_factor_frames(
     if old_daily is None or old_daily.is_empty():
         return state
     for day, grouped_assets in factor_request_groups(old_daily, delisted_assets=delisted_assets):
-        if not _assets_market_compatible(grouped_assets, markets):
-            grouped_assets = tuple(
-                asset for asset in grouped_assets if _assets_market_compatible((asset,), markets)
-            )
-        for offset in range(0, len(grouped_assets), FACTOR_REQUEST_ASSET_LIMIT):
-            assets = grouped_assets[offset : offset + FACTOR_REQUEST_ASSET_LIMIT]
-            if not assets:
-                continue
-            request = _factor_request(day, assets, tuple(sorted(markets)))
-            state.requests.append(
-                {
-                    "dataset": request.dataset,
-                    "markets": list(request.markets),
-                    "assets": list(request.assets),
-                    "start": request.start,
-                    "end": request.end,
-                }
-            )
-            try:
-                frame = state.ports.read(request)
-            except Exception as exc:
-                state.errors.append(
-                    {
-                        "dataset": "adj_factor",
-                        "day": day,
-                        "code": type(exc).__name__,
-                        "message": str(exc)[:200],
-                    }
-                )
-                release_provider_memory(getattr(state.ports, "_provider", None))
-                continue
-            if frame is not None and not frame.is_empty():
-                state.factor_rows.extend(_factor_overlap_rows(frame, day, assets, markets))
-            # Do not retain a provider's raw response cache between batches.
-            release_provider_memory(getattr(state.ports, "_provider", None))
+        compatible = _compatible_factor_assets(grouped_assets, markets)
+        for offset in range(0, len(compatible), FACTOR_REQUEST_ASSET_LIMIT):
+            assets = compatible[offset : offset + FACTOR_REQUEST_ASSET_LIMIT]
+            _collect_factor_batch(state, day, assets, markets)
     return state
+
+
+def _compatible_factor_assets(assets: tuple[str, ...], markets: frozenset[str]) -> tuple[str, ...]:
+    from quantide.data.datasets.ports import _assets_market_compatible
+
+    if _assets_market_compatible(assets, markets):
+        return assets
+    return tuple(asset for asset in assets if _assets_market_compatible((asset,), markets))
+
+
+def _collect_factor_batch(
+    state: _FactorState, day: str, assets: tuple[str, ...], markets: frozenset[str]
+) -> None:
+    if not assets:
+        return
+    request = _factor_request(day, assets, tuple(sorted(markets)))
+    state.requests.append(
+        {
+            "dataset": request.dataset,
+            "markets": list(request.markets),
+            "assets": list(request.assets),
+            "start": request.start,
+            "end": request.end,
+        }
+    )
+    try:
+        frame = state.ports.read(request)
+    except Exception as exc:
+        state.errors.append(
+            {
+                "dataset": "adj_factor",
+                "day": day,
+                "code": type(exc).__name__,
+                "message": str(exc)[:200],
+            }
+        )
+        release_provider_memory(getattr(state.ports, "_provider", None))
+        return
+    if frame is not None and not frame.is_empty():
+        state.factor_rows.extend(_factor_overlap_rows(frame, day, assets, markets))
+    release_provider_memory(getattr(state.ports, "_provider", None))
 
 
 def _factor_overlap_rows(

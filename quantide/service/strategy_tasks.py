@@ -665,100 +665,138 @@ class StrategyTaskManager:
         the realtime opening print and only marks the account state.  The normal
         close replay later persists the complete daily ledger row.
         """
-        current = now or market_now()
-        if current.time() < OPEN_CONFIRMATION:
-            return 0
-        runtime = self._runtime(runtime_id)
-        if (
-            runtime is None
-            or runtime.status != "running"
-            or str(getattr(runtime, "interval", "1d")) != "1d"
-        ):
-            return 0
-        rows = tracking_store.list_next_open_intents(
-            runtime_id=f"{runtime_id}:shadow", target_date=current.date()
-        )
-        if not rows:
-            return 0
-        state = tracking_store.get_shadow_state(runtime_id) or {}
         try:
-            strategy_cls = _runtime_strategy_class(runtime)
-            broker = ShadowBroker(
-                portfolio_id=runtime.portfolio_id,
-                principal=float(getattr(runtime, "principal", 0) or 0),
-                config=dict(runtime.config or {}),
-                trade_date=current.date(),
-                cash=float(state.get("cash") or 0),
-                positions=list(state.get("positions") or []),
-                portfolio_name=f"{runtime.portfolio_id}-dry-run",
-                strategy_cls=strategy_cls,
-                execution_plan=_execution_plan(runtime),
-                bar_time=current,
-            )
-            port = getattr(runtime.broker, "port", runtime.broker)
-            read_open = getattr(port, "opening_snapshot", None)
-            if not callable(read_open):
-                from quantide.service.market_data_hub import market_data_hub
-
-                def read_open(asset: str, when: datetime.datetime) -> Any:
-                    return confirmed_open(
-                        market_data_hub.snapshot([asset]).get(asset),
-                        when,
-                        require_continuous_open=True,
-                    )
-
-            for row in rows:
-                asset = str(row.get("args", [""])[0] if row.get("args") else "")
-                snapshot = read_open(asset, current)
-                if snapshot is None:
-                    return 0
-                broker._open_cache[asset] = float(snapshot.open)
-                broker._price_cache[asset] = float(snapshot.price)
-                broker._limit_cache[asset] = (0.0, 0.0)
-            run = tracking_store.get_run(runtime_id) or {}
-            last = run.get("last_tracking_date")
-            missing = broker.adjust_session(datetime.date.fromisoformat(last) if last else None)
-            if missing:
+            current = now or market_now()
+            runtime = self._runtime(runtime_id)
+            rows = _shadow_open_inputs(runtime_id, runtime, current)
+            if not rows or runtime is None:
                 return 0
-            broker.settle_t1()
-            processed = 0
-            for pending in rows:
-                row = tracking_store.claim_next_open_intent(pending["intent_id"])
-                if row is None:
-                    continue
-                kwargs = dict(row.get("kwargs") or {})
-                kwargs["order_time"] = current
-                try:
-                    result = asyncio.run(
-                        getattr(broker, row["method"])(*(row.get("args") or []), **kwargs)
-                    )
-                except Exception as exc:
-                    tracking_store.mark_next_open_intent(
-                        row["intent_id"], status="failed", error=str(exc)
-                    )
-                    continue
-                if not getattr(result, "qt_oid", ""):
-                    tracking_store.mark_next_open_intent(
-                        row["intent_id"], status="failed", error="开盘未成交"
-                    )
-                    continue
-                tracking_store.mark_next_open_intent(row["intent_id"], status="processed")
-                processed += 1
-            positions = position_snapshots(broker)
-            tracking_store.save_shadow_state(
-                runtime_id,
-                runtime.portfolio_id,
-                cash=broker.cash,
-                positions=positions,
-                last_bar_slot=str(state.get("last_bar_slot") or ""),
-                market_value=broker.total_assets - broker.cash,
-                nav=broker.total_assets,
-                last_quote_at=current,
-            )
+            state = tracking_store.get_shadow_state(runtime_id) or {}
+            broker = _build_shadow_open_broker(runtime, state, current, rows)
+            if broker is None:
+                return 0
+            processed = _process_shadow_open_intents(rows, broker, current)
+            _save_shadow_open_state(runtime_id, runtime, state, broker, current)
             return processed
         except Exception as exc:
             logger.warning("影子 next_open 执行失败 {}: {}", runtime_id, exc)
             return 0
+
+
+def _shadow_open_inputs(
+    runtime_id: str, runtime: StrategyRuntime | None, current: datetime.datetime
+) -> list[dict[str, Any]]:
+    if current.time() < OPEN_CONFIRMATION or runtime is None:
+        return []
+    if runtime.status != "running" or str(getattr(runtime, "interval", "1d")) != "1d":
+        return []
+    return tracking_store.list_next_open_intents(
+        runtime_id=f"{runtime_id}:shadow", target_date=current.date()
+    )
+
+
+def _build_shadow_open_broker(
+    runtime: StrategyRuntime,
+    state: dict[str, Any],
+    current: datetime.datetime,
+    rows: list[dict[str, Any]],
+) -> ShadowBroker | None:
+    strategy_cls = _runtime_strategy_class(runtime)
+    broker = ShadowBroker(
+        portfolio_id=runtime.portfolio_id,
+        principal=float(getattr(runtime, "principal", 0) or 0),
+        config=dict(runtime.config or {}),
+        trade_date=current.date(),
+        cash=float(state.get("cash") or 0),
+        positions=list(state.get("positions") or []),
+        portfolio_name=f"{runtime.portfolio_id}-dry-run",
+        strategy_cls=strategy_cls,
+        execution_plan=_execution_plan(runtime),
+        bar_time=current,
+    )
+    if not _cache_shadow_open_quotes(runtime, broker, rows, current):
+        return None
+    run = tracking_store.get_run(runtime.runtime_id) or {}
+    last = run.get("last_tracking_date")
+    missing = broker.adjust_session(datetime.date.fromisoformat(last) if last else None)
+    if missing:
+        return None
+    broker.settle_t1()
+    return broker
+
+
+def _cache_shadow_open_quotes(
+    runtime: StrategyRuntime,
+    broker: ShadowBroker,
+    rows: list[dict[str, Any]],
+    current: datetime.datetime,
+) -> bool:
+    port = getattr(runtime.broker, "port", runtime.broker)
+    read_open = getattr(port, "opening_snapshot", None)
+    if not callable(read_open):
+        from quantide.service.market_data_hub import market_data_hub
+
+        def read_open(asset: str, when: datetime.datetime) -> Any:
+            return confirmed_open(
+                market_data_hub.snapshot([asset]).get(asset),
+                when,
+                require_continuous_open=True,
+            )
+
+    for row in rows:
+        asset = str(row.get("args", [""])[0] if row.get("args") else "")
+        snapshot = read_open(asset, current)
+        if snapshot is None:
+            return False
+        broker._open_cache[asset] = float(snapshot.open)
+        broker._price_cache[asset] = float(snapshot.price)
+        broker._limit_cache[asset] = (0.0, 0.0)
+    return True
+
+
+def _process_shadow_open_intents(
+    rows: list[dict[str, Any]], broker: ShadowBroker, current: datetime.datetime
+) -> int:
+    processed = 0
+    for pending in rows:
+        row = tracking_store.claim_next_open_intent(pending["intent_id"])
+        if row is None:
+            continue
+        kwargs = dict(row.get("kwargs") or {})
+        kwargs["order_time"] = current
+        try:
+            result = asyncio.run(getattr(broker, row["method"])(*(row.get("args") or []), **kwargs))
+        except Exception as exc:
+            tracking_store.mark_next_open_intent(row["intent_id"], status="failed", error=str(exc))
+            continue
+        if not getattr(result, "qt_oid", ""):
+            tracking_store.mark_next_open_intent(
+                row["intent_id"], status="failed", error="开盘未成交"
+            )
+            continue
+        tracking_store.mark_next_open_intent(row["intent_id"], status="processed")
+        processed += 1
+    return processed
+
+
+def _save_shadow_open_state(
+    runtime_id: str,
+    runtime: StrategyRuntime,
+    state: dict[str, Any],
+    broker: ShadowBroker,
+    current: datetime.datetime,
+) -> None:
+    positions = position_snapshots(broker)
+    tracking_store.save_shadow_state(
+        runtime_id,
+        runtime.portfolio_id,
+        cash=broker.cash,
+        positions=positions,
+        last_bar_slot=str(state.get("last_bar_slot") or ""),
+        market_value=broker.total_assets - broker.cash,
+        nav=broker.total_assets,
+        last_quote_at=current,
+    )
 
 
 strategy_task_manager = StrategyTaskManager()

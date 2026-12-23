@@ -693,39 +693,94 @@ def _run_writes(
     for capability in provider.capabilities:
         owned = [market for dataset, market in plan.allowed if dataset == capability.dataset]
         for market in owned:
-            key = enable_key(capability.dataset, market, capability.interval)
-            chunks = _daily_chunks(bounds) if capability.dataset == "bars:1d" else (bounds,)
-            for chunk in chunks:
-                prior = bool(written_slices or failed_slices or result_by_slice)
-                result, failed = _execute_slice(
-                    provider, capability, market, chunk, home, prior, assets
+            _run_market_writes(
+                _MarketWriteContext(
+                    provider=provider,
+                    capability=capability,
+                    market=market,
+                    bounds=bounds,
+                    home=home,
+                    assets=assets,
+                    result_by_slice=result_by_slice,
+                    written_slices=written_slices,
+                    failed_slices=failed_slices,
                 )
-                if failed is not None:
-                    failed_slices.append(failed)
-                    if capability.dataset == "bars:1d":
-                        release_provider_memory(provider.provider)
-                    continue
-                assert result is not None
-                slice_key = (capability.dataset, market)
-                result_by_slice[slice_key] = _merge_sync_result(
-                    result_by_slice.get(slice_key), result
-                )
-                if result.rows_written > 0:
-                    existing = next((item for item in written_slices if item["key"] == key), None)
-                    if existing is None:
-                        written_slices.append(
-                            {
-                                "key": key,
-                                "dataset": capability.dataset,
-                                "market": market,
-                                "rows_written": result.rows_written,
-                            }
-                        )
-                    else:
-                        existing["rows_written"] += result.rows_written
-                if capability.dataset == "bars:1d":
-                    # Provider instances are reused across date chunks.  Drop
-                    # any optional response cache before the next chunk so the
-                    # isolated worker's RSS stays proportional to one window.
-                    release_provider_memory(provider.provider)
+            )
     return list(result_by_slice.values()), written_slices, failed_slices
+
+
+@dataclass
+class _MarketWriteContext:
+    provider: LoadedProvider
+    capability: Any
+    market: str
+    bounds: tuple[dt.date | None, dt.date | None]
+    home: str | Path | None
+    assets: tuple[str, ...]
+    result_by_slice: dict[tuple[DatasetId, str], SyncResult]
+    written_slices: list[dict[str, Any]]
+    failed_slices: list[dict[str, Any]]
+
+
+def _run_market_writes(context: _MarketWriteContext) -> None:
+    key = enable_key(context.capability.dataset, context.market, context.capability.interval)
+    chunks = (
+        _daily_chunks(context.bounds)
+        if context.capability.dataset == "bars:1d"
+        else (context.bounds,)
+    )
+    for chunk in chunks:
+        prior = bool(context.written_slices or context.failed_slices or context.result_by_slice)
+        result, failed = _execute_slice(
+            context.provider,
+            context.capability,
+            context.market,
+            chunk,
+            context.home,
+            prior,
+            context.assets,
+        )
+        if failed is not None:
+            context.failed_slices.append(failed)
+            _release_daily_provider(context.provider, context.capability)
+            continue
+        assert result is not None
+        slice_key = (context.capability.dataset, context.market)
+        context.result_by_slice[slice_key] = _merge_sync_result(
+            context.result_by_slice.get(slice_key), result
+        )
+        if result.rows_written > 0:
+            _record_written_slice(
+                context.written_slices,
+                key,
+                context.capability,
+                context.market,
+                result.rows_written,
+            )
+        _release_daily_provider(context.provider, context.capability)
+
+
+def _release_daily_provider(provider: LoadedProvider, capability: Any) -> None:
+    if capability.dataset == "bars:1d":
+        release_provider_memory(provider.provider)
+
+
+def _record_written_slice(
+    written_slices: list[dict[str, Any]],
+    key: str,
+    capability: Any,
+    market: str,
+    rows_written: int,
+) -> None:
+    existing = next((item for item in written_slices if item["key"] == key), None)
+    if existing is not None:
+        existing["rows_written"] += rows_written
+        return
+    written_slices.append(
+        {
+            "key": key,
+            "dataset": capability.dataset,
+            "market": market,
+            "rows_written": rows_written,
+        }
+    )

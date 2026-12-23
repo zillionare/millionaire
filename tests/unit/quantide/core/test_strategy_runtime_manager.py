@@ -514,6 +514,20 @@ def test_strategy_loop_live_wires_broker_config_and_uses_real_time(monkeypatch):
     )
 
     with monkeypatch.context() as m:
+        # The production close-mode path requires a fresh realtime quote batch.
+        # This unit test exercises runtime wiring with a broker stub, so provide
+        # the explicit freshness precondition instead of starting the feed.
+        m.setattr(
+            "quantide.service.runtime_quotes.RuntimeQuotes.live_quotes_fresh",
+            lambda *_args, **_kwargs: True,
+        )
+        async def _direct_close(self, now):
+            await self._run_direct(now)
+
+        m.setattr(
+            "quantide.service.strategy_session.StrategySession._daily_close_window_signal",
+            _direct_close,
+        )
         m.setattr(
             _rt_mod.strategy_loader,
             "load_from_cache",

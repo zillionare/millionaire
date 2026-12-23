@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
-from quantide.core.order_execution import BROKER_ORDER_METHODS, stamp_submit_time
 from quantide.service.minute_checkpoint import (
     checkpoint,
     model_digest,
@@ -17,6 +16,8 @@ from quantide.service.minute_checkpoint import (
     save_checkpoint,
 )
 from quantide.service.runtime_quotes import RuntimeQuotes
+from quantide.service.strategy_close_window import CloseSubmitWindowMissed, CloseWindowBroker
+from quantide.service.strategy_execution import execution_plan, fill_timing  # noqa: F401
 from quantide.service.strategy_signals import (
     ACTUAL,
     FAILED,
@@ -34,97 +35,6 @@ if TYPE_CHECKING:
 
 #: Resolved execution variants that decide before the session close.
 _CLOSE_TIMINGS = {"cheat_on_close"}
-
-
-class CloseSubmitWindowMissed(RuntimeError):
-    """The submission instant is no longer inside the same close window.
-
-    Raised by the delegation guard *before* the real broker is called, so the
-    caller can distinguish "definitely not delegated" from an unknown outcome.
-    """
-
-
-class _CloseWindowBroker:
-    """Guard every close-window order at the actual delegation boundary.
-
-    Three checks run before the real broker sees the call:
-
-    1. the attempt marker is committed *before* delegation, so a crash after
-       the broker accepted an order still leaves ``order_attempted=1``;
-    2. the injected trading clock is read again after that marker, so a long
-       computation that crosses the close cannot delegate a stale order;
-    3. the same verified instant replaces the order's ``order_time``, so the
-       broker records when the order actually left, not the planned callback.
-
-    If a check fails the order is refused outright.  ``delegated`` counts calls
-    that actually reached the real broker, which lets the caller tell a
-    verified non-submission from an unknown/partially submitted outcome.
-    """
-
-    _ORDER_METHODS = BROKER_ORDER_METHODS
-
-    def __init__(
-        self,
-        broker: Any,
-        mark: Callable[[], bool],
-        verify: Callable[[], datetime.datetime],
-    ) -> None:
-        self._broker = broker
-        self._mark = mark
-        self._verify = verify
-        self._marked = False
-        self.delegated = 0
-        self.missed: CloseSubmitWindowMissed | None = None
-
-    def __getattr__(self, item: str) -> Any:
-        return getattr(self._broker, item)
-
-    def _record_attempt(self) -> None:
-        if self._marked:
-            return
-        if not self._mark():
-            raise RuntimeError("无法持久化收盘委托领取凭据，拒绝下单")
-        self._marked = True
-
-    def __getattribute__(self, item: str) -> Any:
-        if item in object.__getattribute__(self, "_ORDER_METHODS"):
-
-            async def guarded(*args: Any, **kwargs: Any) -> Any:
-                object.__getattribute__(self, "_record_attempt")()
-                # Re-read the clock after the durable marker: the tick-time
-                # check cannot protect a submission that finishes later.
-                try:
-                    submit_now = object.__getattribute__(self, "_verify")()
-                except CloseSubmitWindowMissed as exc:
-                    object.__getattribute__(self, "__dict__")["missed"] = exc
-                    raise
-                object.__getattribute__(self, "__dict__")["delegated"] += 1
-                args, kwargs = stamp_submit_time(args, kwargs, submit_now)
-                return await getattr(object.__getattribute__(self, "_broker"), item)(
-                    *args, **kwargs
-                )
-
-            return guarded
-        return object.__getattribute__(self, item)
-
-
-def fill_timing(strategy_cls: type[Any], config: dict[str, Any] | None) -> str:
-    """Return the resolved execution variant for this session.
-
-    Paper and live sessions must read the same contract as the backtest engine,
-    so this delegates to :func:`quantide.service.backtest_options.resolve_execution`
-    instead of reading ``fill_timing`` on its own.
-    """
-    from quantide.service.backtest_options import resolve_execution
-
-    return resolve_execution(config, strategy_cls).variant
-
-
-def execution_plan(strategy_cls: type[Any], config: dict[str, Any] | None) -> Any:
-    """Return the resolved execution plan shared by every trading path."""
-    from quantide.service.backtest_options import resolve_execution
-
-    return resolve_execution(config, strategy_cls)
 
 
 class StrategySession:
@@ -221,11 +131,20 @@ class StrategySession:
         if hasattr(self.runtime.broker, "set_clock"):
             self.runtime.broker.set_clock(now)
         self.strategy._current_time = now
-        if not self.quotes.factors_ready():
-            if datetime.time(9, 25) <= now.time() <= datetime.time(15):
-                self.manager._sync_strategy_data_alarm(self.runtime, True)
+        if not self._factors_ready(now):
             return
         await self._check_risk(now)
+        if await self._dispatch_tick(now):
+            self._record_data_alarm(now)
+
+    def _factors_ready(self, now: datetime.datetime) -> bool:
+        if self.quotes.factors_ready():
+            return True
+        if datetime.time(9, 25) <= now.time() <= datetime.time(15):
+            self.manager._sync_strategy_data_alarm(self.runtime, True)
+        return False
+
+    async def _dispatch_tick(self, now: datetime.datetime) -> bool:
         if self.interval == "30m":
             await self._minute_signal(now)
         elif self.interval == "1M":
@@ -235,7 +154,7 @@ class StrategySession:
                 alarm = getattr(self.manager, "_sync_strategy_data_alarm", None)
                 if callable(alarm):
                     alarm(self.runtime, True)
-                return
+                return False
             await self._daily_close_window_signal(now)
         elif self.queued:
             if self.runtime.mode == "paper":
@@ -243,6 +162,9 @@ class StrategySession:
             await self._daily_signal(now)
         else:
             await self._run_direct(now)
+        return True
+
+    def _record_data_alarm(self, now: datetime.datetime) -> None:
         window = getattr(self.strategy, "_in_decision_window", None)
         if window is None or window(now):
             self.manager._sync_strategy_data_alarm(
@@ -717,7 +639,7 @@ class StrategySession:
         if self._adopt_concluded_slot(day, slot):
             return
         original = self.strategy.broker
-        guard = _CloseWindowBroker(
+        guard = CloseWindowBroker(
             original,
             lambda: self.manager.tracking_store.mark_close_window_order_attempt(
                 self.runtime.runtime_id, day.isoformat()
@@ -789,7 +711,7 @@ class StrategySession:
         if self._adopt_concluded_slot(day, slot):
             return
         original = self.strategy.broker
-        guard = _CloseWindowBroker(
+        guard = CloseWindowBroker(
             original,
             lambda: self.manager.tracking_store.mark_close_window_order_attempt(
                 self.runtime.runtime_id, day.isoformat()
@@ -831,7 +753,7 @@ class StrategySession:
         self,
         day: datetime.date,
         slot: str,
-        guard: _CloseWindowBroker,
+        guard: CloseWindowBroker,
         exc: CloseSubmitWindowMissed,
     ) -> None:
         if guard.delegated:

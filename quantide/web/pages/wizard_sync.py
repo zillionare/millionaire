@@ -632,48 +632,42 @@ async def _finish_sync_and_follow_up(
     catch_up: bool,
 ) -> None:
     """Complete the wizard and detach any all-market backfill after init."""
-    # Claim the minute30 owner before announcing completion so an active
-    # external owner (e.g. System Settings) keeps its status untouched.
-    minute_request = clamp_request(
+    minute_request = _clamped_minute_request(state)
+    follow_up = _prepare_minute_follow_up(state, minute_request)
+    _update_sync_status(100, "初始化数据下载完成", "初始化数据下载完成", completed=True)
+    deferred_catch_up = bool(follow_up and app is not None and catch_up)
+    await _complete_first_install(app, catch_up=False if deferred_catch_up else catch_up)
+    _start_minute_follow_up(start, end, follow_up, deferred_catch_up)
+
+
+def _clamped_minute_request(state: object) -> Any:
+    return clamp_request(
         _minute30_request(state),
         epoch=getattr(state, "epoch", None) or get_settings().epoch,
         history_start=getattr(state, "history_start_date", None),
     )
-    minute_owner: str | None = None
-    follow_up = False
-    try:
-        mode = str(getattr(minute_request, "mode", "") or "")
-        if mode in {"example_pool", "all_shsz"}:
-            # Minute bars are intentionally never downloaded inside the
-            # initialization request.  The complete market backfill starts
-            # after the wizard has completed and owns its own low-priority
-            # task slot, so a new user can reach the application promptly.
-            follow_up = True
-            # The old example-pool choice is retained for backwards-compatible
-            # form submissions, but after initialization the durable policy is
-            # the full low-priority background backfill.  This prevents the
-            # nightly maintenance planner from silently shrinking coverage to
-            # the sample pool after the detached task completes.
-            if mode == "example_pool":
-                state.minute30_mode = "all_shsz"
-                persist_state = getattr(init_wizard, "save_state", None)
-                if callable(persist_state):
-                    persist_state(state)
-        _update_sync_status(100, "初始化数据下载完成", "初始化数据下载完成", completed=True)
-        # The all-market backfill runs as a detached background task after
-        # initialization completes; its maintenance catch-up waits for that
-        # task to release the shared data-sync slot, so they never race.
-        deferred_catch_up = bool(follow_up and app is not None and catch_up)
-        await _complete_first_install(app, catch_up=False if deferred_catch_up else catch_up)
-        if not follow_up:
-            return
-        started = _start_all_shsz_follow_up(start, end, catch_up_after=deferred_catch_up)
-        if deferred_catch_up and not started:
-            _schedule_maintenance_catch_up()
-    except BaseException:
-        if minute_owner is not None and _minute30_owner_id == minute_owner:
-            _release_minute30_owner(minute_owner)
-        raise
+
+
+def _prepare_minute_follow_up(state: object, request: Any) -> bool:
+    mode = str(getattr(request, "mode", "") or "")
+    if mode != "example_pool" and mode != "all_shsz":
+        return False
+    if mode == "example_pool":
+        state.minute30_mode = "all_shsz"
+        persist_state = getattr(init_wizard, "save_state", None)
+        if callable(persist_state):
+            persist_state(state)
+    return True
+
+
+def _start_minute_follow_up(
+    start: datetime.date, end: datetime.date, follow_up: bool, deferred_catch_up: bool
+) -> None:
+    if not follow_up:
+        return
+    started = _start_all_shsz_follow_up(start, end, catch_up_after=deferred_catch_up)
+    if deferred_catch_up and not started:
+        _schedule_maintenance_catch_up()
 
 
 async def _complete_first_install(app: Any | None, *, catch_up: bool = False) -> None:
