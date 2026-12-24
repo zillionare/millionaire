@@ -293,11 +293,8 @@ class StrategyTaskManager:
     def _sync_runtime(self, rid: str, after_close: bool) -> bool:
         if after_close:
             self.run_eod(rid)
-        elif rid in self._next_open_attached:
-            self.recover_daily(rid)
-        else:
-            return False
-        return True
+            return True
+        return rid in self._next_open_attached and self.recover_daily(rid)
 
     def _needs_sync(self, rid: str, payload: dict[str, Any], day: datetime.date) -> bool:
         if payload.get("stage") == "daily_bars":
@@ -306,24 +303,25 @@ class StrategyTaskManager:
             return False
         return True
 
-    def recover_daily(self, runtime_id: str) -> None:
+    def recover_daily(self, runtime_id: str) -> bool:
         """Recover a missed close without attributing today's balances to yesterday."""
         from quantide.service.data_readiness import data_readiness_monitor
 
         runtime = self._runtime(runtime_id)
         if not runtime or runtime.status != "running" or runtime.mode != "paper":
-            return
+            return False
         if runtime_id not in self._next_open_attached:
-            return
+            return False
         now = market_now()
         previous = overnight_day(now)
         moment = close_moment(previous) if previous else now
         if not data_readiness_monitor.is_daily_ready(moment):
-            return
+            return False
         if previous:
             self._recover_shadow(runtime, previous)
         else:
             self.run_eod(runtime_id)
+        return True
 
     def _recover_shadow(self, runtime: StrategyRuntime, previous: datetime.date) -> None:
         rid = runtime.runtime_id

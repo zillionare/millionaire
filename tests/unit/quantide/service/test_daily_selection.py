@@ -297,3 +297,33 @@ def test_future_latest_only_allows_dated_replay(monkeypatch):
     assert can_replay_model(runtime, FRIDAY, store)
     runtime.config["fill_mode"] = "cheat_on_close"
     assert not can_replay_model(runtime, FRIDAY, store)
+
+
+def test_weekend_afternoon_sync_covers_friday_even_for_open_ended_range():
+    from quantide.service.daily_selection import daily_ready_moment
+
+    saturday = dt.datetime(2024, 1, 6, 17, 35)
+    moment = daily_ready_moment(saturday, FRIDAY, saturday.date())
+    assert moment.date() == FRIDAY and moment.hour == 15
+    assert daily_ready_moment(saturday, saturday.date(), saturday.date()) is None
+
+
+def test_a_skipped_early_recovery_does_not_consume_the_final_event(monkeypatch):
+    monkeypatch.setattr(strategy_tasks, "msg_hub", Mock())
+    manager = strategy_tasks.StrategyTaskManager()
+    manager._attached.add(RID)
+    manager._next_open_attached.add(RID)
+    runtime = SimpleNamespace(mode="paper", status="running")
+    monkeypatch.setattr(manager, "_runtime", lambda _: runtime)
+    ready = False
+    monkeypatch.setattr(data_readiness_monitor, "is_daily_ready", lambda _: ready)
+    now = dt.datetime.combine(FRIDAY, dt.time(15, 5))
+    monkeypatch.setattr(strategy_tasks, "market_now", lambda: now)
+    run = Mock()
+    monkeypatch.setattr(manager, "run_eod", run)
+    manager._on_sync_completed({"completed": True, "stage": "daily_bars", "day": str(FRIDAY)})
+    run.assert_not_called()
+    ready = True
+    now = now.replace(hour=17)
+    manager._on_sync_completed({"completed": True, "job_id": "daily_bars_sync"})
+    run.assert_called_once_with(RID)

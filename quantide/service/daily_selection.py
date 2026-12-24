@@ -125,9 +125,9 @@ async def _recover(session: StrategySession, now: dt.datetime) -> None:
 
 def daily_ready_moment(now: dt.datetime, start: dt.date, end: dt.date) -> dt.datetime | None:
     """Resolve the decision close covered by this sync, including overnight recovery."""
-    if now.time() < dt.time(15) or end < now.date():
-        previous = overnight_day(now)
-        if previous is None:
-            return None
+    previous = overnight_day(now)
+    if previous is not None:
         now = close_moment(previous)
+    elif now.time() < dt.time(15):
+        return None
     return now if start <= now.date() <= end else None
