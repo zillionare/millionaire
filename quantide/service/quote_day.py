@@ -54,7 +54,10 @@ def sample_issue(symbols: list[str]) -> str:
 
 
 def _seconds(stamp: dt.datetime) -> int:
-    return (stamp.hour * 60 + stamp.minute) * 60 + stamp.second
+    """Count trading seconds only, including late prints in each closing minute."""
+    minute = stamp.time().replace(second=0, microsecond=0)
+    second = 0 if minute in (dt.time(11, 30), CLOSE) else stamp.second
+    return (stamp.hour * 60 + stamp.minute) * 60 + second
 
 
 def _elapsed(stamp: dt.datetime) -> int:
@@ -119,7 +122,8 @@ def accumulate(state: Row, row: Row, received: dt.datetime) -> None:
 def coverage_issue(asset: Row) -> str:
     if not asset.get("auction") or not asset.get("first_received"):
         return "未在 09:25 这一分钟确认开盘，可能延迟、停牌或未成交"
-    if dt.datetime.fromisoformat(asset["last"]["ts"]).time() != CLOSE:
+    last = dt.datetime.fromisoformat(asset["last"]["ts"])
+    if last.time().replace(second=0, microsecond=0) != CLOSE:
         return "缺少 15:00 收盘快照"
     if asset["slots"] != list(range(1, 9)) or asset["gap"] > 180:
         return "连续交易时段未覆盖八个窗口，或相邻有效快照间隔超过 180 秒"

@@ -75,7 +75,9 @@ def _stamp(value: Any, now: dt.datetime | None) -> dt.datetime:
     # Public feeds commonly expose call-auction quotes before 09:25.  They are
     # valid raw evidence, although the observation layer must not use them as
     # the confirmed opening print.
-    if not (dt.time(9, 15) <= tm <= dt.time(11, 30) or dt.time(13) <= tm <= dt.time(15)):
+    # Some publishers stamp the final snapshot seconds into the closing minute.
+    # Preserve that timestamp for freshness, ordering and replay checks.
+    if not (dt.time(9, 15) <= tm < dt.time(11, 31) or dt.time(13) <= tm < dt.time(15, 1)):
         raise QuoteError("ts 不在开盘前集合竞价至收盘的交易时段内。")
     max_age = 300 if tm < dt.time(9, 30) else 150
     if now and (stamp.date() != now.date() or not 0 <= (now - stamp).total_seconds() <= max_age):

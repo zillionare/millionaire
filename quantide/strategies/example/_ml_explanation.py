@@ -455,10 +455,11 @@ def _model_attribution(
     predict = getattr(model, "predict", None)
     if engine == "LightGBM" and callable(predict):
         raw = np.asarray(predict(x), dtype=np.float64)
-        shap = np.asarray(predict(x, pred_contrib=True), dtype=np.float64)
+        # Ranking needs the whole cross-section. TreeSHAP is independent per row.
+        shap = np.asarray(predict(x[index : index + 1], pred_contrib=True), dtype=np.float64)[0]
         scale = float(np.std(raw)) + 1e-6
-        contributions = shap[index][:-1] / scale
-        baseline = (float(shap[index][-1]) - float(np.mean(raw))) / scale
+        contributions = shap[:-1] / scale
+        baseline = (float(shap[-1]) - float(np.mean(raw))) / scale
     elif isinstance(model, np.ndarray):
         raw = x @ model
         scale = float(np.std(raw)) + 1e-6

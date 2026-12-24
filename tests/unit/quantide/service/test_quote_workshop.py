@@ -178,6 +178,7 @@ def test_legacy_small_sample_cannot_resume_or_activate(profile):
         {"prev_close": 0},
         {"low": 10.1},
         {"ts": "09:25:00"},
+        {"ts": "2026-06-01T11:31:00"},
         {"ts": "2026-06-01T12:00:00"},
         {"ts": "2026-06-01T15:01:00"},
         {"volume": -1},
@@ -201,6 +202,26 @@ def test_realtime_age_and_shanghai_timestamp():
 def test_realtime_source_does_not_need_daily_limit_fields():
     row = {key: value for key, value in SAMPLE.items() if key not in {"up_limit", "down_limit"}}
     assert workshop.snapshot(row, _time(9, 25))["price"] == 10.0
+
+
+@pytest.mark.parametrize(("hour", "minute", "slot"), [(11, 30, 4), (15, 0, 8)])
+def test_closing_minute_preserves_feed_time_without_creating_a_new_slot(hour, minute, slot):
+    close = _time(hour, minute)
+    state = _replay(skip=lambda stamp: stamp >= close)
+    symbol = SYMBOLS[0]
+    stamp = close.replace(second=59)
+    row = dict(_sample(close), ts=stamp.isoformat())
+    day.accumulate(state, row, close + dt.timedelta(minutes=1))
+    evidence = state["assets"][symbol]
+    assert evidence["last"]["ts"] == stamp.isoformat()
+    assert evidence["slots"] == list(range(1, slot + 1))
+    assert evidence["gap"] == 60
+    if slot == 8:
+        assert day.coverage_issue(evidence) == ""
+    with pytest.raises(workshop.QuoteError, match="超前"):
+        workshop.snapshot(row, close)
+    with pytest.raises(workshop.QuoteError, match="延迟"):
+        workshop.snapshot(row, stamp + dt.timedelta(seconds=151))
 
 
 def test_auction_first_cumulative_endpoints_and_intraday_extremes():

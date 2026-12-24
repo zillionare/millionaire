@@ -150,7 +150,7 @@ def test_publisher_does_not_publish_a_placeholder_or_repeat_confirmed_open(monke
     assert [set(c.args[0]) for c in emit.call_args_list] == [set(SYMBOLS[1:]), set(SYMBOLS[:1])]
 
 
-def test_reschedule_preserves_last_result_and_rotates_only_on_next_response(monkeypatch):
+def test_reschedule_preserves_last_result_and_rotates_only_on_next_response(db, monkeypatch):
     digest = write_wire(monkeypatch)
     path = ai_quote_tools.draft_path(ID)
     source = path.read_text()
