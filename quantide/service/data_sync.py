@@ -23,6 +23,7 @@ from typing import Any
 import pandas as pd
 from loguru import logger
 
+from quantide.core.market_time import market_now
 from quantide.core.message import msg_hub
 from quantide.data.coverage import trading_sessions
 from quantide.data.fetchers.budget import (
@@ -170,6 +171,33 @@ def _publish(payload: dict[str, Any]) -> None:
         pass
 
 
+def _daily_boundary(plan: tuple[str, ...], done: list[str]) -> str | None:
+    if "daily_bars" not in plan:
+        return None
+    return next((s for s in reversed(plan) if s != "minute_bars" and s not in done), None)
+
+
+def _notify_daily_ready(task_id: str, params: SyncParams) -> None:
+    """Release close consumers before optional or long-running maintenance."""
+    from quantide.service.daily_selection import daily_ready_moment
+    from quantide.service.data_readiness import data_readiness_monitor
+
+    try:
+        now = daily_ready_moment(market_now(), params.start_date, params.end_date)
+        if now and data_readiness_monitor.is_daily_ready(now):
+            msg_hub.publish(
+                DATA_SYNC_COMPLETED_TOPIC,
+                {
+                    "task_id": task_id,
+                    "stage": "daily_bars",
+                    "day": now.date().isoformat(),
+                    "completed": True,
+                },
+            )
+    except Exception:
+        logger.exception("日线就绪通知失败 task_id={}", task_id)
+
+
 def _next_daily_start(start: datetime.date) -> datetime.date:
     """Start an append-only daily provider sync after the local last date."""
     from quantide.data.datasets.store import read_daily_bars
@@ -212,6 +240,7 @@ class DataSyncService:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._running_task_id: str | None = None
+        self._daily_window: SyncParams | None = None
         self._cancel = threading.Event()
 
     # ------------------------------------------------------------------
@@ -351,6 +380,16 @@ class DataSyncService:
         self._cancel.set()
         return True
 
+    def _claim(self, task_id: str, params: SyncParams, boundary: str | None) -> None:
+        self._running_task_id = task_id
+        self._daily_window = params if boundary else None
+        self._cancel.clear()
+
+    def daily_pending(self, day: datetime.date) -> bool:
+        """Hold polling consumers until this task's daily inputs have all landed."""
+        window = self._daily_window
+        return window is not None and window.start_date <= day <= window.end_date
+
     def run(self, task_id: str, *, background: bool = False) -> bool:
         """执行一个同步任务（同步调用）。
 
@@ -383,8 +422,8 @@ class DataSyncService:
                     message="已有同步任务在执行",
                 )
                 return False
-            self._running_task_id = task_id
-            self._cancel.clear()
+            boundary = _daily_boundary(plan, done_stages)
+            self._claim(task_id, params, boundary)
 
         self._update_task(
             task_id,
@@ -444,6 +483,9 @@ class DataSyncService:
                 self._update_task(
                     task_id, stages=done_stages, progress=int((index + 1) * 100 / len(plan))
                 )
+                if stage == boundary:
+                    self._daily_window = None
+                    _notify_daily_ready(task_id, params)
 
             self._update_task(
                 task_id,
@@ -464,6 +506,7 @@ class DataSyncService:
             return True
         finally:
             with self._lock:
+                self._daily_window = None
                 self._running_task_id = None
 
     # ------------------------------------------------------------------

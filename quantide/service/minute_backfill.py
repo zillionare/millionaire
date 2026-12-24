@@ -35,10 +35,11 @@ def _minute_history_end(
     today = now.date()
     if end_date < today:
         return end_date
-    if calendar.is_trade_day(today) and now.time() >= MINUTE_HISTORY_READY_TIME:
+    trading = calendar.is_trade_day(today)
+    if trading and now.time() >= MINUTE_HISTORY_READY_TIME:
         return today
     try:
-        return calendar.day_shift(today, -1)
+        return calendar.day_shift(today, -1 if trading else 0)
     except Exception:
         return None
 

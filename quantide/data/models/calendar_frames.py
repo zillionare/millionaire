@@ -18,14 +18,40 @@ from quantide.core.enums import FrameType
 Frame = datetime.datetime | datetime.date
 
 
+def _market_wall_and_tz(
+    moment: datetime.datetime | arrow.Arrow,
+) -> tuple[datetime.datetime, datetime.tzinfo | None]:
+    """Return market wall-clock fields and the timezone to attach to results.
+
+    ``arrow.Arrow`` values are interpreted by their wall-clock fields: the project
+    treats a calendar timestamp such as ``arrow.get("2020-03-26 09:45")`` as a
+    market wall time, even though arrow.Arrow defaults its tzinfo to UTC.  A Python
+    aware ``datetime`` is a true instant, so it is converted to the market
+    timezone first.
+    """
+    if isinstance(moment, arrow.Arrow):
+        value = moment.datetime
+        return value.replace(tzinfo=None), value.tzinfo
+    if moment.utcoffset() is not None:
+        value = moment.astimezone(get_timezone())
+        return value.replace(tzinfo=None), value.tzinfo
+    return moment, None
+
+
+def _as_exchange_date(value: Frame | arrow.Arrow) -> datetime.date:
+    if isinstance(value, (datetime.datetime, arrow.Arrow)):
+        return _market_wall_and_tz(value)[0].date()
+    return value
+
+
 def _previous_minute_session(
     day_offset: int, h: int, m: int, moment: datetime.datetime, self: CalendarFrameOperations
 ) -> tuple[int, int, datetime.date]:
     """Previous minute session."""
-    if self.day_shift(moment, 0) < moment.date() or day_offset == -1:
+    if self.day_shift(moment.date(), 0) < moment.date() or day_offset == -1:
         h = 15
         m = 0
-        new_day = self.day_shift(moment, day_offset)
+        new_day = self.day_shift(moment.date(), day_offset)
     else:
         new_day = moment.date()
     return h, m, new_day
@@ -139,8 +165,9 @@ class CalendarFrameOperations:
 
         # 如果是交易日，但还未收盘，对回测也适用
         assert isinstance(moment, datetime.datetime)
-        if self.is_trade_day(moment) and moment.hour * 60 + moment.minute < 900:
-            moment = self.day_shift(moment, -1)
+        day = moment.date()
+        if self.is_trade_day(day) and moment.hour * 60 + moment.minute < 900:
+            day = self.day_shift(day, -1)
 
         if frame_type == FrameType.DAY:
             arr = self.day_frames
@@ -154,7 +181,7 @@ class CalendarFrameOperations:
         if arr is None:
             raise ValueError("交易日历未初始化，请先调用 load()")
         # Arrow accepts Python date/datetime scalars, although its stubs omit them.
-        result = arr.filter(cast(Any, pc.less_equal)(arr, moment))
+        result = arr.filter(cast(Any, pc.less_equal)(arr, day))
         if len(result) == 0:
             return cast(Frame, arr[0].as_py())
 

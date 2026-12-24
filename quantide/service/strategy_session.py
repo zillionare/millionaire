@@ -9,13 +9,16 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
+from quantide.service.daily_selection import recover_paper_selection
 from quantide.service.minute_checkpoint import (
     checkpoint,
     model_digest,
     restore_checkpoint,
     save_checkpoint,
 )
+from quantide.service.paper_universe import prepare_paper_universe
 from quantide.service.runtime_quotes import RuntimeQuotes
+from quantide.service.shadow_support import fill_payload
 from quantide.service.strategy_close_window import CloseSubmitWindowMissed, CloseWindowBroker
 from quantide.service.strategy_execution import execution_plan, fill_timing  # noqa: F401
 from quantide.service.strategy_signals import (
@@ -71,8 +74,7 @@ class StrategySession:
         self.last_bar: datetime.datetime | None = None
         self._actual_trade_mark = 0
         self.last_decision = self._load_decision()
-        #: Last trading day whose close-window decision was concluded.  Loaded
-        #: from the runtime spec so a restart cannot re-run/send it.
+        self.retry_selection_at: datetime.datetime | None = None
         self.close_day = self._load_close_day()
 
     def _load_close_day(self) -> datetime.date | None:
@@ -131,6 +133,7 @@ class StrategySession:
         if hasattr(self.runtime.broker, "set_clock"):
             self.runtime.broker.set_clock(now)
         self.strategy._current_time = now
+        await recover_paper_selection(self, now)
         if not self._factors_ready(now):
             return
         await self._check_risk(now)
@@ -193,9 +196,9 @@ class StrategySession:
         for strategy in self.risks:
             await strategy.on_check(self.broker.positions, now)
 
-    def _proxy(self, proxy_type: Callable[..., Any], **boundary: Any) -> Any:
+    def _proxy(self, proxy_type: Callable[..., Any], *, view: Any = None, **boundary: Any) -> Any:
         return proxy_type(
-            self.broker,
+            self.broker if view is None else view,
             store=self.manager.tracking_store,
             runtime_id=self.runtime.runtime_id,
             portfolio_id=self.runtime.portfolio_id,
@@ -833,21 +836,6 @@ class StrategySession:
             if trade.get("tid")
         }
 
-    @staticmethod
-    def _fill_payload(
-        trade: Any, completed: datetime.datetime, seen: set[str]
-    ) -> dict[str, Any] | None:
-        moment = getattr(trade, "tm", None)
-        if isinstance(moment, datetime.datetime):
-            if moment.tzinfo is not None:
-                moment = moment.astimezone(datetime.timezone(datetime.timedelta(hours=8)))
-                moment = moment.replace(tzinfo=None)
-            if moment > completed:
-                return None
-        payload = trade.to_dict() if hasattr(trade, "to_dict") else dict(trade)
-        tid = str(payload.get("tid") or "")
-        return None if tid and tid in seen else payload
-
     def _actual_fills(self, broker: Any, completed: datetime.datetime) -> list[dict[str, Any]]:
         query = getattr(broker, "query_trades", None)
         raw = query() if callable(query) else list(getattr(broker, "trades", []) or [])
@@ -857,7 +845,7 @@ class StrategySession:
             start_date = datetime.date.fromisoformat(str(run.get("start_date") or ""))
         except ValueError:
             start_date = None
-        fills = [self._fill_payload(trade, completed, seen) for trade in raw]
+        fills = [fill_payload(trade, completed, seen) for trade in raw]
         return [
             fill
             for fill in fills
@@ -909,12 +897,15 @@ class StrategySession:
         except Exception as exc:
             logger.warning("实际 30m 快照失败 {}: {}", self.runtime.runtime_id, exc)
 
-    async def _daily_signal(self, now: datetime.datetime) -> None:
+    async def _daily_signal(self, now: datetime.datetime, *, view: Any = None) -> None:
+        if self.last_decision == now.date():
+            return
         day = self.manager._next_open_decision_day(now)
         if day is None or day == self.last_decision:
             return
         try:
-            await self._dispatch(now, self._proxy(self.daily_proxy, signal_date=day))
+            prepare_paper_universe(self.runtime, self.strategy, day)
+            await self._dispatch(now, self._proxy(self.daily_proxy, signal_date=day, view=view))
         except Exception as exc:
             # The closed slot is known: keep a published decision, otherwise
             # record this attempt as failed, then preserve the original raise.
@@ -924,8 +915,6 @@ class StrategySession:
         decision = getattr(self.strategy, "_decision", None)
         status = str(decision.get("status") or "") if isinstance(decision, dict) else ""
         if status in RETRYABLE_STATUSES:
-            # The slot is not decided yet.  Leave ``last_decision`` untouched so
-            # a later tick retries and the successful run can upgrade the record.
             return
         self.last_decision = day
         with self.manager._lock:

@@ -59,6 +59,7 @@ from quantide.data.datasets.registry import (
 )
 from quantide.data.datasets.samples import SampleManifest, load_manifest, read_sample
 from quantide.data.datasets.schema import DatasetId, exchange_for_market, normalize_market
+from quantide.data.datasets.scope import read_sample_window
 from quantide.data.datasets.scope import requests_for as _scope_requests_for
 from quantide.data.datasets.wind_tunnel import (
     CHECKER_VERSION,
@@ -181,7 +182,7 @@ def _run_checks(
     captured: dict[str, list[Any]] = {"bars:1d": [], "bars:30m": []}
 
     def _recording_read(request: DatasetRequest) -> Any:
-        frame = ports.read(request)
+        frame = read_sample_window(ports.read, request, frames.get("st_status"))
         if request.dataset in captured and frame is not None and not frame.is_empty():
             captured[request.dataset].append(frame)
         return frame

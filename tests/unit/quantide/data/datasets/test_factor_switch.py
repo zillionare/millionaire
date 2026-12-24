@@ -113,3 +113,42 @@ def test_store_rebase_rewrites_atomically_with_backup_and_restore(tmp_path):
         assert restored["adjust"].to_list() == [1.0, 3.0, 1.5]
     finally:
         set_app_config_dir_override(previous)
+
+
+def test_monthly_preview_matches_full_history_with_overlaps_and_late_nulls(tmp_path):
+    from quantide.data.datasets.factor_history import factor_history
+    from quantide.data.datasets.store import daily_bars_root
+    from quantide.service.provider_preview import _factor_summary, _FactorState, _local_summary
+
+    root = daily_bars_root(tmp_path)
+    root.mkdir(parents=True)
+    feb = dt.date(2024, 2, 1)
+    mar = dt.date(2024, 3, 1)
+    _bars([(D1, "A", 1.0), (D2, "A", 1.5), (feb, "A", 2.0), (mar, "B", 3.0)]).write_parquet(
+        root / "a.parquet"
+    )
+    _bars([(D1, "A", 1.1), (feb, "A", None), (D1, "B", 2.0)]).write_parquet(root / "b.parquet")
+    expected = read_daily_bars(tmp_path)
+    snapshot = factor_history(tmp_path)
+    assert snapshot.height == 2
+    assert _local_summary(snapshot) == _local_summary(expected)
+    state = _FactorState(ports=None, factor_rows=[(D2, "A", 3.0), (mar, "B", 6.0)])
+    evidence = _factor_summary(snapshot, None, state, delisted_assets=set())
+    assert evidence["ok"] and evidence["rewritten_rows"] == 4
+    assert evidence == _factor_summary(expected, None, state, delisted_assets=set())
+
+
+def test_bad_factor_before_the_overlap_day_still_blocks_switch(tmp_path):
+    from types import SimpleNamespace
+
+    from quantide.data.datasets.factor_history import factor_history
+    from quantide.data.datasets.store import daily_bars_root
+    from quantide.service.provider_preview import _assess_factor
+
+    root = daily_bars_root(tmp_path)
+    root.mkdir(parents=True)
+    _bars([(D1, "A", 0.0), (D2, "A", 1.0)]).write_parquet(root / "legacy.parquet")
+    provider = SimpleNamespace(capabilities=())
+    report = _assess_factor(provider, str(tmp_path), factor_history(tmp_path), None)
+    assert not report["ok"]
+    assert "非正" in report["error"]

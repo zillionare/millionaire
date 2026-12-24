@@ -225,13 +225,14 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         self.fill_mode = self.execution.mode
         #: 选池过滤器只需要区分「当日收盘可见」与「次日开盘可见」。
         self.fill_timing = "close" if self.fill_mode == "cheat_on_close" else "next_open"
-        #: dry-run 影子模式：只加载模型，不训练
+        #: 影子实例启动时只加载模型，回放缺失的次日开盘决策时可重建独立版本。
         self._shadow_mode = bool(self.config.get("_shadow_mode", False))
 
     def _init_ranking_state(self) -> None:
         """Reset every per-run field so a new instance never inherits old state."""
         self._model: object | None = None
         self._model_ref: str = ""
+        self._loaded_model_hash = ""
         self._model_engine: str = "LightGBM" if self.use_lightgbm else "Prior-Ridge"
         #: 模型持久化键（策略名 + 模型相关配置哈希），回测/仿真/实盘共用
         self._model_key = model_key(
@@ -332,7 +333,7 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
             train_end = datetime.date.fromisoformat(str(meta.train_end))
         except Exception:
             return None
-        if day is not None and effective > day:
+        if day is not None and (effective > day or train_end > day):
             return None
         return effective, train_end
 
@@ -349,6 +350,7 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         effective, train_end = usable
         self._model = model
         self._model_ref = str((meta.extra or {}).get("model_ref") or "")
+        self._loaded_model_hash = meta.model_hash
         self._model_engine = meta.engine or self._model_engine
         self._model_train_end = train_end
         self._model_effective_from = effective
@@ -377,6 +379,7 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         *,
         effective_from: datetime.date,
         provenance: Mapping[str, Any] | None = None,
+        version_only: bool = False,
     ) -> None:
         if model is None or training_frame is None or training_frame.is_empty():
             return
@@ -411,10 +414,11 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
             is_research = getattr(self.broker, "_bt_start", None) is not None
             saved = (
                 model_store.save_version(key=self._model_key, model=model, metadata=meta)
-                if is_research
+                if is_research or version_only
                 else model_store.save(key=self._model_key, model=model, metadata=meta)
             )
             self._model_ref = str((saved.extra or {}).get("model_ref") or "")
+            self._loaded_model_hash = saved.model_hash
             self._model_train_end = train_end
             self._model_effective_from = effective_from
             self._model_provenance = dict(
@@ -423,7 +427,20 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
         except Exception as exc:  # pragma: no cover - 持久化失败不应中断策略
             self.log(f"模型落盘失败: {exc}", level="WARNING")
 
-    def _ensure_live_model(self, day: datetime.date) -> bool:
+    def prepare_replay_model(self, day: datetime.date) -> bool:
+        """Rebuild a missing closing model without moving the current model pointer."""
+        self._model = None
+        self._model_ref = ""
+        self._loaded_model_hash = ""
+        if self._load_model_from_store(day):
+            return True
+        if self.config.get("_model_ref") or self.fill_mode != "next_open":
+            return False
+        self._invalidate_panel()
+        trained = self._ensure_live_model(day, version_only=True)
+        return trained and bool(self._model_ref) and self._model_effective_from == day
+
+    def _ensure_live_model(self, day: datetime.date, *, version_only: bool = False) -> bool:
         """启动时加载模型；如缺失或过期，在启动阶段训练一次（不占决策窗口）。"""
         loaded = self._load_model_from_store(day)
         if loaded and not self._model_due(day):
@@ -462,7 +479,9 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
             return False
         self._model = model
         self._model_engine = engine
-        self._save_model_artifact(model, engine, train_df, effective_from=day)
+        self._save_model_artifact(
+            model, engine, train_df, effective_from=day, version_only=version_only
+        )
         self._model_pending = False
         # 启动阶段构建的面板只用于训练；收盘前 n 分钟的决策必须用最新 forming bar 重建。
         self._invalidate_panel()
@@ -672,6 +691,7 @@ class LightGBM1DStrategy(MLRank, MLRebalance, MLExplanation, BaseStrategy):
             _ml_support._panel_identity(self),
             tuple(self._held_assets(signal_date)),
             tuple(self.custom_assets or ()),
+            getattr(self, "_paper_pool_key", None),
             tuple(sorted(self.universe_filter.as_dict().items())),
             self.fill_timing,
             _bars_fingerprint(),

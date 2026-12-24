@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -45,6 +46,19 @@ def runtime_symbols(runtime: StrategyRuntime) -> list[str]:
     return list(runtime.symbols) if runtime.symbols else quote_symbols(runtime.config)
 
 
+def fill_payload(trade: Any, completed: datetime.datetime, seen: set[str]) -> dict[str, Any] | None:
+    moment = getattr(trade, "tm", None)
+    if isinstance(moment, datetime.datetime):
+        if moment.tzinfo is not None:
+            moment = moment.astimezone(datetime.timezone(datetime.timedelta(hours=8)))
+            moment = moment.replace(tzinfo=None)
+        if moment > completed:
+            return None
+    payload = trade.to_dict() if hasattr(trade, "to_dict") else dict(trade)
+    tid = str(payload.get("tid") or "")
+    return None if tid and tid in seen else payload
+
+
 def position_snapshots(broker: Any) -> list[dict[str, Any]]:
     raw = getattr(broker, "positions", {}) or {}
     values = raw.values() if isinstance(raw, dict) else raw
@@ -73,6 +87,25 @@ def _shadow_instance(
     return strategy_cls(broker, merged)
 
 
+def can_replay_model(runtime: StrategyRuntime, day: datetime.date, store: Any) -> bool:
+    """Allow a dated replay loader to look behind a newer model."""
+    try:
+        meta = store.metadata(runtime.config.get("_model_key", ""))
+        if meta is None or datetime.date.fromisoformat(str(meta.effective_from)) <= day:
+            return True
+    except Exception:
+        return True  # The actual loader still enforces effective dates.
+    from quantide.service.discovery import strategy_loader
+
+    cls = strategy_loader.load_from_cache().get(runtime.strategy_name)
+    return (
+        getattr(runtime, "mode", None) == "paper"
+        and runtime.interval == "1d"
+        and runtime.config.get("fill_mode", "next_open") == "next_open"
+        and callable(getattr(cls, "prepare_replay_model", None))
+    )
+
+
 def build_shadow_strategy(
     runtime: StrategyRuntime, broker: Any, day: Any, config: dict[str, Any]
 ) -> Any | None:
@@ -86,9 +119,12 @@ def build_shadow_strategy(
     strategy: Any = _shadow_instance(runtime, strategy_cls, broker, config)
     try:
         asyncio.run(strategy.init())
-        if hasattr(strategy, "_load_model_from_store"):
+        load = getattr(strategy, "_load_model_from_store", None)
+        if getattr(runtime, "mode", None) == "paper" and getattr(runtime, "interval", "1d") == "1d":
+            load = getattr(strategy, "prepare_replay_model", load)
+        if callable(load):
             strategy._model = None
-            if not strategy._load_model_from_store(day):
+            if not load(day):
                 logger.warning("dry-run 缺少 {} 生效的模型: {}", day, runtime.runtime_id)
                 return None
     except Exception as exc:

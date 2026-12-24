@@ -112,6 +112,42 @@ def test_run_records_stages_and_completion(db):
     assert len(done.stage_list()) == 7
 
 
+def test_daily_ready_precedes_failed_minutes(db, monkeypatch):
+    from quantide.service import data_sync
+    from quantide.service.data_readiness import data_readiness_monitor
+
+    service = DataSyncService()
+    today = datetime.date(2026, 12, 24)
+    task = service.create_task(
+        SyncParams(start_date=today, end_date=today, stages=["daily_bars", "minute_bars"])
+    )
+    events = []
+
+    def publish(topic, msg_content):
+        if topic == data_sync.DATA_SYNC_COMPLETED_TOPIC:
+            events.append(msg_content)
+
+    def run_stage(stage, params, task_id):
+        if stage == "minute_bars":
+            assert service.get_task(task_id).stage_list() == ["daily_bars"]
+            assert len(events) == 1
+            raise RuntimeError("minute download failed")
+
+    monkeypatch.setattr(data_sync.msg_hub, "publish", publish)
+    monkeypatch.setattr(data_sync, "market_now", lambda: datetime.datetime(2026, 12, 24, 17, 35))
+    monkeypatch.setattr(data_readiness_monitor, "is_daily_ready", lambda now: True)
+    monkeypatch.setattr(service, "_run_stage", run_stage)
+    assert not service.run(task.task_id)
+    assert service.get_task(task.task_id).error == "minute download failed"
+    assert events == [
+        {"task_id": task.task_id, "stage": "daily_bars", "day": today.isoformat(), "completed": True}
+    ]
+    events.clear()
+    monkeypatch.setattr(data_readiness_monitor, "is_daily_ready", lambda now: False)
+    data_sync._notify_daily_ready(task.task_id, SyncParams(start_date=today, end_date=today))
+    assert not events
+
+
 def test_run_supports_two_argument_stage_monkeypatches(db):
     """Older tests and embedders patch _run_stage with (stage, params)."""
     service = DataSyncService()
@@ -219,3 +255,36 @@ def test_sync_calendar_updates_full_range(monkeypatch):
         )
     )
     assert calls == [True]
+
+
+def test_daily_event_awaits_all_planned_inputs_and_recovers_friday(db, monkeypatch):
+    from quantide.service import data_sync, daily_selection
+    from quantide.service.data_readiness import data_readiness_monitor
+
+    friday = datetime.date(2024, 1, 5)
+    monday = datetime.datetime(2024, 1, 8, 2)
+    service = DataSyncService()
+    events = []
+    stages = ["daily_bars", "daily_basic", "index_bars", "index_weight", "minute_bars"]
+    task = service.create_task(SyncParams(friday, friday, stages=stages))
+    monkeypatch.setattr(data_sync, "market_now", lambda: monday)
+    monkeypatch.setattr(daily_selection, "overnight_day", lambda _: friday)
+    monkeypatch.setattr(daily_selection, "close_moment",
+                        lambda day: datetime.datetime.combine(day, datetime.time(15)))
+    monkeypatch.setattr(data_readiness_monitor, "is_daily_ready", lambda tm: tm.date() == friday)
+
+    def publish(topic, msg_content):
+        if topic == data_sync.DATA_SYNC_COMPLETED_TOPIC:
+            events.append(msg_content)
+
+    def run(stage, params, task_id):
+        assert service.daily_pending(friday) == (stage != "minute_bars")
+        assert len(events) == int(stage == "minute_bars")
+        if stage == "minute_bars":
+            raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(data_sync.msg_hub, "publish", publish)
+    monkeypatch.setattr(service, "_run_stage", run)
+    assert not service.run(task.task_id)
+    assert service.get_task(task.task_id).stage_list() == stages[:-1]
+    assert len(events) == 1 and events[0]["day"] == "2024-01-05"

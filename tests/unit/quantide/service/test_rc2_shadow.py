@@ -51,7 +51,8 @@ def test_daily_waits_for_history_and_commits_open_once(tmp_path, monkeypatch):
     store.save_shadow_state("r", "p", cash=100000, positions=[])
     monkeypatch.setattr(strategy_tasks, "tracking_store", store)
     monkeypatch.setattr(strategy_loader, "load_from_cache", lambda: {"Demo": Strategy})
-    monkeypatch.setattr(shadow_broker, "daily_bars", NS(get_bars_in_range=bars))
+    # Replay and close reconciliation must see the same isolated price history.
+    monkeypatch.setattr(shadow_broker.daily_bars, "get_bars_in_range", bars)
     monkeypatch.setattr(
         strategy_tasks.calendar, "day_shift", lambda day, n: day + dt.timedelta(days=n)
     )
@@ -101,6 +102,28 @@ def test_daily_waits_for_history_and_commits_open_once(tmp_path, monkeypatch):
     assert row["positions"][0]["avail"] == 0
     assert row["market_value"] == 21 * 400
     assert row["cash"] == store.get_shadow_state("r")["cash"] < 100000
+
+
+@pytest.mark.parametrize("lagging", ["dry_run", "actual"])
+def test_reconciliation_cannot_copy_a_stale_snapshot_into_today(tmp_path, monkeypatch, lagging):
+    store = TrackingStore(tmp_path / "tracking.db")
+    monkeypatch.setattr(strategy_tasks, "tracking_store", store)
+    monkeypatch.setattr(strategy_tasks, "_close_bars", lambda *_: {S: {"open": 20, "close": 21}})
+    runtime = NS(runtime_id="r", portfolio_id="p", config={"fill_mode": "next_open"})
+    for source in ("actual", "dry_run"):
+        store.save_daily(
+            runtime_id="r",
+            portfolio_id="p",
+            day=T if source == lagging else NEXT,
+            source=source,
+            cash=0,
+            nav=2000,
+            market_value=2000,
+            positions=[{"asset": S, "shares": 100}],
+        )
+    before = store.list_daily("r")
+    strategy_tasks.StrategyTaskManager()._reconcile_close(runtime, NEXT)
+    assert store.list_daily("r") == before
 
 
 def test_tracking_keeps_latest_and_disabled(tmp_path):

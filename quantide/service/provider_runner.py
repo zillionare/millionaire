@@ -45,6 +45,7 @@ from quantide.service.provider_request_plan import (
     _canonical_request,
     _requests_from_scope,
     _run_scope,
+    _write_boundary_record,
     portable_filename,
     request_digest,
     request_identity,
@@ -139,14 +140,19 @@ def _mount_provider_private_site(provider: str) -> None:
     mount_child_provider_site(provider)
 
 
-def _write_one_shard(provider: Any, spec: RequestSpec, target: Path) -> dict[str, Any]:
+def _write_one_shard(
+    provider: Any, spec: RequestSpec, target: Path, scope: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Read one parent-planned request and write its bounded parquet to ``target``."""
     from quantide.data.datasets.schema import empty_frame
+    from quantide.data.datasets.scope import read_sample_window, scope_frames_from_rows
     from quantide.service.provider_request_plan import shard_request
 
     request = shard_request(spec)
     try:
-        frame = provider.ports().read(request)
+        rows = (scope or {}).get("st_status") if request.dataset == "st_status" else None
+        sample = scope_frames_from_rows({"st_status": rows})["st_status"] if rows else None
+        frame = read_sample_window(provider.ports().read, request, sample)
     except Exception as exc:  # provider crash becomes classified data
         return {
             "status": "error",
@@ -204,7 +210,7 @@ def _produce_inside(payload: dict[str, Any]) -> dict[str, Any]:
     written: list[dict[str, Any]] = []
     for spec in _requests_from_scope(effective, payload.get("scope")):
         target = out_dir / portable_filename(spec)
-        result = _write_one_shard(provider, spec, target)
+        result = _write_one_shard(provider, spec, target, payload.get("scope"))
         if result["status"] != "ok":
             return result
         written.append(
@@ -222,28 +228,6 @@ def _produce_inside(payload: dict[str, Any]) -> dict[str, Any]:
         "metadata": meta,
         "shards": written,
     }
-
-
-def _write_boundary_record(payload: dict[str, Any]) -> None:
-    """Write this child's module boundary and PID if the caller asked for it.
-
-    Used by acceptance tests to prove the produce/compare duties import disjoint
-    module sets inside the *real* spawned process, not a same-interpreter diff.
-    """
-    path = str(payload.get("boundary_record") or "").strip()
-    if not path:
-        return
-    import json as _json
-    import sys
-
-    record = {
-        "pid": os.getpid(),
-        "has_samples": "quantide.data.datasets.samples" in sys.modules,
-        "has_compare": "quantide.data.datasets.compare" in sys.modules,
-        "has_provider": any(name.startswith("quantide_provider_") for name in sys.modules),
-    }
-    with open(path, "w", encoding="utf-8") as handle:
-        _json.dump(record, handle)
 
 
 def _produce_child(payload: dict[str, Any]) -> dict[str, Any]:

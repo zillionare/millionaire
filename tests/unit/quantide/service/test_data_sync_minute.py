@@ -28,7 +28,7 @@ def _global_calendar(asset_dir):
     [
         (datetime.date(2024, 1, 3), datetime.datetime(2024, 1, 3, 14, 0), datetime.date(2024, 1, 2)),
         (datetime.date(2024, 1, 3), datetime.datetime(2024, 1, 3, 18, 0), datetime.date(2024, 1, 3)),
-        (datetime.date(2024, 1, 6), datetime.datetime(2024, 1, 6, 10, 0), datetime.date(2024, 1, 4)),
+        (datetime.date(2024, 1, 6), datetime.datetime(2024, 1, 6, 10, 0), datetime.date(2024, 1, 5)),
     ],
 )
 def test_minute_history_end(end_date, now, expected):

@@ -55,7 +55,9 @@ class _RecordingSchedulerManager:
         if not hasattr(trigger, "get_next_fire_time"):
             # ``data_maintenance_startup`` is a plain-date job; the timezone
             # findings only concern crontab triggers.
-            job = SimpleNamespace(id=id, name=name or "", trigger=trigger, next_run_time=None)
+            job = SimpleNamespace(
+                id=id, name=name or "", trigger=trigger, next_run_time=None, func=func, args=args
+            )
             self.jobs[id] = job  # type: ignore[assignment]
             return job
         job = _RecordedJob(trigger, id, name or "")
@@ -495,3 +497,23 @@ def test_handle_complete_retry_succeeds_without_restarting_started_components(mo
     assert calls.count("readiness_start") == 1
     assert calls.count("factor_start") == 1
     assert calls.count("complete_initialization") == 2
+
+
+def test_startup_catch_up_uses_daily_maintenance_once_and_respects_opt_out(monkeypatch):
+    import quantide.web.pages.system.jobs as jobs_mod
+
+    manager = _install_scheduler(monkeypatch)
+    monkeypatch.setattr(jobs_mod, "_init_job_history_table", lambda: None)
+    monkeypatch.setattr(jobs_mod, "_load_persisted_job_enabled_state", lambda: {})
+    monkeypatch.setattr(jobs_mod, "_job_enabled_state", {})
+    slot = "data_maintenance_startup"
+    jobs_mod._init_scheduler_jobs(catch_up=False)
+    assert slot not in manager.jobs
+    jobs_mod._init_scheduler_jobs()
+    startup = manager.jobs.pop(slot)
+    assert startup.trigger == "date"
+    assert startup.func == jobs_mod._run_scheduled
+    assert startup.args == ["daily_bars_sync"]
+    jobs_mod._job_enabled_state["daily_bars_sync"] = False
+    jobs_mod._init_scheduler_jobs()
+    assert slot not in manager.jobs

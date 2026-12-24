@@ -27,6 +27,8 @@ from quantide.core.singleton import singleton
 from quantide.data.fetchers.registry import get_data_fetcher
 from quantide.data.models.calendar_frames import (
     CalendarFrameOperations,
+    _as_exchange_date,
+    _market_wall_and_tz,
     assert_calendar_history_preserved,
     calendar_earliest_date,
     merge_preserved_calendar_prefix,
@@ -45,26 +47,6 @@ def _calendar_fetch_start() -> datetime.date:
 Frame = datetime.datetime | datetime.date
 
 
-def _market_wall_and_tz(
-    moment: datetime.datetime | Arrow,
-) -> tuple[datetime.datetime, datetime.tzinfo | None]:
-    """Return market wall-clock fields and the timezone to attach to results.
-
-    ``Arrow`` values are interpreted by their wall-clock fields: the project
-    treats a calendar timestamp such as ``arrow.get("2020-03-26 09:45")`` as a
-    market wall time, even though Arrow defaults its tzinfo to UTC.  A Python
-    aware ``datetime`` is a true instant, so it is converted to the market
-    timezone first.
-    """
-    if isinstance(moment, Arrow):
-        value = moment.datetime
-        return value.replace(tzinfo=None), value.tzinfo
-    if moment.utcoffset() is not None:
-        value = moment.astimezone(get_timezone())
-        return value.replace(tzinfo=None), value.tzinfo
-    return moment, None
-
-
 def _market_datetime(moment: datetime.datetime | Arrow) -> datetime.datetime:
     """Return market wall time (naive) for calendar frame arithmetic."""
     return _market_wall_and_tz(moment)[0]
@@ -74,7 +56,7 @@ def _calendar_frames_by_count(
     self: Calendar, end: Frame, n: int, frame_type: FrameType
 ) -> list[Frame]:
     """Slice completed daily, weekly or monthly frames."""
-    end_date = end.date() if isinstance(end, datetime.datetime) else end
+    end_date = _as_exchange_date(end)
     if frame_type == FrameType.DAY:
         arr = self.day_frames
     elif frame_type == FrameType.WEEK:
@@ -429,16 +411,16 @@ class Calendar(CalendarFrameOperations):
         Args:
             start: the origin day
             offset: days to shift, can be negative
-
-        Returns:
-
         """
         # 中文：使用预先构建的 day_frames（Arrow date32 列）进行 floor + 移位
         arr = self.day_frames
         if arr is None:
             raise ValueError("day_frames 未初始化，请先调用 load()")
 
-        le = pc.less_equal(arr, pa.scalar(start))
+        # Compare exchange dates. Arrow converts an aware timestamp to UTC,
+        # which would shift a Shanghai pre-08:00 lookup back one extra session.
+        day = _as_exchange_date(start)
+        le = pc.less_equal(arr, pa.scalar(day))
         cnt = int(pc.sum(pc.cast(le, pa.int32())).as_py())
         base_idx = max(0, cnt - 1)
 
@@ -457,7 +439,7 @@ class Calendar(CalendarFrameOperations):
         if arr is None:
             raise ValueError("week_frames 未初始化，请先调用 load()")
 
-        le = pc.less_equal(arr, pa.scalar(start))
+        le = pc.less_equal(arr, pa.scalar(_as_exchange_date(start)))
         cnt = int(pc.sum(pc.cast(le, pa.int32())).as_py())
         base_idx = max(0, cnt - 1)
 
@@ -476,7 +458,7 @@ class Calendar(CalendarFrameOperations):
         if arr is None:
             raise ValueError("month_frames 未初始化，请先调用 load()")
 
-        le = pc.less_equal(arr, pa.scalar(start))
+        le = pc.less_equal(arr, pa.scalar(_as_exchange_date(start)))
         cnt = int(pc.sum(pc.cast(le, pa.int32())).as_py())
         base_idx = max(0, cnt - 1)
 
@@ -592,7 +574,7 @@ class Calendar(CalendarFrameOperations):
         if arr is None:
             raise ValueError("交易日历未初始化，请先调用 load()")
         arr = arr.combine_chunks() if hasattr(arr, "combine_chunks") else arr
-        le = pc.less_equal(arr, pa.scalar(x))
+        le = pc.less_equal(arr, pa.scalar(_as_exchange_date(x)))
         cnt = int(pc.sum(pc.cast(le, pa.int32())).as_py())
         return max(0, min(len(arr) - 1, cnt - 1))
 
@@ -619,19 +601,8 @@ class Calendar(CalendarFrameOperations):
             end:
         """
         # 使用 Arrow 帧进行 floor + 计数（含起止对齐到最近交易日）
-        s = start
-        e = end
-        if isinstance(s, Arrow):
-            s = s.date()
-        elif isinstance(s, datetime.datetime):
-            s = s.date()
-        if isinstance(e, Arrow):
-            e = e.date()
-        elif isinstance(e, datetime.datetime):
-            e = e.date()
-
-        i = self._floor_idx(self.day_frames, s)
-        j = self._floor_idx(self.day_frames, e)
+        i = self._floor_idx(self.day_frames, _as_exchange_date(start))
+        j = self._floor_idx(self.day_frames, _as_exchange_date(end))
         return max(0, j - i + 1)
 
     def count_week_frames(self, start: datetime.date, end: datetime.date) -> int:
@@ -695,13 +666,13 @@ class Calendar(CalendarFrameOperations):
             return self.count_day_frames(start, end)
         elif frame_type == FrameType.WEEK:
             return self.count_week_frames(
-                start.date() if isinstance(start, (Arrow, datetime.datetime)) else start,
-                end.date() if isinstance(end, (Arrow, datetime.datetime)) else end,
+                _as_exchange_date(start),
+                _as_exchange_date(end),
             )
         elif frame_type == FrameType.MONTH:
             return self.count_month_frames(
-                start.date() if isinstance(start, (Arrow, datetime.datetime)) else start,
-                end.date() if isinstance(end, (Arrow, datetime.datetime)) else end,
+                _as_exchange_date(start),
+                _as_exchange_date(end),
             )
         elif frame_type in [
             FrameType.MIN1,
@@ -741,7 +712,7 @@ class Calendar(CalendarFrameOperations):
         Returns:
             [description]
         """
-        moment = dt.date() if isinstance(dt, (Arrow, datetime.datetime)) else dt
+        moment = _as_exchange_date(dt)
         if self.day_frames is None:
             raise ValueError("交易日历未初始化，请先调用 load()")
         return self.day_frames.index(moment).as_py() >= 0
@@ -962,6 +933,7 @@ class Calendar(CalendarFrameOperations):
         Raises:
             ValueError: 如果start > end则抛出异常
         """
+        start, end = _as_exchange_date(start), _as_exchange_date(end)
         if start > end:
             raise ValueError(f"开始日期 {start} 不能大于结束日期 {end}")
 
@@ -987,6 +959,7 @@ class Calendar(CalendarFrameOperations):
         spec FR-014 命名;等价于 count_day_frames。
         spec AC-014-03-03: start == end 且非交易日 → 0
         """
+        start, end = _as_exchange_date(start), _as_exchange_date(end)
         if start > end:
             raise ValueError(f"开始日期 {start} 不能大于结束日期 {end}")
         # spec AC-014-03-03: start == end 且非交易日 → 0

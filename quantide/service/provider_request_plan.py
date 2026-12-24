@@ -196,3 +196,26 @@ def _run_scope(cancel: Any) -> IsolatedOutcome:
             cancel=cancel,
         )
     )
+
+
+def _write_boundary_record(payload: dict[str, Any]) -> None:
+    """Write this child's module boundary and PID if the caller asked for it.
+
+    Used by acceptance tests to prove the produce/compare duties import disjoint
+    module sets inside the *real* spawned process, not a same-interpreter diff.
+    """
+    path = str(payload.get("boundary_record") or "").strip()
+    if not path:
+        return
+    import json as _json
+    import os
+    import sys
+
+    record = {
+        "pid": os.getpid(),
+        "has_samples": "quantide.data.datasets.samples" in sys.modules,
+        "has_compare": "quantide.data.datasets.compare" in sys.modules,
+        "has_provider": any(name.startswith("quantide_provider_") for name in sys.modules),
+    }
+    with open(path, "w", encoding="utf-8") as handle:
+        _json.dump(record, handle)

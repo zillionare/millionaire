@@ -112,3 +112,40 @@ def test_load_rejects_prior_ridge_artifact_when_lightgbm_is_required(tmp_path, m
     assert offline._load_model_from_store(datetime.date(2026, 10, 27)) is True
     assert offline._model == {"engine": "ridge"}
     assert offline._model_engine == "Prior-Ridge"
+
+
+def test_overnight_model_neither_uses_nor_replaces_future_version(tmp_path, monkeypatch):
+    from quantide.strategies.example import lightgbm_1d as module
+
+    store = model_store_module.model_store
+    monkeypatch.setattr(store, "root", tmp_path)
+    strategy = LightGBM1DStrategy(_Broker(), {"fill_mode": "next_open"})
+    prior, day, future = [datetime.date(2026, 10, d) for d in (26, 27, 28)]
+    panel = pl.DataFrame({"date": [prior, day, future], "asset": ["000001.SZ"] * 3})
+    strategy._save_model_artifact(
+        {"model": "future"}, "LightGBM", panel.head(2), effective_from=future
+    )
+    future_ref = strategy._model_ref
+    assert strategy._load_model_from_store(future)
+    monkeypatch.setattr(module.daily_bars, "_initialized", True)
+    monkeypatch.setattr(strategy, "_panel_cache_key", lambda day: ())
+    monkeypatch.setattr(
+        strategy, "_ensure_backtest_panel", lambda d: setattr(strategy, "_cached_norm_panel", panel)
+    )
+    trained = []
+
+    def fit(frame, **kwargs):
+        trained.extend(frame["date"].to_list())
+        return {"model": "as_of"}, "LightGBM"
+
+    monkeypatch.setattr(module, "_fit_ml_model", fit)
+    assert strategy.prepare_replay_model(day)
+    assert trained == [prior]
+    assert strategy._model == {"model": "as_of"}
+    assert strategy._model_effective_from == day
+    assert store.load_ref(strategy._model_ref)[0] == strategy._model
+    assert store.load(strategy._model_key)[0] == {"model": "future"}
+    strategy.config["_model_ref"] = future_ref
+    assert not strategy.prepare_replay_model(day)
+    assert strategy._model is None
+    assert trained == [prior]

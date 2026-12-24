@@ -407,7 +407,14 @@ def _continuity_check(
 
 
 def _effective_missing_expected(dataset: DatasetId, expected: pl.DataFrame) -> pl.DataFrame:
-    """Exclude all-null OHLC sample rows that endpoints may legally omit."""
+    """Allow omissions only for no-trade rows certified by the reference data."""
+    if dataset == "limit_price" and {"status", "up_limit", "down_limit"} <= set(expected.columns):
+        suspended = (
+            (pl.col("status") == "suspended").fill_null(False)
+            & pl.col("up_limit").is_null()
+            & pl.col("down_limit").is_null()
+        )
+        return expected.filter(~suspended)
     if dataset not in {"bars:1d", "bars:30m"}:
         return expected
     ohlc = [name for name in ("open", "high", "low", "close") if name in expected.columns]

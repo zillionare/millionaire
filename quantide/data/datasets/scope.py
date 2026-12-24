@@ -8,6 +8,8 @@ reader or the comparison modules.
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import polars as pl
@@ -172,6 +174,40 @@ def requests_for(
             for market in markets
         ]
     return [sample_request(capability, market, sample_frames) for market in markets]
+
+
+def read_sample_window(
+    read: Callable[[DatasetRequest], pl.DataFrame],
+    request: DatasetRequest,
+    st_sample: pl.DataFrame | None,
+) -> pl.DataFrame:
+    """Fetch sparse PIT snapshots without expanding years between sample days.
+
+    Keep the same asset universe across dates. The provider never receives
+    the expected ST membership. Validation still sees one complete market.
+    """
+    if request.dataset != "st_status" or st_sample is None or "date" not in st_sample:
+        return read(request)
+    capability = DatasetCapability(dataset="st_status", markets=request.markets)
+    scope = sample_scope_for(capability, request, {"st_status": st_sample})
+    days = scope["date"].drop_nulls().unique().sort().to_list()
+    if not days:
+        return read(request)
+    from quantide.data.datasets.validation import validate_frame
+
+    parts = []
+    for day in days:
+        key = iso_day(day)
+        frame = read(replace(request, start=key, end=key))
+        # Some adapters return a superset. Keep duplicate keys within the day
+        # visible to L1, and never coerce malformed provider columns.
+        if frame.schema.get("date") == pl.Date:
+            frame = frame.filter(pl.col("date").is_null() | (pl.col("date") == day))
+        # Preserve the offending frame for L1 instead of coercing an invalid dtype.
+        if validate_frame("st_status", frame):
+            return frame
+        parts.append(frame)
+    return pl.concat(parts, how="diagonal_relaxed")
 
 
 def scope_payload_rows(frame: pl.DataFrame) -> list[dict[str, Any]]:

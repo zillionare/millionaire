@@ -101,6 +101,14 @@ interface object passed to `ProviderPlugin(provider=...)`.
   and you must declare the reason in `ProviderPlugin(unavailable_reasons={...})`
   with a non-empty explanation. An optional dataset omitted from both
   `capabilities` and `unavailable_reasons` is rejected as invalid metadata.
+- For PIT ST, use an authoritative historical risk designation. An ordinary
+  name change is insufficient. For daily risk lists, fetch the full list once
+  per trading day and intersect with securities valid on that date. Return
+  both positive and negative observations. Infer a negative only from a
+  complete snapshot. Treat missing, failed or truncated snapshots as unknown.
+- Batch wide single-day requests (including adjustment checks) by trading day
+  and filter locally. For a few assets over long windows, paginate by asset.
+  Bound caches and honor rate limits. Never hard-code sample dates or symbols.
 - `bars:1d` returns **pure OHLCVA**: `date`, `asset`, `open`, `high`, `low`,
   `close`, `volume`, `amount`. Do not include `adjust`, `up_limit`,
   `down_limit` or `is_st`; those are separate datasets. If authoritative limit

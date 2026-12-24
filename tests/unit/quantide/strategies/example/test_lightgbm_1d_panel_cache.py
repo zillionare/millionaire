@@ -161,3 +161,13 @@ def test_live_universe_window_spans_the_rebalance_cycle(monkeypatch) -> None:
     assert strategy._universe_end == days[20]
     # 实盘的面板窗口本身仍被截断到信号日，只有选股池窗口跨日。
     assert strategy._panel_end_for(days[0]) == days[0]
+
+
+def test_locked_pool_does_not_reuse_warmup_or_another_pool(monkeypatch):
+    days = _days(dt.date(2024, 1, 1), 40)
+    strategy = _strategy(monkeypatch, days)
+    keys = {strategy._panel_cache_key(days[1])}
+    for anchor, symbol in [(0, "600001.SH"), (1, "600001.SH"), (1, "600002.SH")]:
+        strategy._paper_pool_key = (days[anchor], (symbol,))
+        keys.add(strategy._panel_cache_key(days[1]))
+    assert len(keys) == 4

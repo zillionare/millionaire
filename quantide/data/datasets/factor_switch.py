@@ -124,11 +124,6 @@ def _iso(value: Any) -> str:
     return str(value)[:10]
 
 
-def _old_adjusted_assets(old: pl.DataFrame) -> list[str]:
-    adjusted = old.filter(pl.col("adjust").is_not_null())
-    return sorted({str(asset) for asset in adjusted["asset"].unique().to_list()})
-
-
 def _row_is_delisted(row: Mapping[str, Any], latest: dt.date | None) -> bool:
     status = str(row.get("list_status") or "").strip().upper()
     if status == "D":
@@ -161,14 +156,11 @@ def _last_points(old: pl.DataFrame) -> list[RebasePoint]:
         adjusted.select(pl.col("adjust").is_finite().all()).item()
     ):
         raise FactorSwitchError("本地复权因子存在非正或非有限值，无法换算")
-    points: list[RebasePoint] = []
-    for asset in _old_adjusted_assets(old):
-        rows = adjusted.filter(pl.col("asset") == asset).sort("date")
-        last = rows.row(rows.height - 1, named=True)
-        points.append(
-            RebasePoint(asset=asset, date=_iso(last["date"]), old_factor=float(last["adjust"]))
-        )
-    return points
+    latest = adjusted.sort("date").group_by("asset").last().sort("asset")
+    return [
+        RebasePoint(asset=asset, date=_iso(day), old_factor=float(value))
+        for asset, day, value in latest.select("asset", "date", "adjust").iter_rows()
+    ]
 
 
 def select_rebase_points(
@@ -249,12 +241,15 @@ def build_factor_plan(
     *,
     delisted_assets: Iterable[str] = (),
     tolerance: float = REBASE_TOLERANCE,
+    row_counts: Mapping[str, int] | None = None,
 ) -> FactorRebasePlan:
     """Build the single-day splice plan from local history and new factors."""
     if tolerance <= 0:
         raise ValueError("tolerance must be positive")
     points, skipped = select_rebase_points(old_daily, delisted_assets=delisted_assets)
-    old = _factor_frame(old_daily)
+    if row_counts is None:
+        old = _factor_frame(old_daily)
+        row_counts = dict(old.group_by("asset").agg(pl.col("adjust").count()).iter_rows())
     assets: list[AssetRebase] = []
     missing: list[str] = []
     for point in points:
@@ -263,16 +258,13 @@ def build_factor_plan(
             missing.append(point.asset)
             continue
         multiplier = new_value / point.old_factor
-        rewritten = old.filter(
-            (pl.col("asset") == point.asset) & pl.col("adjust").is_not_null()
-        ).height
         assets.append(
             AssetRebase(
                 asset=point.asset,
                 overlap_days=1,
                 multiplier=multiplier,
                 max_residual=0.0,
-                rewritten_rows=rewritten,
+                rewritten_rows=row_counts[point.asset],
                 first_overlap=point.date,
                 last_overlap=point.date,
                 continuity_ok=True,
@@ -295,20 +287,19 @@ def apply_multipliers(
     """Multiply ``adjust`` by each asset's constant, preserving all other fields."""
     if frame.is_empty() or "adjust" not in frame.columns or "asset" not in frame.columns:
         return frame, {}
-    counts: dict[str, int] = {}
-    result = frame
-    for asset, multiplier in multipliers.items():
-        mask = (pl.col("asset") == asset) & pl.col("adjust").is_not_null()
-        changed = int(result.filter(mask).height)
-        if not changed:
-            continue
-        counts[asset] = changed
-        result = result.with_columns(
-            pl.when(mask)
-            .then(pl.col("adjust") * pl.lit(float(multiplier)))
-            .otherwise(pl.col("adjust"))
-            .alias("adjust")
-        )
+    if not multipliers:
+        return frame, {}
+    eligible = pl.col("asset").is_in(list(multipliers)) & pl.col("adjust").is_not_null()
+    counts = dict(frame.filter(eligible).group_by("asset").len().iter_rows())
+    if not counts:
+        return frame, {}
+    factors = pl.col("asset").replace_strict(multipliers, default=None, return_dtype=pl.Float64)
+    result = frame.with_columns(
+        pl.when(eligible)
+        .then(pl.col("adjust") * factors)
+        .otherwise(pl.col("adjust"))
+        .alias("adjust")
+    )
     return result, counts
 
 

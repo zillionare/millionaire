@@ -5,6 +5,40 @@ import datetime
 from quantide.service.maintenance import maintenance_start
 
 
+def test_tail_minute_failure_does_not_report_completed_tushare_datasets(monkeypatch):
+    import json
+    from unittest.mock import Mock
+
+    from quantide.data.fetchers.budget import NoQuotaBudget
+    from quantide.data.models.sync_task import SYNC_STAGES, DataSyncTask
+    from quantide.service import maintenance
+    from quantide.service.data_backfill import BackfillWindow
+
+    day = datetime.date(2026, 12, 24)
+    window = BackfillWindow(day, day, "tail", ("daily_bars", "daily_basic", "index_bars"))
+    task = DataSyncTask(
+        status="failed",
+        stages=json.dumps(SYNC_STAGES[:-1]),
+        error="BaoStock 登录失败: 网络接收错误。",
+    )
+    record = Mock()
+    monkeypatch.setattr("quantide.service.data_gaps.record_data_gap", record)
+    monkeypatch.setattr(
+        "quantide.service.minute_backfill._minute_source_scope",
+        lambda *_: ("baostock", None, set(), set()),
+    )
+    resolve = Mock()
+    monkeypatch.setattr(maintenance, "_resolve_gap", resolve)
+    budget = Mock(wraps=NoQuotaBudget("tushare"))
+    outcome = maintenance._record_backfill_failure(window, task, budget)
+    budget.observe.assert_not_called()
+    assert {c.args[0] for c in resolve.call_args_list} == set(window.datasets)
+    assert outcome.startswith("transient:")
+    assert record.call_count == 1
+    assert record.call_args.kwargs["dataset"] == "minute_bars"
+    assert record.call_args.kwargs["source"] == "baostock"
+
+
 def test_minute_gap_is_not_hidden_by_newer_daily_bars():
     history = datetime.date(2024, 1, 1)
     assert maintenance_start(history, [datetime.date(2024, 6, 5),
@@ -157,3 +191,23 @@ def test_run_backfill_window_delays_before_request_when_rate_limited(monkeypatch
 
     assert outcome == "rate_limited"
     assert sync.created == []
+
+
+def test_failed_daily_stage_observes_primary_budget(monkeypatch):
+    from unittest.mock import Mock
+
+    from quantide.data.fetchers.budget import NoQuotaBudget
+    from quantide.data.models.sync_task import DataSyncTask
+    from quantide.service import maintenance
+    from quantide.service.data_backfill import BackfillWindow
+
+    day = datetime.date(2026, 12, 24)
+    window = BackfillWindow(day, day, "tail", ("daily_bars", "daily_basic"))
+    task = DataSyncTask(status="failed", stages='["daily_bars"]', error="timeout")
+    record = Mock()
+    monkeypatch.setattr("quantide.service.data_gaps.record_data_gap", record)
+    monkeypatch.setattr(maintenance, "_resolve_gap", Mock())
+    budget = Mock(wraps=NoQuotaBudget("tushare"))
+    maintenance._record_backfill_failure(window, task, budget)
+    budget.observe.assert_called_once()
+    assert record.call_count == 1 and record.call_args.kwargs["dataset"] == "daily_basic"

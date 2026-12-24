@@ -1,8 +1,8 @@
 """Offline provider contract, live-candidate lifecycle and full-day forward replay."""
 
 import datetime as dt
-import threading
 import json
+import threading
 from unittest.mock import Mock
 
 import httpx
@@ -10,17 +10,24 @@ import polars as pl
 import pytest
 
 from quantide.config.paths import set_app_config_dir_override
-from quantide.providers import workshop, quote_plan as plans, quote_transport as http
 from quantide.config.realtime_source import realtime_source
+from quantide.providers import quote_plan as plans
+from quantide.providers import quote_transport as http
+from quantide.providers import workshop
 from quantide.service import (
     ai_agent,
+)
+from quantide.service import (
     ai_quote_tools as tools,
+)
+from quantide.service import (
     quote_day as day,
+)
+from quantide.service import (
     quote_observation as obs,
 )
 from quantide.service.ai_studio_store import create_session, get_session
 from quantide.service.ai_workbench import PROFILES
-
 from tests.unit.quantide.service.test_ai_workbench import _config, _text_response, _tool_response
 
 DATE = dt.date(2026, 6, 1)
@@ -299,7 +306,7 @@ def test_monotonic_and_subscription_constraints():
             workshop.advances(row, other)
     for rows in [[row, row], [dict(row, asset="920001.BJ")]]:
         with pytest.raises(workshop.QuoteError):
-            workshop.read_batch(lambda symbols: rows, lambda r: r, SYMBOLS)
+            workshop.read_batch(lambda symbols, batch=rows: batch, lambda r: r, SYMBOLS)
 
 
 def test_schema_never_invokes_fetch_and_rejects_invalid_mapping(profile):
@@ -396,7 +403,7 @@ def test_publisher_respects_sessions_and_dynamic_subscriptions(monkeypatch):
     feed = workshop.WorkshopPublisher(
         lambda symbols: [_sample(now, s) for s in symbols],
         lambda r: r,
-        lambda q, l: events.append((q, l)),
+        lambda q, limits: events.append((q, limits)),
         lambda: subs,
     )
     feed.start()
@@ -409,9 +416,9 @@ def test_publisher_respects_sessions_and_dynamic_subscriptions(monkeypatch):
     feed.poll()
     feed.poll()
     assert len(events) == 1
-    q, l = events[0]
+    q, limits = events[0]
     assert confirmed_open(parse_snapshot(subs[0], q[subs[0]]), now).open == 10
-    assert l[subs[0]] == {"up_limit": 11, "down_limit": 9}
+    assert limits[subs[0]] == {"up_limit": 11, "down_limit": 9}
     subs[:] = [SYMBOLS[1]]
     now = _time(12, 10)
     feed.poll()
@@ -611,9 +618,9 @@ def test_user_strategy_replay_rejects_changed_source(tmp_path):
 
 @pytest.mark.parametrize("endpoint", ["", "https://quotes.example.org/q="])
 def test_user_text_feed_offline_example_and_full_day_across_markets(profile, monkeypatch, endpoint):
+    from quantide.config.tencent_trial import trial_status
     from quantide.providers import qt_text
     from tests.unit.quantide.data.fetchers.test_tencent import _quote_line
-    from quantide.config.tencent_trial import trial_status
 
     previous = trial_status()
     # Existing pre-harness drafts remain readable, but cannot be minted by a new tool call.
@@ -779,8 +786,8 @@ def test_auto_replacement_uses_local_evidence_not_the_trial(
 
 
 def test_replacement_respects_user_exclusions_and_refuses_demo_or_untrusted_options(db, profile):
-    from quantide.service.ai_quote_selection import replacement_request, request_limits
     from quantide.config.realtime_source import configure_realtime_source
+    from quantide.service.ai_quote_selection import replacement_request, request_limits
 
     configure_realtime_source("tencent")
     assert replacement_request("演示到期后我还想继续跑仿真")
@@ -805,3 +812,99 @@ def test_replacement_respects_user_exclusions_and_refuses_demo_or_untrusted_opti
         assert not result["ok"] and not tools.draft_path(ID).exists()
     with pytest.raises(workshop.QuoteError):
         plans.parse_plan('{"source":"auto"}')
+
+
+def test_file_limit_does_not_finalise_a_scheduled_observation(profile, monkeypatch):
+    import errno
+
+    monkeypatch.setattr(obs, "_next_day", lambda now: DATE)
+    controller = obs.Observation()
+    path, digest = _draft()
+    source = path.read_text()
+    state = obs._new_state(digest, ",".join(SYMBOLS), ENDPOINT)
+    obs._save(path, state)
+    monkeypatch.setattr(controller, "_loop", Mock(side_effect=OSError(errno.EMFILE, "full")))
+    controller._observe(path, source, state)
+    saved = obs.report(path, source)
+    assert saved["status"] == "SCHEDULED"
+    assert saved["run_id"] == state["run_id"]
+
+
+def test_observation_watchdog_recovers_dead_worker_and_honors_pause(profile, monkeypatch):
+    monkeypatch.setitem(globals(), "ID", "quote_0123456789abcdef")
+    monkeypatch.setattr(obs, "scheduler", Mock())
+    monkeypatch.setattr(obs, "msg_hub", Mock())
+    monkeypatch.setattr(obs, "market_now", lambda: _time(9, 24))
+    monkeypatch.setattr(obs, "_next_day", lambda now: DATE)
+    path, digest = _draft()
+    source = path.read_text()
+    controller = obs.Observation()
+    controller.start()
+    watchdog = obs.scheduler.add_job.call_args
+    assert watchdog.kwargs["seconds"] == 30
+    check = watchdog.args[0]
+    try:
+        writer = obs.Observation()
+        writer.request(ID, digest, "start", ",".join(SYMBOLS), ENDPOINT)
+        writer.shutdown()
+        run = obs.report(path, source)["run_id"]
+        check()
+        assert controller.running(path, digest)
+        worker = controller._thread
+        check()
+        assert controller._thread is worker
+        controller.request(ID, digest, "stop")
+        worker.join(2)
+        assert obs.report(path, source)["paused"]
+        check()
+        assert not controller.running(path, digest)
+        controller.shutdown()
+        controller.start()
+        assert not controller.running(path, digest)
+        controller.request(ID, digest, "resume", run_id=run)
+        assert controller.running(path, digest)
+        assert not obs.report(path, source).get("paused")
+        controller.shutdown()
+        check()
+        assert not controller.running(path, digest)
+        controller.start()
+        assert controller.running(path, digest)
+        assert obs.report(path, source)["run_id"] == run
+    finally:
+        controller.shutdown()
+    obs.scheduler.remove_job.assert_called_with(watchdog.kwargs["id"])
+
+
+def test_overnight_comparison_honors_pause_and_hands_off_to_sampler(profile, monkeypatch):
+    path, digest = _draft()
+    source = path.read_text()
+    state = dict(_replay(), fingerprint=digest, status="WAITING", run_id="run-a", paused=True)
+    manager = obs.Observation()
+    monkeypatch.setattr(obs, "history", lambda *_: _references())
+    monkeypatch.setattr(obs, "market_now", lambda: _time(2, 0) + dt.timedelta(days=1))
+    obs._save(path, state)
+    manager._on_sync_completed({"completed": True})
+    assert obs.report(path, source)["status"] == "WAITING"
+    state.pop("paused")
+    obs._save(path, state)
+    manager._thread = Mock()
+    manager._path, manager._digest = path, digest
+    manager._on_sync_completed({"completed": True})
+    assert obs.report(path, source)["status"] == "WAITING"
+    monkeypatch.setattr(manager, "_loop", lambda *_: None)
+    manager._observe(path, source, state)
+    assert obs.report(path, source)["status"] == "PASS"
+
+
+def test_pause_survives_file_limit(profile, monkeypatch):
+    import errno
+
+    monkeypatch.setattr(obs, "_next_day", lambda now: DATE)
+    path, digest = _draft()
+    source = path.read_text()
+    manager = obs.Observation()
+    state = obs._new_state(digest, ",".join(SYMBOLS), ENDPOINT)
+    manager._pause_requested = True
+    monkeypatch.setattr(manager, "_loop", Mock(side_effect=OSError(errno.EMFILE, "full")))
+    manager._observe(path, source, state)
+    assert obs.report(path, source)["paused"] is True

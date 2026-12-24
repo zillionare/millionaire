@@ -2,9 +2,30 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 
+import pytest
+
 from quantide.data.sqlite import db
+
+
+def test_short_lived_workers_release_handles_even_when_references_survive(tmp_path):
+    db.init(tmp_path / "workers.db")
+    main = db.db.conn
+    baseline = len(db._connections)
+    handles = []
+    for _ in range(300):
+        worker = threading.Thread(target=lambda: handles.append(db.db.conn))
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+    assert len(handles) == 300
+    assert len(db._connections) == baseline
+    assert main.execute("select 1").fetchone() == (1,)
+    for handle in handles:
+        with pytest.raises(sqlite3.ProgrammingError):
+            handle.execute("select 1")
 
 
 def test_thread_connection_is_rebound_after_database_reinit(tmp_path):

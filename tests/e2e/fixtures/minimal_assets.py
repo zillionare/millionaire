@@ -59,12 +59,12 @@ def generate() -> None:
             "high": [TEST_HIGH],
             "low": [TEST_LOW],
             "close": [TEST_CLOSE],
-            "volume": [TEST_VOLUME],
+            "volume": [float(TEST_VOLUME)],
             "amount": [TEST_CLOSE * TEST_VOLUME * 100],  # 成交额
             "up_limit": [TEST_UP_LIMIT],
             "down_limit": [TEST_DOWN_LIMIT],
             "is_st": [False],
-            "adjust_factor": [1.0],
+            "adjust": [1.0],
         })
         bars.write_parquet(bars_path)
 

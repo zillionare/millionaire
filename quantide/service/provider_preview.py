@@ -47,10 +47,14 @@ class _PreviewState:
     requests: list[dict[str, Any]] = field(default_factory=list)
 
     def collect(self, dataset: str, capability: Any) -> None:
+        from quantide.data.datasets.samples import read_sample
+        from quantide.data.datasets.scope import read_sample_window
+
         request = _coverage_request(dataset, capability)
         self.requests.append(_request_summary(request, capability))
         try:
-            frame = self.ports.read(request)
+            sample = read_sample("st_status") if dataset == "st_status" else None
+            frame = read_sample_window(self.ports.read, request, sample)
         except Exception as exc:  # provider read failure becomes a finding
             self.errors[dataset] = f"{type(exc).__name__}: {exc}"
             return
@@ -195,9 +199,9 @@ def _filter_preview_markets(frame: Any, dataset: str, markets: tuple[str, ...]) 
 
 def _local_daily(data_home: str) -> tuple[Any | None, str | None]:
     try:
-        from quantide.data.datasets.store import read_daily_bars
+        from quantide.data.datasets.factor_history import factor_history
 
-        return read_daily_bars(data_home or None), None
+        return factor_history(data_home or None), None
     except Exception as exc:
         return None, f"读取本地日线失败：{type(exc).__name__}: {exc}"
 
@@ -209,6 +213,8 @@ def _parse_day(value: Any) -> dt.date | None:
 def _local_bounds(old_daily: Any) -> tuple[dt.date, dt.date] | None:
     if old_daily is None or old_daily.is_empty():
         return None
+    if "_first" in old_daily.columns:
+        return old_daily["_first"].min(), old_daily["_last"].max()
     dates = old_daily["date"].drop_nulls()
     if dates.is_empty():
         return None
@@ -436,6 +442,17 @@ def _factor_error(plan: Any) -> str:
     )
 
 
+def _factor_failure(message: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "error": message,
+        "assets": [],
+        "rewritten_rows": 0,
+        "requests": [],
+        "errors": [],
+    }
+
+
 def _factor_summary(
     old_daily: Any | None,
     local_error: str | None,
@@ -444,7 +461,7 @@ def _factor_summary(
     delisted_assets: set[str],
 ) -> dict[str, Any]:
     if local_error:
-        return {"ok": False, "error": local_error, "assets": [], "rewritten_rows": 0}
+        return _factor_failure(local_error)
     import polars as pl
 
     from quantide.data.datasets.factor_switch import FactorSwitchError, build_factor_plan
@@ -459,7 +476,12 @@ def _factor_summary(
         else pl.DataFrame(schema={"date": pl.Date, "asset": pl.Utf8, "adjust": pl.Float64})
     )
     try:
-        plan = build_factor_plan(old_daily, new_frame, delisted_assets=delisted_assets)
+        counts = None
+        if old_daily is not None and "_adjust_rows" in old_daily.columns:
+            counts = dict(old_daily.select("asset", "_adjust_rows").iter_rows())
+        plan = build_factor_plan(
+            old_daily, new_frame, delisted_assets=delisted_assets, row_counts=counts
+        )
         result = {"ok": plan.ok, "error": _factor_error(plan), **plan.as_dict()}
     except FactorSwitchError as exc:
         result = {"ok": False, "error": str(exc), "assets": [], "rewritten_rows": 0}
@@ -471,10 +493,12 @@ def _factor_summary(
 def _local_summary(old_daily: Any | None) -> dict[str, Any]:
     if old_daily is None or old_daily.is_empty():
         return {"rows": 0, "start": None, "end": None}
+    bounds = _local_bounds(old_daily)
+    rows = old_daily["_rows"].sum() if "_rows" in old_daily.columns else old_daily.height
     return {
-        "rows": int(old_daily.height),
-        "start": _iso_day(old_daily["date"].min()),
-        "end": _iso_day(old_daily["date"].max()),
+        "rows": int(rows),
+        "start": _iso_day(bounds[0]) if bounds else None,
+        "end": _iso_day(bounds[1]) if bounds else None,
     }
 
 
@@ -519,6 +543,12 @@ def _assess_factor(
     capability = next(iter(_capabilities_for(provider, "adj_factor")), None)
     markets = capability.normalized_markets() if capability is not None else frozenset()
     scoped_daily = _scope_daily_to_markets(old_daily, markets)
+    if (
+        scoped_daily is not None
+        and "_invalid" in scoped_daily.columns
+        and scoped_daily["_invalid"].any()
+    ):
+        return _factor_failure("本地复权因子存在非正或非有限值，无法换算")
     bounds = _local_bounds(old_daily)
     latest = bounds[1] if bounds else None
     delisted = delisted_assets_from_security_list(_local_security_list(data_home), latest)

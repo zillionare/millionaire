@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
+import os
 import re
 import threading
 from pathlib import Path
@@ -13,6 +15,7 @@ from loguru import logger
 from quantide.core.atomic_files import read_json_dict, write_json
 from quantide.core.market_time import market_now
 from quantide.core.message import msg_hub
+from quantide.core.scheduler import scheduler
 from quantide.providers.quote_plan import NAMES, Feed, binding, parse_plan
 from quantide.providers.quote_plan import digest as fingerprint
 from quantide.providers.workshop import (
@@ -42,6 +45,7 @@ from quantide.service.quote_day import (
 
 ACTIVE = {"SCHEDULED", "OBSERVING", "WAITING"}
 _OBSERVATION_END = dt.time(15, 30)
+_WATCHDOG = "quote_observation_recovery"
 
 
 def saved_plans() -> dict[str, str]:
@@ -285,6 +289,8 @@ class Observation:
         self._path: Path | None = None
         self._digest = ""
         self._subscribed = False
+        self._pause_requested = False
+        self._comparison_due = False
 
     def start(self) -> None:
         """Subscribe to maintenance completion and resume pending observations."""
@@ -292,26 +298,60 @@ class Observation:
 
         with self._lock:
             if not self._subscribed:
+                scheduler.add_job(
+                    self._recover_worker,
+                    "interval",
+                    seconds=30,
+                    id=_WATCHDOG,
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True,
+                )
                 msg_hub.subscribe(DATA_SYNC_COMPLETED_TOPIC, self._on_sync_completed)
                 self._subscribed = True
-        self.resume_pending()
+            self.resume_pending()
+
+    def _recover_worker(self) -> None:
+        """Check saved schedules that outlive a worker while the app remains up."""
+        with self._lock:
+            if self._subscribed:
+                self.resume_pending()
+
+    def _persist_pause(self, path: Path, digest: str, state: Row) -> bool:
+        if not self._pause_requested or self._path != path or self._digest != digest:
+            return False
+        if not state.get("paused"):
+            state["paused"] = True
+            _save(path, state)
+        return True
 
     def resume_pending(self) -> None:
         """Resume the one durable observation that was scheduled before a restart."""
         if self._thread and self._thread.is_alive():
             return
         for path in sorted(draft_root().glob("quote_*.json")):
-            if not re.fullmatch(r"quote_[0-9a-f]{16}", path.stem) or not path.is_file():
+            if (
+                path.is_symlink()
+                or not path.is_file()
+                or not re.fullmatch(r"quote_[0-9a-f]{16}", path.stem)
+            ):
                 continue
             try:
                 source = path.read_text(encoding="utf-8")
                 digest = fingerprint(source)
                 state = report(path, source)
-                if state.get("status") not in ACTIVE:
+                if self._persist_pause(path, digest, state):
                     continue
-                self.request(path.stem, digest, "resume")
+                if not state.get("run_id") or state.get("paused"):
+                    continue
+                if state.get("status") not in {"SCHEDULED", "OBSERVING"}:
+                    continue
+                logger.info(
+                    "恢复实时行情观察 {} run={} pid={}", path.stem, state["run_id"], os.getpid()
+                )
+                self.request(path.stem, digest, "resume", run_id=state["run_id"])
                 return
-            except (OSError, ValueError, QuoteError) as exc:
+            except (OSError, ValueError, KeyError, TypeError, QuoteError) as exc:
                 logger.warning("恢复实时行情观察失败 {}: {}", path.stem, exc)
 
     def auto_schedule(self, provider_id: str, digest: str, *, endpoint: str = "") -> str:
@@ -442,6 +482,7 @@ class Observation:
         path = draft_path(provider_id)
         with self._lock:
             if action == "stop" and self.running(path, digest):
+                self._pause_requested = True
                 self._stop.set()
                 return
             if self._thread and self._thread.is_alive():
@@ -470,6 +511,9 @@ class Observation:
             self._start(path, source, state)
 
     def _start(self, path: Path, source: str, state: Row) -> None:
+        self._pause_requested = False
+        self._comparison_due = False
+        state.pop("paused", None)
         _save(path, state)
         self._path, self._digest = path, state["fingerprint"]
         self._stop = threading.Event()
@@ -478,14 +522,53 @@ class Observation:
         )
         self._thread.start()
 
+    def _pause_after_shortage(self, path: Path, state: Row) -> None:
+        with self._lock:
+            if self._pause_requested:
+                state["paused"] = True
+                try:
+                    _save(path, state)
+                except OSError:
+                    logger.warning("保存暂停状态失败，等待文件句柄恢复")
+
     def _observe(self, path: Path, source: str, state: Row) -> None:
+        logger.info(
+            "行情观察线程启动 run={} pid={} day={}", state.get("run_id"), os.getpid(), state["day"]
+        )
         try:
             self._loop(path, source, state)
         except QuoteError as exc:
             state.update(status="FAIL", message=str(exc))
-        except Exception:
+        except Exception as exc:
+            logger.error(
+                "行情观察异常退出 run={} error={}", state.get("run_id"), type(exc).__name__
+            )
+            if isinstance(exc, OSError) and exc.errno in {errno.EMFILE, errno.ENFILE}:
+                # A descriptor shortage can even prevent saving a new report.
+                # Keep the durable schedule eligible for the watchdog.
+                logger.warning("文件句柄不足，保留观察进度并等待恢复 run={}", state.get("run_id"))
+                self._pause_after_shortage(path, state)
+                return
             state.update(status="INCONCLUSIVE", message="观察中断，请检查草稿、日历和数据目录。")
-        _save(path, state)
+        self._finish_sampling(path, state)
+
+    def _finish_sampling(self, path: Path, state: Row) -> None:
+        with self._lock:
+            if self._pause_requested and state["status"] in ACTIVE:
+                state["paused"] = True
+            if self._thread is threading.current_thread():
+                self._thread = None
+            if self._comparison_due and state["status"] == "WAITING" and not state.get("paused"):
+                self._finish_comparison(path, state)
+            else:
+                _save(path, state)
+        logger.info(
+            "行情观察线程退出 run={} status={} paused={} frames={}",
+            state.get("run_id"),
+            state["status"],
+            state.get("paused", False),
+            state.get("frames", 0),
+        )
         if state.get("protocol_failed") and not self._stop.is_set():
             # A decoder failure ends sampling before the daily sync event.
             with self._lock:
@@ -500,9 +583,13 @@ class Observation:
             if path.read_text(encoding="utf-8") != source:
                 state.update(status="INCONCLUSIVE", message="草稿已变更，旧观察停止。")
                 break
+            scheduled = state["status"] == "SCHEDULED"
             _tick(state, feed, self._stop, now, path)
+            if scheduled and state["status"] == "OBSERVING":
+                logger.info(
+                    "行情观察首次采样 run={} 证券数={}", state.get("run_id"), len(state["assets"])
+                )
             if state["status"] == "WAITING":
-                _save(path, state)
                 break
             if state["status"] not in ACTIVE or _wait_expired(state, now):
                 break
@@ -517,6 +604,7 @@ class Observation:
             if self._subscribed:
                 from quantide.service.data_sync import DATA_SYNC_COMPLETED_TOPIC
 
+                scheduler.remove_job(_WATCHDOG)
                 msg_hub.unsubscribe(DATA_SYNC_COMPLETED_TOPIC, self._on_sync_completed)
                 self._subscribed = False
         if worker:
@@ -527,8 +615,26 @@ class Observation:
         if not isinstance(payload, dict) or not payload.get("completed"):
             return
         now = market_now()
-        if now.time() < _OBSERVATION_END:
-            return
+        with self._lock:
+            for path, state in self._pending_comparisons(now.date()):
+                if state["day"] == now.date().isoformat() and now.time() < _OBSERVATION_END:
+                    continue
+                if self.running(path, state["fingerprint"]):
+                    # Hand off to the sole writer, including a sync racing the last tick.
+                    self._comparison_due = True
+                    continue
+                if self._pause_requested and self._path == path:
+                    continue
+                self._finish_comparison(path, state)
+
+    def _finish_comparison(self, path: Path, state: Row) -> None:
+        _compare(state)
+        _save(path, state)
+        if state.get("status") == "FAIL":
+            self._auto_feedback(path, state)
+
+    @staticmethod
+    def _pending_comparisons(today: dt.date) -> list[tuple[Path, Row]]:
         pending: list[tuple[Path, Row]] = []
         for path in sorted(draft_root().glob("quote_*.json")):
             if path.is_symlink() or not path.is_file():
@@ -536,16 +642,14 @@ class Observation:
             try:
                 source = path.read_text(encoding="utf-8")
                 state = report(path, source)
+                if state.get("paused"):
+                    continue
                 day = dt.date.fromisoformat(str(state.get("day")))
             except (OSError, ValueError, TypeError):
                 continue
-            if state.get("status") in {"WAITING", "OBSERVING"} and day <= now.date():
+            if state.get("status") in {"WAITING", "OBSERVING"} and day <= today:
                 pending.append((path, state))
-        for path, state in pending:
-            _compare(state)
-            _save(path, state)
-            if state.get("status") == "FAIL":
-                self._auto_feedback(path, state)
+        return pending
 
     def _auto_feedback(self, path: Path, state: Row) -> None:
         """Send one failed comparison to the owning AI session automatically."""

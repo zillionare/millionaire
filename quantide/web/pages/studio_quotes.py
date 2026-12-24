@@ -232,13 +232,15 @@ def _mismatch(session: dict[str, Any], digest: str, state: dict[str, Any]) -> An
 def _previous_result(previous: dict[str, Any]) -> Any:
     if not previous:
         return None
-    stamp = previous.get("updated", "")[11:19]
+    stamp = previous.get("updated", "")[:19].replace("T", " ")
+    day = previous["day"]
+    when = f"{stamp}（目标交易日 {day}）" if stamp and stamp[:10] != day else stamp or day
     batch = f"收到 {previous['frames']} 批报文，" if previous["frames"] else ""
     message = previous["message"]
     if message.startswith("open 必须是有限正数"):
         message = "未取得有效开盘价，采样提前停止。"
     return P(
-        f"上次观察：{previous['day']} {stamp} · {_STATUS[previous['status']]} · "
+        f"上次观察：{when} · {_STATUS[previous['status']]} · "
         f"{batch}有效样本 {previous['confirmed']}/{previous['total']}。{message}",
         cls="text-sm text-gray-600",
     )
@@ -250,7 +252,7 @@ def _progress(state: dict[str, Any], running: bool) -> Any:
     status = state["status"]
     label = _STATUS[status]
     if not running and status in {"SCHEDULED", "OBSERVING"}:
-        label = "已安排，等待服务恢复"
+        label = "已暂停" if state.get("paused") else "已安排，等待服务恢复"
     note = state["message"]
     if status == "WAITING":
         note += "。日线同步完成后自动对照。"

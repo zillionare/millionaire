@@ -15,9 +15,11 @@ from quantide.core.scheduler import scheduler
 from quantide.data.models.calendar import calendar
 from quantide.data.sqlite import db
 from quantide.service.background import start_background
+from quantide.service.daily_selection import close_moment, overnight_day
 from quantide.service.data_sync import DATA_SYNC_COMPLETED_TOPIC
 from quantide.service.model_store import model_store
 from quantide.service.paper_open import OPEN_CONFIRMATION, confirmed_open
+from quantide.service.paper_universe import prepare_paper_universe
 from quantide.service.shadow_broker import ShadowBroker
 from quantide.service.shadow_daily import DailyReplay
 from quantide.service.shadow_intraday import first_slot_at_or_after, intraday_shadow_runner
@@ -143,6 +145,8 @@ def _to_date(value: object) -> datetime.date | None:
 
 def _model_hash(strategy: object) -> str:
     try:
+        if digest := getattr(strategy, "_loaded_model_hash", ""):
+            return str(digest)
         meta = model_store.metadata(getattr(strategy, "_model_key", ""))
         return meta.model_hash if meta else ""
     except Exception:
@@ -238,6 +242,7 @@ class StrategyTaskManager:
 
     def __init__(self) -> None:
         self._attached: set[str] = set()
+        self._daily_events: dict[str, datetime.date] = {}
         self._next_open_attached: set[str] = set()
         self._intraday_attached: set[str] = set()
         self._next_open_tasks: dict[str, asyncio.Task[Any]] = {}
@@ -252,12 +257,12 @@ class StrategyTaskManager:
         anchor = first_slot_at_or_after(market_now())
         return interval, bar_slot_text(anchor) if anchor is not None else ""
 
-    def _add_base_jobs(self, runtime_id: str) -> None:
+    def _add_base_jobs(self, runtime_id: str, *, recover_open: bool = False) -> None:
         scheduler.add_job(
             self.run_morning,
             "cron",
             hour=_MORNING_HOUR,
-            minute=_MORNING_MINUTE,
+            minute=0 if recover_open else _MORNING_MINUTE,
             day_of_week="mon-fri",
             args=[runtime_id],
             id=f"{_job_prefix(runtime_id)}:morning",
@@ -272,13 +277,66 @@ class StrategyTaskManager:
         """Run the daily shadow pass after maintenance publishes completion."""
         if not isinstance(payload, dict) or not payload.get("completed"):
             return
-        if market_now().time() < datetime.time(15, 30):
-            return
+        now = market_now()
+        daily = payload.get("stage") == "daily_bars"
+        after_close = now.time() >= datetime.time(15, 30) and self._trading_day(now)
+        day = now.date() if after_close else (overnight_day(now) or now.date())
         for runtime_id in tuple(self._attached):
+            if not self._needs_sync(runtime_id, payload, day):
+                continue
             try:
-                self.run_eod(runtime_id)
+                if self._sync_runtime(runtime_id, bool(after_close)) and daily:
+                    self._daily_events[runtime_id] = day
             except Exception as exc:  # pragma: no cover - callback isolation
                 logger.warning("同步完成后策略任务失败 {}: {}", runtime_id, exc)
+
+    def _sync_runtime(self, rid: str, after_close: bool) -> bool:
+        if after_close:
+            self.run_eod(rid)
+        elif rid in self._next_open_attached:
+            self.recover_daily(rid)
+        else:
+            return False
+        return True
+
+    def _needs_sync(self, rid: str, payload: dict[str, Any], day: datetime.date) -> bool:
+        if payload.get("stage") == "daily_bars":
+            return rid not in self._intraday_attached and payload.get("day") == day.isoformat()
+        if payload.get("job_id") and self._daily_events.pop(rid, None) == day:
+            return False
+        return True
+
+    def recover_daily(self, runtime_id: str) -> None:
+        """Recover a missed close without attributing today's balances to yesterday."""
+        from quantide.service.data_readiness import data_readiness_monitor
+
+        runtime = self._runtime(runtime_id)
+        if not runtime or runtime.status != "running" or runtime.mode != "paper":
+            return
+        if runtime_id not in self._next_open_attached:
+            return
+        now = market_now()
+        previous = overnight_day(now)
+        moment = close_moment(previous) if previous else now
+        if not data_readiness_monitor.is_daily_ready(moment):
+            return
+        if previous:
+            self._recover_shadow(runtime, previous)
+        else:
+            self.run_eod(runtime_id)
+
+    def _recover_shadow(self, runtime: StrategyRuntime, previous: datetime.date) -> None:
+        rid = runtime.runtime_id
+        run = tracking_store.get_run(rid) or {}
+        # A pre-upgrade overnight deployment may have anchored its untouched
+        # shadow at T+1. Never rewind a committed shadow ledger.
+        if (
+            run.get("dry_run_enabled")
+            and not run.get("last_tracking_date")
+            and run.get("start_date") == market_now().date().isoformat()
+        ):
+            tracking_store.update_run(rid, start_date=previous.isoformat())
+        self._replay_through(runtime, previous)
 
     def _on_quotes(self, payload: object) -> None:
         """Mark daily shadow holdings to each trusted realtime quote batch."""
@@ -311,7 +369,7 @@ class StrategyTaskManager:
         )
         self._intraday_attached.add(runtime_id)
 
-    def _add_next_open_job(self, runtime_id: str) -> None:
+    def _add_next_open_job(self, runtime_id: str, *, recover_open: bool = False) -> None:
         scheduler.add_job(
             self.run_next_open,
             "cron",
@@ -344,6 +402,15 @@ class StrategyTaskManager:
         # A process may restart after the 09:30 trigger. Reconcile durable
         # orders once at attach time; never invokes the strategy.
         now = market_now()
+        if recover_open and (overnight_day(now) or now.time() >= datetime.time(15)):
+            scheduler.add_job(
+                self.recover_daily,
+                "date",
+                args=[runtime_id],
+                id=f"{_job_prefix(runtime_id)}:recover",
+                replace_existing=True,
+                misfire_grace_time=None,
+            )
         if now.time() >= OPEN_CONFIRMATION:
             self.run_next_open(runtime_id, now)
             self.run_shadow_next_open(runtime_id, now)
@@ -360,11 +427,14 @@ class StrategyTaskManager:
         if interval not in {"1d", "30m"}:
             return
         plan = _attach_execution_plan(runtime)
+        recover_open = interval == "1d" and plan.queued and runtime.mode == "paper"
+        now = market_now()
+        previous = overnight_day(now) if recover_open else None
         tracking_store.ensure_run(
             runtime_id,
             runtime.portfolio_id,
             backtest_id=str(getattr(runtime, "source_backtest_portfolio_id", "") or ""),
-            start_date=market_now().date(),
+            start_date=previous or now.date(),
             fill_timing=plan.variant,
             dry_run_enabled=True,
             bar_interval=interval,
@@ -372,11 +442,11 @@ class StrategyTaskManager:
         )
         self._init_shadow_state(runtime)
         try:
-            self._add_base_jobs(runtime_id)
+            self._add_base_jobs(runtime_id, recover_open=recover_open)
             if interval == "30m":
                 self._add_intraday_job(runtime_id)
             if interval == "1d" and plan.queued:
-                self._add_next_open_job(runtime_id)
+                self._add_next_open_job(runtime_id, recover_open=recover_open)
         except Exception as exc:  # pragma: no cover - 调度器未启动
             logger.warning("注册策略任务失败 {}: {}", runtime_id, exc)
             return
@@ -387,7 +457,7 @@ class StrategyTaskManager:
         if runtime_id in self._intraday_attached:
             suffixes.append("30m")
         if runtime_id in self._next_open_attached:
-            suffixes.extend(["next_open", "shadow_open"])
+            suffixes.extend(["next_open", "shadow_open", "recover"])
         for suffix in suffixes:
             try:
                 job = scheduler.scheduler.get_job(f"{_job_prefix(runtime_id)}:{suffix}")
@@ -398,6 +468,7 @@ class StrategyTaskManager:
         pending = self._next_open_tasks.pop(runtime_id, None)
         if pending is not None and not pending.done():
             pending.cancel()
+        self._daily_events.pop(runtime_id, None)
         self._attached.discard(runtime_id)
         self._next_open_attached.discard(runtime_id)
         self._intraday_attached.discard(runtime_id)
@@ -445,20 +516,9 @@ class StrategyTaskManager:
             return now.date()
 
     def _can_replay(self, runtime: StrategyRuntime, day: datetime.date) -> bool:
-        """只有 latest 模型在该日已生效时才允许回放，避免未来函数。"""
-        try:
-            meta = model_store.metadata(runtime.config.get("_model_key", ""))
-        except Exception:
-            meta = None
-        if meta is None:
-            # model_key 由策略实例计算；从 spec/config 无法直接得到时，允许尝试，
-            # 由策略自身的 effective_from 校验兜底。
-            return True
-        try:
-            effective = datetime.date.fromisoformat(str(meta.effective_from))
-            return effective <= day
-        except Exception:
-            return True
+        from quantide.service.shadow_support import can_replay_model
+
+        return can_replay_model(runtime, day, model_store)
 
     def _actual_snapshot(self, runtime: StrategyRuntime, day: datetime.date) -> None:
         broker = getattr(runtime, "broker", None)
@@ -507,6 +567,9 @@ class StrategyTaskManager:
         if not actual or not shadow:
             return
         rows = (actual, shadow)
+        # A delayed replay must leave a gap, never revalue yesterday's positions as today.
+        if any(row["date"] != day.isoformat() for row in rows):
+            return
         assets = _close_assets(rows)
         if not assets:
             return
@@ -570,6 +633,7 @@ class StrategyTaskManager:
             if plan.queued:
                 from quantide.service.strategy_runtime import NextOpenBrokerProxy
 
+                prepare_paper_universe(runtime, strategy, day)
                 strategy.broker = NextOpenBrokerProxy(
                     broker,
                     runtime_id=f"{runtime.runtime_id}:shadow",
@@ -595,7 +659,7 @@ class StrategyTaskManager:
         return replay.commit(broker, _model_hash(strategy))
 
     def _replay_through(self, runtime: StrategyRuntime, end: datetime.date) -> None:
-        """Never advance over missing days or evaluate today's historical open at 08:30."""
+        """Never advance over missing days or evaluate today's open before trading."""
         rid = runtime.runtime_id
         run = tracking_store.get_run(rid) or {}
         if not run.get("dry_run_enabled", True) or not run.get("start_date"):
@@ -697,7 +761,10 @@ class StrategyTaskManager:
             previous = calendar.day_shift(day, -1)
         except Exception:
             previous = day - datetime.timedelta(days=1)
-        self._replay_through(runtime, previous)
+        if runtime_id in self._next_open_attached and runtime.mode == "paper":
+            self.recover_daily(runtime_id)
+        else:
+            self._replay_through(runtime, previous)
         self._ensure_model_effective_today(runtime, day, previous)
 
     def run_30m(self, runtime_id: str, now: datetime.datetime | None = None) -> None:

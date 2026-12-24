@@ -343,6 +343,30 @@ def test_calendar_uses_its_own_lower_floor():
     assert compose_verdict(checks) is Status.PASS
 
 
+def test_limit_omission_requires_independent_suspension_evidence():
+    from quantide.data.datasets.samples import read_sample
+
+    sample = read_sample("limit_price").filter(pl.col("asset").str.ends_with(".SH"))
+    trading = sample.filter(pl.col("status") == "ok")
+    assert sample.height - trading.height == 6
+    cap = _capability("limit_price")
+    checks, _, _ = _evaluate(lambda _: trading, cap, sample)
+    assert compose_verdict(checks) is Status.PASS
+    checks, _, _ = _evaluate(lambda _: trading.slice(1), cap, sample)
+    assert compose_verdict(checks) is Status.INCONCLUSIVE
+    checks, _, _ = _evaluate(lambda _: sample.with_columns(pl.lit("ok").alias("status")), cap, sample)
+    assert compose_verdict(checks) is Status.FAIL
+
+
+def test_bse_st_sample_is_sufficient_on_its_own():
+    from quantide.data.datasets.samples import read_sample
+    from quantide.data.datasets.wind_tunnel import st_evidence_verified
+
+    sample = read_sample("st_status").filter(pl.col("asset").str.ends_with(".BJ"))
+    checks, _, _ = _evaluate(lambda _: sample, _capability("st_status", markets=("BJ",)), sample)
+    assert st_evidence_verified(checks)
+
+
 def test_omitted_suspended_row_is_not_a_missing_key():
     """A no-trade day (all-null OHLC) may be omitted by an external endpoint."""
     sample = _bars(count=251)

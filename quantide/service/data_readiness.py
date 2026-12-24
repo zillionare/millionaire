@@ -168,7 +168,11 @@ class DataReadinessMonitor:
         The market close boundary is used; there is no wall-clock grace
         period such as a fixed 15:05 trigger.
         """
+        from quantide.service.data_sync import data_sync_service
+
         expected = day or now.date()
+        if data_sync_service.daily_pending(expected):
+            return False
         calendar = self._calendar_obj()
         try:
             # This gate is used for same-day next-open decisions.  A previous

@@ -81,6 +81,9 @@ def test_sync_completion_drives_eod_shadow_pass(tmp_path, monkeypatch):
     manager = StrategyTaskManager()
     manager._attached.add("paper:one")
     monkeypatch.setattr(module, "market_now", lambda: datetime.datetime(2026, 6, 1, 18, 45))
+    monkeypatch.setattr(
+        module.calendar, "is_trade_day", lambda now: str(now)[:10] == "2026-06-01"
+    )
     run = MagicMock()
     monkeypatch.setattr(manager, "run_eod", run)
 
@@ -88,6 +91,9 @@ def test_sync_completion_drives_eod_shadow_pass(tmp_path, monkeypatch):
     run.assert_called_once_with("paper:one")
     run.reset_mock()
     manager._on_sync_completed({"completed": False, "status": "blocked"})
+    run.assert_not_called()
+    monkeypatch.setattr(module, "market_now", lambda: datetime.datetime(2026, 6, 6, 18, 45))
+    manager._on_sync_completed({"completed": True, "status": "completed"})
     run.assert_not_called()
 
 
@@ -626,3 +632,22 @@ def test_shadow_records_failed_signal_when_strategy_class_missing_or_load_fails(
     assert missing_signal is not None
     assert missing_signal.status == FAILED
     assert "MissingStrategy" in missing_signal.error
+
+
+def test_daily_notification_excludes_minutes_and_avoids_job_duplicate(monkeypatch):
+    import datetime
+    import quantide.service.strategy_tasks as module
+
+    manager = StrategyTaskManager()
+    manager._attached.update({"day", "minute"})
+    manager._intraday_attached.add("minute")
+    now = datetime.datetime(2026, 6, 1, 18)
+    monkeypatch.setattr(module, "market_now", lambda: now)
+    monkeypatch.setattr(manager, "_trading_day", lambda _: now.date())
+    run = MagicMock()
+    monkeypatch.setattr(manager, "run_eod", run)
+    manager._on_sync_completed({"completed": True, "stage": "daily_bars", "day": "2026-06-01"})
+    run.assert_called_once_with("day")
+    run.reset_mock()
+    manager._on_sync_completed({"completed": True, "job_id": "daily_bars_sync"})
+    run.assert_called_once_with("minute")

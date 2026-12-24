@@ -34,7 +34,7 @@
 | `STALE` | 源码、声明、样本集版本或样本文件哈希变化，旧结论失效 |
 | `UNVERIFIED` | 从未检验 |
 
-预算、子进程（默认 60 秒）超时或进程崩溃统一判 `INCONCLUSIVE`（退出码 `4`）而不是 `FAIL`：那是证据不足或环境限制，不把基础设施失败混同于逻辑错误。
+常规风洞子进程默认超时为 60 秒，AI 工坊风洞为 120 秒。注册后的接入预检另有 150 秒预算。风洞超出预算、超时或进程崩溃统一判 `INCONCLUSIVE`（退出码 `4`）而不是 `FAIL`：那是证据不足或环境限制，不把基础设施失败混同于逻辑错误。
 
 ## 覆盖下限与必测 case
 
@@ -44,7 +44,7 @@
 
 ## 已知限制
 
-- `bars:1d`/`bars:30m` 只接受纯 OHLCVA（`date`/`asset`/`open`/`high`/`low`/`close`/`volume`/`amount`）；复权因子、涨跌停价与 ST 状态是独立数据集，不再混入日线行，也不再有 `price_status="suspended"` 或 `*_status` 列。
+- `bars:1d`/`bars:30m` 只接受纯 OHLCVA（`date`/`asset`/`open`/`high`/`low`/`close`/`volume`/`amount`）；复权因子、涨跌停价与 ST 状态是独立数据集，不再混入日线行，这两类行情表不含 `price_status="suspended"` 或 `*_status` 列。独立的 `limit_price` 样本通过 `status == "suspended"` 标明停牌。
 - 风洞按声明逐市场并携带样本 `assets` 与起止日期范围请求 Provider；`sec_types` 默认 `("stock",)`，只有声明包含 `index` 时才会请求并比对样本中的指数日线。全量同步时 `assets=()` 表示拉取该市场全部证券。
 - 凭据只按声明的 `env_requirements` 注入 Provider 子进程；缺失时风洞返回 `missing_env`（携带缺失变量名），AI 工坊据此引导在 `/system/datasource/#provider-secrets` 保存凭证后继续，不消耗修复轮次。
 
@@ -68,6 +68,8 @@
 ## 验收样本集
 
 样本集是**代码正确性夹具**，不是行情分发：少量品种、离散时间点、明文 parquet，单文件 ≤ 500 KB。
+
+历史 ST 按样本交易日读取该市场的证券集合，再合并校验。每个市场都要同时覆盖 ST 与非 ST，至少 60 行、3 个交易日。涨跌停价仅当独立样本已确认停牌且两侧价格都为空时才允许省略该行。供应商自行标为停牌无法豁免正常交易日的比对。
 
 - 近期层：除权除息、ST 戴帽/摘帽、涨跌停（如 `limit_20pct` / `limit_30pct`，10% 主板样本记在 `normal` 层）、新股首日、指数日线（`index_bar`，仅在声明 `sec_types` 含 `index` 时纳入）、长假边界、30 分钟午休边界、上市/退市/退市整理期。
 - 历史层：2016 熔断提前收盘、2020-08-24 创业板改制、已退市证券、改名证券。

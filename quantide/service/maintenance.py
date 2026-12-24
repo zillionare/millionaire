@@ -82,10 +82,11 @@ def published_history_end(
         return None
     if candidate < today:
         return candidate
-    if calendar.is_trade_day(today) and moment.time() >= daily_sync_ready_time():
+    trading = calendar.is_trade_day(today)
+    if trading and moment.time() >= daily_sync_ready_time():
         return today
     try:
-        return calendar.day_shift(today, -1)
+        return calendar.day_shift(today, -1 if trading else 0)
     except Exception:
         return candidate
 
@@ -636,20 +637,47 @@ def _check_asset_gap_retry(window: BackfillWindow) -> str:
     return "ok"
 
 
+def _failed_datasets(window: BackfillWindow, result: Any) -> tuple[tuple[str, ...], str]:
+    """Attribute a failed tail to its unfinished stages, including the optional minute stage."""
+    from quantide.data.models.sync_task import SYNC_STAGES, DataSyncTask
+    from quantide.service.minute_backfill import _minute_source_scope
+
+    done = set(result.stage_list()) if isinstance(result, DataSyncTask) else set()
+    minute_only = window.phase == "minute"
+    if window.phase == "tail" and isinstance(result, DataSyncTask):
+        minute_only = set(SYNC_STAGES) - done == {"minute_bars"}
+    if minute_only:
+        try:
+            source = _minute_source_scope(None, None)[0]
+        except Exception:
+            source = ""
+        return ("minute_bars",), source
+    return tuple(ds for ds in window.datasets if ds not in done), get_settings().data_source
+
+
 def _record_backfill_failure(window: BackfillWindow, result: Any, budget: Any) -> str:
     from quantide.data.fetchers.budget import DataSourceErrorKind, retryable
     from quantide.service.data_gaps import record_data_gap
 
     error = str(result.error or result.message) if result else "数据维护失败"
+    from quantide.data.fetchers.budget import NoQuotaBudget
+    from quantide.data.models.sync_task import DataSyncTask
+
+    datasets, source = _failed_datasets(window, result)
+    if isinstance(result, DataSyncTask):
+        for completed in set(result.stage_list()).intersection(window.datasets):
+            _resolve_gap(completed, window)
+    if datasets == ("minute_bars",) and source != get_settings().data_source:
+        budget = NoQuotaBudget(source)
     kind = budget.classify(error)
     budget.observe(RuntimeError(error))
-    for dataset in window.datasets:
+    for dataset in datasets:
         record_data_gap(
             dataset=dataset,
             start=window.start,
             end=window.end,
             reason_code=kind.value,
-            source=get_settings().data_source,
+            source=source,
             retryable=retryable(kind),
         )
     if kind in {DataSourceErrorKind.AUTH_ERROR, DataSourceErrorKind.PERMISSION_DENIED}:

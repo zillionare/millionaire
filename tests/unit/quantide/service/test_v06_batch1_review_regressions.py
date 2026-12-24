@@ -1475,6 +1475,10 @@ def test_round3_1_bootstrap_runtime_starts_services_idempotently(monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(jobs_mod, "_init_scheduler_jobs", lambda: calls.append("init_jobs"))
     monkeypatch.setattr(
+        "quantide.service.quote_observation.observation.start",
+        lambda: calls.append("observation_start"),
+    )
+    monkeypatch.setattr(
         readiness_mod,
         "data_readiness_monitor",
         SimpleNamespace(start=lambda: calls.append("readiness_start")),
@@ -1513,12 +1517,14 @@ def test_round3_1_bootstrap_runtime_starts_services_idempotently(monkeypatch):
     bootstrap_runtime_for_initialized_app(app)
     assert app.state.runtime is fake_runtime
     assert calls.count("init_jobs") == 1
+    assert calls.index("observation_start") < calls.index("init_jobs")
     assert app.state.runtime_services_started is True
 
     # Repeated calls remain idempotent
     bootstrap_runtime_for_initialized_app(app)
     lifecycle_mod.start_runtime_services(app)
     assert calls.count("init_jobs") == 1
+    assert calls.count("observation_start") == 1
 
 
 def test_round3_4_reenabling_startup_disabled_job_registers_apscheduler(db, monkeypatch):

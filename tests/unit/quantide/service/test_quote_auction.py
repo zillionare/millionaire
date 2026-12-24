@@ -211,3 +211,19 @@ def test_upgrade_recovers_only_the_matching_backup_without_changing_the_job(monk
     assert "上次观察：2026-06-01 09:25:00" in html and "2026-06-02 · 待开盘" in html
     assert "未取得有效开盘价" in html and "0/10" in html
     assert target.read_bytes() == original
+
+
+def test_interruption_before_observation_day_keeps_actual_timestamp():
+    previous = dict(
+        day="2026-12-25",
+        updated="2026-12-24T18:46:01",
+        status="INCONCLUSIVE",
+        message="观察中断。",
+        frames=0,
+        confirmed=0,
+        total=12,
+    )
+    state = dict(day="2026-12-25", status="SCHEDULED", message="等待开盘。", previous=previous)
+    html = to_xml(_progress(state, True))
+    assert "2026-12-24 18:46:01（目标交易日 2026-12-25）" in html
+    assert "2026-12-25 18:46:01" not in html

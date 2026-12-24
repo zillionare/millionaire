@@ -1,7 +1,7 @@
 {
   "sample_version": "v3",
-  "generated_at": "2026-12-19",
-  "source": "v2 sample rows plus authoritative Tushare rows from the Mini-two backup (4 large-cap stocks and 4 major indices, 2023-12-01..2025-11-14); v2's delisted suspension names removed.",
+  "generated_at": "2026-12-24",
+  "source": "v2 sample rows plus authoritative Tushare rows from the Mini-two backup (4 large-cap stocks and 4 major indices, 2023-12-01..2025-11-14); v2's delisted suspension names removed. Corrected 6 suspended limit rows using suspend_d and stk_limit. Added 20 BSE stocks on 2023-06-01, 2024-05-15 and 2025-10-15 from daily cross-checked against stock_st.",
   "purpose": "Provider correctness fixture only; discrete rows, not continuous market data.",
   "datasets": {
     "calendar": {
@@ -34,14 +34,14 @@
     },
     "st_status": {
       "file": "st_status.parquet",
-      "sha256": "6c0267f0ab08318622e9e618da70280d1ea8daf040791927c6d0abf171657648",
-      "rows": 664,
+      "sha256": "7a34d00b77465e7b6825ed167ad2ec36a6dbe145ffe37f0a428c83b91ea283e7",
+      "rows": 724,
       "start": "2016-01-05",
       "end": "2025-10-15"
     },
     "limit_price": {
       "file": "limit_price.parquet",
-      "sha256": "bebddaff24a06371e45337b0a66b27bf171a1e9ad059f7fd2a3e4ddb32bb2d88",
+      "sha256": "de76557ed37124e6cd44994ea20901103aa16cccc042226fb81f4744802f364e",
       "rows": 6071,
       "start": "2023-12-01",
       "end": "2025-11-14"

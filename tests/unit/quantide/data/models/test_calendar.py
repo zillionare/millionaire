@@ -277,6 +277,15 @@ def test_month_shift(tf):
         assert arrow.get(expected).date() == actual
 
 
+@pytest.mark.parametrize("hour", [0, 1, 7, 8, 14])
+def test_preclose_floor_uses_exchange_date_before_utc_midnight(tf, hour):
+    now = datetime.datetime(2024, 1, 8, hour, 10, tzinfo=DEFAULT_TIMEZONE)
+    friday = datetime.date(2024, 1, 5)
+    assert tf.day_shift(now, -1) == friday
+    assert tf.floor(now, FrameType.DAY) == friday
+    assert tf.floor(now.replace(day=6), FrameType.DAY) == friday
+
+
 def test_floor(tf):
     X = [
         ("2005-01-09", FrameType.DAY, "2005-01-07"),
@@ -897,3 +906,15 @@ def test_loads_the_committed_sample_calendar_without_rewriting_it():
 def test_integer_is_open_still_loads(tf):
     # The baseline fixture predates the boolean contract and uses 0/1 integers.
     assert len(tf.day_frames) > 0
+
+
+@pytest.mark.parametrize("hour", [0, 1, 7])
+def test_exchange_dates_do_not_roll_back_at_utc_midnight(tf, hour):
+    day = datetime.date(2020, 7, 31)
+    morning = datetime.datetime(2020, 7, 31, hour, 35, tzinfo=DEFAULT_TIMEZONE)
+    for stamp in (morning, morning.astimezone(datetime.timezone.utc)):
+        for shift in (tf.day_shift, tf.week_shift, tf.month_shift):
+            assert shift(stamp, 0) == day
+        assert tf.get_trade_dates(stamp, stamp) == [day]
+        for count in (tf.count_day_frames, tf.count_week_frames, tf.count_month_frames):
+            assert count(day, stamp) == count(day, day) == 1
