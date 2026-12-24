@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -89,3 +90,24 @@ def test_aggregator_clear_between(calendar):
     agg.clear_between(datetime.date(2024, 1, 3), datetime.date(2024, 1, 3))
     assert agg.completed("600519.SH", datetime.datetime(2024, 1, 3, 10, 30)) == []
     assert agg.forming("600519.SH", datetime.datetime(2024, 1, 3, 10, 30)) is None
+
+
+def test_background_clock_is_detached_from_settings_store(monkeypatch, calendar):
+    """The daemon loop must not resolve settings on every sample on Windows."""
+
+    class Source:
+        def snapshot(self, symbols):
+            return {}
+
+    timezone = ZoneInfo("Asia/Shanghai")
+    monkeypatch.setattr("quantide.config.settings.get_timezone", lambda: timezone)
+    agg = MinuteBarAggregator(
+        market_data=Source(), calendar=calendar, interval=60.0
+    )
+
+    agg.ensure_started()
+    try:
+        assert agg._clock_from_settings is False
+        assert agg._clock().tzinfo is None
+    finally:
+        agg.stop()

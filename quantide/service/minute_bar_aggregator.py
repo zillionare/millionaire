@@ -80,6 +80,7 @@ class MinuteBarAggregator:
     ) -> None:
         self._market_data = market_data
         self._clock: Callable[[], datetime.datetime] = clock or market_now
+        self._clock_from_settings = clock is None
         if calendar is None:
             from quantide.data.models.calendar import calendar as default_calendar
 
@@ -121,6 +122,17 @@ class MinuteBarAggregator:
             from quantide.service.market_data_hub import market_data_hub
 
             self._market_data = market_data_hub
+        if self._clock_from_settings:
+            # ``market_now`` resolves the timezone through the settings store on
+            # every call.  That is safe in the foreground, but a daemon thread
+            # can outlive a test application's database teardown on Windows.
+            # Resolve the timezone before starting the thread and keep the
+            # sampling loop independent of SQLite for its entire lifetime.
+            from quantide.config.settings import get_timezone
+
+            timezone = get_timezone()
+            self._clock = lambda: datetime.datetime.now(timezone).replace(tzinfo=None)
+            self._clock_from_settings = False
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._loop, name="minute-bar-aggregator", daemon=True
@@ -131,12 +143,18 @@ class MinuteBarAggregator:
     def stop(self) -> None:
         """停止后台采样。"""
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=5.0)
+            if thread.is_alive():
+                logger.warning("30 分钟线合成器未能在关闭期限内退出")
+            else:
+                self._thread = None
 
     def _loop(self) -> None:
         while not self._stop.wait(self._interval):
+            if self._stop.is_set():
+                break
             try:
                 self.sample_once()
             except Exception:  # pragma: no cover - 后台线程不能退出
