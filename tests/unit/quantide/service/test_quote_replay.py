@@ -39,6 +39,25 @@ PATCH = {
     "fields": {"amount": "7/2"},
     "sample": PLAN["sample"].replace("0/101000", "0/101050/101000"),
 }
+UNIT_PATCH = {
+    "fields": {"volume": "7/0", "amount": "7/2"},
+    "sample": PLAN["sample"].replace("0/101000", "100/10100000/101000"),
+}
+
+
+def test_rounded_amount_remains_visible_without_blocking_or_auto_repair(monkeypatch):
+    digest = write_wire(monkeypatch)
+    manager = obs.Observation()
+    feedback = Mock()
+    monkeypatch.setattr(manager, "_auto_feedback", feedback)
+    simulate_day(monkeypatch, manager, ID, digest, mismatch=True, feedback=True)
+    path = ai_quote_tools.draft_path(ID)
+    state = obs.report(path, path.read_text())
+    assert state["status"] == "PASS" and state["match_stats"]["sample_ratio"] == 1
+    assert state["differences"][SYMBOLS[0]] == {"amount": [435.05, 435]}
+    assert "PASS" in obs.observation_context(ID)
+    feedback.assert_not_called()
+    assert not realtime_source()
 
 
 @pytest.mark.parametrize("success", [True, False])
@@ -49,11 +68,11 @@ def test_explicit_day_feedback_pins_all_samples_and_never_activates(db, monkeypa
     path = ai_quote_tools.draft_path(provider)
     source = path.read_text()
     manager = obs.Observation()
-    calls = simulate_day(monkeypatch, manager, provider, digest, mismatch=True)
+    calls = simulate_day(monkeypatch, manager, provider, digest, mismatch="units")
     state = obs.report(path, source)
     assert state["status"] == "FAIL" and state["frames"] == len(calls)
     assert set(state["reference_rows"]) == set(state["differences"]) == set(SYMBOLS)
-    assert state["differences"][SYMBOLS[0]] == {"amount": [435.05, 435]}
+    assert state["differences"][SYMBOLS[0]] == {"amount": [43500, 435], "volume": [43500, 435]}
     assert not list_messages(key) and "private-marker" not in str(state)
     no_network = Mock(side_effect=AssertionError("must replay the captured response"))
     monkeypatch.setattr(quote_transport, "_get", no_network)
@@ -64,8 +83,8 @@ def test_explicit_day_feedback_pins_all_samples_and_never_activates(db, monkeypa
 
     def send(request):
         requests.append(json.loads(request.content))
-        # Valid schema, but still reading the rounded amount. Only EOD differs.
-        patch = PATCH if success and len(requests) == 2 else {"encoding": "utf-8"}
+        # Changing only the encoding still reads totals from the wrong columns.
+        patch = UNIT_PATCH if success and len(requests) == 2 else {"encoding": "utf-8"}
         args = {"plan": json.dumps(patch), "replay": None, "provider_id": "other"}
         return _tool_response([("write_quote_plan", args)])
 
@@ -74,6 +93,8 @@ def test_explicit_day_feedback_pins_all_samples_and_never_activates(db, monkeypa
         answers.append(ai_agent.run_agent_round(session, text, config, replay=replay))
 
     monkeypatch.setattr(ai_agent, "start_agent_round", start)
+    monkeypatch.setattr(obs, "observation", obs.Observation())
+    monkeypatch.setattr(obs.observation, "_start", lambda p, src, state: obs._save(p, state))
     monkeypatch.setitem(ai_agent._TRANSPORTS, key, httpx.MockTransport(send))
     manager.session_request(key, digest, "analyze", "", "", state["run_id"])
     (answer,) = answers
@@ -90,7 +111,7 @@ def test_explicit_day_feedback_pins_all_samples_and_never_activates(db, monkeypa
         # The repaired draft may still expose the previous day's report while
         # the new fingerprint has not completed a fresh observation. It must
         # never be treated as a passing report for the new draft.
-        assert obs.report(path, updated).get("status") != "PASS"
+        assert obs.report(path, updated)["status"] == "SCHEDULED"
         with pytest.raises(QuoteError, match="不能启用"):
             manager.request(
                 provider, quote_plan.digest(updated), "activate", run_id=state["run_id"]

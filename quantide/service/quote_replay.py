@@ -127,7 +127,7 @@ def _rebuild(
 
 @dataclass(frozen=True, repr=False)
 class Repair:
-    """Only an explicit feedback action can attach this evidence to one AI round."""
+    """Bind retained evidence to a repair round in the owning session."""
 
     path: Path
     state: Row
@@ -204,8 +204,9 @@ class Repair:
                 )
             if status != "PASS":
                 raise QuoteError("回放证据不足：" + message)
-            conclusion = "与原交易日未复权日线一致"
-        return (
-            f"已回放 {len(self.frames)} 批、{len(replayed['assets'])} 只证券，{conclusion}。"
-            "系统会自动重新安排一日观察。"
-        )
+            conclusion = (
+                "达到原交易日多数匹配标准"
+                if replayed["differences"]
+                else "与原交易日未复权日线一致"
+            )
+        return f"已回放 {len(self.frames)} 批、{len(replayed['assets'])} 只证券，{conclusion}。"

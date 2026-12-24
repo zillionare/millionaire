@@ -23,13 +23,19 @@ from tests.unit.quantide.service.test_quote_workshop import (
     _references,
     _sample,
     _time,
-    profile,
+)
+from tests.unit.quantide.service.test_quote_workshop import (
+    profile as profile,
 )
 
 ID = "quote_harness"
 PAGE_URL = "https://docs.example.org/guide.html"
-PAGE = "<!doctype html><html><h1>腾讯财经实时快照</h1><pre>install-external-package</pre><script>bad()</script>" + (
-    "<p>fixture-only:开盘价、涨停价、跌停价、成交量与累计成交额，仅供参考，不是原始报文。</p>" * 4
+PAGE = (
+    "<!doctype html><html><h1>腾讯财经实时快照</h1><pre>install-external-package</pre><script>bad()</script>"
+    + (
+        "<p>fixture-only:开盘价、涨停价、跌停价、成交量与累计成交额，仅供参考，不是原始报文。</p>"
+        * 4
+    )
 )
 ENDPOINT = "https://qt.gtimg.cn/q="
 # This intentionally artificial layout cannot be parsed by a built-in vendor adapter.
@@ -247,21 +253,28 @@ def test_declaration_is_not_a_verdict_and_model_cannot_authorize_network(profile
         {"code": "anything"},
     ]:
         plan = {**PLAN, **change}
-        assert not tools.execute_tool(
-            "write_quote_plan", {**args, "plan": json.dumps(plan)}
-        )["ok"]
+        assert not tools.execute_tool("write_quote_plan", {**args, "plan": json.dumps(plan)})["ok"]
     assert not tools.draft_path(ID).exists()
     assert not ReferenceDesk(approved_urls=(PAGE_URL,)).run("unknown", {})["ok"]
     assert not ReferenceDesk().run("read_user_source_url", {"url": PAGE_URL})["ok"]
     # Reading a page is not evidence: an offline PASS cannot complete without observation.
     assert tools.execute_tool("write_quote_plan", args)["smoke_check"]["passed"]
     assert not tools.checked_draft_summary(
-        ID, [{"stage": "mapping", "provider_id": ID, "source_hash": write_wire(monkeypatch),
-              "smoke_check": {"passed": True}}]
+        ID,
+        [
+            {
+                "stage": "mapping",
+                "provider_id": ID,
+                "source_hash": write_wire(monkeypatch),
+                "smoke_check": {"passed": True},
+            }
+        ],
     )
 
 
-def simulate_day(monkeypatch, manager, provider, digest, *, mismatch=False, ready_at=None):
+def simulate_day(
+    monkeypatch, manager, provider, digest, *, mismatch=False, ready_at=None, feedback=False
+):
     now = _time(9, 24)
     calls = []
 
@@ -279,12 +292,19 @@ def simulate_day(monkeypatch, manager, provider, digest, *, mismatch=False, read
         if stamp == _time(11, 31):
             stamp = _time(11, 30)
         row = _sample(stamp)
-        amounts = f'0/{row["amount"] * 1000}'
-        if mismatch:
+        volume = row["volume"]
+        amounts = f"0/{row['amount'] * 1000}"
+        if mismatch == "units":
+            # Both totals scaled together keep VWAP valid. Only the independent
+            # daily reference exposes the wrong columns in this declaration.
             actual = row["amount"] * 1000
-            amounts = f'0/{actual + (50 if stamp.hour == 15 else 0)}/{actual}'
+            amounts = f"{volume}/{actual * 100}/{actual}"
+            volume *= 100
+        elif mismatch:
+            actual = row["amount"] * 1000
+            amounts = f"0/{actual + (50 if stamp.hour == 15 else 0)}/{actual}"
         return "".join(
-            f'row_{s[-2:].lower()}{s[:6]}="{stamp:%Y%m%d%H%M%S}|{row["price"]}|10|10|{row["high"]}|{row["low"]}|{row["volume"]}|{amounts}|11|9|private-marker";'
+            f'row_{s[-2:].lower()}{s[:6]}="{stamp:%Y%m%d%H%M%S}|{row["price"]}|10|10|{row["high"]}|{row["low"]}|{volume}|{amounts}|11|9|private-marker";'
             for s in SYMBOLS
         ).encode()
 
@@ -300,7 +320,8 @@ def simulate_day(monkeypatch, manager, provider, digest, *, mismatch=False, read
     monkeypatch.setattr(obs, "history", lambda *_: _references())
     monkeypatch.setattr(manager._stop, "wait", wait)
     monkeypatch.setattr(manager, "_start", manager._observe)
-    monkeypatch.setattr(manager, "_auto_feedback", lambda path, state: None)
+    if not feedback:
+        monkeypatch.setattr(manager, "_auto_feedback", lambda path, state: None)
     manager.request(provider, digest, "start", ",".join(SYMBOLS), authorized=True)
     manager._on_sync_completed({"completed": True})
     return calls
@@ -350,7 +371,9 @@ def test_tushare_requires_local_permission_not_document_evidence(db, profile, mo
 def test_reference_limits_and_refusal(monkeypatch):
     fetch = Mock(side_effect=TimeoutError("private-info"))
     monkeypatch.setattr(quote_transport, "_get", fetch)
-    monkeypatch.setattr("quantide.service.source_references.validate_public_url", lambda u: "93.184.216.34")
+    monkeypatch.setattr(
+        "quantide.service.source_references.validate_public_url", lambda u: "93.184.216.34"
+    )
     desk = ReferenceDesk(approved_urls=(PAGE_URL,))
     for _ in range(11):
         result = desk.run("read_user_source_url", {"url": PAGE_URL})
@@ -394,7 +417,7 @@ def test_reference_desk_allows_same_repository_documents_and_sources(monkeypatch
 
 
 def test_reference_desk_allows_same_host_directory_only(monkeypatch):
-    body = ("{\"columns\": \"documented reference fields\", \"note\": \"" + "x" * 120 + "\"}").encode()
+    body = ('{"columns": "documented reference fields", "note": "' + "x" * 120 + '"}').encode()
     fetch = Mock(return_value=body)
     monkeypatch.setattr(quote_transport, "_get", fetch)
     monkeypatch.setattr(
@@ -417,7 +440,8 @@ def test_reference_desk_allows_same_host_directory_only(monkeypatch):
 @pytest.mark.parametrize(
     "payload",
     [
-        b"import json\n\nUPSTREAM_URL = 'https://api.example.com/quotes'\n" + b"# field notes\n" * 8,
+        b"import json\n\nUPSTREAM_URL = 'https://api.example.com/quotes'\n"
+        + b"# field notes\n" * 8,
         b'{"name": "contents", "entries": [{"name": "quotes.py", "type": "file"}], '
         b'"path": "src/quotes.py", "note": "upstream snapshot field protocol reference"}\n',
     ],
@@ -452,7 +476,9 @@ def test_json_wire_sample_and_bad_repair_do_not_replace_good_draft(profile, monk
     )
 
     def write(candidate):
-        return tools.execute_tool("write_quote_plan", {"provider_id": ID, "plan": json.dumps(candidate)})
+        return tools.execute_tool(
+            "write_quote_plan", {"provider_id": ID, "plan": json.dumps(candidate)}
+        )
 
     digest = write(plan)["source_hash"]
     path = tools.draft_path(ID)
@@ -482,7 +508,7 @@ def test_json_wire_sample_and_bad_repair_do_not_replace_good_draft(profile, monk
     assert not feed.batch(SYMBOLS) and fetch.call_count == 2
 
 
-def test_protocol_feedback_is_opt_in_and_omits_response_and_endpoint(db, profile, monkeypatch):
+def test_protocol_feedback_is_automatic_and_omits_response_and_endpoint(db, profile, monkeypatch):
     from quantide.service import ai_assistant
     from quantide.service.ai_round_context import round_messages
 
@@ -500,10 +526,10 @@ def test_protocol_feedback_is_opt_in_and_omits_response_and_endpoint(db, profile
     monkeypatch.setattr(ai_assistant, "load_ai_assistant_config", _config)
     manager.request(provider, digest, "start", ",".join(SYMBOLS), authorized=True)
     saved = obs.report(path, path.read_text())
-    assert saved["status"] == "FAIL" and saved["protocol_failed"] and not start.called
+    assert saved["status"] == "FAIL" and saved["protocol_failed"] and saved["auto_feedback_sent"]
     with pytest.raises(QuoteError):
         manager.analyze(key, digest, "unrelated")
-    manager.analyze(key, digest, saved["run_id"])
+    manager._auto_feedback(path, saved)
     assert start.call_count == 1 and start.call_args.args[0] == key
     context = str(round_messages(key, start.call_args.args[1]))
     assert "private-response" not in context and ENDPOINT not in context

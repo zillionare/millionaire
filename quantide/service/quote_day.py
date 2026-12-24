@@ -248,6 +248,17 @@ def _set_match_stats(state: Row) -> tuple[int, int]:
     return len(passing), len(reviews)
 
 
+def _unit_error(differences: Row) -> bool:
+    """Recognize exact lot/share and yuan/thousand/ten-thousand conversion errors."""
+    for fields in differences.values():
+        for key, scales in (("volume", (100,)), ("amount", (10, 1000, 10000))):
+            if key in fields:
+                small, large = sorted(fields[key])
+                if any(math.isclose(large, small * scale) for scale in scales):
+                    return True
+    return False
+
+
 def reconcile(state: Row, references: dict[str, Row]) -> tuple[str, str]:
     """Only complete traded samples can prove agreement or disagreement."""
     state["differences"] = {}
@@ -258,6 +269,8 @@ def reconcile(state: Row, references: dict[str, Row]) -> tuple[str, str]:
         return "INCONCLUSIVE", issue
     incomplete, waiting = _collect_reviews(state, references)
     state["unverified"] = {**incomplete, **dict.fromkeys(waiting, "历史数据不完整")}
+    if _unit_error(state["differences"]):
+        return "FAIL", f"成交量或成交额存在单位倍数差异，{len(state['unverified'])} 只尚无法核实。"
     if state["unverified"]:
         if state["differences"]:
             return (

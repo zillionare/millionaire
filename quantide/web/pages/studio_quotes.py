@@ -25,7 +25,7 @@ _STATUS = {
     "SCHEDULED": "待开盘",
     "OBSERVING": "采样中",
     "WAITING": "等待历史日线",
-    "PASS": "样本一致",
+    "PASS": "样本通过",
     "REVIEW": "待人工判断",
     "FAIL": "未通过",
     "INCONCLUSIVE": "证据不足",
@@ -126,8 +126,10 @@ def _controls(
     status = state.get("status")
     if running:
         return _form(session_id, digest, "stop", "暂停观察")
-    if status in ACTIVE:
-        return P("观察任务已自动安排，后台服务会继续处理。", cls="text-xs text-gray-600")
+    if status in {"SCHEDULED", "OBSERVING"}:
+        return _form(session_id, digest, "resume", "恢复本次观察", run_id=state["run_id"])
+    if status == "WAITING":
+        return None
     if status == "PASS":
         if state.get("identity") == workshop_choice().get("identity"):
             return P("已选用。重启后台服务后生效，不会中断正在运行的仿真。")
@@ -142,7 +144,12 @@ def _controls(
             consent_text="我已阅读差异并接受风险提示",
         )
     if status == "FAIL":
-        return P("观察未通过，系统会把失败证据交给原 AI 会话分析。", cls="text-xs text-gray-600")
+        note = (
+            "已将失败证据交给原 AI 会话。"
+            if state.get("auto_feedback_sent")
+            else "请查看失败原因。"
+        )
+        return P("观察未通过。" + note, cls="text-xs text-gray-600")
     symbols = ", ".join(state.get("symbols", DEFAULT_SYMBOLS))
     return _form(
         session_id,
@@ -197,13 +204,11 @@ def _match_summary(state: dict[str, Any]) -> Any:
 
 
 def _mismatch(session: dict[str, Any], digest: str, state: dict[str, Any]) -> Any:
-    if state.get("status") not in {"FAIL", "REVIEW"}:
-        return None
-    if state.get("status") == "REVIEW" and not state.get("differences"):
+    if state.get("status") not in {"FAIL", "REVIEW", "PASS"}:
         return None
     if state.get("protocol_failed") and not session["phase"].endswith("中"):
         return _form(
-            session["session_id"], digest, "analyze", "发送给 AI 分析", run_id=state["run_id"]
+            session["session_id"], digest, "analyze", "重试 AI 修复", run_id=state["run_id"]
         )
     if not state.get("differences"):
         return None
@@ -217,7 +222,7 @@ def _mismatch(session: dict[str, Any], digest: str, state: dict[str, Any]) -> An
             id="quote-difference-details",
         ),
         None
-        if state.get("status") == "REVIEW" or session["phase"].endswith("中")
+        if state.get("status") != "FAIL" or session["phase"].endswith("中")
         else _form(
             session["session_id"], digest, "analyze", "重试 AI 修复", run_id=state["run_id"]
         ),

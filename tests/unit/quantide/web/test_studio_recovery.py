@@ -172,15 +172,16 @@ def test_user_right_and_one_phase_for_thread_sidebar_and_repairs(monkeypatch):
 
 
 def test_quote_ui_no_code_review_or_cli_and_no_activation_without_day(monkeypatch):
-    from quantide.service import ai_quote_tools as tools, quote_observation as obs
     from quantide.config.realtime_source import realtime_source
+    from quantide.providers.quote_plan import binding
+    from quantide.service import ai_quote_tools as tools
+    from quantide.service import quote_observation as obs
     from tests.unit.quantide.service.test_quote_workshop import (
-        SOURCE,
         ENDPOINT,
+        SOURCE,
         _references,
         _replay,
     )
-    from quantide.providers.quote_plan import binding
 
     with system_settings_e2e_session() as fixture:
         client = fixture.client
@@ -230,7 +231,7 @@ def test_quote_ui_no_code_review_or_cli_and_no_activation_without_day(monkeypatc
         assert "已选用" in client.get(url + "/panel").text
 
 
-def test_quote_mismatches_return_to_same_session_only_on_explicit_request(monkeypatch):
+def test_manual_comparison_allows_retry_in_same_session_for_unit_error(monkeypatch):
     import json
     import threading
 
@@ -238,7 +239,9 @@ def test_quote_mismatches_return_to_same_session_only_on_explicit_request(monkey
 
     from quantide.config.realtime_source import realtime_source
     from quantide.providers.quote_plan import binding
-    from quantide.service import ai_agent, ai_quote_tools as tools, quote_observation as obs
+    from quantide.service import ai_agent
+    from quantide.service import ai_quote_tools as tools
+    from quantide.service import quote_observation as obs
     from tests.unit.quantide.service.test_ai_workbench import _text_response
     from tests.unit.quantide.service.test_quote_workshop import (
         ENDPOINT,
@@ -288,11 +291,12 @@ def test_quote_mismatches_return_to_same_session_only_on_explicit_request(monkey
         refs = _references()
         refs["000001.SZ"]["volume"] = 43500
         refs["600000.SH"]["close"] = 10.12
-        refs["600009.SH"]["up_limit"] = None
+        refs["600009.SH"]["amount"] = None
         monkeypatch.setattr(obs, "history", lambda d, s: refs)
         client.post(route, data={**send, "action": "compare"})
         html = client.get(url + "/panel").text
-        assert "发送给 AI 分析" in html and "下次启动使用此行情源" not in html
+        assert "重试 AI 修复" in html and "下次启动使用此行情源" not in html
+        assert "确认接入并保留风险提示" not in html
         assert "成交量（手） 435.0/43500" in html and "收盘价 10.1/10.12" in html
         assert "1 只尚无法核实" in html
         client.post(route, data={**send, "run_id": "old"})
@@ -308,7 +312,7 @@ def test_quote_mismatches_return_to_same_session_only_on_explicit_request(monkey
             assert "000001.SZ：volume 435.0/43500" in prompt
             assert "容差" in prompt and "当前方案" in requests[0]["messages"][0]["content"]
             assert all(x not in str(requests) for x in (ENDPOINT, FORM["api_key"], "fake_data"))
-            assert "发送给 AI 分析" not in client.get(url + "/panel").text
+            assert "重试 AI 修复" not in client.get(url + "/panel").text
             client.post(route, data=send)
             assert ai_agent._ROUND_THREADS[key] is worker and ai_agent.is_session_running(key)
         finally:
@@ -321,16 +325,18 @@ def test_quote_mismatches_return_to_same_session_only_on_explicit_request(monkey
         assert realtime_source() == before
 
 
-def test_wire_repair_button_runs_replay_before_offering_new_observation(monkeypatch):
+def test_wire_sync_automatically_repairs_replays_and_schedules_observation(monkeypatch):
     import json
     import threading
 
     import httpx
 
     from quantide.providers import quote_transport
-    from quantide.service import ai_agent, ai_quote_tools, quote_observation as obs
+    from quantide.service import ai_agent, ai_quote_tools
+    from quantide.service import quote_observation as obs
+    from quantide.web.pages import studio_quotes
     from tests.unit.quantide.service.test_ai_workbench import _tool_response
-    from tests.unit.quantide.service.test_quote_replay import PATCH
+    from tests.unit.quantide.service.test_quote_replay import UNIT_PATCH
     from tests.unit.quantide.service.test_source_harness import simulate_day, write_wire
 
     received, release = threading.Event(), threading.Event()
@@ -338,7 +344,7 @@ def test_wire_repair_button_runs_replay_before_offering_new_observation(monkeypa
     def model(request):
         received.set()
         release.wait(5)
-        return _tool_response([("write_quote_plan", {"plan": json.dumps(PATCH)})])
+        return _tool_response([("write_quote_plan", {"plan": json.dumps(UNIT_PATCH)})])
 
     def buttons(html):
         return {b.text_content().strip() for b in lxml.html.fromstring(html).xpath("//button")}
@@ -350,27 +356,37 @@ def test_wire_repair_button_runs_replay_before_offering_new_observation(monkeypa
         provider = "quote_" + key
         update_session(key, active_factor_id=provider)
         url = f"/factors/studio/sessions/{key}"
-        with monkeypatch.context() as patch:
-            digest = write_wire(patch, provider)
-            simulate_day(patch, obs.Observation(), provider, digest, mismatch=True)
+        monkeypatch.setitem(ai_agent._TRANSPORTS, key, httpx.MockTransport(model))
+        monkeypatch.setattr(obs, "observation", obs.Observation())
+        monkeypatch.setattr(studio_quotes, "observation", obs.observation)
+        monkeypatch.setattr(obs.observation, "_start", lambda p, src, state: obs._save(p, state))
+        digest = write_wire(monkeypatch, provider)
+        manager = obs.Observation()
+        simulate_day(monkeypatch, manager, provider, digest, mismatch="units", feedback=True)
         path = ai_quote_tools.draft_path(provider)
         state = obs.report(path, path.read_text())
-        monkeypatch.setitem(ai_agent._TRANSPORTS, key, httpx.MockTransport(model))
         network = Mock(side_effect=AssertionError("unexpected quote request"))
         monkeypatch.setattr(quote_transport, "_get", network)
-        panel = client.get(url + "/panel").text
-        assert "首次接收 09:25:00" in panel and f"已留存 {state['frames']} 批" in panel
-        assert "发送给 AI 分析" in buttons(panel) and "private-marker" not in panel
-        send = dict(action="analyze", fingerprint=digest, run_id=state["run_id"])
         try:
-            result = client.post(url + "/observation", data=send, follow_redirects=False)
-            assert result.status_code == 303 and received.wait(5)
+            assert received.wait(5) and state["auto_feedback_sent"]
             panel = client.get(url + "/panel").text
-            assert "发送给 AI 分析" not in buttons(panel) and "安排一日观察" not in buttons(panel)
+            assert "首次接收 09:25:00" in panel and f"已留存 {state['frames']} 批" in panel
+            assert "private-marker" not in panel and "重试 AI 修复" not in buttons(panel)
+            assert "安排一日观察" not in buttons(panel)
         finally:
             release.set()
             if thread := ai_agent._ROUND_THREADS.get(key):
                 thread.join(5)
         panel = client.get(url + "/panel").text
-        assert "与原交易日未复权日线一致" in panel and "安排一日观察" in buttons(panel)
+        assert "与原交易日未复权日线一致" in panel and "安排一日观察" not in buttons(panel)
+        repaired = obs.report(path, path.read_text())
+        assert repaired["status"] == "SCHEDULED" and repaired["run_id"] != state["run_id"]
         assert "下次启动使用此行情源" not in buttons(panel) and not network.called
+        assert "恢复本次观察" in buttons(panel)
+        start = Mock()
+        monkeypatch.setattr(obs.observation, "_start", start)
+        form = dict(action="resume", fingerprint=repaired["fingerprint"])
+        client.post(url + "/observation", data={**form, "run_id": state["run_id"]})
+        start.assert_not_called()
+        client.post(url + "/observation", data={**form, "run_id": repaired["run_id"]})
+        start.assert_called_once_with(path, path.read_text(), repaired)

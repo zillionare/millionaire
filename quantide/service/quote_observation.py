@@ -398,7 +398,7 @@ class Observation:
                 self.request(key, digest, action, symbols, endpoint, run_id, authorized=authorized)
 
     def analyze(self, session_id: str, digest: str, run_id: str) -> None:
-        """Send the displayed batch to the original session only on explicit request."""
+        """Bind automatic feedback and manual retries to the original observation."""
         from quantide.service.ai_agent import start_agent_round
         from quantide.service.ai_assistant import load_ai_assistant_config
 
@@ -461,7 +461,11 @@ class Observation:
                 state = _new_state(digest, symbols, feed.endpoint)
                 state["previous"] = previous
                 state["identity"] = binding(source, feed.endpoint)
-            elif action != "resume" or state.get("status") not in ACTIVE:
+            elif (
+                action != "resume"
+                or state.get("status") not in ACTIVE
+                or (run_id and run_id != state.get("run_id"))
+            ):
                 raise ValueError("任务状态已经改变，请刷新会话。")
             self._start(path, source, state)
 
@@ -482,6 +486,12 @@ class Observation:
         except Exception:
             state.update(status="INCONCLUSIVE", message="观察中断，请检查草稿、日历和数据目录。")
         _save(path, state)
+        if state.get("protocol_failed") and not self._stop.is_set():
+            # A decoder failure ends sampling before the daily sync event.
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+                self._auto_feedback(path, state)
 
     def _loop(self, path: Path, source: str, state: Row) -> None:
         feed = _bound_feed(source, state)
@@ -564,8 +574,6 @@ def observation_context(provider_id: str) -> str:
     state = report(path, path.read_text(encoding="utf-8"))
     if not state:
         return "尚无当日对照证据；离线样例通过不等于行情可用。"
-    if state.get("differences"):
-        return f"最近一次观察记录：{state['day']} FAIL，样本不一致。以本轮用户发送的差异为准。"
     return f"最近一次观察记录：{state['day']} {state['status']} {state['message']}"
 
 
