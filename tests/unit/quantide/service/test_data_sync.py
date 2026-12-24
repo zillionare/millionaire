@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import datetime
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from quantide.service.data_sync import (
     DataSyncService,
@@ -41,24 +42,33 @@ def test_sync_params_round_trip():
 def test_lower_background_priority_is_best_effort_and_once(monkeypatch):
     import quantide.service.data_sync as module
 
-    calls: list[int] = []
-    monkeypatch.setattr(module.os, "name", "posix", raising=False)
-    monkeypatch.setattr(module.os, "nice", lambda value: calls.append(value) or 5)
+    nice = Mock(return_value=5)
+    monkeypatch.setattr(module, "os", SimpleNamespace(name="posix", nice=nice))
     monkeypatch.setattr(module, "_BACKGROUND_PRIORITY_APPLIED", False)
 
     assert _lower_background_priority() is True
     assert _lower_background_priority() is True
-    assert calls == [5]
+    nice.assert_called_once_with(5)
 
 
 def test_lower_background_priority_ignores_permission_error(monkeypatch):
     import quantide.service.data_sync as module
 
-    monkeypatch.setattr(module.os, "name", "posix", raising=False)
-    monkeypatch.setattr(module.os, "nice", lambda _value: (_ for _ in ()).throw(PermissionError()))
+    nice = Mock(side_effect=PermissionError)
+    monkeypatch.setattr(module, "os", SimpleNamespace(name="posix", nice=nice))
     monkeypatch.setattr(module, "_BACKGROUND_PRIORITY_APPLIED", False)
 
     assert _lower_background_priority() is False
+    nice.assert_called_once_with(5)
+
+
+def test_windows_background_priority_does_not_require_nice(monkeypatch):
+    import quantide.service.data_sync as module
+
+    monkeypatch.setattr(module, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(module, "_BACKGROUND_PRIORITY_APPLIED", False)
+    assert _lower_background_priority() is False
+    assert not module._BACKGROUND_PRIORITY_APPLIED
 
 
 def test_task_lifecycle_is_persisted(db):

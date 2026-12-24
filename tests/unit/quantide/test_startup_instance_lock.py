@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from quantide.migrations import initialize_v1_profile
+from quantide.migrations.initialize import INSTANCE_LOCK_NAME, PROFILE_LOCK_NAME
 
 _REPO = Path(__file__).resolve().parents[4]
 
@@ -85,15 +86,14 @@ def _tree(root: Path) -> dict[str, tuple[str, str]]:
         if item.is_symlink():
             snapshot[key] = ("link", str(item.readlink()))
         elif item.is_file():
-            try:
-                digest = hashlib.sha256(item.read_bytes()).hexdigest()
-            except PermissionError:
-                if os.name != "nt":
-                    raise
+            # Windows byte-range locks block read_bytes even on an empty file.
+            # Compare empty lock identity and mtime before and during ownership.
+            if key in {INSTANCE_LOCK_NAME, PROFILE_LOCK_NAME}:
                 info = item.stat()
-                snapshot[key] = ("locked", f"{info.st_size}:{info.st_mtime_ns}")
-            else:
-                snapshot[key] = ("file", digest)
+                if info.st_size == 0:
+                    snapshot[key] = ("empty-lock", f"{info.st_ino}:{info.st_mtime_ns}")
+                    continue
+            snapshot[key] = ("file", hashlib.sha256(item.read_bytes()).hexdigest())
         else:
             snapshot[key] = ("dir", "")
     return snapshot
