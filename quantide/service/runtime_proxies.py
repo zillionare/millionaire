@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+from dataclasses import replace
 from typing import Any, Protocol, cast
 
 from quantide.core.enums import FrameType
@@ -197,6 +198,16 @@ class NextOpenBrokerProxy:
 
     def __getattr__(self, item: str) -> Any:
         return getattr(self._broker, item)
+
+    @property
+    def positions(self) -> Any:
+        """Project T+1 availability only for planning daily shadow orders."""
+        from quantide.service.shadow_broker import ShadowBroker
+
+        holdings = self._broker.positions
+        if not isinstance(self._broker, ShadowBroker):
+            return holdings
+        return {asset: replace(pos, avail=pos.shares) for asset, pos in holdings.items()}
 
     def _target_date(self) -> datetime.date:
         try:

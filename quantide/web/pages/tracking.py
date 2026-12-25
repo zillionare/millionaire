@@ -112,13 +112,16 @@ def _current_shadow_section(runtime_id: str) -> Any:
     ]
     if not rows:
         rows = [Tr(Td("暂无持仓", colspan=3, cls="text-center text-gray-500"))]
-    quote_at = str(state.get("last_quote_at") or "") or "尚未收到实时估值"
+    quote_at = str(state.get("last_quote_at") or "")
+    mark = f"行情时间 {quote_at}" if quote_at else "尚未收到实时估值"
+    if not quote_at and tracking_store.latest_daily(runtime_id, "dry_run"):
+        mark = "按模拟成交价记账，盘后日线校正见净值对照"
     return Div(
         H2("当前影子账户", cls="mt-6 text-base font-semibold text-gray-900"),
         Div(
             Span(f"净值 {float(state.get('nav') or state.get('cash') or 0):,.2f}"),
             Span(f"现金 {float(state.get('cash') or 0):,.2f}"),
-            Span(f"行情时间 {quote_at}"),
+            Span(mark),
             cls="flex flex-wrap gap-4 text-xs text-gray-600",
         ),
         Table(

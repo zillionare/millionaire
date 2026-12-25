@@ -162,6 +162,7 @@ _QUOTA_WORDS = (
     "次数已用完",
 )
 _RATE_WORDS = (
+    "baostock 黑名单",
     "频率",
     "频次",
     "限流",

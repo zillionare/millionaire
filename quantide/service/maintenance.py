@@ -192,7 +192,7 @@ def _run_backfill_windows(
             completed += 1
         elif outcome == "skip":
             skipped += 1
-        elif window.phase == "minute" and outcome.startswith("transient:"):
+        elif window.phase == "minute" and outcome.startswith(("transient:", "rate_limited:")):
             # A minute publisher outage must not strand independent daily history.
             paused = outcome
         elif window.phase == "gap_retry" and outcome.startswith("missing_adj_factor:"):

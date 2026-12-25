@@ -566,6 +566,11 @@ class StrategyTaskManager:
         shadow = tracking_store.latest_daily(runtime.runtime_id, "dry_run")
         if not actual or not shadow:
             return
+        # The account keeps uncorrected execution cash. The daily comparison may
+        # already include the prior correction after a retry or service restart.
+        state = tracking_store.get_shadow_state(runtime.runtime_id)
+        if state and str(state.get("last_quote_at") or "")[:10] <= day.isoformat():
+            shadow = dict(shadow, cash=state["cash"])
         rows = (actual, shadow)
         # A delayed replay must leave a gap, never revalue yesterday's positions as today.
         if any(row["date"] != day.isoformat() for row in rows):

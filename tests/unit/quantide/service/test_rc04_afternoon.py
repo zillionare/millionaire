@@ -161,3 +161,85 @@ def test_offline_minute_source_does_not_block_daily_history(monkeypatch):
     result = maintenance._run_backfill_windows([daily], deadline=_time(17, 25))
     assert result[0] == 0 and result[-1].startswith("daily_due")
     assert run.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_shadow_plans_exit_for_next_open_but_today_shares_are_locked(tmp_path, monkeypatch):
+    from quantide.service.runtime_proxies import NextOpenBrokerProxy
+    from quantide.service.shadow_broker import ShadowBroker
+    from quantide.strategies.example.lightgbm_1d import LightGBM1DStrategy
+
+    day = dt.date(2026, 12, 25)
+    target = dt.date(2026, 12, 28)
+    monkeypatch.setattr("quantide.service.runtime_proxies.calendar.day_shift", lambda *_: target)
+    store = TrackingStore(tmp_path / "orders.db")
+    broker = ShadowBroker(
+        portfolio_id="p",
+        principal=100000,
+        config={"fill_mode": "next_open"},
+        trade_date=day,
+        cash=20000,
+        positions=[dict(asset="600000.SH", shares=4000, avail=0, price=20, mv=80000)],
+    )
+    broker._price_cache["600000.SH"] = 20
+    proxy = NextOpenBrokerProxy(
+        broker,
+        runtime_id="r:shadow",
+        portfolio_id="p",
+        strategy_id="s:shadow",
+        signal_date=day,
+        store=store,
+    )
+    strategy = LightGBM1DStrategy(proxy, {"top_k": 1})
+    ranked = [
+        dict(asset="000001.SZ", name="A", rank=1, ml_score=1, kline_pattern="", signal_reason="")
+    ]
+    for _ in range(2):
+        when = dt.datetime.combine(day, dt.time(15))
+        sold = await strategy._sell_non_targets(proxy.positions, {"000001.SZ"}, when)
+        await strategy._buy_target_candidates(ranked, sold, when)
+    orders = store.list_next_open_intents(runtime_id="r:shadow", target_date=target)
+    assert sorted((order["method"], order["args"]) for order in orders) == [
+        ("buy_amount", ["000001.SZ", 19600.0]),
+        ("sell", ["600000.SH", 4000]),
+    ]
+    assert all(order["target_date"] == target.isoformat() for order in orders)
+    assert broker.positions["600000.SH"].avail == 0
+    assert not broker.trades
+
+
+def test_baostock_freeze_has_actionable_status():
+    from quantide.data.fetchers.budget import DataSourceErrorKind, classify_source_error
+    from quantide.web.pages.system.minute_jobs import minute_result
+
+    error = "BaoStock 黑名单冻结/冷却期至 2026-12-26T00:55:43"
+    assert classify_source_error(error) == DataSourceErrorKind.RATE_LIMITED
+    assert "冷却期间暂停请求" in minute_result(dict(status="failed", error=error))
+
+
+def test_repeated_close_uses_uncorrected_shadow_cash(tmp_path, monkeypatch):
+    from quantide.service import strategy_tasks as tasks
+
+    day = dt.date(2026, 12, 25)
+    store = TrackingStore(tmp_path / "close.db")
+    monkeypatch.setattr(tasks, "tracking_store", store)
+    monkeypatch.setattr(tasks, "_record_close_event", Mock())
+    monkeypatch.setattr(tasks, "_close_bars", lambda *_: {"600000.SH": {"open": 10, "close": 11}})
+    runtime = SimpleNamespace(runtime_id="r", portfolio_id="p", config={"fill_mode": "next_open"})
+    rows = dict(
+        runtime_id="r",
+        portfolio_id="p",
+        day=day,
+        nav=1000,
+        cash=900,
+        market_value=100,
+        trades=[dict(asset="600000.SH", price=10.2, shares=10, side=1)],
+        positions=[dict(asset="600000.SH", shares=10)],
+    )
+    store.save_shadow_state("r", "p", cash=900, positions=rows["positions"])
+    store.save_daily(**rows, source="dry_run")
+    manager = tasks.StrategyTaskManager()
+    for _ in range(2):
+        store.save_daily(**rows, source="actual")
+        manager._reconcile_close(runtime, day)
+        assert store.latest_daily("r", "dry_run")["nav"] == pytest.approx(1012)
