@@ -100,6 +100,19 @@ def _recorded_reserve(order: Order) -> float | None:
     return reserved if reserved > 0 else None
 
 
+def affordable_lot(budget: float, price: float, fee: Callable[[float], float]) -> int:
+    """Largest whole lot covering both notional and fees, including minimum commission."""
+    low, high = 0, int(budget / price / 100)
+    while low < high:
+        mid = (low + high + 1) // 2
+        amount = mid * 100 * price
+        if amount + fee(amount) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return low * 100
+
+
 def reservation_amount(order: Order, fee: Callable[[float], float]) -> float:
     """Return the cash this buy order reserves, measured on the remaining shares.
 

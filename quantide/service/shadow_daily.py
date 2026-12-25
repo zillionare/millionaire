@@ -24,12 +24,28 @@ class DailyReplay:
         self.results: dict[str, str] = {}
         self.run = store.get_run(runtime.runtime_id) or {}
 
+        self.filled = store.processed_shadow_orders(runtime.runtime_id, day)
+
+    def opening_state(self) -> dict[str, Any] | None:
+        """Rebuild from pre-open balances, never settle today's purchases twice."""
+        rid = self.runtime.runtime_id
+        basis = self.store.open_basis(rid, self.day)
+        if basis:
+            return basis
+        if not self.filled:
+            return self.store.get_shadow_state(rid) or {}
+        # Upgrades can encounter fills from before the opening checkpoint existed.
+        previous = self.store.latest_daily(rid, "dry_run")
+        if previous and previous["date"] == self.run.get("last_tracking_date"):
+            return previous
+        return None
+
     def enqueue_next_open_intent(self, **kwargs: Any) -> None:
         """Buffer the next decision until its account snapshot can commit."""
         self.outgoing.append(kwargs)
 
     def execute_open(self, broker: ShadowBroker) -> bool:
-        rows = self.store.list_next_open_intents(
+        rows = self.filled + self.store.list_next_open_intents(
             runtime_id=f"{self.runtime.runtime_id}:shadow", target_date=self.day
         )
         if not broker.has_daily_bar():
@@ -49,9 +65,13 @@ class DailyReplay:
             args, kwargs = stamp_submit_time(tuple(row["args"]), row["kwargs"], opening)
             try:
                 result = asyncio.run(getattr(broker, row["method"])(*args, **kwargs))
-                self.results[row["intent_id"]] = "" if result.qt_oid else "开盘未成交"
+                error = "" if result.qt_oid else "开盘未成交"
             except TradeError as exc:
-                self.results[row["intent_id"]] = str(exc)
+                error = str(exc)
+            if row["status"] == "pending":
+                self.results[row["intent_id"]] = error
+            elif error:
+                return False
         return True
 
     @staticmethod
@@ -94,3 +114,49 @@ class DailyReplay:
             gaps = [gap for gap in current.get("gap_dates", []) if gap != day]
             tx.update_run(rid, last_tracking_date=day, gap_dates=gaps)
         return result
+
+
+def process_open_orders(
+    rows: list[dict[str, Any]], broker: ShadowBroker, current: dt.datetime, tx: TrackingStore
+) -> int:
+    """Claim and simulate the morning shadow queue in a single transaction."""
+    processed = 0
+    for pending in rows:
+        row = tx.claim_next_open_intent(pending["intent_id"])
+        if row is None:
+            continue
+        kwargs = dict(row.get("kwargs") or {})
+        kwargs["order_time"] = current
+        try:
+            result = asyncio.run(getattr(broker, row["method"])(*(row.get("args") or []), **kwargs))
+        except Exception as exc:
+            tx.mark_next_open_intent(row["intent_id"], status="failed", error=str(exc))
+            continue
+        if not getattr(result, "qt_oid", ""):
+            tx.mark_next_open_intent(row["intent_id"], status="failed", error="开盘未成交")
+            continue
+        tx.mark_next_open_intent(row["intent_id"], status="processed")
+        processed += 1
+    return processed
+
+
+def save_open_state(
+    runtime_id: str,
+    runtime: Any,
+    state: dict[str, Any],
+    broker: ShadowBroker,
+    current: dt.datetime,
+    tx: TrackingStore,
+) -> None:
+    """Persist a provisional live valuation without consuming the close replay."""
+    positions = position_snapshots(broker)
+    tx.save_shadow_state(
+        runtime_id,
+        runtime.portfolio_id,
+        cash=broker.cash,
+        positions=positions,
+        last_bar_slot=str(state.get("last_bar_slot") or ""),
+        market_value=broker.total_assets - broker.cash,
+        nav=broker.total_assets,
+        last_quote_at=current.isoformat(timespec="seconds"),
+    )

@@ -19,6 +19,7 @@ from quantide.data.models import Asset, Position, Trade
 from quantide.data.models.daily_bars import daily_bars
 from quantide.service.backtest_options import resolve_execution_for_interval
 from quantide.service.bar_views import HistBarView
+from quantide.service.paper_support import affordable_lot
 
 
 def _config_float(config: dict[str, Any], key: str, default: float) -> float:
@@ -508,8 +509,7 @@ class ShadowBroker:
         est_price = self._order_size_price(asset, price)
         if est_price <= 0:
             return ExecutionResult.empty()
-        shares = int(float(amount) / (est_price * (1 + self._commission + self._transfer_fee)))
-        shares = int(shares // 100) * 100
+        shares = affordable_lot(amount, est_price, lambda value: self._fee(value, OrderSide.BUY))
         if shares <= 0:
             return ExecutionResult.empty()
         return await self.buy(asset, shares, price=price, order_time=order_time)

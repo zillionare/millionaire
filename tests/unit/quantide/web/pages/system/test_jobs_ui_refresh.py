@@ -53,7 +53,9 @@ def oneoff_task(db):
 
 
 def test_renamed_jobs_use_new_names_and_old_names_absent(db):
-    html = to_xml(jobs_mod._build_jobs_table([jobs_mod._get_job_status(j) for j in jobs_mod.PREDEFINED_JOBS]))
+    html = to_xml(
+        jobs_mod._build_jobs_table([jobs_mod._get_job_status(j) for j in jobs_mod.PREDEFINED_JOBS])
+    )
     for name in NEW_NAMES:
         assert name in html
     for old in OLD_NAMES:
@@ -65,7 +67,11 @@ def test_renamed_jobs_use_new_names_and_old_names_absent(db):
 def test_job_names_have_hover_tooltips_and_keep_description_column(db, status):
     status["minute30_running"] = False
     table = jobs_mod._build_jobs_table(
-        [jobs_mod._get_job_status(j) for j in jobs_mod.PREDEFINED_JOBS if j not in jobs_mod.HIDDEN_JOB_IDS]
+        [
+            jobs_mod._get_job_status(j)
+            for j in jobs_mod.PREDEFINED_JOBS
+            if j not in jobs_mod.HIDDEN_JOB_IDS
+        ]
     )
     soup = BeautifulSoup(to_xml(table), "html.parser")
     titles = {
@@ -89,7 +95,9 @@ def test_job_names_have_hover_tooltips_and_keep_description_column(db, status):
 
 def test_market_snapshot_is_not_listed_or_linked(db, status):
     status["minute30_running"] = False
-    html = to_xml(jobs_mod._build_jobs_table([jobs_mod._get_job_status(j) for j in jobs_mod.PREDEFINED_JOBS]))
+    html = to_xml(
+        jobs_mod._build_jobs_table([jobs_mod._get_job_status(j) for j in jobs_mod.PREDEFINED_JOBS])
+    )
     assert "market_snapshot" not in html
     assert "行情快照" not in html
     # Still registered for the scheduler and maintenance path.
@@ -113,15 +121,17 @@ def test_legacy_history_names_map_to_new_display_names_without_db_write(db):
         ("daily_snapshot", "日终快照", "资产快照"),
     ):
         record = jobs_mod.JobHistoryRecord(
-            job_id=job_id, job_name=old_name, executed_at=executed_at, status="success", message="ok"
+            job_id=job_id,
+            job_name=old_name,
+            executed_at=executed_at,
+            status="success",
+            message="ok",
         )
         db["job_history"].insert(record.to_dict())
         try:
             latest = jobs_mod._get_job_history(job_id, limit=1)[0]
             assert latest.job_name == new_name
-            stored = list(
-                db["job_history"].rows_where("id = ?", [record.id])
-            )[0]["job_name"]
+            stored = list(db["job_history"].rows_where("id = ?", [record.id]))[0]["job_name"]
             assert stored == old_name
         finally:
             db.execute("DELETE FROM job_history WHERE id = ?", [record.id])
@@ -173,7 +183,9 @@ def test_job_lock_held_renders_disabled_running_button(status):
     status["minute30_running"] = False
     assert lock.acquire(blocking=False)
     try:
-        soup = BeautifulSoup(to_xml(jobs_mod._sync_button("calendar_sync", "交易日历同步")), "html.parser")
+        soup = BeautifulSoup(
+            to_xml(jobs_mod._sync_button("calendar_sync", "交易日历同步")), "html.parser"
+        )
     finally:
         lock.release()
     assert soup.find("form") is None
@@ -199,4 +211,18 @@ def test_minute30_failed_or_other_origin_task_keeps_action(oneoff_task, status):
     create(status="failed")
     assert "已完成" not in to_xml(jobs_mod._minute_row())
     create(origin="wizard_background")
+    assert "已完成" not in to_xml(jobs_mod._minute_row())
+
+
+def test_scheduled_minute_download_has_live_progress(oneoff_task, status):
+    service, create = oneoff_task
+    status.update(minute30_running=False)
+    task_id = create(origin="minute30_maintenance", status="running")
+    service._update_task(task_id, progress=30, message="分钟回补 300/1000")
+    panel = BeautifulSoup(to_xml(jobs_mod._build_detail_panel("minute30")), "html.parser")
+    assert panel.find(attrs={"hx-get": "/system/jobs/detail/minute30"})["hx-trigger"] == "every 2s"
+    assert "300/1000" in panel.get_text() and "运行中" in panel.get_text()
+    assert "立即同步" not in panel.get_text()
+    assert "立即同步" not in to_xml(jobs_mod._minute_row())
+    service._update_task(task_id, status="done")
     assert "已完成" not in to_xml(jobs_mod._minute_row())

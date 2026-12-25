@@ -24,7 +24,8 @@ from quantide.core.ports.broker import ExecutionResult
 from quantide.data.models import Asset, Order, Position, Trade
 from quantide.data.models.base import new_uuid_id
 from quantide.data.sqlite import db
-from quantide.service.paper_support import reserved_cash
+from quantide.service.paper_open import opening_quote
+from quantide.service.paper_support import affordable_lot, reserved_cash
 
 _IMMEDIATE_FILL_TIMINGS = {"", "close", "cheat_on_close", "auction_close", "auction"}
 _PAPER_ORDER_NOOP_OPTIONS = {"strategy_id"}
@@ -358,6 +359,10 @@ class PaperOrders:
             成交结果
         """
         _validate_paper_order_options(kwargs)
+        if opening_quote(asset):
+            return await self.buy_amount(
+                asset, self.total_assets * percent, price, order_time, timeout, **kwargs
+            )
         # 计算数量
         quote = self._get_quote(asset) or {}
         if not quote:
@@ -414,7 +419,11 @@ class PaperOrders:
         if p <= 0:
             return ExecutionResult.empty()
 
-        shares = int(amount / p / 100) * 100
+        shares = (
+            affordable_lot(amount, p, lambda value: self._calculate_fee(value, OrderSide.BUY))
+            if opening_quote(asset)
+            else int(amount / p / 100) * 100
+        )
         if shares == 0:
             return ExecutionResult.empty()
 

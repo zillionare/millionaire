@@ -24,9 +24,7 @@ def test_attach_and_detach_registers_two_jobs(tmp_path, monkeypatch):
     fake_scheduler = MagicMock()
     monkeypatch.setattr(module.scheduler, "_scheduler", fake_scheduler)
     added = []
-    monkeypatch.setattr(
-        module.scheduler, "add_job", lambda *args, **kwargs: added.append(kwargs)
-    )
+    monkeypatch.setattr(module.scheduler, "add_job", lambda *args, **kwargs: added.append(kwargs))
     manager = StrategyTaskManager()
     runtime = SimpleNamespace(
         runtime_id="paper:p1:Demo-1",
@@ -55,9 +53,7 @@ def test_attach_ignores_backtest_runtime(tmp_path, monkeypatch):
 
     monkeypatch.setattr(module, "tracking_store", TrackingStore(tmp_path / "t.db"))
     added = []
-    monkeypatch.setattr(
-        module.scheduler, "add_job", lambda *args, **kwargs: added.append(kwargs)
-    )
+    monkeypatch.setattr(module.scheduler, "add_job", lambda *args, **kwargs: added.append(kwargs))
     manager = StrategyTaskManager()
     manager.attach(
         SimpleNamespace(
@@ -81,9 +77,7 @@ def test_sync_completion_drives_eod_shadow_pass(tmp_path, monkeypatch):
     manager = StrategyTaskManager()
     manager._attached.add("paper:one")
     monkeypatch.setattr(module, "market_now", lambda: datetime.datetime(2026, 6, 1, 18, 45))
-    monkeypatch.setattr(
-        module.calendar, "is_trade_day", lambda now: str(now)[:10] == "2026-06-01"
-    )
+    monkeypatch.setattr(module.calendar, "is_trade_day", lambda now: str(now)[:10] == "2026-06-01")
     run = MagicMock()
     monkeypatch.setattr(manager, "run_eod", run)
 
@@ -103,8 +97,8 @@ def test_run_shadow_writes_daily_snapshot(tmp_path, monkeypatch):
     import polars as pl
 
     import quantide.service.shadow_broker as shadow_module
-    import quantide.service.strategy_tasks as module
     import quantide.service.strategy_runtime as runtime_module
+    import quantide.service.strategy_tasks as module
     from quantide.service.discovery import strategy_loader
 
     class _Bars:
@@ -176,19 +170,18 @@ def test_run_shadow_writes_daily_snapshot(tmp_path, monkeypatch):
     assert rows[0]["trades"]
 
 
-@pytest.mark.parametrize(
-    "fill_config", [{"fill_timing": "next_open"}, {"fill_mode": "next_open"}]
-)
+@pytest.mark.parametrize("fill_config", [{"fill_timing": "next_open"}, {"fill_mode": "next_open"}])
+@pytest.mark.parametrize("live_open", [False, True])
 def test_next_open_shadow_queues_then_fills_at_target_open(
-    tmp_path, monkeypatch, fill_config
+    tmp_path, monkeypatch, fill_config, live_open
 ):
     import datetime
 
     import polars as pl
 
     import quantide.service.shadow_broker as shadow_module
-    import quantide.service.strategy_tasks as module
     import quantide.service.strategy_runtime as runtime_module
+    import quantide.service.strategy_tasks as module
     from quantide.service.discovery import strategy_loader
 
     class _Bars:
@@ -248,12 +241,29 @@ def test_next_open_shadow_queues_then_fills_at_target_open(
     assert pending[0]["status"] == "pending"
 
     target = datetime.date(2026, 10, 28)
+    if live_open:
+        runtime.broker = SimpleNamespace(
+            opening_snapshot=lambda *_: SimpleNamespace(open=20.0, price=20.5),
+            _get_price_limits=lambda _: (18.0, 22.0),
+        )
+        monkeypatch.setattr(manager, "_runtime", lambda _: runtime)
+        stamp = datetime.datetime.combine(target, datetime.time(9, 30, 30))
+        assert manager.run_shadow_next_open("paper:p1", stamp) == 1
+        assert manager.run_shadow_next_open("paper:p1", stamp) == 0
+        provisional = store.get_shadow_state("paper:p1")
+        assert provisional["positions"][0]["shares"] == 400
+        assert provisional["positions"][0]["avail"] == 0
     assert manager._run_shadow(runtime, target) is not None
-    assert store.list_next_open_intents(runtime_id="paper:p1:shadow",target_date=target) == []
+    assert store.list_next_open_intents(runtime_id="paper:p1:shadow", target_date=target) == []
     state = store.get_shadow_state("paper:p1")
     assert state is not None and state["cash"] < 100000.0
     rows = store.list_daily(runtime_id="paper:p1", source="dry_run")
     assert rows[-1]["trades"][0]["price"] == 20.0
+    assert len(rows[-1]["trades"]) == 1
+    if live_open:
+        assert state["cash"] == provisional["cash"]
+        assert state["positions"][0]["shares"] == 400
+        assert state["positions"][0]["avail"] == 0
 
 
 def test_attach_30m_registers_intraday_job(tmp_path, monkeypatch):
@@ -262,9 +272,7 @@ def test_attach_30m_registers_intraday_job(tmp_path, monkeypatch):
     store = TrackingStore(tmp_path / "track-30m.db")
     monkeypatch.setattr(module, "tracking_store", store)
     added = []
-    monkeypatch.setattr(
-        module.scheduler, "add_job", lambda *args, **kwargs: added.append(kwargs)
-    )
+    monkeypatch.setattr(module.scheduler, "add_job", lambda *args, **kwargs: added.append(kwargs))
     monkeypatch.setattr(module.scheduler.scheduler, "get_job", lambda _: None)
     manager = StrategyTaskManager()
     runtime = SimpleNamespace(
@@ -298,9 +306,7 @@ def test_30m_eod_writes_daily_summary_from_bars(tmp_path, monkeypatch):
     store = TrackingStore(tmp_path / "track-summary.db")
     monkeypatch.setattr(module, "tracking_store", store)
     day = datetime.date(2026, 10, 27)
-    store.ensure_run(
-        "paper:p1", "p1", start_date=day, fill_timing="next_open", bar_interval="30m"
-    )
+    store.ensure_run("paper:p1", "p1", start_date=day, fill_timing="next_open", bar_interval="30m")
     for hour, minute, nav in ((14, 30, 100100.0), (15, 0, 100200.0)):
         store.save_bar(
             runtime_id="paper:p1",
@@ -427,8 +433,8 @@ async def test_attach_after_0925_in_active_loop_executes_next_open_once(tmp_path
     monkeypatch.setattr(
         task_mgr,
         "_runtime",
-        lambda rid: runtime if rid == "paper:p1:s1" else (
-            other_runtime if rid == "paper:p2:s2" else None
+        lambda rid: (
+            runtime if rid == "paper:p1:s1" else (other_runtime if rid == "paper:p2:s2" else None)
         ),
     )
 
@@ -463,7 +469,9 @@ async def test_run_next_open_in_active_loop_surfaces_failure_and_cleans_on_shutd
     async def _explode(_runtime_id, _now=None):
         raise RuntimeError("broker gateway unreachable")
 
-    monkeypatch.setattr(runtime_module.strategy_runtime_manager, "process_next_open_intents", _explode)
+    monkeypatch.setattr(
+        runtime_module.strategy_runtime_manager, "process_next_open_intents", _explode
+    )
     task_mgr = StrategyTaskManager()
     monkeypatch.setattr(
         task_mgr,
@@ -488,7 +496,9 @@ async def test_run_next_open_in_active_loop_surfaces_failure_and_cleans_on_shutd
         await gate.wait()
         return 0
 
-    monkeypatch.setattr(runtime_module.strategy_runtime_manager, "process_next_open_intents", _blocked)
+    monkeypatch.setattr(
+        runtime_module.strategy_runtime_manager, "process_next_open_intents", _blocked
+    )
     task2 = task_mgr.run_next_open("paper:p1:stop", datetime.datetime(2026, 10, 28, 10, 0))
     assert task2 is not None
     await started.wait()
@@ -537,7 +547,9 @@ def test_run_next_open_cron_sync_path_drains_intents(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime_module, "strategy_runtime_manager", mgr)
 
     task_mgr = StrategyTaskManager()
-    monkeypatch.setattr(task_mgr, "_runtime", lambda rid: runtime if rid == "paper:p1:cron" else None)
+    monkeypatch.setattr(
+        task_mgr, "_runtime", lambda rid: runtime if rid == "paper:p1:cron" else None
+    )
 
     assert task_mgr.run_next_open("paper:p1:cron", datetime.datetime(2026, 10, 28, 9, 25)) is None
     broker.buy_amount.assert_awaited_once()
@@ -636,6 +648,7 @@ def test_shadow_records_failed_signal_when_strategy_class_missing_or_load_fails(
 
 def test_daily_notification_excludes_minutes_and_avoids_job_duplicate(monkeypatch):
     import datetime
+
     import quantide.service.strategy_tasks as module
 
     manager = StrategyTaskManager()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -161,11 +162,19 @@ class StrategySession:
             await self._daily_close_window_signal(now)
         elif self.queued:
             if self.runtime.mode == "paper":
-                await self.manager.process_next_open_intents(self.runtime.runtime_id, now)
+                await self._process_open(now)
             await self._daily_signal(now)
         else:
             await self._run_direct(now)
         return True
+
+    async def _process_open(self, now: datetime.datetime) -> None:
+        """Wake the independent shadow queue on the same tick as a paper fill."""
+        rid = self.runtime.runtime_id
+        if await self.manager.process_next_open_intents(rid, now):
+            from quantide.service.strategy_tasks import strategy_task_manager
+
+            await asyncio.to_thread(strategy_task_manager.run_shadow_next_open, rid, now)
 
     def _record_data_alarm(self, now: datetime.datetime) -> None:
         window = getattr(self.strategy, "_in_decision_window", None)

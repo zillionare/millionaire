@@ -115,8 +115,13 @@ def _rebuild(
             lambda row: normalize(plan, row, live=True),
             state["symbols"],
             live=True,
+            received=received,
         )
-        if not rows and not opening_minute(received):
+        if (
+            not rows
+            and not opening_minute(received)
+            and not (dt.time(13) <= received.time() < dt.time(13, 1))
+        ):
             raise QuoteError("已记录的报文未能解析出任何报价。")
         for row in rows:
             quote_day.accumulate(rebuilt, row, received)

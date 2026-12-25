@@ -158,7 +158,7 @@ class AIChatClient:
             url = responses_url(self.config.base_url)
             payload = responses_payload(self.config.model, messages, self.schemas, temperature=0.2)
         try:
-            response = self._post(url, headers, payload, cancel)
+            response = self._connect(url, headers, payload, cancel)
         except httpx.TimeoutException as exc:
             raise AIClientError("timeout", "模型请求超时。") from exc
         except httpx.RequestError as exc:
@@ -196,6 +196,25 @@ class AIChatClient:
             trust_env=False,
             transport=self.transport,
         )
+
+    def _connect(
+        self,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        cancel: threading.Event | None,
+    ) -> httpx.Response:
+        """Retry only connection setup, never a potentially accepted model request."""
+        stop = cancel or threading.Event()
+        for delay in (1, 4):
+            if stop.is_set():
+                raise AIClientError("cancelled", "模型请求已取消。")
+            try:
+                return self._post(url, headers, payload, cancel)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                if stop.wait(delay):
+                    raise AIClientError("cancelled", "模型请求已取消。") from exc
+        return self._post(url, headers, payload, cancel)
 
     def _post(
         self,

@@ -301,6 +301,38 @@ class TrackingStore:
             result.append(data)
         return result
 
+    def save_open_basis(self, rid: str, day: datetime.date, state: dict[str, Any]) -> None:
+        """Keep the unadjusted pre-open portfolio until the daily replay commits."""
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO strategy_shadow_open_basis VALUES (?, ?, ?, ?)
+                   ON CONFLICT(runtime_id) DO UPDATE SET trade_date=excluded.trade_date,
+                   cash=excluded.cash, positions=excluded.positions
+                   WHERE trade_date < excluded.trade_date""",
+                (rid, day.isoformat(), state["cash"], _json(state["positions"])),
+            )
+
+    def open_basis(self, rid: str, day: datetime.date) -> dict[str, Any] | None:
+        """Load only the matching session, never yesterday's opening balance."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT cash, positions FROM strategy_shadow_open_basis "
+                "WHERE runtime_id=? AND trade_date=?",
+                (rid, day.isoformat()),
+            ).fetchone()
+        return {"cash": row[0], "positions": json.loads(row[1])} if row else None
+
+    def processed_shadow_orders(self, rid: str, day: datetime.date) -> list[dict[str, Any]]:
+        """Read one session for replay, without reclaiming submitted intents."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM strategy_next_open_intents WHERE runtime_id=? "
+                "AND status='processed' AND target_date=? AND target_bar='' "
+                "ORDER BY created_at, intent_id",
+                (f"{rid}:shadow", day.isoformat()),
+            ).fetchall()
+        return [self._intent_row(row) for row in rows]
+
     def save_shadow_state(
         self,
         runtime_id: str,

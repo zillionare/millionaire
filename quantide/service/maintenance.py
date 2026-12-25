@@ -295,11 +295,11 @@ def _backfill_windows(
         available_end=getattr(daily_bars, "end", None),
     )
     minute = _minute_stage_windows(epoch, end)
-    # Tail first, then verified field upgrades, then historical gaps newest
-    # first, with the independent minute backlog ordered after the daily work.
+    # Keep the latest daily decision first. Reserve a turn for minute data
+    # even when years of daily history exceed the per-run window budget.
     tail = tuple(window for window in windows if window.phase == "tail")
-    historical = tuple(window for window in windows if window.phase != "tail")
-    return tail + gap_retry + upgrade + historical + minute
+    backlog = gap_retry + upgrade + tuple(window for window in windows if window.phase != "tail")
+    return tail + backlog[:2] + minute[:1] + backlog[2:] + minute[1:]
 
 
 def _asset_gap_windows(
@@ -581,6 +581,7 @@ def _build_backfill_sync_params(window: BackfillWindow) -> SyncParams:
             minute_assets=list(fields.minute_assets),
             minute_exchanges=list(fields.minute_exchanges),
             stages=["minute_bars"],
+            origin="minute30_maintenance",
         )
     if window.phase == "upgrade":
         # Refetch only the stored sessions the upgrade flagged, never the whole
@@ -713,6 +714,8 @@ def _run_backfill_window(window: BackfillWindow) -> str:
             _resolve_gap(dataset, window)
         return "ok"
     result = data_sync_service.get_task(task.task_id)
+    if window.phase == "minute" and getattr(result, "status", "") == "cancelled":
+        return "interrupted: 分钟回补已暂停，已保存的进度将在下次维护时续传"
     return _record_backfill_failure(window, result, budget)
 
 

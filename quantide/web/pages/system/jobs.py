@@ -62,6 +62,7 @@ from quantide.web.pages.system.job_definitions import (
     MINUTE30_TOOLTIP,
     PREDEFINED_JOBS,
 )
+from quantide.web.pages.system.minute_jobs import latest_minute_task, minute_running
 from quantide.web.theme import PRIMARY_COLOR, AppTheme
 
 # 定义子路由应用
@@ -250,24 +251,7 @@ def _parse_task_time(value: Any) -> datetime.datetime | None:
 
 def _latest_minute30_oneoff_task() -> dict[str, Any] | None:
     """Read the newest persisted one-off minute30 task; missing table means never run."""
-    from quantide.data.models.sync_task import DataSyncTask
-
-    table_name = DataSyncTask.__table_name__
-    try:
-        if table_name not in db.table_names():
-            return None
-        rows = list(
-            db[table_name].rows_where(
-                "json_extract(params, '$.origin') = ?",
-                [MINUTE30_ORIGIN],
-                order_by="created_at desc",
-                limit=1,
-            )
-        )
-    except Exception:
-        logger.exception("读取 30 分钟线一次性同步状态失败")
-        return None
-    return dict(rows[0]) if rows else None
+    return latest_minute_task(one_off=True)
 
 
 def _minute30_completion() -> tuple[bool, datetime.datetime | None]:
@@ -288,30 +272,19 @@ def _minute30_completion() -> tuple[bool, datetime.datetime | None]:
 
 
 def _job_progress_detail(job_id: str) -> Any:
-    """Render durable progress for a running data task."""
-    if job_id != "minute30":
-        return Span()
-    task = _latest_minute30_oneoff_task()
+    """Render the active persisted task without creating a second download."""
+    task = latest_minute_task() if job_id == "minute30" else None
     if not task:
         return Span()
-    status = str(task.get("status") or "")
     progress = max(0, min(100, int(task.get("progress") or 0)))
-    message = str(task.get("message") or "")
     return Div(
-        P(f"本次进度：{progress}% · {message or status}", cls="text-sm text-gray-600"),
+        P(f"本次进度 {progress}% · {task.get('message') or ''}", cls="text-sm text-gray-600"),
         Div(
             Div(style=f"width:{progress}%", cls="h-2 rounded bg-green-500"),
             cls="h-2 rounded bg-gray-200 overflow-hidden",
         ),
         data_job_progress="minute30",
-        hx_get=f"/progress/{job_id}",
-        hx_trigger="every 2s",
-        hx_swap="outerHTML",
-        cls="mb-4",
     )
-
-
-# ========== 任务执行函数 ==========
 
 
 # The scheduler and the manual actions share one dispatch and one history write.
@@ -490,7 +463,7 @@ def _run_job_now(job_id: str) -> str:
 def _get_job_status(job_id: str) -> dict[str, Any]:
     """获取任务状态"""
     if job_id == "minute30":
-        task = _latest_minute30_oneoff_task() or {}
+        task = latest_minute_task() or {}
         task_status = str(task.get("status") or "")
         return {
             "id": job_id,
@@ -672,7 +645,7 @@ def _minute_row(completion: tuple[bool, datetime.datetime | None] | None = None)
     """Render the all-market 30-minute row: running, completed or clickable sync."""
     from quantide.web.pages import wizard_state
 
-    if wizard_state._sync_status.get("minute30_running"):
+    if wizard_state._sync_status.get("minute30_running") or minute_running():
         action: Any = _sync_running_button("沪深 30 分钟线", "同步中：沪深 30 分钟线")
     else:
         done, finished_at = _minute30_completion() if completion is None else completion
@@ -780,7 +753,16 @@ def _build_detail_panel(job_id: str) -> Div:
     """构建任务详情面板"""
     job = _get_job_status(job_id)
     history = _get_job_history(job_id, limit=5)
-
+    minute = job_id == "minute30"
+    running = minute and job["running"]
+    if minute and (task := latest_minute_task()) and not running:
+        history = [
+            JobHistoryRecord(
+                executed_at=_parse_task_time(task["created_at"]) or datetime.datetime.now(),
+                status="success" if task["status"] == "done" else "error",
+                message=task.get("message") or "任务中断，等待下次维护",
+            )
+        ]
     return Div(
         Div(
             H3(job["name"], cls="text-lg font-semibold text-gray-900"),
@@ -802,15 +784,19 @@ def _build_detail_panel(job_id: str) -> Div:
             cls="mb-4",
         ),
         Div(
+            _job_progress_detail(job_id) if running else None,
             H4("最近执行记录", cls="text-sm font-medium text-gray-700 mb-2"),
             _build_history_table(history),
             cls="mb-4",
         ),
         Div(
-            _sync_button(job_id, job["name"]),
+            None if running else _sync_button(job_id, job["name"]),
             cls="text-center",
         ),
         cls="bg-white rounded-lg shadow-lg p-6 mb-4 job-detail",
+        hx_get="/system/jobs/detail/minute30" if running else None,
+        hx_trigger="every 2s" if running else None,
+        hx_swap="outerHTML" if running else None,
     )
 
 
@@ -940,7 +926,9 @@ async def toggle_job(req: Request, job_id: str) -> Any:
 def _start_minute_sync() -> str:
     from quantide.web.pages.wizard_sync import start_minute30_background_sync
 
-    if start_minute30_background_sync(mode="all_shsz", origin=MINUTE30_ORIGIN):
+    if not minute_running() and start_minute30_background_sync(
+        mode="all_shsz", origin=MINUTE30_ORIGIN
+    ):
         return "已启动沪深 30 分钟线后台同步。"
     return "30 分钟线正在后台同步，请勿重复提交。"
 

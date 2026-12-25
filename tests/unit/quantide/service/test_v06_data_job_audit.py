@@ -41,8 +41,7 @@ WEEK = (datetime.date(2024, 1, 2), datetime.date(2024, 1, 5))
 
 @pytest.fixture(autouse=True)
 def _isolate_new_market_state(monkeypatch):
-    """Pin new-market detection off so a populated stock_list from another test
-    cannot silently widen a limit-only upgrade window.
+    """Keep unrelated stock lists from widening a limit-only upgrade window.
 
     The dedicated new-market test re-enables it explicitly.  This keeps the D1
     limit-field cases deterministic regardless of test ordering.
@@ -913,7 +912,7 @@ def test_j5_minute_only_pipeline_succeeds_while_daily_basic_fails(db, monkeypatc
     def _daily_basic_fails(self, *_a, **_k):
         raise RuntimeError("daily_basic: mv unpublished")
 
-    def _minute_ok(self, _params):
+    def _minute_ok(self, _params, task_id=None):
         calls.append("minute")
 
     monkeypatch.setattr(DataSyncService, "_sync_daily_basic", _daily_basic_fails)

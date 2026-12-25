@@ -35,6 +35,12 @@ CREATE TABLE IF NOT EXISTS strategy_tracking_bars (
     created_at TEXT NOT NULL,
     UNIQUE(runtime_id, bar_slot, source)
 );
+CREATE TABLE IF NOT EXISTS strategy_shadow_open_basis (
+    runtime_id TEXT PRIMARY KEY,
+    trade_date TEXT NOT NULL,
+    cash REAL NOT NULL,
+    positions TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS strategy_shadow_state (
     runtime_id TEXT PRIMARY KEY,
     portfolio_id TEXT NOT NULL,

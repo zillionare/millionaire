@@ -121,18 +121,33 @@ def snapshot(row: Any, now: dt.datetime | None = None) -> Row:
     return {"asset": row["asset"], "ts": _stamp(row.get("ts"), now).isoformat(), **values}
 
 
+def lunch_placeholder(value: Any, received: dt.datetime) -> bool:
+    """Skip a just-before-reopen timestamp only on the first afternoon poll."""
+    if not dt.time(13) <= received.time() < dt.time(13, 1):
+        return False
+    stamp = datetime_or_none(value)
+    if stamp is None:
+        return False
+    if stamp.tzinfo:
+        stamp = stamp.astimezone(DEFAULT_TIMEZONE).replace(tzinfo=None)
+    return stamp.date() == received.date() and dt.time(12, 59, 45) <= stamp.time() < dt.time(13)
+
+
 def read_batch(
     fetch: Callable[..., Any],
     normalize: Callable[..., Any],
     symbols: list[str],
     *,
     live: bool = False,
+    received: dt.datetime | None = None,
 ) -> list[Row]:
     """Convert a single subscription snapshot, rejecting duplicates and unsolicited assets."""
     requested = set(symbols)
+    batch = fetch(symbols.copy())
+    clock = (received or market_now()) if live else None
     seen: set[str] = set()
     rows = []
-    for raw in fetch(symbols.copy()):
+    for raw in batch:
         row = normalize(raw)
         asset = row.get("asset") if isinstance(row, dict) else None
         if not isinstance(asset, str) or asset not in requested or asset in seen:
@@ -141,6 +156,8 @@ def read_batch(
         # A zero opening price is a placeholder, never a confirmed trade. Retain
         # the requested universe so missing opening evidence cannot pass the day.
         if live and pending_open(row):
+            continue
+        if clock and lunch_placeholder(row.get("ts"), clock):
             continue
         rows.append(snapshot(row))
     return rows

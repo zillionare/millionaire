@@ -214,6 +214,17 @@ def _raise_if_auth_error(errors: Iterable[Any]) -> None:
             )
 
 
+def _daily_cutoff(params: _BackfillParams, now: datetime.datetime) -> datetime.datetime | None:
+    """Yield between assets when an old maintenance plan crosses daily publication."""
+    if getattr(params, "origin", "") != "minute30_maintenance":
+        return None
+    from quantide.data.models.calendar import calendar
+
+    if now.time() >= MINUTE_HISTORY_READY_TIME or not calendar.is_trade_day(now.date()):
+        return None
+    return datetime.datetime.combine(now.date(), MINUTE_HISTORY_READY_TIME, tzinfo=now.tzinfo)
+
+
 class MinuteBackfill:
     """Commit and evict one verified asset interval at a time."""
 
@@ -227,6 +238,7 @@ class MinuteBackfill:
 
         self.params = params
         self.cancel = cancel
+        self._yield_at = _daily_cutoff(params, market_now())
         self.publish = publish
         self.store = get_minute_bars_store()
         self.end = _minute_history_end(params.end_date)
@@ -264,6 +276,9 @@ class MinuteBackfill:
         failures = 0
         try:
             for index, (asset, start, end) in enumerate(pending, start=1):
+                if self._yield_at and market_now() >= self._yield_at:
+                    logger.info("分钟历史补齐让出同步任务给盘后数据维护，已写入的数据保留")
+                    self.cancel.set()
                 if self.cancel.is_set():
                     return
                 if not self._commit_asset(fetcher, asset, start, end):
@@ -323,12 +338,12 @@ class MinuteBackfill:
         return True
 
     def _progress(self, index: int, total: int) -> None:
-        if index % 50 == 0 or index == total:
+        if index == 1 or index % 10 == 0 or index == total:
             self.publish(
                 {
                     "task_id": "",
                     "stage": "minute_bars",
-                    "progress": min(50 + int(index * 50 / total), 100),
+                    "progress": min(int(index * 100 / total), 99),
                     "message": f"分钟回补 {index}/{total}",
                 }
             )

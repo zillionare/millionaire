@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import threading
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -21,7 +22,7 @@ from quantide.service.model_store import model_store
 from quantide.service.paper_open import OPEN_CONFIRMATION, confirmed_open
 from quantide.service.paper_universe import prepare_paper_universe
 from quantide.service.shadow_broker import ShadowBroker
-from quantide.service.shadow_daily import DailyReplay
+from quantide.service.shadow_daily import DailyReplay, process_open_orders, save_open_state
 from quantide.service.shadow_intraday import first_slot_at_or_after, intraday_shadow_runner
 from quantide.service.shadow_support import build_shadow_strategy, position_snapshots
 from quantide.service.strategy_close_reconciliation import canonical_bars, canonicalize_row
@@ -241,6 +242,7 @@ class StrategyTaskManager:
     """按 runtime 创建/移除 APScheduler 任务。"""
 
     def __init__(self) -> None:
+        self._shadow_locks: dict[str, threading.Lock] = {}
         self._attached: set[str] = set()
         self._daily_events: dict[str, datetime.date] = {}
         self._next_open_attached: set[str] = set()
@@ -609,7 +611,9 @@ class StrategyTaskManager:
             _record_signal(runtime, None, day, source=SHADOW, interval="1d", error=str(exc))
             return None
         replay = DailyReplay(runtime, day, tracking_store)
-        state = tracking_store.get_shadow_state(runtime.runtime_id) or {}
+        state = replay.opening_state()
+        if state is None:
+            return None
         broker = ShadowBroker(
             portfolio_id=runtime.portfolio_id,
             principal=float(getattr(runtime, "principal", 0) or 0),
@@ -619,6 +623,7 @@ class StrategyTaskManager:
             positions=list(state.get("positions") or []),
             portfolio_name=f"{runtime.portfolio_id}-dry-run",
             strategy_cls=strategy_cls,
+            execution_plan=plan,
         )
         if not replay.execute_open(broker):
             return None
@@ -844,12 +849,10 @@ class StrategyTaskManager:
         return task
 
     def run_shadow_next_open(self, runtime_id: str, now: datetime.datetime | None = None) -> int:
-        """Fill queued shadow intents from the confirmed continuous-session open.
-
-        The daily bar is not available at 09:30, so this path deliberately uses
-        the realtime opening print and only marks the account state.  The normal
-        close replay later persists the complete daily ledger row.
-        """
+        """Fill on the confirmed open and checkpoint the basis for daily replay."""
+        lock = self._shadow_locks.setdefault(runtime_id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            return 0
         try:
             current = now or market_now()
             runtime = self._runtime(runtime_id)
@@ -860,26 +863,33 @@ class StrategyTaskManager:
             broker = _build_shadow_open_broker(runtime, state, current, rows)
             if broker is None:
                 return 0
-            processed = _process_shadow_open_intents(rows, broker, current)
-            _save_shadow_open_state(runtime_id, runtime, state, broker, current)
-            return processed
+            with tracking_store.transaction() as tx:
+                tx.save_open_basis(runtime_id, current.date(), state)
+                processed = process_open_orders(rows, broker, current, tx)
+                save_open_state(runtime_id, runtime, state, broker, current, tx)
+                return processed
         except Exception as exc:
             logger.warning("影子 next_open 执行失败 {}: {}", runtime_id, exc)
             return 0
+        finally:
+            lock.release()
 
 
 def _shadow_open_inputs(
     runtime_id: str, runtime: StrategyRuntime | None, current: datetime.datetime
 ) -> list[dict[str, Any]]:
-    if current.time() < OPEN_CONFIRMATION or runtime is None:
+    if runtime is None or not OPEN_CONFIRMATION <= current.time() <= datetime.time(15):
         return []
     if runtime.status != "running" or str(getattr(runtime, "interval", "1d")) != "1d":
         return []
-    return list(
-        tracking_store.list_next_open_intents(
-            runtime_id=f"{runtime_id}:shadow", target_date=current.date()
-        )
+    rows = tracking_store.list_next_open_intents(
+        runtime_id=f"{runtime_id}:shadow", target_date=current.date()
     )
+    return [
+        row
+        for row in rows
+        if row["target_date"] == current.date().isoformat() and not row["target_bar"]
+    ]
 
 
 def _build_shadow_open_broker(
@@ -937,53 +947,9 @@ def _cache_shadow_open_quotes(
             return False
         broker._open_cache[asset] = float(snapshot.open)
         broker._price_cache[asset] = float(snapshot.price)
-        broker._limit_cache[asset] = (0.0, 0.0)
+        limits = getattr(port, "_get_price_limits", None)
+        broker._limit_cache[asset] = limits(asset) if callable(limits) else (0.0, 0.0)
     return True
-
-
-def _process_shadow_open_intents(
-    rows: list[dict[str, Any]], broker: ShadowBroker, current: datetime.datetime
-) -> int:
-    processed = 0
-    for pending in rows:
-        row = tracking_store.claim_next_open_intent(pending["intent_id"])
-        if row is None:
-            continue
-        kwargs = dict(row.get("kwargs") or {})
-        kwargs["order_time"] = current
-        try:
-            result = asyncio.run(getattr(broker, row["method"])(*(row.get("args") or []), **kwargs))
-        except Exception as exc:
-            tracking_store.mark_next_open_intent(row["intent_id"], status="failed", error=str(exc))
-            continue
-        if not getattr(result, "qt_oid", ""):
-            tracking_store.mark_next_open_intent(
-                row["intent_id"], status="failed", error="开盘未成交"
-            )
-            continue
-        tracking_store.mark_next_open_intent(row["intent_id"], status="processed")
-        processed += 1
-    return processed
-
-
-def _save_shadow_open_state(
-    runtime_id: str,
-    runtime: StrategyRuntime,
-    state: dict[str, Any],
-    broker: ShadowBroker,
-    current: datetime.datetime,
-) -> None:
-    positions = position_snapshots(broker)
-    tracking_store.save_shadow_state(
-        runtime_id,
-        runtime.portfolio_id,
-        cash=broker.cash,
-        positions=positions,
-        last_bar_slot=str(state.get("last_bar_slot") or ""),
-        market_value=broker.total_assets - broker.cash,
-        nav=broker.total_assets,
-        last_quote_at=current,
-    )
 
 
 strategy_task_manager = StrategyTaskManager()

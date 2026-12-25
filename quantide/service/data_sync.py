@@ -554,7 +554,7 @@ class DataSyncService:
         elif stage == "index_weight":
             self._sync_index_weight(params)
         elif stage == "minute_bars":
-            self._sync_minute_bars(params)
+            self._sync_minute_bars(params, task_id)
         else:  # pragma: no cover - 未知阶段
             raise ValueError(f"未知同步阶段: {stage}")
 
