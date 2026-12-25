@@ -226,3 +226,12 @@ def test_scheduled_minute_download_has_live_progress(oneoff_task, status):
     assert "立即同步" not in to_xml(jobs_mod._minute_row())
     service._update_task(task_id, status="done")
     assert "已完成" not in to_xml(jobs_mod._minute_row())
+
+
+def test_minute_connection_failure_is_visible_without_raw_vendor_error(oneoff_task):
+    service, create = oneoff_task
+    task = create(origin="minute30_maintenance", status="failed")
+    service._update_task(task, error="BaoStock 登录失败: 网络接收错误。 token=private")
+    html = to_xml(jobs_mod._build_detail_panel("minute30"))
+    assert "BaoStock 网络连接失败" in html and "自动重试" in html
+    assert "private" not in html

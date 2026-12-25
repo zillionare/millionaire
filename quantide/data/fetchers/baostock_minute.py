@@ -35,6 +35,8 @@ from quantide.data.fetchers.capabilities import require_source_asset
 
 #: 单次请求的默认重试次数（网络抖动）
 DEFAULT_RETRIES = 2
+# BaoStock SDK socket errors only. Never retry authentication or quota denials.
+_SOCKET_ERRORS = frozenset(str(code) for code in range(10002001, 10002009))
 #: 每日请求预算（硬上限 5 万，留 10% 余量）
 DEFAULT_DAILY_BUDGET = 45000
 #: 识别为黑名单/限频的错误关键词
@@ -76,10 +78,26 @@ class BaostockMinuteFetcher:
             return
         import baostock as bs
 
-        lg = bs.login()
-        if lg.error_code != "0":
-            raise BaostockThrottledError(f"BaoStock 登录失败: {lg.error_msg}")
-        self._logged_in = True
+        for attempt in range(DEFAULT_RETRIES + 1):
+            try:
+                result = bs.login()
+                code = str(result.error_code)
+            except OSError:
+                code = "10002001"
+            else:
+                if code == "0":
+                    self._logged_in = True
+                    return
+                if self._is_blocking(result.error_msg):
+                    self._handle_error(result.error_msg)
+                if code not in _SOCKET_ERRORS:
+                    raise BaostockThrottledError(f"BaoStock 登录失败: {result.error_msg}")
+            if attempt == DEFAULT_RETRIES:
+                raise BaostockThrottledError(
+                    f"BaoStock 登录失败: 网络连接错误（{code}），已重试 {attempt} 次"
+                )
+            time.sleep(2**attempt)
+            self._check_budget()
 
     def close(self) -> None:
         """登出会话。"""

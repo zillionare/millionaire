@@ -108,3 +108,56 @@ def test_historical_minute_backfill_yields_to_evening_sync(monkeypatch):
     assert _daily_cutoff(history, before) == _time(17, 30)
     assert _daily_cutoff(history, _time(17, 35)) is None
     assert _daily_cutoff(SimpleNamespace(origin=""), before) is None
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_baostock_network_login_retry_preserves_budget(tmp_path, monkeypatch, recovered):
+    import baostock
+
+    from quantide.data.fetchers import baostock_minute as source
+
+    monkeypatch.setattr(source, "get_app_config_dir", lambda: tmp_path)
+    fetcher = source.BaostockMinuteFetcher()
+    failure = SimpleNamespace(error_code="10002007", error_msg="网络接收错误。")
+    success = SimpleNamespace(error_code="0", error_msg="")
+    login = Mock(side_effect=[failure, failure, success if recovered else failure])
+    monkeypatch.setattr(baostock, "login", login)
+    monkeypatch.setattr(source, "time", SimpleNamespace(sleep=Mock()))
+    if recovered:
+        fetcher._ensure_login()
+        assert fetcher._logged_in
+    else:
+        with pytest.raises(source.BaostockThrottledError, match="10002007"):
+            fetcher._ensure_login()
+    assert login.call_count == 3
+    assert fetcher.requests_today == 0
+
+
+def test_baostock_blacklist_never_retries(tmp_path, monkeypatch):
+    import baostock
+
+    from quantide.data.fetchers import baostock_minute as source
+
+    monkeypatch.setattr(source, "get_app_config_dir", lambda: tmp_path)
+    fetcher = source.BaostockMinuteFetcher()
+    login = Mock(return_value=SimpleNamespace(error_code="10001011", error_msg="黑名单"))
+    monkeypatch.setattr(baostock, "login", login)
+    with pytest.raises(source.BaostockThrottledError, match="冻结"):
+        fetcher._ensure_login()
+    assert login.call_count == 1
+    assert fetcher._budget.status()["blocked_until"]
+
+
+def test_offline_minute_source_does_not_block_daily_history(monkeypatch):
+    day = dt.date(2026, 12, 24)
+    minute = BackfillWindow(day, day, "minute", ("minute_bars",))
+    daily = BackfillWindow(day, day, "historical", ("daily_bars",))
+    failure = "transient: BaoStock 登录失败"
+    run = Mock(side_effect=[failure, "ok"])
+    monkeypatch.setattr(maintenance, "_run_backfill_window", run)
+    assert maintenance._run_backfill_windows([minute, daily, minute]) == (1, 0, failure)
+    assert run.call_count == 2
+    monkeypatch.setattr(maintenance, "market_now", lambda: _time(17, 30))
+    result = maintenance._run_backfill_windows([daily], deadline=_time(17, 25))
+    assert result[0] == 0 and result[-1].startswith("daily_due")
+    assert run.call_count == 2

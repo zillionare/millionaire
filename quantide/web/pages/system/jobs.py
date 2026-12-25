@@ -62,7 +62,7 @@ from quantide.web.pages.system.job_definitions import (
     MINUTE30_TOOLTIP,
     PREDEFINED_JOBS,
 )
-from quantide.web.pages.system.minute_jobs import latest_minute_task, minute_running
+from quantide.web.pages.system.minute_jobs import latest_minute_task, minute_result, minute_running
 from quantide.web.theme import PRIMARY_COLOR, AppTheme
 
 # 定义子路由应用
@@ -760,7 +760,7 @@ def _build_detail_panel(job_id: str) -> Div:
             JobHistoryRecord(
                 executed_at=_parse_task_time(task["created_at"]) or datetime.datetime.now(),
                 status="success" if task["status"] == "done" else "error",
-                message=task.get("message") or "任务中断，等待下次维护",
+                message=minute_result(task),
             )
         ]
     return Div(

@@ -133,11 +133,13 @@ def maintain_data() -> MaintenanceResult:
             status="completed",
         )
 
-    completed, skipped, paused = _run_backfill_windows(list(windows))
+    deadline = (
+        _history_deadline(market_now()) if len(windows) > MAX_BACKFILL_WINDOWS_PER_RUN else None
+    )
+    completed, skipped, paused = _run_backfill_windows(list(windows), deadline=deadline)
     if completed:
         _trigger_factor_refresh()
-    processed = completed + skipped
-    remaining = max(0, len(windows) - processed)
+    remaining = max(0, len(windows) - completed - skipped)
     suffix = f"，剩余 {remaining} 个窗口" if remaining else ""
     skipped_text = f"，跳过 {skipped} 个窗口" if skipped else ""
     pause_text = f"，已暂停：{paused}" if paused else ""
@@ -162,15 +164,37 @@ def maintain_data() -> MaintenanceResult:
     )
 
 
-def _run_backfill_windows(windows: list[BackfillWindow]) -> tuple[int, int, str]:
+def _history_deadline(now: datetime.datetime) -> datetime.datetime | None:
+    """Avoid starting another multi-minute historical window across the daily run."""
+    due = datetime.datetime.combine(now.date(), daily_sync_ready_time(), tzinfo=now.tzinfo)
+    if now >= due or now.weekday() >= 5:
+        return None
+    return due - datetime.timedelta(minutes=10)
+
+
+def _history_due(deadline: datetime.datetime | None) -> bool:
+    return deadline is not None and market_now() >= deadline
+
+
+def _run_backfill_windows(
+    windows: list[BackfillWindow], *, deadline: datetime.datetime | None = None
+) -> tuple[int, int, str]:
     completed = skipped = 0
     paused = ""
     for window in windows[:MAX_BACKFILL_WINDOWS_PER_RUN]:
+        if _history_due(deadline):
+            paused = paused or "daily_due: 为盘后日线维护预留时间"
+            break
+        if paused and window.phase == "minute":
+            continue
         outcome = _run_backfill_window(window)
         if outcome == "ok":
             completed += 1
         elif outcome == "skip":
             skipped += 1
+        elif window.phase == "minute" and outcome.startswith("transient:"):
+            # A minute publisher outage must not strand independent daily history.
+            paused = outcome
         elif window.phase == "gap_retry" and outcome.startswith("missing_adj_factor:"):
             # The source-side gap is isolated to its asset/date.  It remains in
             # the gap store and risk-event center for manual retry, while other
