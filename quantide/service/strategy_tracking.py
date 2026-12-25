@@ -85,20 +85,16 @@ class TrackingStore:
     def ensure_schema(self) -> None:
         with self._connect() as connection:
             connection.executescript(SCHEMA)
-            columns = {
-                str(row[1])
-                for row in connection.execute(
-                    "PRAGMA table_info(strategy_next_open_intents)"
-                ).fetchall()
-            }
             # The tracking database predates intraday next-open intents.  Keep
             # existing 1d rows valid while adding the bar identity in place.
-            for column in ("signal_bar", "target_bar"):
-                if column not in columns:
-                    connection.execute(
-                        f"ALTER TABLE strategy_next_open_intents "
-                        f"ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
-                    )
+            self._ensure_columns(
+                connection,
+                "strategy_next_open_intents",
+                {
+                    "signal_bar": "TEXT NOT NULL DEFAULT ''",
+                    "target_bar": "TEXT NOT NULL DEFAULT ''",
+                },
+            )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_next_open_target_bar "
                 "ON strategy_next_open_intents(status, target_bar)"
@@ -107,6 +103,7 @@ class TrackingStore:
                 connection,
                 "strategy_tracking_daily",
                 {
+                    "raw_cash": "REAL",
                     "bar_slot": "TEXT NOT NULL DEFAULT ''",
                     "bar_interval": "TEXT NOT NULL DEFAULT '1d'",
                 },
@@ -322,13 +319,32 @@ class TrackingStore:
             ).fetchone()
         return {"cash": row[0], "positions": json.loads(row[1])} if row else None
 
+    def save_open_snapshot(self, rid: str, day: datetime.date, state: dict[str, Any]) -> None:
+        """Checkpoint actual shadow fills in the same transaction as their intents."""
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO strategy_shadow_open_snapshots(runtime_id, trade_date, state) "
+                "VALUES (?, ?, ?) ON CONFLICT(runtime_id, trade_date) "
+                "DO UPDATE SET state=excluded.state",
+                (rid, day.isoformat(), _json(state)),
+            )
+
+    def open_snapshot(self, rid: str, day: datetime.date) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT state FROM strategy_shadow_open_snapshots "
+                "WHERE runtime_id=? AND trade_date=?",
+                (rid, day.isoformat()),
+            ).fetchone()
+        return dict(json.loads(row[0])) if row else None
+
     def processed_shadow_orders(self, rid: str, day: datetime.date) -> list[dict[str, Any]]:
         """Read one session for replay, without reclaiming submitted intents."""
         with self._connect() as connection:
             rows = connection.execute(
                 "SELECT * FROM strategy_next_open_intents WHERE runtime_id=? "
                 "AND status='processed' AND target_date=? AND target_bar='' "
-                "ORDER BY created_at, intent_id",
+                "ORDER BY created_at, rowid",
                 (f"{rid}:shadow", day.isoformat()),
             ).fetchall()
         return [self._intent_row(row) for row in rows]
@@ -443,6 +459,7 @@ class TrackingStore:
         trades: list[dict[str, Any]] | None = None,
         model_hash: str = "",
         bar_interval: str = "1d",
+        raw_cash: float | None = None,
     ) -> None:
         date_text = day.isoformat() if isinstance(day, datetime.date) else str(day)
         with self._connect() as connection:
@@ -450,11 +467,12 @@ class TrackingStore:
                 """
                 INSERT INTO strategy_tracking_daily
                 (runtime_id, portfolio_id, date, source, nav, cash, market_value,
-                 positions, trades, model_hash, bar_slot, bar_interval, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 positions, trades, model_hash, bar_slot, bar_interval, created_at, raw_cash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(runtime_id, date, source) DO UPDATE SET
                     nav=excluded.nav,
                     cash=excluded.cash,
+                    raw_cash=excluded.raw_cash,
                     market_value=excluded.market_value,
                     positions=excluded.positions,
                     trades=excluded.trades,
@@ -477,6 +495,7 @@ class TrackingStore:
                     date_text,
                     bar_interval,
                     datetime.datetime.now().isoformat(timespec="seconds"),
+                    raw_cash,
                 ),
             )
 
@@ -799,7 +818,7 @@ class TrackingStore:
             rows = connection.execute(
                 "SELECT * FROM strategy_next_open_intents WHERE "
                 + " AND ".join(clauses)
-                + " ORDER BY target_date, created_at, intent_id",
+                + " ORDER BY target_date, created_at, rowid",
                 params,
             ).fetchall()
         return [self._intent_row(row) for row in rows]

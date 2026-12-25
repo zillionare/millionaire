@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import datetime
 import json
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, Protocol, cast
 
-from quantide.core.enums import FrameType
+from quantide.core.enums import BrokerKind, FrameType
 from quantide.core.order_execution import BROKER_ORDER_METHODS
 from quantide.core.ports.broker import BrokerPort, ExecutionResult
 from quantide.data.models.calendar import calendar
@@ -174,6 +175,21 @@ class DailyIntentSink(Protocol):
     def enqueue_next_open_intent(self, **kwargs: Any) -> object: ...
 
 
+def _projects_t1_availability(broker: Any, runtime_id: str) -> bool:
+    """Only the simulator can project availability without consulting a live broker."""
+    from quantide.service.shadow_broker import ShadowBroker
+    from quantide.service.sim_broker import PaperBroker
+
+    if isinstance(broker, ShadowBroker):
+        return True
+    if runtime_id.startswith("live:"):
+        return False
+    port = getattr(broker, "port", broker)
+    return isinstance(port, PaperBroker) and (
+        port is broker or getattr(broker, "kind", None) == BrokerKind.SIMULATION
+    )
+
+
 class NextOpenBrokerProxy:
     """Turn strategy orders into durable next-trading-day-open intents."""
 
@@ -201,13 +217,15 @@ class NextOpenBrokerProxy:
 
     @property
     def positions(self) -> Any:
-        """Project T+1 availability only for planning daily shadow orders."""
-        from quantide.service.shadow_broker import ShadowBroker
-
+        """Project T+1 availability only for planning daily shadow and paper orders."""
         holdings = self._broker.positions
-        if not isinstance(self._broker, ShadowBroker):
+        if not _projects_t1_availability(self._broker, self._runtime_id):
             return holdings
-        return {asset: replace(pos, avail=pos.shares) for asset, pos in holdings.items()}
+        if isinstance(holdings, Mapping):
+            return {asset: replace(pos, avail=pos.shares) for asset, pos in holdings.items()}
+        if isinstance(holdings, list):
+            return [replace(pos, avail=pos.shares) for pos in holdings]
+        return holdings
 
     def _target_date(self) -> datetime.date:
         try:

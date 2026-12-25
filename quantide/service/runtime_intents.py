@@ -18,6 +18,7 @@ from quantide.service.intent_execution import reconcile_processing_intents
 from quantide.service.paper_open import (
     AUCTION_END,
     SESSION_END,
+    daily_execution_order,
     intent_asset,
     opening_print,
 )
@@ -110,9 +111,8 @@ class RuntimeIntentExecution:
         rows = self.tracking_store.list_next_open_intents(
             runtime_id=runtime_id, target_date=current.date()
         )
-        return await self._submit_intent_rows(
-            broker, [r for r in rows if not r["target_bar"]], current
-        )
+        daily = daily_execution_order(runtime, [r for r in rows if not r["target_bar"]])
+        return await self._submit_intent_rows(broker, daily, current)
 
     def _opening_evidence(
         self, broker: Any, row: dict[str, Any], current: datetime.datetime

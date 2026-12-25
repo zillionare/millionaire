@@ -7,7 +7,7 @@ from typing import Any
 
 from quantide.core.errors import TradeError
 from quantide.core.order_execution import stamp_submit_time
-from quantide.service.paper_open import intent_asset
+from quantide.service.paper_open import daily_execution_order, intent_asset
 from quantide.service.shadow_broker import ShadowBroker
 from quantide.service.shadow_support import position_snapshots
 from quantide.service.strategy_tracking import TrackingStore
@@ -22,12 +22,15 @@ class DailyReplay:
         self.store = store
         self.outgoing: list[dict[str, Any]] = []
         self.results: dict[str, str] = {}
+        self.missing: set[str] = set()
         self.run = store.get_run(runtime.runtime_id) or {}
-
+        self.open_snapshot = store.open_snapshot(runtime.runtime_id, day)
         self.filled = store.processed_shadow_orders(runtime.runtime_id, day)
 
     def opening_state(self) -> dict[str, Any] | None:
-        """Rebuild from pre-open balances, never settle today's purchases twice."""
+        """Rebuild from post-open snapshot or pre-open balances without double settling."""
+        if self.open_snapshot is not None:
+            return self.open_snapshot
         rid = self.runtime.runtime_id
         basis = self.store.open_basis(rid, self.day)
         if basis:
@@ -45,22 +48,32 @@ class DailyReplay:
         self.outgoing.append(kwargs)
 
     def execute_open(self, broker: ShadowBroker) -> bool:
-        rows = self.filled + self.store.list_next_open_intents(
-            runtime_id=f"{self.runtime.runtime_id}:shadow", target_date=self.day
-        )
         if not broker.has_daily_bar():
             return False
-        last = self.run.get("last_tracking_date")
-        self.missing = broker.adjust_session(dt.date.fromisoformat(last) if last else None)
-        if self.missing:
-            return False
-        broker.settle_t1()
+        rows = self.store.list_next_open_intents(
+            runtime_id=f"{self.runtime.runtime_id}:shadow", target_date=self.day
+        )
+        if self.open_snapshot is not None:
+            # opening_state() already supplied post-fill cash, positions and T+1 locks.
+            # The final bar can update valuation, never the size of an existing fill.
+            broker.trades = list(self.open_snapshot["trades"])
+        else:
+            rows = self.filled + rows
+            last = self.run.get("last_tracking_date")
+            self.missing = broker.adjust_session(dt.date.fromisoformat(last) if last else None)
+            if self.missing:
+                return False
+            broker.settle_t1()
+        return self._execute_intents(broker, rows)
+
+    def _execute_intents(self, broker: ShadowBroker, rows: list[dict[str, Any]]) -> bool:
         required = set(broker.positions) | {intent_asset(row) for row in rows}
+        required.update(trade["asset"] for trade in broker.trades)
         if any(row["target_date"] != self.day.isoformat() or row["target_bar"] for row in rows):
             return False
         if not all(self._usable(broker, asset) for asset in required):
             return False
-        for row in rows:
+        for row in daily_execution_order(self.runtime, rows):
             opening = dt.datetime.combine(self.day, dt.time(9, 30))
             args, kwargs = stamp_submit_time(tuple(row["args"]), row["kwargs"], opening)
             try:
@@ -125,10 +138,11 @@ def process_open_orders(
         row = tx.claim_next_open_intent(pending["intent_id"])
         if row is None:
             continue
-        kwargs = dict(row.get("kwargs") or {})
-        kwargs["order_time"] = current
+        args, kwargs = stamp_submit_time(
+            tuple(row.get("args") or ()), dict(row.get("kwargs") or {}), current
+        )
         try:
-            result = asyncio.run(getattr(broker, row["method"])(*(row.get("args") or []), **kwargs))
+            result = asyncio.run(getattr(broker, row["method"])(*args, **kwargs))
         except Exception as exc:
             tx.mark_next_open_intent(row["intent_id"], status="failed", error=str(exc))
             continue
@@ -160,3 +174,11 @@ def save_open_state(
         nav=broker.total_assets,
         last_quote_at=current.isoformat(timespec="seconds"),
     )
+    if broker.trades:
+        existing = tx.open_snapshot(runtime_id, current.date())
+        trades = [*(existing["trades"] if existing else []), *broker.trades]
+        tx.save_open_snapshot(
+            runtime_id,
+            current.date(),
+            {"cash": broker.cash, "positions": positions, "trades": trades},
+        )

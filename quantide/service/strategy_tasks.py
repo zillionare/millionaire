@@ -19,13 +19,18 @@ from quantide.service.background import start_background
 from quantide.service.daily_selection import close_moment, overnight_day
 from quantide.service.data_sync import DATA_SYNC_COMPLETED_TOPIC
 from quantide.service.model_store import model_store
-from quantide.service.paper_open import OPEN_CONFIRMATION, confirmed_open
+from quantide.service.paper_open import (
+    OPEN_CONFIRMATION,
+    confirmed_open,
+    daily_execution_order,
+    intent_asset,
+)
 from quantide.service.paper_universe import prepare_paper_universe
 from quantide.service.shadow_broker import ShadowBroker
 from quantide.service.shadow_daily import DailyReplay, process_open_orders, save_open_state
 from quantide.service.shadow_intraday import first_slot_at_or_after, intraday_shadow_runner
 from quantide.service.shadow_support import build_shadow_strategy, position_snapshots
-from quantide.service.strategy_close_reconciliation import canonical_bars, canonicalize_row
+from quantide.service.strategy_close_reconciliation import canonical_bars, reconcile_close_rows
 from quantide.service.strategy_signals import (
     FAILED,
     SHADOW,
@@ -173,37 +178,6 @@ def _close_bars(day: datetime.date, assets: list[str]) -> dict[str, dict[str, An
 
     frame = daily_bars.get_bars_in_range(day, day, assets=assets, adjust=None, eager_mode=True)
     return canonical_bars(frame)
-
-
-def _save_corrected_close_rows(
-    runtime: StrategyRuntime,
-    day: datetime.date,
-    rows: tuple[dict[str, Any], ...],
-    bars: dict[str, dict[str, Any]],
-    fill_field: str,
-) -> tuple[list[dict[str, Any]], float]:
-    details: list[dict[str, Any]] = []
-    corrected_nav: list[float] = []
-    for row in rows:
-        corrected, row_details, _ = canonicalize_row(
-            row, bars, row.get("trades"), fill_field=fill_field
-        )
-        details.extend(row_details)
-        corrected_nav.append(float(corrected["nav"]))
-        tracking_store.save_daily(
-            runtime_id=runtime.runtime_id,
-            portfolio_id=runtime.portfolio_id,
-            day=day,
-            source=str(corrected["source"]),
-            nav=float(corrected["nav"]),
-            cash=float(corrected["cash"]),
-            market_value=float(corrected["market_value"]),
-            positions=list(corrected.get("positions") or []),
-            trades=list(corrected.get("trades") or []),
-            model_hash=str(corrected.get("model_hash") or ""),
-            bar_interval=str(corrected.get("bar_interval") or "1d"),
-        )
-    return details, abs(corrected_nav[0] - corrected_nav[1]) if len(corrected_nav) == 2 else 0.0
 
 
 def _record_close_event(
@@ -413,7 +387,6 @@ class StrategyTaskManager:
             )
         if now.time() >= OPEN_CONFIRMATION:
             self.run_next_open(runtime_id, now)
-            self.run_shadow_next_open(runtime_id, now)
 
     def attach(self, runtime: StrategyRuntime) -> None:
         runtime_id = str(getattr(runtime, "runtime_id", "") or "")
@@ -520,10 +493,10 @@ class StrategyTaskManager:
 
         return can_replay_model(runtime, day, model_store)
 
-    def _actual_snapshot(self, runtime: StrategyRuntime, day: datetime.date) -> None:
+    def _actual_snapshot(self, runtime: StrategyRuntime, day: datetime.date) -> bool:
         broker = getattr(runtime, "broker", None)
         if broker is None:
-            return
+            return False
         try:
             from quantide.service.session_factors import record_factor_gap
             from quantide.service.sim_broker import PaperBroker
@@ -533,11 +506,11 @@ class StrategyTaskManager:
             for stamp, missing in getattr(port, "factor_gaps", {}).items():
                 record_factor_gap(tracking_store, runtime.portfolio_id, stamp, missing)
             if isinstance(port, PaperBroker) and not port.factors_ready(set()):
-                return
+                return False
             positions = position_snapshots(broker)
         except Exception as exc:
             logger.warning("实际账户快照失败 {}: {}", runtime.runtime_id, exc)
-            return
+            return False
         trades: list[dict[str, Any]] = []
         try:
             trade_frame = db.get_trades(day, runtime.portfolio_id)
@@ -559,6 +532,7 @@ class StrategyTaskManager:
             trades=trades,
             **values,
         )
+        return True
 
     def _reconcile_close(self, runtime: StrategyRuntime, day: datetime.date) -> None:
         """Repair end-of-day tracking values after the raw daily bar is ready."""
@@ -569,7 +543,11 @@ class StrategyTaskManager:
         # The account keeps uncorrected execution cash. The daily comparison may
         # already include the prior correction after a retry or service restart.
         state = tracking_store.get_shadow_state(runtime.runtime_id)
-        if state and str(state.get("last_quote_at") or "")[:10] <= day.isoformat():
+        if (
+            shadow.get("raw_cash") is None
+            and state
+            and str(state.get("last_quote_at") or "")[:10] <= day.isoformat()
+        ):
             shadow = dict(shadow, cash=state["cash"])
         rows = (actual, shadow)
         # A delayed replay must leave a gap, never revalue yesterday's positions as today.
@@ -587,8 +565,10 @@ class StrategyTaskManager:
             return
         fill_mode = str((runtime.config or {}).get("fill_mode") or "next_open")
         fill_field = "open" if fill_mode == "next_open" else "close"
-        differences, nav_gap = _save_corrected_close_rows(runtime, day, rows, bars, fill_field)
-        _record_close_event(runtime, day, fill_field, differences, nav_gap)
+        with tracking_store.transaction() as tx:
+            outcome = reconcile_close_rows(tx, runtime, day, rows, bars, fill_field)
+        if outcome is not None:
+            _record_close_event(runtime, day, fill_field, *outcome)
 
     @staticmethod
     def _shadow_decision_moment(plan: Any, day: datetime.date) -> datetime.datetime:
@@ -743,9 +723,10 @@ class StrategyTaskManager:
             return
         if str(getattr(runtime, "interval", "1d")) != "1d":
             return
-        self._actual_snapshot(runtime, day)
+        actual_written = self._actual_snapshot(runtime, day)
         self._replay_through(runtime, day)
-        self._reconcile_close(runtime, day)
+        if actual_written:
+            self._reconcile_close(runtime, day)
         self._ensure_model(runtime, day)
 
     def run_morning(self, runtime_id: str) -> None:
@@ -820,7 +801,12 @@ class StrategyTaskManager:
         from quantide.service.strategy_runtime import strategy_runtime_manager
 
         try:
-            return await strategy_runtime_manager.process_next_open_intents(runtime_id, now)
+            submitted = await strategy_runtime_manager.process_next_open_intents(runtime_id, now)
+            if now is not None:
+                # Attach may run inside ASGI. Shadow settlement owns a sync transaction
+                # and its own event loop, including when only the shadow leg is pending.
+                await asyncio.to_thread(self.run_shadow_next_open, runtime_id, now)
+            return submitted
         except Exception as exc:
             logger.warning("next_open 任务失败 {}: {}", runtime_id, exc)
             raise
@@ -890,11 +876,12 @@ def _shadow_open_inputs(
     rows = tracking_store.list_next_open_intents(
         runtime_id=f"{runtime_id}:shadow", target_date=current.date()
     )
-    return [
+    daily = [
         row
         for row in rows
         if row["target_date"] == current.date().isoformat() and not row["target_bar"]
     ]
+    return daily_execution_order(runtime, daily)
 
 
 def _build_shadow_open_broker(
@@ -918,6 +905,9 @@ def _build_shadow_open_broker(
     )
     if not _cache_shadow_open_quotes(runtime, broker, rows, current):
         return None
+    if tracking_store.open_snapshot(runtime.runtime_id, current.date()) is not None:
+        # Later arrivals must not unlock or adjust positions already settled this morning.
+        return broker
     run = tracking_store.get_run(runtime.runtime_id) or {}
     last = run.get("last_tracking_date")
     missing = broker.adjust_session(datetime.date.fromisoformat(last) if last else None)
@@ -946,7 +936,7 @@ def _cache_shadow_open_quotes(
             )
 
     for row in rows:
-        asset = str(row.get("args", [""])[0] if row.get("args") else "")
+        asset = intent_asset(row)
         snapshot = read_open(asset, current)
         if snapshot is None:
             return False

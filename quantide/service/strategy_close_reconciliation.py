@@ -7,7 +7,13 @@ from that canonical bar while the original trades remain unchanged for audit.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import datetime
+
+    from quantide.service.runtime_models import StrategyRuntime
+    from quantide.service.strategy_tracking import TrackingStore
 
 
 def _side_sign(value: Any) -> int:
@@ -105,4 +111,48 @@ def canonical_bars(frame: Any) -> dict[str, dict[str, Any]]:
     return {str(row["asset"]): dict(row) for row in rows if row.get("asset")}
 
 
-__all__ = ["canonical_bars", "canonicalize_row"]
+def reconcile_close_rows(
+    store: TrackingStore,
+    runtime: StrategyRuntime,
+    day: datetime.date,
+    rows: tuple[dict[str, Any], ...],
+    bars: dict[str, dict[str, Any]],
+    fill_field: str,
+) -> tuple[list[dict[str, Any]], float] | None:
+    """Revalue from the original cash. Persist the basis and valuation together."""
+    changed = False
+    details: list[dict[str, Any]] = []
+    corrected_nav: list[float] = []
+    for row in rows:
+        raw_cash = row.get("raw_cash")
+        basis = row if raw_cash is None else dict(row, cash=raw_cash)
+        corrected, row_details, _ = canonicalize_row(
+            basis, bars, row.get("trades"), fill_field=fill_field
+        )
+        corrected_nav.append(float(corrected["nav"]))
+        if raw_cash is not None and all(
+            row[key] == corrected[key] for key in ("cash", "nav", "market_value")
+        ):
+            continue
+        changed = True
+        details.extend(row_details)
+        store.save_daily(
+            raw_cash=float(basis["cash"]),
+            runtime_id=runtime.runtime_id,
+            portfolio_id=runtime.portfolio_id,
+            day=day,
+            source=str(corrected["source"]),
+            nav=float(corrected["nav"]),
+            cash=float(corrected["cash"]),
+            market_value=float(corrected["market_value"]),
+            positions=list(corrected.get("positions") or []),
+            trades=list(corrected.get("trades") or []),
+            model_hash=str(corrected.get("model_hash") or ""),
+            bar_interval=str(corrected.get("bar_interval") or "1d"),
+        )
+    if not changed:
+        return None
+    return details, abs(corrected_nav[0] - corrected_nav[1]) if len(corrected_nav) == 2 else 0.0
+
+
+__all__ = ["canonical_bars", "canonicalize_row", "reconcile_close_rows"]

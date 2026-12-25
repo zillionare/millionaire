@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS strategy_tracking_daily (
     source TEXT NOT NULL,
     nav REAL NOT NULL DEFAULT 0,
     cash REAL NOT NULL DEFAULT 0,
+    raw_cash REAL,
     market_value REAL NOT NULL DEFAULT 0,
     positions TEXT NOT NULL DEFAULT '[]',
     trades TEXT NOT NULL DEFAULT '[]',
@@ -40,6 +41,12 @@ CREATE TABLE IF NOT EXISTS strategy_shadow_open_basis (
     trade_date TEXT NOT NULL,
     cash REAL NOT NULL,
     positions TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS strategy_shadow_open_snapshots (
+    runtime_id TEXT NOT NULL,
+    trade_date TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (runtime_id, trade_date)
 );
 CREATE TABLE IF NOT EXISTS strategy_shadow_state (
     runtime_id TEXT PRIMARY KEY,

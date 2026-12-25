@@ -3,6 +3,7 @@
 import datetime as dt
 import math
 from contextvars import ContextVar
+from itertools import groupby
 from typing import Any
 
 from quantide.core.domain.events import QuoteSnapshot
@@ -20,6 +21,28 @@ opening_print: ContextVar[QuoteSnapshot | None] = ContextVar("opening_print", de
 def intent_asset(row: dict[str, Any]) -> str:
     args = row.get("args")
     return str(args[0] if args else (row.get("kwargs") or {}).get("asset", ""))
+
+
+def daily_execution_order(runtime: Any, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize unordered LightGBM exits, including queues saved before upgrade.
+
+    The two accounts can enumerate the same positions in different orders.
+    Only the sell block is unordered. Keep ranked purchases and every other
+    strategy's submission order intact.
+    """
+    if getattr(runtime, "mode", None) != "paper" or (
+        getattr(runtime, "strategy_name", None) != "LightGBM1DStrategy"
+    ):
+        return rows
+    ordered = []
+    for (_, _, method), orders in groupby(
+        rows, key=lambda row: (row["target_date"], row["signal_date"], row["method"])
+    ):
+        block = list(orders)
+        if method == "sell":
+            block.sort(key=intent_asset)
+        ordered.extend(block)
+    return ordered
 
 
 def confirmed_open(
