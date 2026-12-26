@@ -76,7 +76,7 @@ def test_r1_multi_fetch_calendar_propagates_error_and_calendar_update_preserves_
 
 # ---------------------------------------------------------------------------
 # R2: Only admins may request a one-off minute sync. It never rewrites settings.
-def test_r2_sync_minute30_all_requires_admin(monkeypatch):
+def test_r2_sync_minute30_all_requires_admin(db, monkeypatch):
     from quantide.web.pages.system import jobs
 
     started = []
@@ -1049,7 +1049,7 @@ def test_round2_1_and_4_shared_minute_suspension_manifest_and_validation(tmp_pat
         assert starts == {"000001.SZ": datetime.date(2025, 1, 3)}
 
 
-def test_round2_2_jobs_index_is_readonly_and_datasource_never_echoes_raw_token(monkeypatch):
+def test_round2_2_jobs_index_is_readonly_and_datasource_never_echoes_raw_token(db, monkeypatch):
     from fasthtml.common import to_xml
 
     from quantide.web.pages.system import datasource, jobs
@@ -1531,9 +1531,12 @@ def test_round3_4_reenabling_startup_disabled_job_registers_apscheduler(db, monk
     import quantide.web.pages.system.jobs as jobs_mod
     from quantide.core.scheduler import SchedulerManager
 
-    mgr = SchedulerManager()
+    # Keep real APScheduler registration and next-run calculation, without
+    # dispatching startup maintenance into another test's market profile.
+    mgr = SchedulerManager.__wrapped__()
     mgr.init()
     mgr.start()
+    mgr.pause()
     monkeypatch.setattr(jobs_mod, "scheduler", mgr)
 
     prev_state = dict(jobs_mod._job_enabled_state)
@@ -1542,6 +1545,7 @@ def test_round3_4_reenabling_startup_disabled_job_registers_apscheduler(db, monk
         jobs_mod._save_job_enabled_state("calendar_sync", False)
 
         jobs_mod._init_scheduler_jobs()
+        assert mgr.scheduler.get_job("data_maintenance_startup") is not None
         assert mgr.scheduler.get_job("calendar_sync") is None
 
         jobs_mod._toggle_job("calendar_sync", True)
@@ -1550,7 +1554,7 @@ def test_round3_4_reenabling_startup_disabled_job_registers_apscheduler(db, monk
         assert registered.next_run_time is not None
         assert jobs_mod._load_persisted_job_enabled_state()["calendar_sync"] is True
     finally:
-        mgr.stop(wait=False)
+        mgr.stop(wait=True)
         jobs_mod._job_enabled_state.clear()
         jobs_mod._job_enabled_state.update(prev_state)
 

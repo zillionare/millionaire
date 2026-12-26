@@ -183,9 +183,21 @@ class _DecisionRecorder(LightGBM1DStrategy):
         )
 
 
+@pytest.fixture
+def panel_profile(tmp_path):
+    """The synthetic market must have its own persisted data-gap registry."""
+    from quantide.config.paths import set_app_config_dir_override
+
+    previous = set_app_config_dir_override(tmp_path / "profile")
+    try:
+        yield
+    finally:
+        set_app_config_dir_override(previous)
+
+
 @pytest.mark.asyncio
 async def test_backtest_panel_refreshes_every_session_and_retrains_on_new_bars(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, panel_profile
 ) -> None:
     """Every session decides on its own bar; retraining keeps picking up new ones."""
     from quantide.service import model_store as model_store_module
