@@ -17,6 +17,7 @@ class MLRebalance:
     if TYPE_CHECKING:
         broker: StrategyBroker
         top_k: int
+        fill_mode: str
 
         def log(
             self,
@@ -41,7 +42,11 @@ class MLRebalance:
             if avail <= 0:
                 continue
             try:
-                await self.broker.sell(asset, avail, price=0, order_time=tm)
+                # Corporate actions can change an entire lot between signal and open.
+                if self.fill_mode == "next_open" and avail == pos.shares:
+                    await self.broker.sell_percent(asset, 1.0, price=0, order_time=tm)
+                else:
+                    await self.broker.sell(asset, avail, price=0, order_time=tm)
                 sold_assets.add(str(asset))
                 self.log(f"[卖出] {asset} 数量={avail} 原因=不在今日Top-{self.top_k}")
             except Exception as exc:

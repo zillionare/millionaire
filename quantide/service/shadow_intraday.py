@@ -11,6 +11,7 @@ from loguru import logger
 
 from quantide.core.enums import FrameType
 from quantide.core.market_time import market_now
+from quantide.core.order_execution import stamp_submit_time
 from quantide.data.models.calendar import calendar
 from quantide.data.models.minute_bars import minute_bars
 from quantide.service.minute_checkpoint import (
@@ -498,14 +499,15 @@ class IntradayShadowRunner:
             if signal_bar >= bar_slot:
                 continue
             try:
-                kwargs = dict(row.get("kwargs") or {})
                 # The intent's target bar is the instant the order becomes
                 # executable (the bucket open).  Using the replay label would
                 # book the fill half an hour late, at the bucket's close.
                 target_bar = parse_bar_slot(str(row.get("target_bar") or ""))
-                kwargs["order_time"] = target_bar or bar_slot
+                args, kwargs = stamp_submit_time(
+                    tuple(row["args"]), row["kwargs"], target_bar or bar_slot
+                )
                 method = getattr(broker, str(row["method"]))
-                asyncio.run(method(*(row.get("args") or []), **kwargs))
+                asyncio.run(method(*args, **kwargs))
                 processed.append(str(row["intent_id"]))
             except Exception as exc:
                 self.store.mark_next_open_intent(row["intent_id"], status="failed", error=str(exc))

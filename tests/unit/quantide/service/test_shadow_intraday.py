@@ -455,7 +455,8 @@ def test_shadow_signal_record_does_not_change_the_bar_ledger(tmp_path) -> None:
     assert store.get_bar("paper:p1", bar_slot_text(slot), source="actual") is None
 
 
-def test_30m_shadow_next_open_records_the_open_instant_and_price(tmp_path, monkeypatch):
+@pytest.mark.parametrize("positional", [False, True])
+def test_30m_shadow_next_open_records_the_open_instant_and_price(tmp_path, monkeypatch, positional):
     """Shadow lunch fills persist the bucket open instant and price."""
     store = TrackingStore(tmp_path / "shadow-open-clock.db")
     slot = _slot(27, 11, 30)
@@ -512,7 +513,10 @@ def test_30m_shadow_next_open_records_the_open_instant_and_price(tmp_path, monke
         async def on_bar(self, bar):
             self._decision = None
             if bar == _slot(27, 11, 30):
-                await self.broker.buy_amount("000001.SZ", 10000)
+                if positional:
+                    await self.broker.buy_amount("000001.SZ", 10000, 0, bar)
+                else:
+                    await self.broker.buy_amount("000001.SZ", 10000)
 
     class _Loader:
         @staticmethod

@@ -11,6 +11,7 @@ import polars as pl
 from loguru import logger
 
 from quantide.config.settings import get_cheat_on_close_lead_minutes
+from quantide.core import order_execution
 from quantide.core.enums import FrameType
 from quantide.core.errors import (
     MarketLimitRejection,
@@ -19,7 +20,6 @@ from quantide.core.errors import (
     TradingHaltedError,
 )
 from quantide.core.intervals import normalize_interval
-from quantide.core.order_execution import BROKER_ORDER_METHODS, next_session_positions
 from quantide.core.ports import ClockPort
 from quantide.core.ports.broker import ExecutionResult
 from quantide.core.runtime.clock_bridge import BacktestClockAdapter
@@ -50,7 +50,7 @@ async def _await_overlay(result: Any) -> None:
 class _BacktestNextOpenBrokerProxy:
     """Queue host strategy orders until the following daily bar opens."""
 
-    _ORDER_METHODS = BROKER_ORDER_METHODS
+    _ORDER_METHODS = order_execution.BROKER_ORDER_METHODS
 
     def __init__(
         self,
@@ -68,7 +68,7 @@ class _BacktestNextOpenBrokerProxy:
 
     def __getattr__(self, item: str) -> Any:
         if item == "positions" and self._fill_at_open and not self._mark_next_open:
-            return next_session_positions(self._broker.positions)
+            return order_execution.next_session_positions(self._broker.positions)
         return getattr(self._broker, item)
 
     def __getattribute__(self, item: str) -> Any:
@@ -105,9 +105,7 @@ class _BacktestNextOpenBrokerProxy:
         pending = list(self.pending)
         self.pending.clear()
         for method_name, args, kwargs in pending:
-            call_kwargs = dict(kwargs)
-            # Replace any forwarded order_time=None with the actual execution instant.
-            call_kwargs["order_time"] = order_time
+            args, call_kwargs = order_execution.stamp_submit_time(args, kwargs, order_time)
             # Price and mark the holding at the open, never at the later close.
             if object.__getattribute__(self, "_fill_at_open"):
                 call_kwargs["fill_timing"] = "next_open"

@@ -440,7 +440,7 @@ async def test_missed_eod_settlement_paper_plans_t1_sell_matching_shadow_without
         paper_intents = store.list_next_open_intents(runtime_id=RID, target_date=NEXT)
         shadow_intents = store.list_next_open_intents(runtime_id=f"{RID}:shadow", target_date=NEXT)
         expected = [
-            ("sell", [OLD_ASSET, 4000]),
+            ("sell_percent", [OLD_ASSET, 1.0]),
             ("buy_amount", [NEW_ASSET, 19_600.0]),
         ]
         assert [(row["method"], row["args"]) for row in paper_intents] == expected

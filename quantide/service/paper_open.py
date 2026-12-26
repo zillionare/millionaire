@@ -39,7 +39,7 @@ def daily_execution_order(runtime: Any, rows: list[dict[str, Any]]) -> list[dict
         rows, key=lambda row: (row["target_date"], row["signal_date"], row["method"])
     ):
         block = list(orders)
-        if method == "sell":
+        if method in {"sell", "sell_percent"}:
             block.sort(key=intent_asset)
         ordered.extend(block)
     return ordered

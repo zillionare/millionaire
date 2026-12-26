@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from quantide.core.order_execution import stamp_submit_time
 from quantide.core.strategy import BaseStrategy
 from quantide.service.shadow_broker import ShadowBroker
 from quantide.service.strategy_engine import (
@@ -569,13 +570,12 @@ def _drain_bar_intents(
         claimed = store.claim_next_open_intent(row["intent_id"])
         if claimed is None:
             continue
-        kwargs = dict(claimed.get("kwargs") or {})
         # The intent records the signal bar's time; the fill belongs to the
         # target bar, so the execution time must be replaced, not appended.
-        kwargs["order_time"] = slot
+        args, kwargs = stamp_submit_time(tuple(claimed["args"]), claimed["kwargs"], slot)
         method = getattr(broker, str(claimed["method"]))
         try:
-            asyncio.run(method(*(claimed.get("args") or []), **kwargs))
+            asyncio.run(method(*args, **kwargs))
         except Exception as exc:
             store.mark_next_open_intent(row["intent_id"], status="failed", error=str(exc))
             continue
@@ -656,11 +656,10 @@ def _settle_intents(
         claimed = store.claim_next_open_intent(row["intent_id"])
         if claimed is None:
             continue
-        kwargs = dict(claimed.get("kwargs") or {})
-        kwargs["order_time"] = order_time
+        args, kwargs = stamp_submit_time(tuple(claimed["args"]), claimed["kwargs"], order_time)
         method = getattr(broker, str(claimed["method"]))
         try:
-            asyncio.run(method(*(claimed.get("args") or []), **kwargs))
+            asyncio.run(method(*args, **kwargs))
         except Exception as exc:  # a refused intent is a fact, not a crash
             store.mark_next_open_intent(row["intent_id"], status="failed", error=str(exc))
             continue

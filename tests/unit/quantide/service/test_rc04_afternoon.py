@@ -201,11 +201,35 @@ async def test_shadow_plans_exit_for_next_open_but_today_shares_are_locked(tmp_p
     orders = store.list_next_open_intents(runtime_id="r:shadow", target_date=target)
     assert sorted((order["method"], order["args"]) for order in orders) == [
         ("buy_amount", ["000001.SZ", 19600.0]),
-        ("sell", ["600000.SH", 4000]),
+        ("sell_percent", ["600000.SH", 1.0]),
     ]
     assert all(order["target_date"] == target.isoformat() for order in orders)
     assert broker.positions["600000.SH"].avail == 0
     assert not broker.trades
+
+    asset = "600000.SH"
+    monkeypatch.setattr(
+        "quantide.service.session_factors._references",
+        lambda *_: {asset: {day: 1.0, target: 1.111}},
+    )
+    opening = ShadowBroker(
+        portfolio_id="p",
+        principal=100000,
+        config={"fill_mode": "next_open"},
+        trade_date=target,
+        cash=20000,
+        positions=[dict(asset=asset, shares=4000, avail=0, price=20, mv=80000)],
+    )
+    opening._open_cache[asset] = opening._price_cache[asset] = 18
+    opening._limit_cache[asset] = (16, 20)
+    assert not opening.adjust_session(day)
+    opening.settle_t1()
+    exit_order = next(row for row in orders if row["method"] == "sell_percent")
+    await opening.sell_percent(
+        *exit_order["args"], order_time=dt.datetime.combine(target, dt.time(9, 25))
+    )
+    assert [trade["shares"] for trade in opening.trades] == [4444]
+    assert not opening.positions
 
 
 def test_baostock_freeze_has_actionable_status():

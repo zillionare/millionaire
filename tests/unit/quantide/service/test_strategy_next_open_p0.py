@@ -405,6 +405,9 @@ async def test_backtest_next_open_proxy_flushes_at_following_open():
     open_time = datetime.datetime(2026, 10, 28, 9, 30)
     await proxy.flush(open_time)
     assert calls == [(("000001.SZ", 10000), {"order_time": open_time})]
+    await proxy.buy_amount("000001.SZ", 10000, 0, "signal")
+    await proxy.flush(open_time)
+    assert calls[-1] == (("000001.SZ", 10000, 0, open_time), {})
 
 
 @pytest.mark.asyncio
