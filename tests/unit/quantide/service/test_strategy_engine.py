@@ -218,18 +218,14 @@ def test_the_last_slot_daily_bar_is_invisible_by_default():
 def test_the_last_slot_daily_bar_stays_invisible_even_with_cheat_on_close():
     """N-1: 30m has no 15:00 same-day exception; cutoff day's daily bar is always shocked."""
     daily = _intraday_daily()
-    shocked, _ = perturb_market(
-        daily, None, dt.datetime(2024, 1, 3, 15, 0), cheat_on_close=True
-    )
+    shocked, _ = perturb_market(daily, None, dt.datetime(2024, 1, 3, 15, 0), cheat_on_close=True)
     assert shocked["close"].to_list() == [10.0 * FUTURE_PRICE_FACTOR]
 
 
 def test_a_mid_session_daily_bar_stays_invisible_even_under_cheat_on_close():
     """R-10: cheat_on_close only opens the *last* slot, not intraday slots."""
     daily = _intraday_daily()
-    shocked, _ = perturb_market(
-        daily, None, dt.datetime(2024, 1, 3, 13, 30), cheat_on_close=True
-    )
+    shocked, _ = perturb_market(daily, None, dt.datetime(2024, 1, 3, 13, 30), cheat_on_close=True)
     assert shocked["close"].to_list() == [10.0 * FUTURE_PRICE_FACTOR]
 
 
@@ -301,6 +297,53 @@ def test_offline_market_restores_the_shared_singletons(tmp_path):
     with offline_market(daily, minutes, calendar_path, stock_path, tmp_path):
         assert calendar._path == calendar_path
     assert (calendar._path, calendar.day_frames, stock_list.data, daily_bars._initialized) == before
+
+
+@pytest.mark.parametrize("fail_setup", [False, True])
+def test_offline_market_restores_connected_stores(tmp_path, monkeypatch, fail_setup):
+    import quantide.data as data
+    from quantide.data.models.daily_bars import daily_bars
+    from quantide.data.models.daily_basic import daily_basic
+    from quantide.data.models.stocks import stock_list
+    from quantide.service import strategy_market as market
+    from quantide.service.monthly_intents import monthly_intent_store
+
+    start, end = dt.date(2024, 1, 2), dt.date(2024, 1, 10)
+    outer = tmp_path / "outer"
+    inner = tmp_path / "inner"
+    outer.mkdir()
+    inner.mkdir()
+    parent = market.prepare_request_market(sample_root(), outer, start, end, "30m")
+    child = market.prepare_request_market(sample_root(), inner, start, end, "1d")
+    with market.offline_market(*parent, outer):
+        from quantide.service import monthly_intents
+
+        ledger = monthly_intents.monthly_intent_store
+        assert ledger is not monthly_intent_store
+        minutes = data.get_minute_bars_store()
+        weights = data.get_index_weight_store()
+        dates = daily_bars._dates
+        stock_path, basic_path = stock_list.path, daily_basic.path
+        if fail_setup:
+
+            def fail(*args):
+                raise ValueError("invalid index weights")
+
+            monkeypatch.setattr(market, "_isolate_index_weight", fail)
+            with pytest.raises(ValueError, match="invalid index weights"):
+                with market.offline_market(*child, inner):
+                    pytest.fail("setup must fail")
+        else:
+            with market.offline_market(*child, inner):
+                assert daily_bars.store._store_path == inner / "daily" / "part-0.parquet"
+                assert data._minute_bars_store is None
+        assert daily_bars.store._store_path == outer / "daily" / "part-0.parquet"
+        assert daily_bars._dates is dates
+        assert (stock_list.path, daily_basic.path) == (stock_path, basic_path)
+        assert data.get_minute_bars_store() is minutes
+        assert data.get_index_weight_store() is weights
+        assert monthly_intents.monthly_intent_store is ledger
+    assert monthly_intents.monthly_intent_store is monthly_intent_store
 
 
 def test_offline_market_isolates_the_index_weight_store(tmp_path):
@@ -389,9 +432,7 @@ def test_n1_30m_wind_tunnel_shocks_same_day_daily_bar_at_1500(tmp_path):
     from quantide.service.strategy_engine import EngineRequest, market_for
 
     daily = _intraday_daily()
-    shocked, _ = perturb_market(
-        daily, None, dt.datetime(2024, 1, 3, 15, 0), cheat_on_close=True
-    )
+    shocked, _ = perturb_market(daily, None, dt.datetime(2024, 1, 3, 15, 0), cheat_on_close=True)
     assert shocked["close"].to_list() == [10.0 * FUTURE_PRICE_FACTOR]
 
     request = EngineRequest(
@@ -442,7 +483,7 @@ def test_market_for_rejects_bad_strategy_class_path(tmp_path) -> None:
         market_for(request, tmp_path)
 
 
-from quantide.core.errors import TradeError, TradingHaltedError  # noqa: E402
+from quantide.core.errors import TradeError  # noqa: E402
 from quantide.core.strategy import BaseStrategy  # noqa: E402
 
 
@@ -493,8 +534,7 @@ class _LifecycleParityStrategy(BaseStrategy):
 def _seed_e2e_lifecycle_store(root):
     """Build a self-contained local store with multi-day suspension and mid-window new listing."""
     sessions = [
-        dt.date(2024, 1, day)
-        for day in (2, 3, 4, 5, 8, 9, 10, 11, 12, 15, 16, 17, 18, 19, 22)
+        dt.date(2024, 1, day) for day in (2, 3, 4, 5, 8, 9, 10, 11, 12, 15, 16, 17, 18, 19, 22)
     ]
     window_start = sessions[5]  # 2024-01-09
     end = sessions[-1]  # 2024-01-22
@@ -554,9 +594,7 @@ def _seed_e2e_lifecycle_store(root):
                 }
             )
             adj_rows.append({"date": day, "asset": asset, "adj_factor": 1.0})
-            basic_rows.append(
-                {"date": day, "asset": asset, "total_mv": 1e10, "circ_mv": 1e10}
-            )
+            basic_rows.append({"date": day, "asset": asset, "total_mv": 1e10, "circ_mv": 1e10})
         if day >= ipo_day:
             price = round(20.0 + idx * 0.2, 2)
             rows.append(
@@ -584,9 +622,7 @@ def _seed_e2e_lifecycle_store(root):
                 }
             )
             adj_rows.append({"date": day, "asset": "301551.SZ", "adj_factor": 1.0})
-            basic_rows.append(
-                {"date": day, "asset": "301551.SZ", "total_mv": 5e9, "circ_mv": 5e9}
-            )
+            basic_rows.append({"date": day, "asset": "301551.SZ", "total_mv": 5e9, "circ_mv": 5e9})
 
     part_dir = data / "bars/daily/partition_key_year=2024/partition_key_month=01"
     part_dir.mkdir(parents=True, exist_ok=True)
@@ -607,9 +643,23 @@ def _seed_e2e_lifecycle_store(root):
     return window_start, end
 
 
+@pytest.fixture
+def isolated_market_stores():
+    import quantide.data as data_package
+    from quantide.service.strategy_market import _preserve_market_stores
+
+    with _preserve_market_stores():
+        bars, limits = data_package._index_bars_store, data_package._limit_price_store
+        try:
+            yield
+        finally:
+            data_package._index_bars_store = bars
+            data_package._limit_price_store = limits
+
+
+@pytest.mark.usefixtures("isolated_market_stores")
 def test_offline_market_reads_only_materialized_index_weight_slice(tmp_path):
     """R-11 & N-12: offline_market reads materialized slice, never private global store or swallows errors."""
-    import quantide.data as data_package
     from quantide.data import get_index_weight_store, init_data
     from quantide.data.sqlite import db
     from quantide.service.local_market_snapshot import read_local_store_market, write_local_market
@@ -687,7 +737,6 @@ def test_offline_market_reads_only_materialized_index_weight_slice(tmp_path):
             }
         ).with_columns(pl.col("date").cast(pl.Date))
     )
-    prev_iw = data_package._index_weight_store
     prev_db = db.db_path if db.is_ready else None
     try:
         init_data(store_home, init_db=True, db_path=tmp_path / "app.db", fetch_missing=False)
@@ -697,7 +746,6 @@ def test_offline_market_reads_only_materialized_index_weight_slice(tmp_path):
             cons = isolated.constituents("000300.SH", as_of=dt.date(2024, 12, 31))
             assert cons["con_code"].to_list() == ["000001.SZ"]
     finally:
-        data_package._index_weight_store = prev_iw
         if prev_db:
             db.init(prev_db)
         else:
@@ -706,48 +754,25 @@ def test_offline_market_reads_only_materialized_index_weight_slice(tmp_path):
 
     # Corrupted scratch index_weight.parquet must fail loudly, not be swallowed.
     (scratch / "index_weight.parquet").write_bytes(b"corrupt")
-    with pytest.raises(Exception):
+    with pytest.raises(pl.exceptions.ComputeError):
         with offline_market(*market, scratch):
             pass
 
 
+@pytest.mark.usefixtures("isolated_market_stores")
 def test_e2e_local_replay_matches_normal_backtest_with_suspension_and_new_listing(tmp_path):
     """R-08 E2E: normal BacktestRunner and wind-tunnel local replay produce identical orders/fills."""
     import asyncio
-    import quantide.data as data_package
+
     from quantide.core.enums import FrameType
     from quantide.data import init_data
-    from quantide.data.models.calendar import calendar
-    from quantide.data.models.daily_bars import daily_bars
-    from quantide.data.models.daily_basic import daily_basic
-    from quantide.data.models.minute_bars import minute_bars
-    from quantide.data.models.stocks import stock_list
     from quantide.data.sqlite import db
     from quantide.service.local_market_snapshot import read_local_store_market
     from quantide.service.runner import BacktestRunner
     from quantide.service.strategy_engine import build_local_bundle, run_backtest
-    from quantide.service.strategy_market import (
-        _calendar_restore,
-        _calendar_snapshot,
-        _daily_dates_restore,
-        _daily_dates_snapshot,
-    )
 
     store_home = tmp_path / "store"
     window_start, end = _seed_e2e_lifecycle_store(store_home)
-
-    prev_cal = _calendar_snapshot(calendar)
-    prev_daily = _daily_dates_snapshot(daily_bars)
-    prev_daily_init = daily_bars._initialized
-    prev_stock = stock_list.data
-    prev_basic = (daily_basic._data, daily_basic._loaded)
-    prev_min = minute_bars._store
-    prev_stores = (
-        data_package._index_bars_store,
-        data_package._index_weight_store,
-        data_package._limit_price_store,
-        data_package._minute_bars_store,
-    )
     prev_db = db.db_path if db.is_ready else None
 
     pid = "bt-r08-e2e"
@@ -768,18 +793,6 @@ def test_e2e_local_replay_matches_normal_backtest_with_suspension_and_new_listin
         normal_orders = reduce_orders(db.orders_all(pid))
         normal_trades = reduce_trades(db.trades_all(pid))
     finally:
-        _daily_dates_restore(daily_bars, prev_daily)
-        daily_bars._initialized = prev_daily_init
-        _calendar_restore(calendar, prev_cal)
-        stock_list._data = prev_stock
-        daily_basic._data, daily_basic._loaded = prev_basic
-        minute_bars._store = prev_min
-        (
-            data_package._index_bars_store,
-            data_package._index_weight_store,
-            data_package._limit_price_store,
-            data_package._minute_bars_store,
-        ) = prev_stores
         if prev_db:
             db.init(prev_db)
         else:
@@ -808,7 +821,9 @@ def test_e2e_local_replay_matches_normal_backtest_with_suspension_and_new_listin
     )
 
     # Editing suspended-day bar alters snapshot digest.
-    part = store_home / "data/bars/daily/partition_key_year=2024/partition_key_month=01/part-0.parquet"
+    part = (
+        store_home / "data/bars/daily/partition_key_year=2024/partition_key_month=01/part-0.parquet"
+    )
     pl.read_parquet(part).with_columns(
         pl.when((pl.col("asset") == "600000.SH") & (pl.col("date") == dt.date(2024, 1, 12)))
         .then(pl.col("close") + 0.25)
