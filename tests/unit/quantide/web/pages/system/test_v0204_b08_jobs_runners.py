@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -68,8 +69,13 @@ def test_run_calendar_sync_with_data(db):
     update.assert_called_once()
 
 
-def test_run_daily_snapshot_handles_exception(db):
+def test_run_daily_snapshot_handles_exception(db, monkeypatch):
     """Daily snapshot job catches exceptions from the maintenance entry."""
+    from quantide.web.pages.system import jobs
+
+    now = datetime.datetime(2026, 12, 28, 15, 5)
+    monkeypatch.setattr(jobs.maintenance, "market_now", lambda: now)
+    monkeypatch.setattr(jobs.trade_calendar, "is_trade_day", lambda day: day == now.date())
     with patch(
         "quantide.service.maintenance.snapshot_accounts",
         side_effect=RuntimeError("boom"),

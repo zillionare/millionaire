@@ -117,6 +117,71 @@ def test_registration_matches_scheduler_configured_timezone(monkeypatch):
     assert manager.jobs["calendar_sync"].trigger.timezone is manager.scheduler.timezone
 
 
+@pytest.mark.parametrize(
+    ("job_id", "times", "days"),
+    [
+        ("daily_bars_sync", [(17, 35), (18, 35)], range(5)),
+        ("daily_snapshot", [(15, 5)], range(5)),
+        ("calendar_sync", [(9, 0)], range(1)),
+        ("market_snapshot", [(h, m) for h in range(9, 16) for m in range(0, 60, 5)], range(5)),
+        ("stock_list_sync", [(16, 0)], range(7)),
+    ],
+)
+def test_maintenance_trigger_fires_on_exact_market_weekdays(monkeypatch, job_id, times, days):
+    """Exercise actual triggers from Saturday through the next weekend, including Monday."""
+    from quantide.web.pages.system import jobs
+
+    manager = _install_scheduler(monkeypatch)
+    jobs._register_predefined_job(job_id)
+    trigger = manager.jobs[job_id].trigger
+    saturday = datetime.datetime(2026, 12, 26, tzinfo=SHANGHAI)
+    week = [saturday + datetime.timedelta(days=i) for i in range(9)]
+    expected = [
+        day.replace(hour=h, minute=m) for day in week if day.weekday() in days for h, m in times
+    ]
+    actual = trigger.get_next_fire_time(None, saturday)
+    for instant in expected:
+        assert actual == instant
+        actual = trigger.get_next_fire_time(actual, actual)
+    assert actual >= saturday + datetime.timedelta(days=9)
+
+
+@pytest.mark.parametrize("day", [datetime.date(2026, 12, 26), datetime.date(2027, 1, 1)])
+def test_scheduled_close_skips_non_trading_days_before_touching_brokers(monkeypatch, day):
+    from quantide.web.pages.system import jobs
+
+    now = datetime.datetime.combine(day, datetime.time(15, 5), SHANGHAI)
+    monkeypatch.setattr(jobs.maintenance, "market_now", lambda: now)
+    monkeypatch.setattr(jobs.trade_calendar, "is_trade_day", lambda date: date != day)
+    registry, save = MagicMock(), MagicMock()
+    monkeypatch.setattr("quantide.service.registry.BrokerRegistry", registry)
+    monkeypatch.setattr(jobs, "_save_job_history", save)
+
+    jobs._run_scheduled("daily_snapshot")
+
+    registry.assert_not_called()
+    save.assert_not_called()
+
+
+def test_unavailable_calendar_does_not_guess_a_settlement_day(monkeypatch):
+    from quantide.web.pages.system import jobs
+
+    now = datetime.datetime(2026, 12, 28, 15, 5, tzinfo=SHANGHAI)
+    monkeypatch.setattr(jobs.maintenance, "market_now", lambda: now)
+    lookup = MagicMock(side_effect=ValueError("交易日历未初始化"))
+    monkeypatch.setattr(jobs.trade_calendar, "is_trade_day", lookup)
+    settle, save = MagicMock(), MagicMock()
+    monkeypatch.setattr(jobs.maintenance, "snapshot_accounts", settle)
+    monkeypatch.setattr(jobs, "_save_job_history", save)
+
+    with pytest.raises(ValueError, match="交易日历未初始化"):
+        jobs._run_job_now("daily_snapshot")
+
+    lookup.assert_called_once_with(now.date())
+    settle.assert_not_called()
+    assert save.call_args.args[2:4] == ("error", "交易日历未初始化")
+
+
 def test_scheduler_timezone_falls_back_to_effective_settings(monkeypatch):
     """[AC-BATCH1-R4-01] An uninitialized scheduler still yields the market zone."""
     import quantide.web.pages.system.jobs as jobs_mod

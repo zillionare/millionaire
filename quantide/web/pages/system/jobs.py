@@ -287,12 +287,20 @@ def _job_progress_detail(job_id: str) -> Any:
     )
 
 
+def _snapshot_trading_accounts() -> str | maintenance.SkippedJob:
+    """Do not cancel orders or settle positions on a closed market day."""
+    today = maintenance.market_now().date()
+    if today.weekday() >= 5 or not trade_calendar.is_trade_day(today):
+        return maintenance.SkippedJob("非交易日，已跳过资产快照")
+    return maintenance.snapshot_accounts()
+
+
 # The scheduler and the manual actions share one dispatch and one history write.
 JOB_FUNCTIONS: dict[str, Callable[[], Any]] = {
     "daily_bars_sync": lambda: maintenance.maintain_data(),
     "stock_list_sync": lambda: stock_list.update(),
     "calendar_sync": lambda: trade_calendar.update(),
-    "daily_snapshot": lambda: maintenance.snapshot_accounts(),
+    "daily_snapshot": _snapshot_trading_accounts,
     "market_snapshot": lambda: maintenance.snapshot_market(),
 }
 _JOB_LOCKS = {job_id: threading.Lock() for job_id in PREDEFINED_JOBS}
@@ -328,7 +336,11 @@ def _register_predefined_job(job_id: str) -> None:
     # ``CronTrigger`` defaults to the *host* timezone. Without the explicit
     # market timezone a UTC host fires every crontab field hours late even
     # though the scheduler object itself is configured for Shanghai.
-    trigger = CronTrigger.from_crontab(job_def["cron"], timezone=_scheduler_timezone())
+    # Our displayed crontabs use Sunday=0. APScheduler counts from Monday=0.
+    # Use names for the supported weekdays so a new numeric pattern cannot silently shift.
+    fields, weekday = job_def["cron"].rsplit(maxsplit=1)
+    market_days = {"1": "mon", "1-5": "mon-fri", "*": "*"}[weekday]
+    trigger = CronTrigger.from_crontab(f"{fields} {market_days}", timezone=_scheduler_timezone())
     scheduler.add_job(
         _run_scheduled,
         args=[job_id],

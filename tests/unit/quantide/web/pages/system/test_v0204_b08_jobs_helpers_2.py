@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -79,7 +80,10 @@ def test_scheduled_maintenance_records_one_outcome(db, monkeypatch, fail):
     assert save.call_args.args[2:4] == (("error", "boom") if fail else ("success", "已更新"))
 
 
-def test_run_daily_snapshot(db):
+def test_run_daily_snapshot(db, monkeypatch):
+    now = datetime.datetime(2026, 12, 28, 15, 5)
+    monkeypatch.setattr(jobs_mod.maintenance, "market_now", lambda: now)
+    monkeypatch.setattr(jobs_mod.trade_calendar, "is_trade_day", lambda day: day == now.date())
     with patch.object(jobs_mod, "_save_job_history") as mock_save:
         _run_scheduled("daily_snapshot")
     mock_save.assert_called_once()
