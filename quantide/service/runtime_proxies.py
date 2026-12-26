@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import datetime
 import json
-from collections.abc import Mapping
-from dataclasses import replace
 from typing import Any, Protocol, cast
 
 from quantide.core.enums import BrokerKind, FrameType
-from quantide.core.order_execution import BROKER_ORDER_METHODS
+from quantide.core.order_execution import BROKER_ORDER_METHODS, next_session_positions
 from quantide.core.ports.broker import BrokerPort, ExecutionResult
 from quantide.data.models.calendar import calendar
 from quantide.service.strategy_tracking import TrackingStore, tracking_store
@@ -221,11 +219,7 @@ class NextOpenBrokerProxy:
         holdings = self._broker.positions
         if not _projects_t1_availability(self._broker, self._runtime_id):
             return holdings
-        if isinstance(holdings, Mapping):
-            return {asset: replace(pos, avail=pos.shares) for asset, pos in holdings.items()}
-        if isinstance(holdings, list):
-            return [replace(pos, avail=pos.shares) for pos in holdings]
-        return holdings
+        return next_session_positions(holdings)
 
     def _target_date(self) -> datetime.date:
         try:

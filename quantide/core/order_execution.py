@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime
+from collections.abc import Mapping
+from dataclasses import replace
 from enum import StrEnum
 from typing import Any
 
@@ -32,6 +34,15 @@ BROKER_ORDER_METHODS = frozenset(
         "trade_target_pct",
     }
 )
+
+
+def next_session_positions(holdings: Any) -> Any:
+    """Project daily T+1 availability on copies, leaving the trading account locked."""
+    if isinstance(holdings, Mapping):
+        return {asset: replace(pos, avail=pos.shares) for asset, pos in holdings.items()}
+    if isinstance(holdings, list):
+        return [replace(pos, avail=pos.shares) for pos in holdings]
+    return holdings
 
 
 def stamp_submit_time(

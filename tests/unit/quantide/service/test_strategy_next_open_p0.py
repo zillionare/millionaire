@@ -369,6 +369,26 @@ def test_next_open_intent_is_durable_and_idempotent(tmp_path):
     assert rows[0]["args"] == ["000001.SZ", 10000]
 
 
+def test_daily_backtest_plans_next_open_without_unlocking_current_session():
+    from quantide.data.models import Position
+
+    position = Position(
+        portfolio_id="p",
+        dt=datetime.date(2026, 12, 25),
+        asset="000001.SZ",
+        shares=100,
+        avail=0,
+        price=10,
+        profit=0,
+        mv=1000,
+    )
+    broker = SimpleNamespace(positions={position.asset: position})
+    daily = _BacktestNextOpenBrokerProxy(broker, fill_at_open=True)
+    intraday = _BacktestNextOpenBrokerProxy(broker, mark_next_open=True)
+    assert daily.positions[position.asset].avail == 100
+    assert intraday.positions[position.asset].avail == position.avail == 0
+
+
 @pytest.mark.asyncio
 async def test_backtest_next_open_proxy_flushes_at_following_open():
     calls = []

@@ -19,7 +19,7 @@ from quantide.core.errors import (
     TradingHaltedError,
 )
 from quantide.core.intervals import normalize_interval
-from quantide.core.order_execution import BROKER_ORDER_METHODS
+from quantide.core.order_execution import BROKER_ORDER_METHODS, next_session_positions
 from quantide.core.ports import ClockPort
 from quantide.core.ports.broker import ExecutionResult
 from quantide.core.runtime.clock_bridge import BacktestClockAdapter
@@ -67,6 +67,8 @@ class _BacktestNextOpenBrokerProxy:
         self.pending: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
 
     def __getattr__(self, item: str) -> Any:
+        if item == "positions" and self._fill_at_open and not self._mark_next_open:
+            return next_session_positions(self._broker.positions)
         return getattr(self._broker, item)
 
     def __getattribute__(self, item: str) -> Any:
