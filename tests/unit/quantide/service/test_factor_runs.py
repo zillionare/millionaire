@@ -265,23 +265,38 @@ def test_sibling_reclaim_fences_the_previous_executor(tmp_path, monkeypatch) -> 
         worker.stop()
 
 
-def test_worker_cancellation_and_timeout(tmp_path) -> None:
+@pytest.mark.parametrize("explicit", [True, False], ids=["request", "timeout"])
+def test_worker_cancellation_and_timeout(tmp_path, explicit) -> None:
     store = _store(tmp_path)
-    _enqueue(store)
+    run_id = _enqueue(store)[0]
+    entered = threading.Event()
+    interrupted = threading.Event()
 
     def executor(run, cancel, checkpoint):
-        while not cancel.is_set():
-            time.sleep(0.005)
+        entered.set()
+        if not cancel.wait(5):
+            raise AssertionError("worker never signalled cancellation")
+        interrupted.set()
         raise InterruptedError
 
-    budget = RunBudget(max_seconds=0.05, lease_seconds=0.05)
+    # Lease expiry is covered by test_cancelled_run_never_reenters_queue.
+    # Keep ownership stable so the two independent cancellation paths are observable.
+    budget = RunBudget() if explicit else RunBudget(max_seconds=0.05)
     worker = FactorRunWorker(store, executor, budget=budget, poll_seconds=0.01)
     worker.start()
-    assert _wait(lambda: store.list_runs()[0].status == RUNNING)
-    run = store.list_runs()[0]
-    store.request_cancel(run.run_id)
-    assert _wait(lambda: store.list_runs()[0].status == CANCELLED)
-    worker.stop()
+    try:
+        assert entered.wait(5)
+        if explicit:
+            assert store.get(run_id).status == RUNNING
+            assert not interrupted.is_set()
+            assert store.request_cancel(run_id)
+        assert interrupted.wait(5)
+        assert _wait(lambda: store.get(run_id).status == CANCELLED)
+        run = store.get(run_id)
+        assert run.cancel_requested is explicit
+        assert run.attempt == 1 and run.finished_at
+    finally:
+        worker.stop()
 
 
 def test_late_owner_cannot_publish_after_release(tmp_path) -> None:
