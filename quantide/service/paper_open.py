@@ -15,6 +15,17 @@ AUCTION_END = dt.time(9, 25)
 # quote carrying the same day's opening price has arrived.
 OPEN_CONFIRMATION = dt.time(9, 30)
 SESSION_END = dt.time(15)
+
+
+def wait_for_prior_order(row: dict[str, Any], current: dt.datetime) -> bool:
+    """Preserve daily order priority until the last scheduled opening retry."""
+    return (
+        not row.get("target_bar")
+        and row["target_date"] == current.date().isoformat()
+        and current.time() < dt.time(9, 34)
+    )
+
+
 opening_print: ContextVar[QuoteSnapshot | None] = ContextVar("opening_print", default=None)
 
 

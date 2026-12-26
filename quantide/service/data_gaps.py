@@ -47,6 +47,84 @@ def _is_adjustment_gap(record: DataGapRecord) -> bool:
     return record.dataset == ADJUSTMENT_GAP_DATASET and record.reason_code == ADJUSTMENT_GAP_REASON
 
 
+def _matches_active_adjustment_gap(record: DataGapRecord) -> bool:
+    return (
+        record.resolved_at is None
+        and _is_adjustment_gap(record)
+        and bool(record.asset)
+        and record.start == record.end
+    )
+
+
+def _upsert_gap_records(
+    records: list[DataGapRecord],
+    incoming: list[DataGapRecord],
+    now: datetime.datetime,
+) -> list[DataGapRecord]:
+    index_by_key: dict[tuple[str, datetime.date, datetime.date, str], int] = {}
+    for index, existing in enumerate(records):
+        index_by_key.setdefault(
+            (existing.dataset, existing.start, existing.end, existing.asset),
+            index,
+        )
+    saved: list[DataGapRecord] = []
+    for item in incoming:
+        key = (item.dataset, item.start, item.end, item.asset)
+        existing_index = index_by_key.get(key)
+        if existing_index is not None:
+            existing = records[existing_index]
+            updated = replace(
+                existing,
+                reason_code=item.reason_code,
+                source=item.source,
+                retryable=item.retryable,
+                attempts=existing.attempts + 1,
+                last_attempt=now,
+                resolved_at=None,
+                retry_after=item.retry_after,
+            )
+            records[existing_index] = updated
+            saved.append(updated)
+        else:
+            stored = replace(
+                item,
+                attempts=max(1, item.attempts),
+                first_seen=item.first_seen or now,
+                last_attempt=item.last_attempt or now,
+            )
+            index_by_key[key] = len(records)
+            records.append(stored)
+            saved.append(stored)
+    return saved
+
+
+def _reconcile_adjustment_records(
+    records: list[DataGapRecord],
+    dates: set[datetime.date],
+    invalid_pairs: set[tuple[datetime.date, str]],
+    repaired_pairs: set[tuple[datetime.date, str]],
+    now: datetime.datetime,
+) -> bool:
+    changed = False
+    for index, existing in enumerate(records):
+        if not _matches_active_adjustment_gap(existing):
+            continue
+        pair = (existing.start, existing.asset)
+        if pair in invalid_pairs:
+            continue
+        if pair in repaired_pairs:
+            records[index] = replace(existing, resolved_at=now)
+            changed = True
+        elif existing.start in dates and not existing.is_cooling(now):
+            records[index] = replace(
+                existing,
+                attempts=existing.attempts + 1,
+                last_attempt=now,
+            )
+            changed = True
+    return changed
+
+
 @dataclass(frozen=True)
 class DataGapRecord:
     """One dataset gap with its latest source-side evidence."""
@@ -192,43 +270,37 @@ class DataGapStore:
             return [], []
         with self._lock:
             records = self._load()
-            index_by_key: dict[tuple[str, datetime.date, datetime.date, str], int] = {}
-            for index, existing in enumerate(records):
-                index_by_key.setdefault(
-                    (existing.dataset, existing.start, existing.end, existing.asset),
-                    index,
-                )
-            now = datetime.datetime.now()
-            saved: list[DataGapRecord] = []
-            for item in incoming:
-                key = (item.dataset, item.start, item.end, item.asset)
-                existing_index = index_by_key.get(key)
-                if existing_index is not None:
-                    existing = records[existing_index]
-                    updated = replace(
-                        existing,
-                        reason_code=item.reason_code,
-                        source=item.source,
-                        retryable=item.retryable,
-                        attempts=existing.attempts + 1,
-                        last_attempt=now,
-                        resolved_at=None,
-                        retry_after=item.retry_after,
-                    )
-                    records[existing_index] = updated
-                    saved.append(updated)
-                else:
-                    stored = replace(
-                        item,
-                        attempts=max(1, item.attempts),
-                        first_seen=item.first_seen or now,
-                        last_attempt=item.last_attempt or now,
-                    )
-                    index_by_key[key] = len(records)
-                    records.append(stored)
-                    saved.append(stored)
+            saved = _upsert_gap_records(records, incoming, datetime.datetime.now())
             self._save(records)
             return saved, records
+
+    def _reconcile_adjustment_batch(
+        self,
+        requested_dates: Iterable[datetime.date],
+        invalid: list[DataGapRecord],
+        repaired_targets: Iterable[tuple[datetime.date, str]],
+    ) -> tuple[bool, list[DataGapRecord]]:
+        dates = {_normalize_day(day) for day in requested_dates}
+        invalid = [item for item in invalid if item.start in dates]
+        invalid_pairs = {(item.start, item.asset) for item in invalid}
+        repaired_pairs = {
+            (day, asset_name)
+            for raw_day, raw_asset in repaired_targets
+            if raw_asset and (asset_name := str(raw_asset).strip())
+            for day in (_normalize_day(raw_day),)
+            if day in dates
+        } - invalid_pairs
+        if not dates and not invalid and not repaired_pairs:
+            return False, []
+        with self._lock:
+            records = self._load()
+            now = datetime.datetime.now()
+            changed = bool(_upsert_gap_records(records, invalid, now)) if invalid else False
+            if _reconcile_adjustment_records(records, dates, invalid_pairs, repaired_pairs, now):
+                changed = True
+            if changed:
+                self._save(records)
+            return changed, records
 
     def record(self, record: DataGapRecord) -> DataGapRecord:
         return self._record_batch([record])[0][0]
@@ -429,13 +501,7 @@ def record_data_gap(
     return record
 
 
-def record_adjustment_gaps(
-    rows: Any,
-    *,
-    source: str,
-    store: DataGapStore | None = None,
-) -> list[DataGapRecord]:
-    """Persist asset/date gaps for invalid adjustment-factor rows in one batch."""
+def _build_adjustment_batch(rows: Any, source: str) -> list[DataGapRecord]:
     from pandas import isna
 
     batch: list[DataGapRecord] = []
@@ -463,12 +529,44 @@ def record_adjustment_gaps(
                 retryable=True,
             )
         )
+    return batch
+
+
+def record_adjustment_gaps(
+    rows: Any,
+    *,
+    source: str,
+    store: DataGapStore | None = None,
+) -> list[DataGapRecord]:
+    """Persist asset/date gaps for invalid adjustment-factor rows in one batch."""
+    batch = _build_adjustment_batch(rows, source)
     if not batch:
         return []
     target_store = store or DataGapStore()
     saved, all_records = target_store._record_batch(batch)
     _sync_adjustment_gap_event(all_records)
     return saved
+
+
+def reconcile_adjustment_gaps(
+    requested_dates: Iterable[datetime.date],
+    *,
+    invalid_rows: Any = (),
+    repaired_targets: Iterable[tuple[datetime.date, str]] = (),
+    source: str,
+    store: DataGapStore | None = None,
+) -> bool:
+    """Record invalid, resolve repaired, and count unreturned gaps in one I/O batch."""
+    batch = _build_adjustment_batch(invalid_rows, source)
+    target_store = store or DataGapStore()
+    changed, all_records = target_store._reconcile_adjustment_batch(
+        requested_dates,
+        batch,
+        repaired_targets,
+    )
+    if changed:
+        _sync_adjustment_gap_event(all_records)
+    return changed
 
 
 def resolve_adjustment_gaps(
@@ -524,6 +622,7 @@ __all__ = [
     "ADJUSTMENT_GAP_EVENT_TARGET",
     "DataGapRecord",
     "DataGapStore",
+    "reconcile_adjustment_gaps",
     "record_adjustment_gaps",
     "record_data_gap",
     "resolve_adjustment_gaps",

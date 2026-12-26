@@ -241,7 +241,15 @@ def test_baostock_freeze_has_actionable_status():
     assert "冷却期间暂停请求" in minute_result(dict(status="failed", error=error))
 
 
-def test_repeated_close_uses_uncorrected_shadow_cash(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ({"fill_mode": "next_open"}, 1012),
+        ({"cheat_on_close": True}, 1002),
+        ({"fill_timing": "auction_close"}, 1002),
+    ],
+)
+def test_repeated_close_uses_uncorrected_shadow_cash(tmp_path, monkeypatch, config, expected):
     from quantide.service import strategy_tasks as tasks
 
     day = dt.date(2026, 12, 25)
@@ -249,7 +257,7 @@ def test_repeated_close_uses_uncorrected_shadow_cash(tmp_path, monkeypatch):
     monkeypatch.setattr(tasks, "tracking_store", store)
     monkeypatch.setattr(tasks, "_record_close_event", Mock())
     monkeypatch.setattr(tasks, "_close_bars", lambda *_: {"600000.SH": {"open": 10, "close": 11}})
-    runtime = SimpleNamespace(runtime_id="r", portfolio_id="p", config={"fill_mode": "next_open"})
+    runtime = SimpleNamespace(runtime_id="r", portfolio_id="p", config=config)
     rows = dict(
         runtime_id="r",
         portfolio_id="p",
@@ -266,4 +274,4 @@ def test_repeated_close_uses_uncorrected_shadow_cash(tmp_path, monkeypatch):
     for _ in range(2):
         store.save_daily(**rows, source="actual")
         manager._reconcile_close(runtime, day)
-        assert store.latest_daily("r", "dry_run")["nav"] == pytest.approx(1012)
+        assert store.latest_daily("r", "dry_run")["nav"] == pytest.approx(expected)

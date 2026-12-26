@@ -443,7 +443,10 @@ class TrackingStore:
     ) -> dict[str, Any] | None:
         from quantide.service.tracking_quotes import update_shadow_quotes
 
-        return update_shadow_quotes(self, runtime_id, quotes, quote_at=quote_at)
+        if self._transaction is not None:
+            return update_shadow_quotes(self, runtime_id, quotes, quote_at=quote_at)
+        with self.transaction() as tx:
+            return update_shadow_quotes(tx, runtime_id, quotes, quote_at=quote_at)
 
     def save_daily(
         self,

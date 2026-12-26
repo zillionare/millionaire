@@ -11,7 +11,7 @@ from loguru import logger
 from quantide.config.paths import get_app_config_dir
 from quantide.config.settings import get_settings
 from quantide.core.atomic_files import write_json
-from quantide.core.market_time import market_now, market_today
+from quantide.core.market_time import market_now
 from quantide.data.coverage import trading_sessions
 from quantide.data.models.calendar import calendar
 from quantide.service.data_backfill import BackfillWindow
@@ -54,7 +54,7 @@ def _parse_earliest_cron_time(cron_expr: str) -> datetime.time:
 def daily_sync_ready_time() -> datetime.time:
     """Return the configured daily sync cutoff time shared with the scheduler."""
     try:
-        from quantide.web.pages.system.jobs import PREDEFINED_JOBS
+        from quantide.web.pages.system.job_definitions import PREDEFINED_JOBS
 
         cron_expr = str(
             PREDEFINED_JOBS.get("daily_bars_sync", {}).get("cron") or DEFAULT_DAILY_SYNC_CRON
@@ -78,6 +78,8 @@ def published_history_end(
     moment = now or market_now()
     today = moment.date()
     candidate = end_date if end_date is not None else calendar.last_trade_date()
+    if isinstance(candidate, datetime.datetime):
+        candidate = candidate.date()
     if candidate is None:
         return None
     if candidate < today:
@@ -118,10 +120,9 @@ class MaintenanceResult(str):
 
 def maintain_data() -> MaintenanceResult:
     """Fill the tail first, then walk historical gaps backward from ``epoch``."""
-    from quantide.service.minute_backfill import _minute_history_end
-
     settings = get_settings()
-    end = _minute_history_end(market_today())
+    now = market_now()
+    end = published_history_end(now.date(), now=now)
     if end is None:
         raise RuntimeError("无法确定已收盘的数据维护日期，请检查交易日历")
     windows = _backfill_windows(settings.epoch, end)
@@ -133,9 +134,7 @@ def maintain_data() -> MaintenanceResult:
             status="completed",
         )
 
-    deadline = (
-        _history_deadline(market_now()) if len(windows) > MAX_BACKFILL_WINDOWS_PER_RUN else None
-    )
+    deadline = _history_deadline(now)
     completed, skipped, paused = _run_backfill_windows(list(windows), deadline=deadline)
     if completed:
         _trigger_factor_refresh()
@@ -169,6 +168,11 @@ def _history_deadline(now: datetime.datetime) -> datetime.datetime | None:
     due = datetime.datetime.combine(now.date(), daily_sync_ready_time(), tzinfo=now.tzinfo)
     if now >= due or now.weekday() >= 5:
         return None
+    try:
+        if not calendar.is_trade_day(now.date()):
+            return None
+    except Exception:
+        pass
     return due - datetime.timedelta(minutes=10)
 
 

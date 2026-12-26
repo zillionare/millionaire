@@ -75,8 +75,12 @@ _GENERATION: dict[str, object] = {}
 _RUNNING: dict[str, object] = {}
 _CANCELLED: dict[str, object] = {}
 _ROUND_THREADS: dict[str, threading.Thread] = {}
+_LIVE_THREADS: dict[threading.Thread, str] = {}
 _ACTIVE_LOCK = threading.RLock()
 _PHASE: dict[str, str] = {}
+_TERMINAL_STATUSES = frozenset(
+    {"completed", "failed", "cancelled", "awaiting_input", "awaiting_confirmation"}
+)
 #: The profile of the round running on this thread; set once per round.
 _CURRENT_PROFILE: contextvars.ContextVar[WorkbenchProfile | None] = contextvars.ContextVar(
     "workbench_profile", default=None
@@ -145,12 +149,20 @@ def _commit_terminal(
     return {"status": status, "content": content, "cards": cards}
 
 
-def _blocked_result(state: _RoundState) -> dict[str, Any]:
+def _blocked_commit(
+    session_id: str, token: object | None, *, factor_id: str | None = None
+) -> dict[str, Any]:
     with _ACTIVE_LOCK:
-        cancelled = _cancellation_pending(state.session_id, state.round_token)
-    if cancelled:
-        return _finish_state(state, "cancelled", "已停止本轮 AI 工作。")
+        if _round_is_current(session_id, token) and _cancellation_pending(session_id, token):
+            active = _current_factor_id(session_id) if factor_id is None else factor_id
+            return _finish(
+                session_id, "cancelled", "已停止本轮 AI 工作。", [], factor_id=active, token=token
+            )
     return _superseded_result()
+
+
+def _blocked_result(state: _RoundState) -> dict[str, Any]:
+    return _blocked_commit(state.session_id, state.round_token, factor_id=state.active_factor_id)
 
 
 def _finish(
@@ -162,17 +174,8 @@ def _finish(
     factor_id: str = "",
     token: object | None = None,
 ) -> dict[str, Any]:
-    result = _commit_terminal(
-        session_id,
-        token,
-        status,
-        content,
-        cards,
-        factor_id=factor_id,
-    )
-    if result is None:
-        return {"status": "superseded", "content": "", "cards": []}
-    return result
+    result = _commit_terminal(session_id, token, status, content, cards, factor_id=factor_id)
+    return _superseded_result() if result is None else result
 
 
 def _safe_failure(
@@ -192,9 +195,7 @@ def _safe_failure(
         factor_id=factor_id,
         failure_card=_card("error", "failed", "本轮停止", message=message),
     )
-    if result is None:
-        return {"status": "superseded", "content": "", "cards": []}
-    return result
+    return _superseded_result() if result is None else result
 
 
 def _record_tool(state: _RoundState, result: dict[str, Any]) -> None:
@@ -681,6 +682,15 @@ def _round_client(
     return AIChatClient(config, transport=_TRANSPORTS.get(session_id), schemas=schemas)
 
 
+def _url_gate(state: _RoundState, user_text: str) -> dict[str, Any] | None:
+    with _ACTIVE_LOCK:
+        if not _round_is_current(state.session_id, state.round_token):
+            return _superseded_result()
+        if _cancellation_pending(state.session_id, state.round_token) or state.cancel.is_set():
+            return _finish_state(state, "cancelled", "已停止本轮 AI 工作。")
+        return ai_url_gate.url_confirmation_gate(state, user_text)
+
+
 def _run_loop(
     session_id: str,
     user_text: str,
@@ -705,7 +715,7 @@ def _run_loop(
         replay=replay,
         profile=profile,
     )
-    gate = ai_url_gate.url_confirmation_gate(state, user_text)
+    gate = _url_gate(state, user_text)
     if gate is not None:
         return gate
     if profile.kind == "data_provider" and realtime_request(state.messages):
@@ -792,7 +802,7 @@ def run_agent_round(
 
     started = _commit_if_current(session_id, generation, _start)
     if not started:
-        return _superseded_result()
+        return _blocked_commit(session_id, generation)
     try:
         return _run_loop(
             session_id, text, resolved, event, generation, autorounds, retry_wind, replay
@@ -826,6 +836,8 @@ def _release_round(
     with _ACTIVE_LOCK:
         if _ACTIVE.get(session_id) is event:
             _ACTIVE.pop(session_id, None)
+        if thread is not None:
+            _LIVE_THREADS.pop(thread, None)
         if thread is not None and _ROUND_THREADS.get(session_id) is thread:
             _ROUND_THREADS.pop(session_id, None)
         if _GENERATION.get(session_id) is generation:
@@ -859,17 +871,6 @@ def start_agent_round(
     """Start one background agent round and return its cancellation event."""
     event = threading.Event()
     generation = object()
-    with _ACTIVE_LOCK:
-        if get_session(session_id) is None:
-            raise KeyError(f"AI 会话不存在: {session_id}")
-        previous = _ACTIVE.get(session_id)
-        if require_idle and previous is not None:
-            raise ValueError("AI 正在工作，请等待本轮结束。")
-        if previous is not None:
-            previous.set()
-        _PHASE.pop(session_id, None)
-        _ACTIVE[session_id] = event
-        _GENERATION[session_id] = generation
 
     def _target() -> None:
         try:
@@ -882,19 +883,30 @@ def start_agent_round(
                 autorounds=auto_repair_rounds,
                 retry_wind=retry_wind,
                 replay=replay,
+                resume=resume,
             )
         finally:
             _release_round(session_id, event, generation, thread)
 
     thread = threading.Thread(target=_target, name=f"ai-studio-{session_id}", daemon=True)
-    # Register and start under the same lock that ``shutdown_agent_rounds``
-    # snapshots with, so shutdown can never observe (and join) a thread that
-    # has not been started yet.
+    # Register, persist initial status, and start under one lock so neither
+    # cancel_session nor a concurrent start_agent_round can interleave.
     with _ACTIVE_LOCK:
+        if get_session(session_id) is None:
+            raise KeyError(f"AI 会话不存在: {session_id}")
+        previous = _ACTIVE.get(session_id)
+        if require_idle and previous is not None:
+            raise ValueError("AI 正在工作，请等待本轮结束。")
+        if previous is not None:
+            previous.set()
+        _PHASE.pop(session_id, None)
+        _CANCELLED.pop(session_id, None)
+        _ACTIVE[session_id] = event
+        _GENERATION[session_id] = generation
         _ROUND_THREADS[session_id] = thread
+        _LIVE_THREADS[thread] = session_id
         try:
-            if _GENERATION.get(session_id) is generation:
-                _begin_round(session_id, generation, user_text, append_user=not resume)
+            _begin_round(session_id, generation, user_text, append_user=not resume)
             thread.start()
         except BaseException:
             _release_round(session_id, event, generation, thread)
@@ -905,7 +917,7 @@ def start_agent_round(
 def delete_idle_session(session_id: str) -> bool:
     """Do not race an agent's start, cancellation or final write."""
     with _ACTIVE_LOCK:
-        if session_id in _ACTIVE:
+        if session_id in _ACTIVE or session_id in _LIVE_THREADS.values():
             return False
         delete_session(session_id)
         return True
@@ -916,22 +928,22 @@ def shutdown_agent_rounds(timeout: float = 5.0) -> list[str]:
     deadline = time.monotonic() + max(0.0, timeout)
     with _ACTIVE_LOCK:
         sessions = list(_ACTIVE)
-        threads = {session: _ROUND_THREADS.get(session) for session in sessions}
+        round_threads = [t for s in sessions if (t := _ROUND_THREADS.get(s)) is not None]
+        threads = list(dict.fromkeys([*_LIVE_THREADS, *round_threads]))
+        tracked = list(dict.fromkeys([*sessions, *_LIVE_THREADS.values()]))
     for session_id in sessions:
         try:
             cancel_session(session_id)
         except Exception:
             logger.exception("AI 工坊轮次取消失败: {}", session_id)
-    for thread in threads.values():
+    for thread in threads:
         remaining = deadline - time.monotonic()
-        # A thread that was never started has no ident and cannot be joined;
-        # registration and start share the lock above, so this is a guard
-        # against a future caller registering a thread without starting it.
-        if thread is None or thread.ident is None or remaining <= 0:
+        if thread.ident is None or remaining <= 0:
             continue
         thread.join(remaining)
     with _ACTIVE_LOCK:
-        return [session_id for session_id in sessions if _ACTIVE.get(session_id) is not None]
+        live = set(_LIVE_THREADS.values())
+        return [sid for sid in tracked if _ACTIVE.get(sid) is not None or sid in live]
 
 
 def cancel_session(session_id: str) -> bool:
@@ -945,11 +957,7 @@ def cancel_session(session_id: str) -> bool:
             if status in {"running", "cancelling"}:
                 update_session(session_id, status="cancelled")
             return False
-        if _RUNNING.get(session_id) is generation and status in {
-            "completed",
-            "failed",
-            "cancelled",
-        }:
+        if _RUNNING.get(session_id) is generation and status in _TERMINAL_STATUSES:
             return False
         event.set()
         if generation is not None:

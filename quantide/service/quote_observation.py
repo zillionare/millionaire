@@ -184,12 +184,16 @@ def _receive(state: Row, rows: list[Row], received: dt.datetime) -> None:
     state["message"] = "仅采样，不向仿真账户发布。"
 
 
+def _unconfirmed(state: Row) -> list[str]:
+    return [s for s in state["symbols"] if not state["assets"].get(s, {}).get("auction")]
+
+
 def _sample(
     state: Row, feed: Feed, stop: threading.Event, path: Path | None, now: dt.datetime
 ) -> None:
     symbols = state["symbols"]
     if opening_minute(now):
-        symbols = [symbol for symbol in symbols if symbol not in state["assets"]]
+        symbols = _unconfirmed(state)
         if not symbols:
             return
     try:
@@ -207,8 +211,8 @@ def _sample(
     if path and (raw := feed.take_payload()) is not None:
         quote_replay.record(path, state, raw, received)
     _receive(state, rows, received)
-    if opening_minute(now) and len(state["assets"]) < len(state["symbols"]):
-        count = len(state["symbols"]) - len(state["assets"])
+    if opening_minute(now) and _unconfirmed(state):
+        count = len(_unconfirmed(state))
         state["message"] = f"还有 {count} 只证券尚未确认开盘，继续采样。"
 
 
@@ -219,7 +223,7 @@ def _delay(state: Row, feed: Feed, now: dt.datetime) -> int:
         state["status"] == "OBSERVING"
         and opening_minute(now)
         and feed.plan["source"] in {"wire", "qt_text"}
-        and len(state["assets"]) < len(state["symbols"])
+        and _unconfirmed(state)
     ):
         for second in OPEN_RETRIES:
             if second - now.second >= 10:

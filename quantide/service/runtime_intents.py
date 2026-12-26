@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import threading
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -21,6 +22,7 @@ from quantide.service.paper_open import (
     daily_execution_order,
     intent_asset,
     opening_print,
+    wait_for_prior_order,
 )
 from quantide.service.paper_support import exchange_naive
 from quantide.service.runtime_proxies import (
@@ -141,15 +143,25 @@ class RuntimeIntentExecution:
         snapshot = read_open(intent_asset(row), current)
         return snapshot is not None, snapshot
 
+    def _ready_rows(
+        self, broker: Any, rows: list[dict[str, Any]], current: datetime.datetime
+    ) -> Iterator[tuple[dict[str, Any], Any]]:
+        from quantide.service.sim_broker import PaperBroker
+
+        paper = isinstance(getattr(broker, "port", broker), PaperBroker)
+        for pending in rows:
+            ready, snapshot = self._opening_evidence(broker, pending, current)
+            if ready:
+                yield pending, snapshot
+            elif paper and wait_for_prior_order(pending, current):
+                break
+
     async def _submit_intent_rows(
         self, broker: Any, rows: list[dict[str, Any]], current: datetime.datetime
     ) -> int:
         """Keep uncertain outcomes in processing for broker reconciliation on the next drain."""
         submitted = 0
-        for pending in rows:
-            ready, snapshot = self._opening_evidence(broker, pending, current)
-            if not ready:
-                continue
+        for pending, snapshot in self._ready_rows(broker, rows, current):
             row = self.tracking_store.claim_next_open_intent(pending["intent_id"])
             if row is None:
                 continue

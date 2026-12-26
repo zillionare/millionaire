@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
 from quantide.data.models.calendar import calendar
 from quantide.service.execution_clock import session_close_time
+from quantide.service.session_factors import roll_paper_positions
 from quantide.service.shadow_broker import ShadowBroker
 from quantide.service.shadow_support import position_snapshots
 from quantide.service.strategy_signals import ACTUAL, TERMINAL_STATUSES, store_for
@@ -44,21 +46,42 @@ def close_moment(day: dt.date) -> dt.datetime:
     return dt.datetime.combine(day, session_close_time(calendar, day))
 
 
+def _resolve_paper_state(
+    session: StrategySession, port: Any, day: dt.date
+) -> tuple[float, list[dict[str, Any]]] | None:
+    positions = getattr(port, "positions", None) or {}
+    values = list(positions.values()) if isinstance(positions, dict) else list(positions)
+    raw_dates = [getattr(pos, "dt", day) for pos in values]
+    if all(pos_dt == day for pos_dt in raw_dates):
+        return float(port.cash), position_snapshots(port)
+    # T+1 settlement may already have adjusted share counts. Prefer an exact
+    # T0 snapshot when present; otherwise only align stale (< T) holdings on a copy.
+    prior = session.manager.tracking_store.latest_daily(session.runtime.runtime_id, "actual")
+    prior_date = str(prior.get("date") or "") if prior else ""
+    day_text = day.isoformat()
+    if prior and prior_date == day_text:
+        raw_cash = prior.get("raw_cash")
+        return float(raw_cash if raw_cash is not None else prior["cash"]), list(prior["positions"])
+    if prior_date > day_text:
+        return None
+    if any(type(stamp) is not dt.date or stamp > day for stamp in raw_dates):
+        return None
+    # The broker returns Position dataclasses. Never advance the live account
+    # or read a later day's factors while reconstructing a missed close.
+    copied = {pos.asset: copy.copy(pos) for pos in values}
+    if len(copied) != len(values) or roll_paper_positions(copied, day):
+        return None
+    return float(port.cash), position_snapshots(SimpleNamespace(positions=copied))
+
+
 def _paper_view(session: StrategySession, day: dt.date) -> ShadowBroker | None:
     """Read the paper account on its closing basis without moving the service clock."""
     runtime = session.runtime
     port = getattr(runtime.broker, "port", runtime.broker)
-    positions = getattr(port, "positions", {})
-    values = positions.values() if isinstance(positions, dict) else positions
-    if any(getattr(pos, "dt", day) != day for pos in values):
-        # T+1 settlement may already have adjusted share counts. Only an exact
-        # T0 snapshot can supply their former basis.
-        prior = session.manager.tracking_store.latest_daily(runtime.runtime_id, "actual")
-        if not prior or prior["date"] != day.isoformat():
-            return None
-        cash, holdings = prior["cash"], prior["positions"]
-    else:
-        cash, holdings = float(port.cash), position_snapshots(port)
+    resolved = _resolve_paper_state(session, port, day)
+    if resolved is None:
+        return None
+    cash, holdings = resolved
     return ShadowBroker(
         portfolio_id=runtime.portfolio_id,
         principal=runtime.principal,

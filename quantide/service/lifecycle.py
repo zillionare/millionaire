@@ -46,6 +46,15 @@ def _component_shutdown_callbacks(modes: ModuleType, app: Starlette) -> list[Cal
 
 def recover_interrupted_tasks() -> None:
     """Retain progress and expose interrupted work instead of stale running badges."""
+    # The previous process cannot complete these rounds. Keep awaiting-input
+    # sessions and independent quote observations intact.
+    if "ai_studio_sessions" in db.table_names():
+        with db.db.conn as connection:
+            connection.execute(
+                "UPDATE ai_studio_sessions SET status = CASE status "
+                "WHEN 'cancelling' THEN 'cancelled' ELSE 'failed' END "
+                "WHERE status IN ('running', 'cancelling')"
+            )
     tables = {
         "data_sync_tasks": "服务重启中断，可从已完成阶段继续",
         "optimization_runs": "服务重启中断，已保存完成结果",

@@ -563,8 +563,7 @@ class StrategyTaskManager:
             return
         if not bars:
             return
-        fill_mode = str((runtime.config or {}).get("fill_mode") or "next_open")
-        fill_field = "open" if fill_mode == "next_open" else "close"
+        fill_field = "open" if _attach_execution_plan(runtime).queued else "close"
         with tracking_store.transaction() as tx:
             outcome = reconcile_close_rows(tx, runtime, day, rows, bars, fill_field)
         if outcome is not None:
@@ -903,11 +902,12 @@ def _build_shadow_open_broker(
         execution_plan=_execution_plan(runtime),
         bar_time=current,
     )
-    if not _cache_shadow_open_quotes(runtime, broker, rows, current):
-        return None
+    ready = _cache_shadow_open_quotes(runtime, broker, rows, current)
     if tracking_store.open_snapshot(runtime.runtime_id, current.date()) is not None:
         # Later arrivals must not unlock or adjust positions already settled this morning.
-        return broker
+        return broker if ready else None
+    if not ready and not state.get("positions"):
+        return None
     run = tracking_store.get_run(runtime.runtime_id) or {}
     last = run.get("last_tracking_date")
     missing = broker.adjust_session(datetime.date.fromisoformat(last) if last else None)
@@ -935,16 +935,27 @@ def _cache_shadow_open_quotes(
                 require_continuous_open=True,
             )
 
+    from quantide.service.paper_open import wait_for_prior_order
+    from quantide.service.sim_broker import PaperBroker
+
+    ready = []
     for row in rows:
         asset = intent_asset(row)
         snapshot = read_open(asset, current)
-        if snapshot is None:
-            return False
+        if snapshot is None or (isinstance(port, PaperBroker) and not port.factors_ready({asset})):
+            if wait_for_prior_order(row, current):
+                break
+            continue
         broker._open_cache[asset] = float(snapshot.open)
         broker._price_cache[asset] = float(snapshot.price)
         limits = getattr(port, "_get_price_limits", None)
         broker._limit_cache[asset] = limits(asset) if callable(limits) else (0.0, 0.0)
-    return True
+        ready.append(row)
+    # Pending symbols must not pull a daily close into a morning valuation.
+    for held in broker._positions:
+        broker._price_cache.setdefault(held, 0.0)
+    rows[:] = ready
+    return bool(ready)
 
 
 strategy_task_manager = StrategyTaskManager()

@@ -7,6 +7,7 @@ from that canonical bar while the original trades remain unchanged for audit.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -73,7 +74,15 @@ def _market_value(positions: Any, bars: dict[str, dict[str, Any]]) -> float:
         asset = str(position.get("asset") or "")
         shares_value = position.get("shares") or 0
         close_value = (bars.get(asset) or {}).get("close")
-        if not isinstance(shares_value, (int, float)) or not isinstance(close_value, (int, float)):
+        if not isinstance(shares_value, (int, float)):
+            continue
+        if (
+            not isinstance(close_value, (int, float))
+            or not math.isfinite(close_value)
+            or close_value <= 0
+        ):
+            # Missing close is not a zero valuation. Keep the last marked value.
+            total += float(position.get("mv") or 0)
             continue
         shares = float(shares_value)
         close = float(close_value)

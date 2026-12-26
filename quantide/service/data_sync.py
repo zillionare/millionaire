@@ -631,65 +631,54 @@ class DataSyncService:
 
     @staticmethod
     def _refetch_daily_dates(daily_bars: Any, refetch: list[datetime.date]) -> None:
-        """Fetch existing dates explicitly and upsert only the repaired values.
+        """Fetch existing dates explicitly, upsert repaired rows, and reconcile gaps.
 
-        A source that still returns NULL ``up_limit``/``down_limit`` has not
-        repaired that row.  Rather than writing the NULL over a stored value, the
-        write is sanitized first: out-of-request dates are dropped, and a limit
-        column that is NULL in the response keeps the existing stored value.
-        Rows left incomplete are then re-read and recorded by
-        :func:`quantide.service.maintenance._confirm_upgrade`; the task itself
-        completes so the verification (not a raised exception) decides what is
-        resolved versus a visible gap.
+        Sanitizes out-of-request dates and NULL limit fields before upsert, then
+        reconciles invalid, repaired, and unreturned adjustment-factor gaps in
+        one gap-store I/O batch.
         """
         if not refetch:
             return
-        frame, covered = DataSyncService._prepare_daily_refetch(refetch)
-        if frame.empty:
-            return
-        repaired = _sanitize_refetch_frame(daily_bars, frame, covered)
-        if repaired is not None and len(repaired):
-            daily_bars.append_data(repaired)
-            from quantide.service.data_gaps import resolve_adjustment_gaps
+        from quantide.config.settings import get_data_source
+        from quantide.service.data_gaps import reconcile_adjustment_gaps
 
-            if "adjust" not in repaired:
-                return
-            factors = pd.to_numeric(repaired["adjust"], errors="coerce")
-            valid = repaired.loc[factors.gt(0) & factors.lt(float("inf")), ["date", "asset"]]
-            requested = {pd.Timestamp(day).date() for day in refetch}
-            pairs = [
-                (day, str(row.asset))
-                for row in valid.drop_duplicates().itertuples(index=False)
-                if pd.notna(row.asset)
-                and str(row.asset)
-                and (day := pd.Timestamp(row.date).date()) in requested
-            ]
-            resolve_adjustment_gaps(pairs)
+        frame, covered, invalid = DataSyncService._prepare_daily_refetch(refetch)
+        requested = {pd.Timestamp(day).date() for day in refetch}
+        pairs: list[tuple[datetime.date, str]] = []
+        if not frame.empty:
+            repaired = _sanitize_refetch_frame(daily_bars, frame, covered)
+            if repaired is not None and len(repaired):
+                daily_bars.append_data(repaired)
+                pairs = _repaired_adjustment_pairs(repaired, requested)
+        reconcile_adjustment_gaps(
+            requested,
+            invalid_rows=invalid.itertuples(index=False),
+            repaired_targets=pairs,
+            source=get_data_source(),
+        )
 
     @staticmethod
     def _prepare_daily_refetch(
         refetch: list[datetime.date],
-    ) -> tuple[pd.DataFrame, set[datetime.date]]:
+    ) -> tuple[pd.DataFrame, set[datetime.date], pd.DataFrame]:
         """Fetch and validate an explicit daily-bar refetch before upserting it."""
-        from quantide.config.settings import get_data_source
         from quantide.data.coverage import require_date_coverage
         from quantide.data.fetchers.registry import get_data_fetcher
         from quantide.data.models.daily_bars import _invalid_adjustment_rows
-        from quantide.service.data_gaps import record_adjustment_gaps
 
         frame, errors = get_data_fetcher().fetch_bars_ext(refetch)
+        frame = pd.DataFrame() if frame is None else frame
         other_errors = [error for error in errors if str(error[0]) != "adj_factor"]
-        invalid = _invalid_adjustment_rows(frame)
         if other_errors:
             raise RuntimeError(f"日线字段补齐失败: {other_errors}")
-        record_adjustment_gaps(invalid.itertuples(index=False), source=get_data_source())
+        invalid = _invalid_adjustment_rows(frame)
         if not invalid.empty:
             frame = frame.loc[~frame.index.isin(invalid.index)].copy()
         if frame.empty:
-            return frame, set()
-        covered = {pd.Timestamp(value).date() for value in frame["date"].tolist()}
+            return frame, set(), invalid
+        covered = {pd.Timestamp(value).date() for value in frame["date"].tolist()} & set(refetch)
         require_date_coverage(frame, covered, "daily_bars")
-        return frame, covered
+        return frame, covered, invalid
 
     @staticmethod
     def _dataset_available(dataset: str) -> bool:
@@ -806,6 +795,22 @@ def _missing_or_existing_dates(data: Any) -> set[datetime.date]:
     if data.is_empty():
         return set()
     return set(data["date"].to_list())
+
+
+def _repaired_adjustment_pairs(
+    repaired: pd.DataFrame, requested: set[datetime.date]
+) -> list[tuple[datetime.date, str]]:
+    if "adjust" not in repaired:
+        return []
+    factors = pd.to_numeric(repaired["adjust"], errors="coerce")
+    valid = repaired.loc[factors.gt(0) & factors.lt(float("inf")), ["date", "asset"]]
+    return [
+        (day, str(row.asset))
+        for row in valid.drop_duplicates().itertuples(index=False)
+        if pd.notna(row.asset)
+        and str(row.asset)
+        and (day := pd.Timestamp(str(row.date)).date()) in requested
+    ]
 
 
 _LIMIT_FIELD_COLUMNS = ("up_limit", "down_limit")

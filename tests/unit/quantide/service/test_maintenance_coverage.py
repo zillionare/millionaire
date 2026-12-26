@@ -41,9 +41,9 @@ def test_tail_minute_failure_does_not_report_completed_tushare_datasets(monkeypa
 
 def test_minute_gap_is_not_hidden_by_newer_daily_bars():
     history = datetime.date(2024, 1, 1)
-    assert maintenance_start(history, [datetime.date(2024, 6, 5),
-                                       datetime.date(2024, 6, 4),
-                                       datetime.date(2024, 2, 1)]) == datetime.date(2024, 2, 1)
+    assert maintenance_start(
+        history, [datetime.date(2024, 6, 5), datetime.date(2024, 6, 4), datetime.date(2024, 2, 1)]
+    ) == datetime.date(2024, 2, 1)
 
 
 def test_absent_dataset_restarts_from_user_history_floor():
@@ -65,11 +65,14 @@ def test_maintain_data_uses_epoch_and_stops_on_pause(monkeypatch) -> None:
     )
     seen = []
     refreshed = []
-    monkeypatch.setattr(maintenance, "get_settings", lambda: SimpleNamespace(epoch=dt.date(2005, 1, 1)))
-    monkeypatch.setattr(maintenance, "market_today", lambda: dt.datetime(2026, 11, 13, 18, 30))
     monkeypatch.setattr(
-        "quantide.service.minute_backfill._minute_history_end",
-        lambda _today: dt.date(2026, 11, 13),
+        maintenance, "get_settings", lambda: SimpleNamespace(epoch=dt.date(2005, 1, 1))
+    )
+    monkeypatch.setattr(maintenance, "market_now", lambda: dt.datetime(2026, 11, 13, 18, 30))
+    monkeypatch.setattr(
+        maintenance,
+        "published_history_end",
+        lambda _today, **kwargs: dt.date(2026, 11, 13),
     )
     monkeypatch.setattr(maintenance, "_backfill_windows", lambda epoch, end: windows)
     monkeypatch.setattr(
@@ -101,11 +104,14 @@ def test_maintain_data_continues_after_unfillable_window(monkeypatch) -> None:
     )
     outcomes = iter(["skip", "ok"])
     refreshed = []
-    monkeypatch.setattr(maintenance, "get_settings", lambda: SimpleNamespace(epoch=dt.date(2005, 1, 1)))
-    monkeypatch.setattr(maintenance, "market_today", lambda: dt.datetime(2026, 11, 13, 18, 30))
     monkeypatch.setattr(
-        "quantide.service.minute_backfill._minute_history_end",
-        lambda _today: dt.date(2026, 11, 13),
+        maintenance, "get_settings", lambda: SimpleNamespace(epoch=dt.date(2005, 1, 1))
+    )
+    monkeypatch.setattr(maintenance, "market_now", lambda: dt.datetime(2026, 11, 13, 18, 30))
+    monkeypatch.setattr(
+        maintenance,
+        "published_history_end",
+        lambda _today, **kwargs: dt.date(2026, 11, 13),
     )
     monkeypatch.setattr(maintenance, "_backfill_windows", lambda epoch, end: windows)
     monkeypatch.setattr(maintenance, "_run_backfill_window", lambda window: next(outcomes))

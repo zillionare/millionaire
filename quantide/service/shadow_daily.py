@@ -3,6 +3,7 @@
 import asyncio
 import datetime as dt
 import math
+from pathlib import Path
 from typing import Any
 
 from quantide.core.errors import TradeError
@@ -11,6 +12,18 @@ from quantide.service.paper_open import daily_execution_order, intent_asset
 from quantide.service.shadow_broker import ShadowBroker
 from quantide.service.shadow_support import position_snapshots
 from quantide.service.strategy_tracking import TrackingStore
+
+
+def _confirmed_halts(day: dt.date) -> set[str]:
+    """Only a dated suspension record may excuse a missing daily price."""
+    from quantide.config.settings import get_data_home
+    from quantide.service.local_market_rules import read_store_suspensions
+
+    root = get_data_home()
+    if not root:
+        return set()
+    records = read_store_suspensions(Path(root) / "data")
+    return {asset for stamp, asset in records.select("date", "asset").iter_rows() if stamp == day}
 
 
 class DailyReplay:
@@ -71,9 +84,23 @@ class DailyReplay:
         required.update(trade["asset"] for trade in broker.trades)
         if any(row["target_date"] != self.day.isoformat() or row["target_bar"] for row in rows):
             return False
-        if not all(self._usable(broker, asset) for asset in required):
+        missing = {asset for asset in required if not self._usable(broker, asset)}
+        if missing and (
+            not missing <= _confirmed_halts(self.day)
+            or any(trade["asset"] in missing for trade in broker.trades)
+        ):
             return False
+        return self._execute_ready(broker, rows, missing)
+
+    def _execute_ready(
+        self, broker: ShadowBroker, rows: list[dict[str, Any]], missing: set[str]
+    ) -> bool:
         for row in daily_execution_order(self.runtime, rows):
+            if intent_asset(row) in missing:
+                if row["status"] != "pending":
+                    return False
+                self.results[row["intent_id"]] = "目标日停牌，开盘未成交"
+                continue
             opening = dt.datetime.combine(self.day, dt.time(9, 30))
             args, kwargs = stamp_submit_time(tuple(row["args"]), row["kwargs"], opening)
             try:
@@ -174,7 +201,9 @@ def save_open_state(
         nav=broker.total_assets,
         last_quote_at=current.isoformat(timespec="seconds"),
     )
-    if broker.trades:
+    # T+1 settlement can precede the first confirmed quote. Checkpoint even a
+    # zero-fill opening so a retry cannot apply the overnight factor twice.
+    if positions or broker.trades:
         existing = tx.open_snapshot(runtime_id, current.date())
         trades = [*(existing["trades"] if existing else []), *broker.trades]
         tx.save_open_snapshot(
