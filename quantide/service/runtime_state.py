@@ -21,10 +21,27 @@ from quantide.core.atomic_files import write_json
 from quantide.core.enums import BrokerKind
 from quantide.core.intervals import normalize_interval
 from quantide.service.backtest_params import resolve_fee_config
+from quantide.service.data_gaps import ADJUSTMENT_GAP_EVENT_TARGET
 from quantide.service.runtime_models import StrategyRuntime
 
 if TYPE_CHECKING:
     from quantide.service.registry import BrokerRegistry
+
+
+def _is_legacy_adjustment_gap_event(event: dict[str, Any]) -> bool:
+    """Identify old per-asset daily_bars missing_adj_factor risk events."""
+    if str(event.get("scope") or "") != "system":
+        return False
+    target_id = str(event.get("target_id") or "")
+    parts = target_id.split(":")
+    if len(parts) != 6 or parts[:3] != ["data", "gap", "daily_bars"] or not parts[5]:
+        return False
+    try:
+        datetime.date.fromisoformat(parts[3])
+        datetime.date.fromisoformat(parts[4])
+    except ValueError:
+        return False
+    return "missing_adj_factor" in str(event.get("message") or "")
 
 
 def _resolve_runtime_account(
@@ -537,7 +554,8 @@ class RuntimeStatePersistence:
         blocked: bool,
         action_href: str = "",
     ) -> None:
-        event = {
+        now = datetime.datetime.now().isoformat(timespec="seconds")
+        event: dict[str, Any] = {
             "event_id": uuid.uuid4().hex[:8],
             "scope": scope,
             "target_id": target_id,
@@ -545,13 +563,27 @@ class RuntimeStatePersistence:
             "message": message,
             "severity": severity,
             "blocked": blocked,
-            "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "created_at": now,
         }
         if action_href:
             event["action_href"] = action_href
-        self._risk_events.insert(0, event)
-        self._risk_events = self._risk_events[:100]
-        self._save_specs()
+        is_adjustment_summary = scope == "system" and target_id == ADJUSTMENT_GAP_EVENT_TARGET
+        if is_adjustment_summary and not blocked:
+            event["resolved_at"] = now
+        with self._lock:
+            if is_adjustment_summary:
+                self._risk_events = [
+                    item
+                    for item in self._risk_events
+                    if not (
+                        str(item.get("scope") or "") == "system"
+                        and str(item.get("target_id") or "") == target_id
+                    )
+                    and not _is_legacy_adjustment_gap_event(item)
+                ]
+            self._risk_events.insert(0, event)
+            self._risk_events = self._risk_events[:100]
+            self._save_specs()
 
     def _prepare_runtime_start(self, runtime_id: str) -> StrategyRuntime | dict[str, Any]:
         """Validate blocks and read spec snapshot under lock for ``start_strategy_runtime``."""

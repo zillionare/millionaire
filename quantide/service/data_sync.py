@@ -642,33 +642,29 @@ class DataSyncService:
         completes so the verification (not a raised exception) decides what is
         resolved versus a visible gap.
         """
-        from quantide.service.data_gaps import DataGapStore
-
         if not refetch:
             return
-        active_gaps = {
-            (record.start, record.asset)
-            for record in DataGapStore().active()
-            if record.dataset == "daily_bars" and record.asset
-        }
         frame, covered = DataSyncService._prepare_daily_refetch(refetch)
         if frame.empty:
             return
         repaired = _sanitize_refetch_frame(daily_bars, frame, covered)
         if repaired is not None and len(repaired):
             daily_bars.append_data(repaired)
-            from quantide.service.data_gaps import resolve_data_gap
+            from quantide.service.data_gaps import resolve_adjustment_gaps
 
-            for row in repaired[["date", "asset"]].drop_duplicates().itertuples(index=False):
-                day = pd.Timestamp(row.date).date()
-                if (day, str(row.asset)) not in active_gaps:
-                    continue
-                resolve_data_gap(
-                    dataset="daily_bars",
-                    start=day,
-                    end=day,
-                    asset=str(row.asset),
-                )
+            if "adjust" not in repaired:
+                return
+            factors = pd.to_numeric(repaired["adjust"], errors="coerce")
+            valid = repaired.loc[factors.gt(0) & factors.lt(float("inf")), ["date", "asset"]]
+            requested = {pd.Timestamp(day).date() for day in refetch}
+            pairs = [
+                (day, str(row.asset))
+                for row in valid.drop_duplicates().itertuples(index=False)
+                if pd.notna(row.asset)
+                and str(row.asset)
+                and (day := pd.Timestamp(row.date).date()) in requested
+            ]
+            resolve_adjustment_gaps(pairs)
 
     @staticmethod
     def _prepare_daily_refetch(

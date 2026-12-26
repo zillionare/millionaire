@@ -330,21 +330,22 @@ def _asset_gap_windows(
     gap_store: Any, epoch: datetime.date, end: datetime.date
 ) -> tuple[BackfillWindow, ...]:
     """Retry unresolved asset-level daily gaps even when their date has other rows."""
-    ranges: set[tuple[datetime.date, datetime.date]] = set()
-    for record in gap_store.active():
-        if record.dataset != "daily_bars" or not record.asset or record.is_cooling():
+    from quantide.service.local_market_rules import listed_daily_gaps
+
+    attempts: dict[tuple[datetime.date, datetime.date], int] = {}
+    for record in listed_daily_gaps(gap_store.active()):
+        if record.is_cooling():
             continue
         start = max(epoch, record.start)
         stop = min(end, record.end)
         if start <= stop:
-            ranges.add((start, stop))
-    # Retry one asset/date per maintenance pass.  A source-side gap must remain
-    # visible and retryable, while a long run of dates for one asset must not
-    # consume the whole normal backfill window budget.
-    return tuple(
-        BackfillWindow(start, stop, "gap_retry", ("daily_bars",))
-        for start, stop in sorted(ranges, reverse=True)[:1]
-    )
+            key = (start, stop)
+            attempts[key] = min(attempts.get(key, record.attempts), record.attempts)
+    if not attempts:
+        return ()
+    # Retry one date per pass. A persistent gap must not starve older dates.
+    start, stop = max(attempts, key=lambda key: (-attempts[key], key))
+    return (BackfillWindow(start, stop, "gap_retry", ("daily_bars",)),)
 
 
 def _minute_stage_windows(
@@ -649,13 +650,12 @@ def _build_backfill_sync_params(window: BackfillWindow) -> SyncParams:
 
 def _check_asset_gap_retry(window: BackfillWindow) -> str:
     from quantide.service.data_gaps import DataGapStore
+    from quantide.service.local_market_rules import listed_daily_gaps
 
     gaps = [
         record
-        for record in DataGapStore().active()
-        if record.dataset == "daily_bars"
-        and record.asset
-        and record.overlaps(window.start, window.end)
+        for record in listed_daily_gaps(DataGapStore().active())
+        if record.overlaps(window.start, window.end)
     ]
     if gaps:
         return f"missing_adj_factor: {len(gaps)} 个资产日期仍待补齐"

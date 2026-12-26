@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +75,30 @@ def security_lifespans(
                 _optional_date(row.get("delist_date")),
             )
     return lifespans
+
+
+def gap_in_listed_window(
+    gap: Any,
+    lifespans: dict[str, tuple[dt.date | None, dt.date | None]],
+    start: dt.date = dt.date.min,
+    end: dt.date = dt.date.max,
+) -> bool:
+    """Use the same listed interval as coverage. Missing metadata never clears a gap."""
+    listed, delisted = lifespans.get(gap.asset, (None, None))
+    first = max(start, gap.start, listed or dt.date.min)
+    return first <= min(end, gap.end) and (delisted is None or first < delisted)
+
+
+def listed_daily_gaps(records: Iterable[Any]) -> Iterator[Any]:
+    """Ignore out-of-lifetime adjustment rows without rewriting historical evidence."""
+    from quantide.data.models.stocks import stock_list
+
+    lifespans = security_lifespans(stock_list.data)
+    for record in records:
+        if record.dataset != "daily_bars" or not record.asset:
+            continue
+        if record.reason_code != "missing_adj_factor" or gap_in_listed_window(record, lifespans):
+            yield record
 
 
 def active_sessions_for_asset(
@@ -526,6 +550,7 @@ def covered_daily_universe(
     if not expected:
         return ()
     candidates, grouped = _daily_candidates(typed, expected, explicit_suspensions)
+    lifespans = security_lifespans(security_list)
     blocked_assets: set[str] = set()
     try:
         from quantide.service.data_gaps import DataGapStore
@@ -535,11 +560,10 @@ def covered_daily_universe(
             for record in DataGapStore().active()
             if record.dataset == "daily_bars"
             and record.asset
-            and record.overlaps(expected[0], expected[-1])
+            and gap_in_listed_window(record, lifespans, expected[0], expected[-1])
         }
     except Exception:
         blocked_assets = set()
-    lifespans = security_lifespans(security_list)
     explicit_set = set(explicit_suspensions)
     susp_keys = set(flagged) | explicit_set
     return tuple(
