@@ -21,10 +21,11 @@ from quantide.service.strategy_runtime import strategy_runtime_manager
 from quantide.web.middleware_feature import get_feature_status
 from tests.e2e.support.dev_doubles import running_dev_doubles
 from tests.e2e.support.system_settings_session import system_settings_e2e_session
+from tests.e2e.support.user_strategy import register_user_dual_ma
 
 
 @pytest.mark.e2e
-def test_explicit_dev_doubles_back_gateway_and_tushare() -> None:
+def test_explicit_dev_doubles_back_gateway_and_tushare(monkeypatch) -> None:
     portfolio_id = "dev-doubles-demo-pf"
     try:
         with running_dev_doubles() as gateway:
@@ -42,7 +43,7 @@ def test_explicit_dev_doubles_back_gateway_and_tushare() -> None:
 
                 strategy_runtime_manager.create_backtest_runtime(
                     portfolio_id=portfolio_id,
-                    strategy_name="DualMAStrategy",
+                    strategy_name=register_user_dual_ma(monkeypatch),
                     config={"invest": 100000, "fill_mode": "next_open"},
                     interval="1d",
                     start_date="2024-01-01",
@@ -69,7 +70,7 @@ def test_explicit_dev_doubles_back_gateway_and_tushare() -> None:
                         in paper_modal.text
                     )
 
-                    # AC-5318: without a current local PASS the normal entry refuses.
+                    # AC-5318: a user implementation needs its own wind tunnel PASS.
                     blocked = session.client.post(
                         f"/strategy/backtest/{portfolio_id}/deploy/paper",
                         data={"paper_principal": "200000"},

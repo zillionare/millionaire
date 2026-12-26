@@ -5,12 +5,8 @@ from __future__ import annotations
 import pytest
 
 from quantide.service.strategy_runtime import strategy_runtime_manager
-from quantide.strategies.example.dual_ma import DualMAStrategy
 from tests.e2e.pages import StrategyPage, SystemPage, TradePage
-
-
-class UserDualMA(DualMAStrategy):
-    """Importable user implementation for the wind tunnel worker."""
+from tests.e2e.support.user_strategy import register_user_dual_ma
 
 
 @pytest.mark.e2e
@@ -55,18 +51,13 @@ def test_paper_journey_promotes_backtest_and_blocks_live_mode_in_ce(
     """AC-5318 只有内置策略享有发布认证，用户派生策略必须先通过风洞。"""
     import datetime as dt
 
-    from quantide.service.discovery import strategy_loader
     from quantide.service.strategy_gate import run_backtest_check
-
-    if user_strategy:
-        registry = {**strategy_loader.load_from_cache(), "UserDualMA": UserDualMA}
-        monkeypatch.setattr(strategy_loader, "load_from_cache", lambda: registry)
 
     portfolio_id = "shield-paper-promote"
     start, end = dt.date(2024, 1, 1), dt.date(2024, 12, 31)
     strategy_runtime_manager.create_backtest_runtime(
         portfolio_id=portfolio_id,
-        strategy_name="UserDualMA" if user_strategy else "DualMAStrategy",
+        strategy_name=register_user_dual_ma(monkeypatch) if user_strategy else "DualMAStrategy",
         config={"invest": 100000, "fill_mode": "next_open"},
         interval="1d",
         start_date=start.isoformat(),
