@@ -9,7 +9,7 @@ from __future__ import annotations
 import datetime as dt
 from collections.abc import Callable
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import polars as pl
 
@@ -22,6 +22,9 @@ from quantide.data.datasets.errors import (
     SchemaMismatchError,
 )
 from quantide.data.datasets.ports import DatasetRequest
+
+if TYPE_CHECKING:
+    from quantide.data.fetchers.baostock_minute import BaostockMinuteFetcher
 
 _PERMISSION_MARKERS = ("没有接口", "权限", "积分", "not authorized", "permission")
 _CREDENTIAL_MARKERS = ("token", "密钥", "无效", "invalid")
@@ -211,32 +214,28 @@ def _dates(request: DatasetRequest) -> list[str]:
     return days
 
 
-def fetch_baostock_minute(request: DatasetRequest, *, asset: str) -> pl.DataFrame:
-    """Fetch 30-minute bars from BaoStock for one asset."""
-    import baostock as bs
+def fetch_baostock_minute(
+    request: DatasetRequest, *, asset: str, fetcher: BaostockMinuteFetcher | None = None
+) -> pl.DataFrame:
+    """Use the same socket, pacing and quota as background downloads."""
+    from quantide.core.market_time import market_today
+    from quantide.data.fetchers.baostock_minute import BaostockMinuteFetcher, BaostockThrottledError
 
-    from quantide.data.datasets.builtin import bao_stock_code
-
-    login = bs.login()
-    if login.error_code != "0":
-        raise classify_vendor_error(Exception(login.error_msg))
-    rows: list[list[str]] = []
-    fields = "date,time,open,high,low,close,volume,amount"
+    source = fetcher or BaostockMinuteFetcher()
     try:
-        result = bs.query_history_k_data_plus(
-            bao_stock_code(asset),
-            fields,
-            start_date=request.start or "2020-01-02",
-            end_date=request.end or dt.date.today().isoformat(),
-            frequency="30",
-            adjustflag="3",
+        rows = source.fetch_minute_bars(
+            asset,
+            dt.date.fromisoformat(request.start or "2020-01-02"),
+            dt.date.fromisoformat(request.end) if request.end else market_today(),
         )
-        if result.error_code != "0":
-            raise classify_vendor_error(Exception(result.error_msg))
-        while result.next():
-            rows.append(result.get_row_data())
-    finally:
-        bs.logout()
-    if not rows:
+    except BaostockThrottledError as exc:
+        if any(marker in str(exc) for marker in ("黑名单", "预算", "频率")):
+            raise RateLimitedError(str(exc)) from exc
+        if "网络" in str(exc):
+            raise NetworkError(str(exc)) from exc
+        raise classify_vendor_error(exc) from exc
+    if rows.empty:
         raise EmptyResponseError("BaoStock 未返回 30 分钟数据")
-    return pl.DataFrame(rows, schema=fields.split(","), orient="row")
+    return pl.from_pandas(
+        rows[["date", "time", "open", "high", "low", "close", "volume", "amount"]]
+    )

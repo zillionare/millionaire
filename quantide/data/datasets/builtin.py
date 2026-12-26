@@ -325,11 +325,17 @@ class BaoStockProvider:
 
     def read_bars_30m(self, request: DatasetRequest) -> pl.DataFrame:
         from quantide.data.datasets.builtin_fetch import fetch_baostock_minute
+        from quantide.data.fetchers.baostock_minute import BaostockMinuteFetcher
+        from quantide.data.fetchers.baostock_session import baostock_batch
 
-        frames = [
-            map_baostock_minute(fetch_baostock_minute(request, asset=asset), asset=asset)
-            for asset in request.assets
-        ]
+        source = BaostockMinuteFetcher()
+        with baostock_batch():
+            frames = [
+                map_baostock_minute(
+                    fetch_baostock_minute(request, asset=asset, fetcher=source), asset=asset
+                )
+                for asset in request.assets
+            ]
         return pl.concat(frames, how="diagonal_relaxed") if frames else empty_frame("bars:30m")
 
     def read_st_status(self, request: DatasetRequest) -> pl.DataFrame:

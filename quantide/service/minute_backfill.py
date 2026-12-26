@@ -12,6 +12,7 @@ from loguru import logger
 
 from quantide.core.enums import FrameType
 from quantide.core.market_time import market_now
+from quantide.data.fetchers.baostock_session import baostock_batch
 from quantide.data.fetchers.capabilities import SOURCE_CAPABILITIES, require_source_asset
 
 MINUTE_HISTORY_START = datetime.date(2020, 1, 2)
@@ -275,15 +276,16 @@ class MinuteBackfill:
             return
         failures = 0
         try:
-            for index, (asset, start, end) in enumerate(pending, start=1):
-                if self._yield_at and market_now() >= self._yield_at:
-                    logger.info("分钟历史补齐让出同步任务给盘后数据维护，已写入的数据保留")
-                    self.cancel.set()
-                if self.cancel.is_set():
-                    return
-                if not self._commit_asset(fetcher, asset, start, end):
-                    failures += 1
-                self._progress(index, len(pending))
+            with baostock_batch():
+                for index, (asset, start, end) in enumerate(pending, start=1):
+                    if self._yield_at and market_now() >= self._yield_at:
+                        logger.info("分钟历史补齐让出同步任务给盘后数据维护，已写入的数据保留")
+                        self.cancel.set()
+                    if self.cancel.is_set():
+                        return
+                    if not self._commit_asset(fetcher, asset, start, end):
+                        failures += 1
+                    self._progress(index, len(pending))
         finally:
             if hasattr(fetcher, "close"):
                 fetcher.close()

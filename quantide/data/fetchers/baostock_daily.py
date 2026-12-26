@@ -13,6 +13,7 @@ from quantide.core.bar_schema import OHLCV_COLUMNS
 from quantide.core.ports.data_fetcher import ErrorRecord
 from quantide.data.baostock_factors import baostock_events
 from quantide.data.fetchers.baostock_minute import BaostockMinuteFetcher
+from quantide.data.fetchers.baostock_session import baostock_batch
 from quantide.data.fetchers.capabilities import SOURCE_CAPABILITIES, require_source_asset
 
 _DAILY_COLUMNS = (
@@ -44,13 +45,6 @@ def _empty(columns: tuple[str, ...]) -> pd.DataFrame:
         "is_st": "boolean",
     }
     return pd.DataFrame({name: pd.Series(dtype=dtypes.get(name, "float64")) for name in columns})
-
-
-def _rows(result: Any) -> list[list[str]]:
-    rows: list[list[str]] = []
-    while result.next():
-        rows.append(result.get_row_data())
-    return rows
 
 
 class BaostockDailyFetcher(BaostockMinuteFetcher):
@@ -87,8 +81,8 @@ class BaostockDailyFetcher(BaostockMinuteFetcher):
             self._consume()
             result = bs.query_trade_dates(start_date=epoch.isoformat(), end_date=end.isoformat())
             if result.error_code != "0":
-                self._handle_error(result.error_msg)
-            rows = _rows(result)
+                self._handle_error(f"{result.error_code}: {result.error_msg}")
+            rows = self._read_rows(result)
         if not rows:
             return pd.DataFrame()
         frame = pd.DataFrame(rows, columns=result.fields)
@@ -106,8 +100,8 @@ class BaostockDailyFetcher(BaostockMinuteFetcher):
             self._consume()
             result = bs.query_stock_basic()
             if result.error_code != "0":
-                self._handle_error(result.error_msg)
-            rows = _rows(result)
+                self._handle_error(f"{result.error_code}: {result.error_msg}")
+            rows = self._read_rows(result)
         if not rows:
             return None
         frame = pd.DataFrame(rows, columns=result.fields)
@@ -133,13 +127,14 @@ class BaostockDailyFetcher(BaostockMinuteFetcher):
     ) -> tuple[pd.DataFrame, ErrorRecord]:
         frames: list[pd.DataFrame] = []
         errors: ErrorRecord = []
-        with self._session():
+        with baostock_batch():
             for day in dates:
-                self._consume()
-                result = query(day.isoformat())
-                if result.error_code != "0":
-                    self._handle_error(result.error_msg)
-                rows = _rows(result)
+                with self._session():
+                    self._consume()
+                    result = query(day.isoformat())
+                    if result.error_code != "0":
+                        self._handle_error(f"{result.error_code}: {result.error_msg}")
+                    rows = self._read_rows(result)
                 if not rows:
                     logger.warning("{} returned no rows for {}", label, day)
                     if empty_is_error:

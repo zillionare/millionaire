@@ -34,6 +34,16 @@ _test_config_home.mkdir(parents=True, exist_ok=True)
 initialize_v1_profile(_test_config_home)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_baostock_socket_lock():
+    """Keep offline SDK doubles out of the running service's interprocess lock."""
+    from quantide.data.fetchers import baostock_session
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(baostock_session, "temporary_runtime_dir", lambda: _test_profile / "locks")
+        yield
+
+
 @pytest.fixture(scope="session")
 def cfg():
     """Provide a small test-only config object for legacy-style test helpers."""

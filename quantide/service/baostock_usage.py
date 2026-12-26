@@ -119,14 +119,15 @@ def read_local_usage(
     day_value = payload.get("day")
     day = _parse_day(day_value)
     used = _parse_used(payload.get("used"))
-    if day is None or used is None:
+    sessions = _parse_used(payload.get("sessions", 0))
+    if day is None or used is None or sessions is None:
         return BaostockUsage(state="unreadable", used_today=None)
 
     today = moment.date()
     stale = day != today
     return BaostockUsage(
         state="ok",
-        used_today=0 if stale else used,
+        used_today=0 if stale else used + 2 * sessions,
         day=day.isoformat(),
         stale=stale,
         blocked_until=_active_freeze(payload.get("blocked_until"), moment),
@@ -160,10 +161,10 @@ def throttle_diagnostic_text(usage: BaostockUsage | None = None) -> str:
     current = usage if usage is not None else read_local_usage()
     if not current.blocked_until:
         return ""
-    used = f"（本机今日已请求 {current.used_today} 次）" if current.used_today is not None else ""
+    used = f"（本机今日已预留 {current.used_today} 次）" if current.used_today is not None else ""
     return (
-        f"BaoStock 已触发限流保护{used}，请求已冻结至 {current.blocked_until}，"
-        "到期后将自动恢复续传。"
+        f"BaoStock 已触发限流保护{used}，本机暂停请求至 {current.blocked_until}，"
+        "到期后可重试。若 IP 被列入黑名单，请联系 BaoStock 管理员解封。"
     )
 
 
