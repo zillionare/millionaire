@@ -29,6 +29,8 @@ def minute_running() -> bool:
 def minute_result(task: dict[str, Any]) -> str:
     """Show a safe cause for a download failure without rendering vendor text."""
     error = str(task.get("error") or "")
+    if "10001011" in error or "黑名单保护" in error or "黑名单用户" in error:
+        return "BaoStock 已暂停访问。请联系官方解封，再到数据源页验证连接。"
     if "BaoStock 黑名单" in error:
         return "BaoStock 已限制访问，冷却期间暂停请求。请联系数据源管理员。"
     if "BaoStock 登录失败" in error and "网络" in error:

@@ -106,3 +106,36 @@ def test_wizard_step5_corrupt_budget_record_is_not_fatal():
         assert page.status_code == 200
         assert WIZARD_FRIENDLY_HINT in page.text
         assert str(path) not in page.text
+
+
+def test_admin_verifies_confirmed_ban_once_without_downloading(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import baostock
+    from quantide.data.fetchers.baostock_minute import BaostockMinuteFetcher
+
+    login = Mock(return_value=SimpleNamespace(error_code="0", error_msg=""))
+    monkeypatch.setattr(baostock, "login", login)
+    monkeypatch.setattr(baostock, "logout", lambda: None)
+    with system_settings_e2e_session() as session:
+        store = BaostockMinuteFetcher()._budget
+        store.freeze(blacklisted=True)
+        action = "/system/datasource/baostock/verify"
+        page = session.client.get("/system/datasource/")
+        assert action in page.text and "我已确认官方解除限制" in page.text
+        form = {"probe": store.status()["blacklist_id"]}
+        session.client.post(action, data=form)
+        login.assert_not_called()
+        form["confirmed"] = "yes"
+        with monkeypatch.context() as mp:
+            mp.setattr("quantide.web.pages.system._auth.is_admin", lambda req: False)
+            assert session.client.post(action, data=form).status_code == 403
+        login.assert_not_called()
+        response = session.client.post(action, data=form)
+        assert "BaoStock 登录成功" in response.text
+        assert f'action="{action}"' not in response.text
+        assert "我已确认官方解除限制" not in response.text
+        assert not store.status()["blacklist_id"]
+        session.client.post(action, data=form)
+        login.assert_called_once_with()

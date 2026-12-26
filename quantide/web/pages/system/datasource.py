@@ -211,7 +211,6 @@ def _build_config_card(config: dict[str, Any], *, viewer_is_admin: bool = True) 
             ),
             cls="grid grid-cols-1 md:grid-cols-2 gap-4",
         ),
-        baostock_usage_notice(notice_id="baostock-usage-notice"),
         minute30_background_notice(notice_id="datasource-minute30-notice", include_usage=False),
         Div(
             fh.Button("保存配置", type="submit", cls="q-btn q-btn--sm q-settings-action")
@@ -261,6 +260,38 @@ def _workshop_switchable_card() -> Any:
     )
 
 
+def _baostock_recovery(viewer_is_admin: bool) -> Any:
+    from quantide.service.baostock_usage import read_local_usage
+
+    usage = read_local_usage()
+    notice = baostock_usage_notice(notice_id="baostock-usage-notice")
+    if not usage.blacklist_id:
+        return notice
+    link = fh.A(
+        "查询 BaoStock 访问限制",
+        href="https://www.baostock.com/blacklist",
+        target="_blank",
+        rel="noopener noreferrer",
+        cls="q-btn q-btn--sm q-btn--ghost",
+    )
+    action = (
+        fh.Form(
+            fh.Input(type="hidden", name="probe", value=usage.blacklist_id),
+            _Label(
+                fh.Input(type="checkbox", name="confirmed", value="yes", required=True),
+                " 我已确认官方解除限制",
+            ),
+            fh.Button("验证连接并恢复访问", type="submit", cls="q-btn q-btn--sm q-btn--ghost"),
+            action="/system/datasource/baostock/verify",
+            method="post",
+            cls="flex flex-wrap gap-3 items-center",
+        )
+        if viewer_is_admin
+        else P("请联系本机管理员验证连接。")
+    )
+    return Div(notice, link, action, cls="card p-5 mb-6")
+
+
 def _render_page(
     req: Request,
     config: dict[str, Any],
@@ -300,6 +331,7 @@ def _render_page(
             cls="mb-6",
         ),
         *flashes,
+        _baostock_recovery(viewer_is_admin),
         _workshop_switchable_card(),
         Div(_build_config_card(config, viewer_is_admin=viewer_is_admin), cls="mb-6"),
         provider_secrets_card(req, viewer_is_admin=viewer_is_admin),
@@ -319,6 +351,36 @@ async def index(req: Request) -> Any:
     config = await run_blocking(_load_datasource_config)
     listing = await run_blocking(provider_listing)
     return _render_page(req, config, listing=listing)
+
+
+@rt("/baostock/verify", methods=["POST"])
+async def verify_baostock(req: Request) -> Any:
+    """Only an administrator may request one login after vendor confirmation."""
+    from quantide.data.fetchers.baostock_minute import BaostockMinuteFetcher
+    from quantide.service.background import run_blocking
+    from quantide.web.pages.system._auth import require_admin
+
+    denied = require_admin(req)
+    if denied is not None:
+        return denied
+    form = await req.form()
+    error, success = None, None
+    if form.get("confirmed") != "yes" or not form.get("probe"):
+        error = "请先确认 BaoStock 已解除限制。"
+    else:
+        try:
+            await run_blocking(BaostockMinuteFetcher().verify_release, str(form["probe"]))
+        except Exception:
+            error = "验证未通过，未恢复自动访问。请核实限制状态、网络和本地预算。"
+        else:
+            success = "BaoStock 登录成功。可前往数据同步继续下载，或等待下次维护。"
+    return _render_page(
+        req,
+        await run_blocking(_load_datasource_config),
+        listing=await run_blocking(provider_listing),
+        error_message=error,
+        success_message=success,
+    )
 
 
 @rt("/provider/enable", methods=["POST"])

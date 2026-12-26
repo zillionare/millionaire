@@ -233,3 +233,68 @@ def test_sdk_page_failure_stops_at_actual_page_boundary(vendor, monkeypatch):
         fetcher._read_rows(result)
     send.assert_called_once()
     assert fetcher.requests_today == 1
+
+
+def test_explicit_ban_survives_year_change_and_stale_forms_cannot_reconnect(vendor, monkeypatch):
+    login = Mock(return_value=_response("10001011", "blocked"))
+    monkeypatch.setattr(bs, "login", login)
+    with pytest.raises(source.BaostockThrottledError, match="10001011"):
+        source.BaostockMinuteFetcher().fetch_minute_bars(SH, DAY, DAY)
+    vendor.clock.now += dt.timedelta(days=30)
+    fetcher = source.BaostockMinuteFetcher()
+    blocked = read_local_usage(vendor.path, now=vendor.clock.now)
+    assert blocked.blacklist_id and not blocked.blocked_until
+    with pytest.raises(source.BaostockThrottledError, match="暂停"):
+        fetcher.fetch_minute_bars(SZ, DAY, DAY)
+    assert login.call_count == 1
+
+    login.return_value = _response("10002007", "network")
+    with pytest.raises(source.BaostockThrottledError, match="网络"):
+        fetcher.verify_release(blocked.blacklist_id)
+    assert login.call_count == 2
+    with pytest.raises(source.BaostockThrottledError, match="失效"):
+        fetcher.verify_release(blocked.blacklist_id)
+    assert login.call_count == 2
+    current = read_local_usage(vendor.path, now=vendor.clock.now)
+    assert current.blacklist_id
+    login.return_value = _response()
+    fetcher.verify_release(current.blacklist_id)
+    assert not read_local_usage(vendor.path, now=vendor.clock.now).blacklist_id
+    assert not vendor.queries
+    with pytest.raises(source.BaostockThrottledError, match="失效"):
+        fetcher.verify_release(current.blacklist_id)
+    assert login.call_count == 3
+    fetcher.fetch_minute_bars(SZ, DAY, DAY)
+    assert len(vendor.queries) == 1
+
+
+def test_legacy_ban_does_not_auto_login_after_deadline(vendor):
+    vendor.path.write_text(
+        json.dumps(
+            {
+                "day": "2026-12-24",
+                "year": 2026,
+                "used": 6,
+                "freezes": 3,
+                "blocked_until": "2026-12-25T09:00:00",
+            }
+        )
+    )
+    with pytest.raises(source.BaostockThrottledError, match="黑名单"):
+        source.BaostockMinuteFetcher().fetch_minute_bars(SH, DAY, DAY)
+    assert not vendor.opens
+    assert read_local_usage(vendor.path, now=vendor.clock.now).blacklist_id
+
+
+def test_logout_ban_keeps_verification_locked(vendor, monkeypatch):
+    fetcher = source.BaostockMinuteFetcher()
+    fetcher._budget.freeze(blacklisted=True)
+    monkeypatch.setattr(bs, "logout", lambda: _response("10001011"))
+    key = fetcher._budget.status()["blacklist_id"]
+    with pytest.raises(source.BaostockThrottledError, match="10001011"):
+        fetcher.verify_release(key)
+    assert sdk.default_socket is None
+    assert fetcher._budget.status()["blacklist_id"] != key
+    with pytest.raises(source.BaostockThrottledError, match="暂停"):
+        fetcher.fetch_minute_bars(SZ, DAY, DAY)
+    assert len(vendor.opens) == 1

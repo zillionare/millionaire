@@ -18,6 +18,7 @@ from pathlib import Path
 
 from quantide.config.paths import get_app_config_dir
 from quantide.core.market_time import market_now
+from quantide.data.fetchers.baostock_budget import blacklist_id
 from quantide.data.fetchers.baostock_minute import DEFAULT_DAILY_BUDGET
 
 BUDGET_FILENAME = "baostock-budget.json"
@@ -39,6 +40,7 @@ class BaostockUsage:
     day: str = ""
     stale: bool = False
     blocked_until: str = ""
+    blacklist_id: str = ""
 
 
 def budget_path() -> Path:
@@ -131,6 +133,7 @@ def read_local_usage(
         day=day.isoformat(),
         stale=stale,
         blocked_until=_active_freeze(payload.get("blocked_until"), moment),
+        blacklist_id=blacklist_id(payload),
     )
 
 
@@ -151,7 +154,9 @@ def usage_lines(usage: BaostockUsage) -> tuple[str, str]:
         headline = f"{OPEN_NOTE}：BaoStock 今日已用 {usage.used_today} 次"
 
     detail = f"仅本机计数，{LIMIT_SCOPE_NOTE}；{REMOTE_QUOTA_NOTE}。"
-    if usage.blocked_until:
+    if usage.blacklist_id:
+        detail += "黑名单保护已暂停自动访问，请联系 BaoStock 管理员解封。"
+    elif usage.blocked_until:
         detail += f"本地记录显示请求冻结至 {usage.blocked_until}。"
     return headline, detail
 
@@ -159,6 +164,11 @@ def usage_lines(usage: BaostockUsage) -> tuple[str, str]:
 def throttle_diagnostic_text(usage: BaostockUsage | None = None) -> str:
     """Return a diagnostic line only when BaoStock throttling/freeze is active."""
     current = usage if usage is not None else read_local_usage()
+    if current.blacklist_id:
+        return (
+            "BaoStock 黑名单保护已暂停自动访问。请在官网核实出口 IP 的限制记录，"
+            "联系官方 QQ 群管理员解封，然后在系统维护的数据源页验证连接。"
+        )
     if not current.blocked_until:
         return ""
     used = f"（本机今日已预留 {current.used_today} 次）" if current.used_today is not None else ""

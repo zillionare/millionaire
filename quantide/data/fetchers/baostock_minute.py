@@ -67,14 +67,15 @@ class BaostockMinuteFetcher:
     # ------------------------------------------------------------------
     # 会话管理
     # ------------------------------------------------------------------
-    def _ensure_login(self) -> None:
+    def _ensure_login(self, *, probe: str = "") -> None:
         """确保已登录（BaoStock 单连接，登录失败会抛错）。"""
         if self._logged_in:
             return
         import baostock as bs
 
-        for attempt in range(DEFAULT_RETRIES + 1):
-            self._budget.consume(login=True)
+        retries = 0 if probe else DEFAULT_RETRIES
+        for attempt in range(retries + 1):
+            self._budget.consume(login=True, probe=probe)
             try:
                 result = bs.login()
                 code = str(result.error_code)
@@ -84,15 +85,16 @@ class BaostockMinuteFetcher:
                 if code == "0":
                     self._logged_in = True
                     return
-                if code == "10001011" or self._is_blocking(result.error_msg):
-                    self._handle_error(f"{code}: {result.error_msg}")
+                message = f"{code}: {result.error_msg}"
+                if self._is_blocking(message):
+                    self._handle_error(message)
                 if code not in _SOCKET_ERRORS:
                     raise BaostockThrottledError(f"BaoStock 登录失败: {result.error_msg}")
             finally:
                 if not self._logged_in:
                     close_sdk_socket()
                     self._budget.disconnected()
-            if attempt == DEFAULT_RETRIES:
+            if attempt == retries:
                 raise BaostockThrottledError(
                     f"BaoStock 登录失败: 网络连接错误（{code}），已重试 {attempt} 次"
                 )
@@ -107,9 +109,12 @@ class BaostockMinuteFetcher:
             try:
                 import baostock as bs
 
-                bs.logout()
+                result = bs.logout()
             except Exception:  # pragma: no cover - 登出失败忽略
                 pass
+            else:
+                if str(getattr(result, "error_code", "")) == "10001011":
+                    self._handle_error("10001011")
             finally:
                 self._logged_in = False
                 close_sdk_socket()
@@ -143,6 +148,11 @@ class BaostockMinuteFetcher:
 
     def _handle_error(self, message: str) -> None:
         if self._is_blocking(message):
+            if "10001011" in message or "黑名单" in message:
+                self._budget.freeze(blacklisted=True)
+                raise BaostockThrottledError(
+                    "BaoStock 黑名单冻结（10001011），自动访问已暂停，请联系供应商解封"
+                )
             until = self._budget.freeze()
             raise BaostockThrottledError(f"BaoStock 黑名单冻结/冷却期至 {until}: {message}")
         raise BaostockThrottledError(f"BaoStock 请求失败: {message}")
@@ -174,7 +184,7 @@ class BaostockMinuteFetcher:
             yield
 
     @contextmanager
-    def _connection(self) -> Iterator[None]:
+    def _connection(self, *, probe: str = "") -> Iterator[None]:
         # BaoStock uses a module-global socket. Lock login, query iteration and logout
         # together across all fetchers, and serialize other local processes as well.
         with (
@@ -182,12 +192,20 @@ class BaostockMinuteFetcher:
             user_socket_lock(),
             FileLock(str(self._budget.path) + ".session.lock", timeout=60),
         ):
-            self._check_budget()
             try:
-                self._ensure_login()
+                self._ensure_login(probe=probe)
                 yield
             finally:
                 self.close()
+            if probe:
+                self._budget.confirm_access()
+
+    def verify_release(self, probe: str) -> None:
+        """One admin-confirmed login, without fetching data or enabling automatic retries."""
+        if not probe or self._logged_in:
+            raise BaostockThrottledError("缺少有效的解封确认")
+        with self._connection(probe=probe):
+            pass
 
     # ------------------------------------------------------------------
     # 抓取
