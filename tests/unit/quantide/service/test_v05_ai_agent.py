@@ -387,9 +387,32 @@ def test_cancel_before_request_holder_is_ready_is_retried() -> None:
     assert not worker.is_alive()
 
 
-def test_superseded_round_cannot_overwrite_new_completed_state(db, monkeypatch) -> None:
-    import time
+def _run_superseding_round(session_id, started, release):
+    # Keep the old executor blocked until the new round commits. Reading
+    # mid-transaction can raise SQLITE_LOCKED on a shared memory database.
+    threads = []
 
+    def start(text):
+        with ai_agent._ACTIVE_LOCK:
+            ai_agent.start_agent_round(session_id, text, _config())
+            threads.append(ai_agent._ROUND_THREADS[session_id])
+
+    try:
+        start("old")
+        assert started.wait(3)
+        start("new")
+        threads[1].join(3)
+        assert not threads[1].is_alive()
+        assert threads[0].is_alive()
+        assert (get_session(session_id) or {}).get("status") == "completed"
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(3)
+    assert not any(thread.is_alive() for thread in threads)
+
+
+def test_superseded_round_cannot_overwrite_new_completed_state(db, monkeypatch) -> None:
     ensure_ai_studio_tables()
     session = create_session("round identity")
     session_id = session["session_id"]
@@ -416,18 +439,7 @@ def test_superseded_round_cannot_overwrite_new_completed_state(db, monkeypatch) 
     monkeypatch.setattr(ai_agent, "execute_tool", execute)
     register_transport(session_id, httpx.MockTransport(handler))
     try:
-        ai_agent.start_agent_round(session_id, "old", _config())
-        assert started.wait(3)
-        ai_agent.start_agent_round(session_id, "new", _config())
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            if (get_session(session_id) or {}).get("status") == "completed":
-                break
-            time.sleep(0.01)
-        assert (get_session(session_id) or {}).get("status") == "completed"
-        release.set()
-        time.sleep(0.3)
-
+        _run_superseding_round(session_id, started, release)
         assert (get_session(session_id) or {}).get("status") == "completed"
         assert (get_session(session_id) or {}).get("active_factor_id") is None
         cards = latest_assistant_cards(session_id)
@@ -442,18 +454,13 @@ def test_superseded_round_cannot_persist_late_start(db, monkeypatch) -> None:
     session_id = create_session("late start")["session_id"]
     started = threading.Event()
     release = threading.Event()
-    finished = threading.Event()
     real_run = ai_agent.run_agent_round
 
     def delayed(session_id, user_text, *args, **kwargs):
         if user_text == "old":
             started.set()
             assert release.wait(5)
-        try:
-            return real_run(session_id, user_text, *args, **kwargs)
-        finally:
-            if user_text == "old":
-                finished.set()
+        return real_run(session_id, user_text, *args, **kwargs)
 
     def handler(_request: httpx.Request) -> httpx.Response:
         return _tool_response([], "NEW COMPLETED")
@@ -463,16 +470,7 @@ def test_superseded_round_cannot_persist_late_start(db, monkeypatch) -> None:
     try:
         with monkeypatch.context() as patch:
             patch.setattr(ai_agent, "run_agent_round", delayed)
-            ai_agent.start_agent_round(session_id, "old", _config())
-            assert started.wait(3)
-            ai_agent.start_agent_round(session_id, "new", _config())
-            deadline = __import__("time").monotonic() + 3
-            while __import__("time").monotonic() < deadline:
-                if (get_session(session_id) or {}).get("status") == "completed":
-                    break
-                __import__("time").sleep(0.01)
-            release.set()
-            assert finished.wait(2)
+            _run_superseding_round(session_id, started, release)
 
         stored = get_session(session_id) or {}
         assert stored.get("status") == "completed"
